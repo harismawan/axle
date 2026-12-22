@@ -165,7 +165,7 @@ impl CompiledHttpMiddlewareChain {
                     router = %ctx.router_name,
                     provider = ctx.scope.tag(),
                     middleware = %mw_ref,
-                    unsupported_keys = ?unknown_mws,
+                    unsupported_keys = ?abbreviate_keys(&unknown_mws),
                     "middleware uses unsupported Traefik middleware type(s); failing closed with 500"
                 );
                 self.any_failed = true;
@@ -178,7 +178,7 @@ impl CompiledHttpMiddlewareChain {
                         router = %ctx.router_name,
                         provider = ctx.scope.tag(),
                         middleware = %mw_ref,
-                        plugin_keys = ?unknown_keys,
+                        plugin_keys = ?abbreviate_keys(&unknown_keys),
                         "middleware uses unrecognized Traefik plugin key(s) (expected 'badger', 'crowdsec', or 'geoblock'); failing closed with 500"
                     );
                     self.any_failed = true;
@@ -470,7 +470,7 @@ impl CompiledHttpMiddlewareChain {
                 router = %ctx.router_name,
                 provider = ctx.scope.tag(),
                 middleware = %mw_ref,
-                unsupported_keys = ?unknown,
+                unsupported_keys = ?abbreviate_keys(&unknown),
                 "headers middleware uses unsupported option(s); failing closed with 500"
             );
             self.any_failed = true;
@@ -1008,7 +1008,7 @@ impl CompiledHttpMiddlewareChain {
                 warn!(
                     router = %ctx.router_name,
                     middleware = %mw_ref,
-                    default_encoding = %bad,
+                    default_encoding = %clip(bad, 128),
                     "unsupported compress defaultEncoding; failing closed with 500"
                 );
                 self.any_failed = true;
@@ -1031,7 +1031,7 @@ impl CompiledHttpMiddlewareChain {
                     warn!(
                         router = %ctx.router_name,
                         middleware = %mw_ref,
-                        encoding = %bad,
+                        encoding = %clip(bad, 128),
                         "unsupported compress.encodings entry; failing closed with 500"
                     );
                     self.any_failed = true;
@@ -1384,8 +1384,10 @@ fn compile_rate_limit_redis(
     let (scheme, fragment) = match &r.tls {
         None => ("redis", ""),
         Some(tls) if !tls.extra.is_empty() => {
-            let keys: Vec<&str> = tls.extra.keys().map(String::as_str).collect();
-            return Err(format!("unsupported redis.tls option(s) {keys:?}"));
+            return Err(format!(
+                "unsupported redis.tls option(s) {:?}",
+                abbreviate_keys(tls.extra.keys())
+            ));
         }
         Some(tls) if tls.insecure_skip_verify == Some(true) => ("rediss", "#insecure"),
         Some(_) => ("rediss", ""),

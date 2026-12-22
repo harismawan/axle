@@ -1875,7 +1875,7 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
                     "strategy": "nope", "servers": [{"url": "http://10.0.0.3:80"}]
                 }},
             },
-            "serversTransports": {"costly": {"rootCAs": vec![ca_pem; 70_000]}},
+            "serversTransports": {"costly": {"rootCAs": vec![ca_pem; 40_000]}},
         },
         "tcp": {
             "routers": {"db": {"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41100"], "service": "fan"}},
@@ -1942,9 +1942,18 @@ fn tcp_transport_errors_stay_short_and_overlong_names_are_rejected() {
     let router =
         |svc: &str| json!({"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41101"], "service": svc});
     let cfg: TraefikDynamicConfig = serde_json::from_value(json!({"tcp": {
-        "routers": {"a": router("a"), "b": router("b"), "c": router("c")},
-        "services": {"a": svc("top"), "b": svc("tls"), "c": svc(&"n".repeat(600))},
-        "serversTransports": {"top": extra.clone(), "tls": {"tls": extra}},
+        "routers": {
+            "a": router("a"), "b": router("b"), "c": router("c"), "d": router("d"),
+            "e": router("e"), "f": router("f"),
+        },
+        "services": {"a": svc("top"), "b": svc("tls"), "c": svc(&"n".repeat(600)),
+            "d": svc("timeout"), "e": svc("name"),
+            "f": {"weighted": {"services": [{"name": "x".repeat(10_000)}]}},
+        },
+        "serversTransports": {"top": extra.clone(), "tls": {"tls": extra},
+            "timeout": {"dialTimeout": "9".repeat(10_000)},
+            "name": {"tls": {"serverName": "a b".repeat(4000)}},
+        },
     }}))
     .unwrap();
     let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &cfg, &test_opts());
@@ -1952,10 +1961,13 @@ fn tcp_transport_errors_stay_short_and_overlong_names_are_rejected() {
         ("a@http", "unsupported TCP serversTransport"),
         ("b@http", "unsupported serversTransport.tls"),
         ("c@http", "overlong serversTransport name"),
+        ("d@http", "duration is too long"),
+        ("e@http", "invalid serversTransport.tls.serverName"),
+        ("f@http", "references unknown service"),
     ] {
         let errs = &out.api_snapshot.tcp_routers[name].error;
         assert!(errs[0].contains(text), "{errs:?}");
-        assert!(errs[0].len() < 2048, "{name}: {}", errs[0].len());
+        assert!(errs[0].len() <= 512, "{name}: {}", errs[0].len());
     }
     assert!(!out.l4_state.tcp_ports.contains_key(&41101));
 }

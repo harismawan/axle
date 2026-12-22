@@ -62,7 +62,7 @@ pub(super) fn parse_traefik_duration_opt(
     match parse_traefik_duration(trimmed, allow_zero) {
         Ok(d) => Some(d),
         Err(err) => {
-            warn!(label, value = %trimmed, error = %err, "ignoring invalid Traefik duration");
+            warn!(label, value = %clip(trimmed, 128), error = %err, "ignoring invalid Traefik duration");
             None
         }
     }
@@ -132,7 +132,7 @@ pub(super) fn compile_sticky_cookie(
             } else if s.eq_ignore_ascii_case("strict") {
                 Some(CookieSameSite::Strict)
             } else {
-                warn!(same_site = %s, "ignoring invalid sticky.cookie.sameSite value");
+                warn!(same_site = %clip(s, 128), "ignoring invalid sticky.cookie.sameSite value");
                 None
             }
         });
@@ -151,7 +151,7 @@ pub(super) fn compile_sticky_cookie(
         Some(bad) => {
             warn!(
                 cookie = %valid_name,
-                path = %bad,
+                path = %clip(bad, 128),
                 "rejecting unsafe sticky.cookie.path; falling back to '/'"
             );
             "/".to_string()
@@ -164,7 +164,7 @@ pub(super) fn compile_sticky_cookie(
         Some(bad) => {
             warn!(
                 cookie = %valid_name,
-                domain = %bad,
+                domain = %clip(bad, 128),
                 "rejecting unsafe sticky.cookie.domain; omitting Domain attribute"
             );
             None
@@ -193,7 +193,7 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         Some(mode) if mode.eq_ignore_ascii_case("grpc") => true,
         Some(mode) => {
             warn!(
-                mode = %mode,
+                mode = %clip(mode, 128),
                 "unsupported Traefik loadBalancer.healthCheck.mode (expected 'http' or 'grpc'); skipping active health check"
             );
             return None;
@@ -209,7 +209,7 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
     };
     if !path.starts_with('/') || path.contains('#') || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
-        warn!(path = %path, "ignoring invalid Traefik loadBalancer.healthCheck.path");
+        warn!(path = %clip(path, 128), "ignoring invalid Traefik loadBalancer.healthCheck.path");
         return None;
     }
 
@@ -230,7 +230,7 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         .and_then(|m| match http::Method::from_bytes(m.as_bytes()) {
             Ok(_) => Some(m.to_string()),
             Err(_) => {
-                warn!(method = %m, "ignoring invalid Traefik healthCheck.method");
+                warn!(method = %clip(m, 128), "ignoring invalid Traefik healthCheck.method");
                 None
             }
         });
@@ -251,7 +251,7 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
             } else if s.eq_ignore_ascii_case("https") {
                 Some("https".to_string())
             } else {
-                warn!(scheme = %s, "ignoring invalid Traefik healthCheck.scheme");
+                warn!(scheme = %clip(s, 128), "ignoring invalid Traefik healthCheck.scheme");
                 None
             }
         });
@@ -266,7 +266,7 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
             if h.parse::<http::uri::Authority>().is_ok() && http::HeaderValue::from_str(h).is_ok() {
                 Some(h.to_string())
             } else {
-                warn!(hostname = %h, "ignoring invalid Traefik healthCheck.hostname");
+                warn!(hostname = %clip(h, 128), "ignoring invalid Traefik healthCheck.hostname");
                 None
             }
         });
@@ -277,11 +277,11 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
     for k in header_keys {
         let v = &hc.headers[k];
         let Ok(hn) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
-            warn!(header = %k, "skipping invalid Traefik healthCheck.headers name");
+            warn!(header = %clip(k, 128), "skipping invalid Traefik healthCheck.headers name");
             continue;
         };
         if is_forbidden_pangolin_header(hn.as_str()) {
-            warn!(header = %k, "skipping forbidden hop-by-hop Traefik healthCheck.headers entry");
+            warn!(header = %clip(k, 128), "skipping forbidden hop-by-hop Traefik healthCheck.headers entry");
             continue;
         }
         if hn == http::header::HOST {
@@ -290,14 +290,14 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
                 || trimmed.parse::<http::uri::Authority>().is_err()
                 || http::HeaderValue::from_str(trimmed).is_err()
             {
-                warn!(header = %k, value = %v, "skipping invalid Host entry in Traefik healthCheck.headers");
+                warn!(header = %clip(k, 128), value = %clip(v, 128), "skipping invalid Host entry in Traefik healthCheck.headers");
                 continue;
             }
             headers.insert(hn.as_str().to_string(), trimmed.to_string());
             continue;
         }
         if http::HeaderValue::from_str(v).is_err() {
-            warn!(header = %k, "skipping invalid Traefik healthCheck.headers value");
+            warn!(header = %clip(k, 128), "skipping invalid Traefik healthCheck.headers value");
             continue;
         }
         headers.insert(hn.as_str().to_string(), v.clone());
@@ -651,7 +651,7 @@ fn build_load_balancer_plan(
                     None
                 } else {
                     warn!(
-                        transport = %raw_ref,
+                        transport = %clip(raw_ref, 128),
                         provider = svc_scope.tag(),
                         "service references unknown HTTP serversTransport; failing closed with 503"
                     );
@@ -847,7 +847,7 @@ fn build_load_balancer_plan(
         other => {
             warn!(
                 provider = svc_scope.tag(),
-                strategy = %other,
+                strategy = %clip(other, 128),
                 "unsupported loadBalancer.strategy (expected wrr, p2c, hrw, or leasttime); failing closed with 503"
             );
             return ServicePlan::invalid();
@@ -1006,7 +1006,7 @@ fn build_weighted_plan(
 
     if let Some(first) = unknown.first() {
         warn!(
-            child = %first,
+            child = %clip(first, 128),
             count = unknown.len(),
             provider = svc_scope.tag(),
             "weighted service references unknown child services; skipping them"
@@ -1208,7 +1208,7 @@ fn build_mirroring_plan(
     let Some((primary_svc, primary_scope)) = ctx.reg.resolve_service(&mirroring.service, svc_scope)
     else {
         warn!(
-            service = %mirroring.service,
+            service = %clip(&mirroring.service, 128),
             provider = svc_scope.tag(),
             "mirroring service references unknown primary service; returning 503"
         );
@@ -1286,7 +1286,7 @@ fn build_mirroring_plan(
 
     if let Some(first) = unknown.first() {
         warn!(
-            mirror = %first,
+            mirror = %clip(first, 128),
             count = unknown.len(),
             provider = svc_scope.tag(),
             "mirroring service references unknown mirror services; skipping them"
@@ -1348,8 +1348,8 @@ fn build_failover_plan(
         (Some(primary), _) if !primary.backends.is_empty() => primary,
         _ => {
             warn!(
-                primary = %failover.service,
-                fallback = %failover.fallback,
+                primary = %clip(&failover.service, 128),
+                fallback = %clip(&failover.fallback, 128),
                 provider = svc_scope.tag(),
                 "failover service has neither resolvable primary nor fallback service; returning 503"
             );

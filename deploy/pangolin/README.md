@@ -37,8 +37,11 @@
 
 ## Configuration Limits
 
-- **Polled document (`@http`):** object keys and strings may be at most 16 KiB, or 512 KiB for values containing PEM. A larger one rejects the whole document and the previous configuration stays active.
-- **Service expansion (all routers):** one router may use 65,536 units and all routers of a provider together 1,048,576. A unit is one service, listed child, server, or root CA, or 256 bytes of configuration. `@file` and `@http` have separate totals. Routers are resolved in name order; those beyond a limit fail closed with a logged warning.
+- **Polled document (`@http`):** object keys and strings may be at most 16 KiB, or 512 KiB in CA certificate fields (`rootCAs`, `caFiles`, `crowdsecLapiTLSCertificateAuthority`). A larger one rejects the whole document and the previous configuration stays active.
+- **Service expansion (all routers):** resolving one router's service may use 65,536 units, and all resolutions of a provider together 1,048,576. `@file` and `@http` have separate totals.
+  - A unit is one service, listed child, server, or root CA, or 256 bytes of configuration. Inline root CAs count once when parsed and again when an HTTPS backend stores them.
+  - A router served on both the HTTP and HTTPS entry points resolves its service twice, and each `errors` middleware resolves its own service.
+  - HTTP routers are resolved first, then TCP, then UDP, each in name order. Routers beyond a limit fail closed with a logged warning.
 - **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed.
 - **Weighted TCP/UDP services:** at most 1024 distinct servers.
 

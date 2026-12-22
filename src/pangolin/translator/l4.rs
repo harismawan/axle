@@ -62,7 +62,7 @@ pub(super) fn compile_tcp_middlewares(
                 router = %router_name,
                 provider = mw_scope.tag(),
                 middleware = %mw_ref,
-                unsupported_keys = ?unknown,
+                unsupported_keys = ?abbreviate_keys(&unknown),
                 "TCP middleware uses unsupported type(s); failing closed"
             );
             out.push(CompiledTcpMiddleware::RejectAll);
@@ -414,7 +414,9 @@ fn resolve_tcp_service(
                     continue;
                 }
                 let child = lookup_tcp_service(ctx.file_cfg, ctx.http_cfg, &entry.name, scope)
-                    .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
+                    .ok_or_else(|| {
+                        format!("references unknown service \"{}\"", clip(&entry.name, 128))
+                    })?;
                 children.push((w, resolve_tcp_service(ctx, child, depth + 1)?));
             }
             let Some((_, first)) = children.first() else {
@@ -488,7 +490,9 @@ fn resolve_udp_service(
                     continue;
                 }
                 let child = lookup_udp_service(ctx.file_cfg, ctx.http_cfg, &entry.name, scope)
-                    .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
+                    .ok_or_else(|| {
+                        format!("references unknown service \"{}\"", clip(&entry.name, 128))
+                    })?;
                 children.push((w, resolve_udp_service(ctx, child, depth + 1)?));
             }
             let (servers, weights) = ctx.merge(&children)?;
@@ -511,14 +515,19 @@ fn resolve_udp_service(
     Ok(resolved)
 }
 
-/// The first few keys, shortened: the resulting error is repeated for every router.
-fn abbreviate_keys<'k>(keys: impl Iterator<Item = &'k String>) -> Vec<String> {
-    let mut keys: Vec<&String> = keys.collect();
-    keys.sort_unstable();
-    keys.iter()
-        .take(16)
-        .map(|k| k.chars().take(64).collect())
-        .collect()
+/// Record why an L4 router is not served. `reason` may quote values shared by many routers.
+fn reject_l4_router(
+    errors: &mut HashMap<String, Vec<String>>,
+    protocol: &str,
+    qualified_name: String,
+    reason: &str,
+) {
+    let reason = clip(reason, 512);
+    warn!(router = %qualified_name, protocol, error = %reason, "L4 router rejected");
+    errors
+        .entry(qualified_name)
+        .or_default()
+        .push(reason.to_string());
 }
 
 /// Compile a TCP `serversTransport` into runtime dial/TLS settings. Returns `Ok(None)` when the
@@ -541,7 +550,7 @@ pub(super) fn compile_tcp_upstream_transport(
             None => Ok(None),
             Some(v) => parse_traefik_duration(v, true)
                 .map(Some)
-                .map_err(|e| format!("invalid {label} '{v}': {e}")),
+                .map_err(|e| format!("invalid {label} '{}': {e}", clip(v, 128))),
         }
     };
     let dial_timeout = parse_dur(&t.dial_timeout, "dialTimeout")?.filter(|d| !d.is_zero());
@@ -560,7 +569,7 @@ pub(super) fn compile_tcp_upstream_transport(
         Some(v) if v.starts_with('-') => None,
         Some(v) => Some(
             parse_traefik_duration(v, true)
-                .map_err(|e| format!("invalid terminationDelay '{v}': {e}"))?,
+                .map_err(|e| format!("invalid terminationDelay '{}': {e}", clip(v, 128)))?,
         ),
     };
     let mut fp = Sha256::new();
@@ -626,8 +635,12 @@ pub(super) fn compile_tcp_upstream_transport(
             .filter(|s| !s.is_empty())
         {
             Some(sn) => Some(
-                rustls::pki_types::ServerName::try_from(sn.to_string())
-                    .map_err(|e| format!("invalid serversTransport.tls.serverName '{sn}': {e}"))?,
+                rustls::pki_types::ServerName::try_from(sn.to_string()).map_err(|e| {
+                    format!(
+                        "invalid serversTransport.tls.serverName '{}': {e}",
+                        clip(sn, 128)
+                    )
+                })?,
             ),
             None => None,
         };
@@ -735,10 +748,15 @@ pub(super) fn translate_l4_state(
                 let Some((svc, svc_scope)) =
                     lookup_tcp_service(file_cfg, http_cfg, &router.service, scope)
                 else {
-                    tcp_router_errors
-                        .entry(qualified_name)
-                        .or_default()
-                        .push(format!("the service \"{}\" does not exist", router.service));
+                    reject_l4_router(
+                        tcp_router_errors,
+                        "tcp",
+                        qualified_name,
+                        &format!(
+                            "the service \"{}\" does not exist",
+                            clip(&router.service, 128)
+                        ),
+                    );
                     continue;
                 };
                 let resolve_ctx = L4ResolveCtx {
@@ -751,11 +769,13 @@ pub(super) fn translate_l4_state(
                 let resolved = match resolve_tcp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
                     Err(e) => {
-                        warn!(router = %router_name, provider = scope.tag(), error = %e, "invalid TCP service; router disabled");
-                        tcp_router_errors
-                            .entry(qualified_name)
-                            .or_default()
-                            .push(format!("service \"{}\" {e}", router.service));
+                        let name = clip(&router.service, 128);
+                        reject_l4_router(
+                            tcp_router_errors,
+                            "tcp",
+                            qualified_name,
+                            &format!("service \"{name}\" {e}"),
+                        );
                         continue;
                     }
                 };
@@ -780,10 +800,15 @@ pub(super) fn translate_l4_state(
                 if let Some(name) =
                     unresolved_name.filter(|n| resolved.tls && !n.eq_ignore_ascii_case("default"))
                 {
-                    tcp_router_errors
-                        .entry(qualified_name)
-                        .or_default()
-                        .push(format!("the serversTransport \"{name}\" does not exist"));
+                    reject_l4_router(
+                        tcp_router_errors,
+                        "tcp",
+                        qualified_name,
+                        &format!(
+                            "the serversTransport \"{}\" does not exist",
+                            clip(name, 128)
+                        ),
+                    );
                     continue;
                 }
                 let proxy_protocol = match (resolved_transport, unresolved_name) {
@@ -822,11 +847,12 @@ pub(super) fn translate_l4_state(
                 let transport = match transport {
                     Ok(t) => t,
                     Err(e) => {
-                        warn!(router = %router_name, provider = scope.tag(), error = %e, "invalid TCP serversTransport; failing closed");
-                        tcp_router_errors
-                            .entry(qualified_name)
-                            .or_default()
-                            .push(format!("invalid TCP serversTransport: {e}"));
+                        reject_l4_router(
+                            tcp_router_errors,
+                            "tcp",
+                            qualified_name,
+                            &format!("invalid TCP serversTransport: {e}"),
+                        );
                         continue;
                     }
                 };
@@ -988,10 +1014,15 @@ pub(super) fn translate_l4_state(
                 let Some((svc, svc_scope)) =
                     lookup_udp_service(file_cfg, http_cfg, &router.service, scope)
                 else {
-                    udp_router_errors
-                        .entry(qualified_name)
-                        .or_default()
-                        .push(format!("the service \"{}\" does not exist", router.service));
+                    reject_l4_router(
+                        udp_router_errors,
+                        "udp",
+                        qualified_name,
+                        &format!(
+                            "the service \"{}\" does not exist",
+                            clip(&router.service, 128)
+                        ),
+                    );
                     continue;
                 };
                 let resolve_ctx = L4ResolveCtx {
@@ -1004,11 +1035,13 @@ pub(super) fn translate_l4_state(
                 let resolved = match resolve_udp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
                     Err(e) => {
-                        warn!(router = %router_name, provider = scope.tag(), error = %e, "invalid UDP service; router disabled");
-                        udp_router_errors
-                            .entry(qualified_name)
-                            .or_default()
-                            .push(format!("service \"{}\" {e}", router.service));
+                        let name = clip(&router.service, 128);
+                        reject_l4_router(
+                            udp_router_errors,
+                            "udp",
+                            qualified_name,
+                            &format!("service \"{name}\" {e}"),
+                        );
                         continue;
                     }
                 };

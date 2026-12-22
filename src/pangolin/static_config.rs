@@ -785,7 +785,7 @@ fn import_metrics(root: &Section<'_>, args: &mut Args) {
         if on_proxy_port {
             prom.warn(
                 "entryPoint",
-                "/metrics is not served on this entry point; scrape the --admin-listen or --traefik-api-listen address",
+                "/metrics is not served on this entry point; set --admin-listen and scrape that address, or use --traefik-api-listen if enabled",
             );
         } else if !served {
             prom.warn(

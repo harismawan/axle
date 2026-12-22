@@ -3,73 +3,56 @@
 //! multiplied across compiled routes, error lists, and logs.
 
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
-use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
 const MAX_STRING_BYTES: usize = 16 * 1024;
-/// Inline certificates may be whole CA bundles.
+/// For fields holding inline certificates, which may be whole CA bundles.
 const MAX_PEM_BYTES: usize = 512 * 1024;
+const PEM_FIELDS: [&str; 3] = ["rootCAs", "caFiles", "crowdsecLapiTLSCertificateAuthority"];
 
 pub(crate) fn parse_remote_config(json: &[u8]) -> Result<TraefikDynamicConfig, String> {
-    serde_json::from_slice::<BoundedStrings>(json).map_err(|e| e.to_string())?;
+    let mut walker = serde_json::Deserializer::from_slice(json);
+    Value { is_pem: false }
+        .deserialize(&mut walker)
+        .map_err(|e| e.to_string())?;
     serde_json::from_slice(json).map_err(|e| e.to_string())
 }
 
-/// Walks a document without storing it. Errors carry a position but never the value.
-struct BoundedStrings;
-
-impl<'de> Deserialize<'de> for BoundedStrings {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(Walk)
-    }
-}
-
-struct Walk;
-
-fn check_len<E: Error>(s: &str, limit: usize) -> Result<BoundedStrings, E> {
+fn check_len<E: Error>(s: &str, limit: usize) -> Result<(), E> {
     if s.len() > limit {
         return Err(E::custom(format_args!(
             "string of {} bytes exceeds the {limit}-byte limit",
             s.len()
         )));
     }
-    Ok(BoundedStrings)
+    Ok(())
 }
 
-struct BoundedKey;
+/// Walks a value without storing it. Errors carry a position but never the value.
+#[derive(Clone, Copy)]
+struct Value {
+    is_pem: bool,
+}
 
-impl<'de> Deserialize<'de> for BoundedKey {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_str(WalkKey)
+impl<'de> DeserializeSeed<'de> for Value {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
     }
 }
 
-struct WalkKey;
-
-impl Visitor<'_> for WalkKey {
-    type Value = BoundedKey;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an object key")
-    }
-
-    fn visit_str<E: Error>(self, s: &str) -> Result<BoundedKey, E> {
-        check_len(s, MAX_STRING_BYTES).map(|_| BoundedKey)
-    }
-}
-
-impl<'de> Visitor<'de> for Walk {
-    type Value = BoundedStrings;
+impl<'de> Visitor<'de> for Value {
+    type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a JSON value")
     }
 
-    fn visit_str<E: Error>(self, s: &str) -> Result<BoundedStrings, E> {
-        // Bundles may start with comments, which the certificate loader accepts too.
-        let is_pem = s.len() > MAX_STRING_BYTES && s.contains("-----BEGIN ");
+    fn visit_str<E: Error>(self, s: &str) -> Result<(), E> {
         check_len(
             s,
-            if is_pem {
+            if self.is_pem {
                 MAX_PEM_BYTES
             } else {
                 MAX_STRING_BYTES
@@ -77,34 +60,62 @@ impl<'de> Visitor<'de> for Walk {
         )
     }
 
-    fn visit_bool<E: Error>(self, _: bool) -> Result<BoundedStrings, E> {
-        Ok(BoundedStrings)
+    fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_i64<E: Error>(self, _: i64) -> Result<BoundedStrings, E> {
-        Ok(BoundedStrings)
+    fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_u64<E: Error>(self, _: u64) -> Result<BoundedStrings, E> {
-        Ok(BoundedStrings)
+    fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_f64<E: Error>(self, _: f64) -> Result<BoundedStrings, E> {
-        Ok(BoundedStrings)
+    fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_unit<E: Error>(self) -> Result<BoundedStrings, E> {
-        Ok(BoundedStrings)
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<BoundedStrings, A::Error> {
-        while seq.next_element::<BoundedStrings>()?.is_some() {}
-        Ok(BoundedStrings)
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(self)?.is_some() {}
+        Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BoundedStrings, A::Error> {
-        while map.next_entry::<BoundedKey, BoundedStrings>()?.is_some() {}
-        Ok(BoundedStrings)
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(value) = map.next_key_seed(Key)? {
+            map.next_value_seed(value)?;
+        }
+        Ok(())
+    }
+}
+
+/// Checks an object key and picks the limit for its value.
+struct Key;
+
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Key {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object key")
+    }
+
+    fn visit_str<E: Error>(self, s: &str) -> Result<Value, E> {
+        check_len(s, MAX_STRING_BYTES)?;
+        Ok(Value {
+            is_pem: PEM_FIELDS.iter().any(|f| f.eq_ignore_ascii_case(s)),
+        })
     }
 }
 
@@ -120,6 +131,10 @@ mod tests {
             serde_json::json!({"http": {"services": {long.clone(): {}}}}),
             serde_json::json!({"unknown": [[{"x": long}]]}),
             serde_json::json!({"unknown": {format!("-----BEGIN {long}"): 1}}),
+            serde_json::json!({"tcp": {"serversTransports": {"t": {
+                "dialTimeout": format!("-----BEGIN {long}")
+            }}}}),
+            serde_json::json!({"rootCAs": [{"x": long}]}),
         ] {
             let err = parse_remote_config(json.to_string().as_bytes()).unwrap_err();
             assert!(err.contains("exceeds the 16384-byte limit"), "{err}");

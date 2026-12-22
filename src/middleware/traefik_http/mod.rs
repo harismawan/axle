@@ -101,6 +101,9 @@ pub(crate) fn parse_traefik_duration(raw: &str, allow_zero: bool) -> Result<Dura
     if trimmed.is_empty() {
         return Err("empty duration".to_string());
     }
+    if trimmed.len() > 64 {
+        return Err("duration is too long".to_string());
+    }
     let dur = match crate::config::duration::parse_duration(trimmed) {
         Ok(d) => d,
         Err(orig_err) => {

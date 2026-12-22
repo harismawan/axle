@@ -88,6 +88,21 @@ impl ProviderScope {
     }
 }
 
+/// Shorten a configured value for a log line or error that is repeated for every router.
+fn clip(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
+}
+
+/// The first few keys, shortened: see [`clip`].
+fn abbreviate_keys<S: AsRef<str>>(keys: impl IntoIterator<Item = S>) -> Vec<String> {
+    let mut keys: Vec<S> = keys.into_iter().collect();
+    keys.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    keys.iter()
+        .take(16)
+        .map(|k| clip(k.as_ref(), 64).to_string())
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct TranslatorOptions {
     pub server: ServerConfig,
