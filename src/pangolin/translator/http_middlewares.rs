@@ -1226,8 +1226,9 @@ fn compile_errors(
         .reg
         .resolve_service(&err_mw.service, mw_scope)
         .ok_or_else(|| format!("unknown service '{name}'"))?;
-    // The result is shared, so who pays must not depend on which router happens to come first.
-    // Remote configuration must not use up what `@file` routers may spend.
+    // The result is shared, so who pays must not depend on which router happens to come first. An
+    // `@http` service pays for itself. An `@file` service still pays for the `@http` services it
+    // references, as it does when a router uses it.
     let payer = if err_svc_scope == ProviderScope::Http {
         ProviderScope::Http
     } else {
