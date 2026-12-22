@@ -23,7 +23,8 @@ impl std::io::Write for Logs {
     }
 }
 
-fn logged(f: impl FnOnce()) -> String {
+/// Run `f` with what is logged on this thread going to `writer`.
+fn log_to<W: std::io::Write>(writer: impl Fn() -> W + Send + Sync + 'static, f: impl FnOnce()) {
     // With a single dispatcher, tracing lets the thread that reaches a log statement first decide
     // whether it is enabled, even if that is another test without a subscriber. Hence a second one.
     static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
@@ -34,13 +35,17 @@ fn logged(f: impl FnOnce()) -> String {
         )
     });
     std::sync::LazyLock::force(&SECOND);
-    let logs = Logs::default();
-    let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_writer(move || writer.clone())
+        .with_writer(writer)
         .finish();
     tracing::subscriber::with_default(subscriber, f);
+}
+
+fn logged(f: impl FnOnce()) -> String {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    log_to(move || writer.clone(), f);
     let logs = logs.0.read().clone();
     String::from_utf8(logs).unwrap()
 }
@@ -393,55 +398,88 @@ fn the_previous_default_keeps_its_role_until_the_new_one_loads() {
     assert_eq!(default(), Some(long), "no default is configured any more");
 }
 
-/// Checking many large files that are not certificates takes a while.
+/// Blocks the thread that reads a private key with loose permissions, which is logged, until it is
+/// told to go on.
+#[cfg(unix)]
+#[derive(Clone)]
+struct PauseReading {
+    reading: std::sync::mpsc::Sender<()>,
+    go_on: Arc<parking_lot::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(unix)]
+impl std::io::Write for PauseReading {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(buf).contains("overly permissive") {
+            self.reading.send(()).unwrap();
+            let _ = self.go_on.lock().recv();
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn client_cas_are_checked_while_certificate_files_are_being_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::mpsc::channel;
     let c = Certs::new("slow", None);
     let ca = c.path("ca", "pem");
-    std::fs::write(&ca, generate_self_signed_pem_pair("ca.test").0).unwrap();
-    c.write("big", A);
-    std::fs::write(c.path("big", "crt"), "x\n".repeat(2 << 20)).unwrap();
-    let refs = vec![
-        FileTlsCertRef {
-            cert_file: c.path("big", "crt"),
-            key_file: c.path("big", "key"),
-            is_default: false,
-        };
-        12
-    ];
+    let write_ca = || std::fs::write(&ca, generate_self_signed_pem_pair("ca.test").0).unwrap();
+    write_ca();
     let options = axle::tls::TlsServerOptions {
         default_client_auth: Some((vec![ca.clone()], true)),
         ..Default::default()
     };
     // As the reload of a configuration does.
     let reload = || {
-        let cas = [ca.clone()].into();
+        let file = FileTlsCertRef {
+            cert_file: c.path("a", "crt"),
+            key_file: c.path("a", "key"),
+            is_default: false,
+        };
         c.manager.update_desired_full(
             Default::default(),
             vec![],
             Some(options.clone()),
-            refs.clone(),
-            cas,
+            vec![file],
+            [ca.clone()].into(),
         );
     };
     reload();
-    let generation = c.generation();
-    let reading = std::sync::atomic::AtomicBool::new(true);
-    let checks: [&(dyn Fn() + Sync); 2] = [&reload, &|| c.manager.refresh_certificates()];
-    for (n, check) in checks.into_iter().enumerate() {
-        std::fs::write(&ca, generate_self_signed_pem_pair("ca.test").0).unwrap();
-        reading.store(true, Ordering::SeqCst);
+    let cert = c.write("a", A);
+    let loose = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(c.path("a", "key"), loose).unwrap();
+
+    let checks: [&(dyn Fn() + Sync); 2] = [&|| c.manager.refresh_certificates(), &reload];
+    for check in checks {
+        write_ca();
+        let generation = c.generation();
+        let (reading, is_reading) = channel();
+        let (go_on, wait) = channel();
+        let pause = PauseReading {
+            reading,
+            go_on: Arc::new(parking_lot::Mutex::new(wait)),
+        };
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                check();
-                reading.store(false, Ordering::SeqCst);
+            scope.spawn(|| log_to(move || pause.clone(), check));
+            let patience = Duration::from_secs(30);
+            is_reading.recv_timeout(patience).unwrap();
+            let (checked, is_checked) = channel();
+            let (manager, during) = (&c.manager, &c);
+            scope.spawn(move || {
+                manager.refresh_client_cas();
+                let _ = checked.send(during.generation());
             });
-            std::thread::sleep(Duration::from_millis(50));
-            c.manager.refresh_client_cas();
-            assert_eq!(c.generation(), generation + 1 + n as u64);
-            assert!(reading.load(Ordering::SeqCst), "did not wait for the files");
+            let outcome = is_checked.recv_timeout(patience);
+            drop(go_on);
+            assert_eq!(outcome, Ok(generation + 1), "waited for the files");
         });
     }
+    assert_eq!(c.served(A), Some(cert));
 }
 
 /// Counts the requests of an ACME client, which starts by fetching the directory.
