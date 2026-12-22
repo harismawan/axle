@@ -72,12 +72,15 @@ impl Drop for StoredCert {
 
 impl StoredCert {
     pub fn needs_renewal(&self) -> bool {
+        self.expires_within(RENEWAL_WINDOW)
+    }
+
+    pub fn expires_within(&self, window: Duration) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let renew_at = self.not_after_unix.saturating_sub(RENEWAL_WINDOW.as_secs());
-        now >= renew_at
+        now >= self.not_after_unix.saturating_sub(window.as_secs())
     }
 
     pub fn is_expired(&self) -> bool {

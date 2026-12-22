@@ -464,7 +464,7 @@ pub fn spawn_pangolin_reconciler(
                     _ = interval.tick() => {}
                 }
                 let acme_bg = Arc::clone(&ca_acme);
-                let _ = tokio::task::spawn_blocking(move || acme_bg.refresh_client_cas()).await;
+                let _ = tokio::task::spawn_blocking(move || acme_bg.refresh_tls_files()).await;
             }
         });
     }

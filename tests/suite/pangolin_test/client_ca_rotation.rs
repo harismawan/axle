@@ -313,6 +313,54 @@ async fn unrelated_reloads_keep_the_tls_state() {
     assert!(gw.https_ok(&gw.client(&ca, &[])).await);
 }
 
+#[tokio::test]
+async fn server_certificate_under_a_new_path_is_served_once_it_loads() {
+    let ca = ClientCa::new();
+    let gw = Gateway::start("server", "https", &ca).await;
+    let old = gw.client(&ca, &[]);
+    assert!(gw.https_ok(&old).await);
+
+    let (cert_path, key_path) = (gw.dir.join("new.crt"), gw.dir.join("new.key"));
+    let mut dynamic: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&gw.dynamic_config).unwrap()).unwrap();
+    dynamic["tls"]["certificates"] =
+        serde_json::json!([{ "certFile": cert_path, "keyFile": key_path }]);
+    // Shows when the reload has been applied.
+    dynamic["http"]["routers"]["marker"] = serde_json::json!({
+        "rule": "Host(`marker.example.com`)", "service": "s", "entryPoints": ["web"]
+    });
+    let endpoints = || gw.handles.state_holder.load().config.endpoints.len();
+    let before = endpoints();
+    std::fs::write(&gw.dynamic_config, dynamic.to_string()).unwrap();
+    eventually!(endpoints() == before + 1, "reload applied");
+    for _ in 0..5 {
+        assert!(
+            gw.https_ok(&old).await,
+            "the previous certificate is served"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    // Client CAs can still be changed meanwhile.
+    let next_ca = ClientCa::new();
+    std::fs::write(&gw.http_ca, &next_ca.pem).unwrap();
+    let old = gw.client(&next_ca, &[]);
+    eventually!(gw.https_ok(&old).await, "new client CA, same certificate");
+
+    // The new files are picked up even though the Pangolin server no longer answers.
+    gw.polled.write().0 = StatusCode::INTERNAL_SERVER_ERROR;
+    tokio::time::sleep(POLL * 3).await;
+    let (cert, key) = generate_self_signed_pem_pair(HOST);
+    std::fs::write(&cert_path, &cert).unwrap();
+    std::fs::write(&key_path, &key).unwrap();
+    // This client accepts only the previous certificate.
+    eventually!(!gw.https_ok(&old).await, "new certificate served");
+    let name = rustls::pki_types::ServerName::try_from(HOST).unwrap();
+    let trusting_new = build_tls_connector_trusting_pem(&cert);
+    let tcp = TcpStream::connect(("127.0.0.1", gw.https_port)).await;
+    let served = trusting_new.connect(name, tcp.unwrap()).await;
+    assert!(served.is_ok(), "{:?}", served.err());
+}
+
 /// Echoes over TLS for as long as a connection is open.
 async fn spawn_tls_tunnel_backend(cert: &str, key: &str) -> SocketAddr {
     let acceptor = build_tls_acceptor_for_pem(cert, key);
@@ -668,7 +716,7 @@ impl Manager {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..3 {
-                self.manager.refresh_client_cas();
+                self.manager.refresh_tls_files();
             }
         });
         let logs = sink.0.read().clone();
@@ -687,7 +735,7 @@ fn client_ca_file_unreadable_during_a_reload_is_loaded_later() {
     assert_eq!(m.generation(), before);
 
     m.write_new_ca();
-    m.manager.refresh_client_cas();
+    m.manager.refresh_tls_files();
     let first = m.policy();
     assert_ne!(first, rejecting);
     assert_eq!(m.generation(), before + 1);
@@ -695,7 +743,7 @@ fn client_ca_file_unreadable_during_a_reload_is_loaded_later() {
     assert_eq!(m.generation(), before + 1);
 
     m.write_new_ca();
-    m.manager.refresh_client_cas();
+    m.manager.refresh_tls_files();
     assert!(![rejecting, first].contains(&m.policy()));
 }
 
@@ -719,7 +767,7 @@ fn unusable_server_certificates_do_not_block_client_ca_changes() {
         assert_eq!(served(), certificate, "live certificates are kept");
         let (policy, generation) = (m.policy(), m.generation());
         m.write_new_ca();
-        m.manager.refresh_client_cas();
+        m.manager.refresh_tls_files();
         assert_ne!(m.policy(), policy);
         assert_eq!(m.generation(), generation + 1);
         assert_eq!(served(), certificate);

@@ -242,6 +242,7 @@ mod core_badger;
 mod crowdsec_geoblock_api;
 mod middlewares_services;
 mod routing_http;
+mod server_cert_rotation;
 mod tcp_l4;
 mod tls_acme;
 mod traefik_parity;
