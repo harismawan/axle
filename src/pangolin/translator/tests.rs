@@ -1285,3 +1285,155 @@ http:
     let (legacy_ep, _) = find("legacy@file");
     assert_eq!(legacy_ep.static_status, Some(500));
 }
+
+#[test]
+fn weighted_l4_targets_preserve_child_shares() {
+    let out = super::l4::expand_weighted_l4_targets(&[
+        (3, vec!["a:1".into()]),
+        (1, vec!["b:1".into(), "c:1".into()]),
+        (0, vec!["z:1".into()]),
+    ]);
+    let count = |s: &str| out.iter().filter(|x| x.as_str() == s).count();
+    assert_eq!(
+        (count("a:1"), count("b:1"), count("c:1"), count("z:1")),
+        (6, 1, 1, 0)
+    );
+    assert!(
+        out[..4].iter().any(|s| s != "a:1"),
+        "smooth WRR interleaves targets: {out:?}"
+    );
+
+    let big = super::l4::expand_weighted_l4_targets(&[
+        (1_000_000, vec!["a:1".into()]),
+        (1, vec!["b:1".into()]),
+    ]);
+    assert!(big.len() <= 1024);
+    assert!(big.iter().any(|s| s == "b:1"));
+}
+
+#[test]
+fn l4_weighted_services_and_transport_validation() {
+    let yaml = r#"
+tcp:
+  routers:
+    weighted:
+      rule: "HostSNI(`*`)"
+      entryPoints: [tcp-40001]
+      service: tcp-w
+    mixed:
+      rule: "HostSNI(`*`)"
+      entryPoints: [tcp-40002]
+      service: tcp-mixed
+    bad-transport:
+      rule: "HostSNI(`*`)"
+      entryPoints: [tcp-40003]
+      service: tcp-spiffe
+    tls-pass:
+      rule: "HostSNI(`a.example.com`)"
+      entryPoints: [tcp-40004]
+      service: tcp-tls
+      tls:
+        passthrough: true
+    tls-plain:
+      rule: "HostSNI(`*`)"
+      entryPoints: [tcp-40005]
+      service: tcp-tls
+  services:
+    tcp-a:
+      loadBalancer:
+        servers: [{address: "10.0.0.1:5432"}]
+    tcp-b:
+      loadBalancer:
+        servers: [{address: "10.0.0.2:5432"}]
+    tcp-w:
+      weighted:
+        services:
+          - {name: tcp-a, weight: 2}
+          - {name: tcp-b, weight: 1}
+    tcp-mixed:
+      loadBalancer:
+        servers:
+          - {address: "10.0.0.3:443", tls: true}
+          - {address: "10.0.0.4:443"}
+    tcp-spiffe:
+      loadBalancer:
+        serversTransport: spiffe-tr
+        servers: [{address: "10.0.0.5:443", tls: true}]
+    tcp-tls:
+      loadBalancer:
+        serversTransport: tls-tr
+        servers: [{address: "10.0.0.6:443", tls: true}]
+  serversTransports:
+    spiffe-tr:
+      spiffe:
+        ids: ["spiffe://x"]
+    tls-tr:
+      dialTimeout: 3s
+      terminationDelay: 200ms
+      tls:
+        serverName: backend.internal
+        insecureSkipVerify: true
+udp:
+  routers:
+    dns:
+      entryPoints: [udp-40053]
+      service: udp-w
+  services:
+    udp-a:
+      loadBalancer:
+        servers: [{address: "10.0.1.1:53"}]
+    udp-b:
+      loadBalancer:
+        servers: [{address: "10.0.1.2:53"}]
+    udp-w:
+      weighted:
+        services:
+          - {name: udp-a, weight: 1}
+          - {name: udp-b, weight: 1}
+"#;
+    let cfg: TraefikDynamicConfig = serde_saphyr::from_str(yaml).unwrap();
+    let out = translate_pangolin_configs(&cfg, &TraefikDynamicConfig::default(), &test_opts());
+    let l4 = &out.l4_state;
+
+    let weighted = &l4.tcp_ports[&40001];
+    assert_eq!(weighted.servers.len(), 3);
+    assert_eq!(
+        weighted
+            .servers
+            .iter()
+            .filter(|s| s.as_str() == "10.0.0.1:5432")
+            .count(),
+        2
+    );
+    assert!(
+        !l4.tcp_ports.contains_key(&40002),
+        "mixed TLS/plain servers fail closed"
+    );
+    assert!(
+        !l4.tcp_ports.contains_key(&40003),
+        "unknown transport keys fail closed"
+    );
+    assert!(
+        !l4.tcp_ports.contains_key(&40004),
+        "passthrough + TLS upstream rejected"
+    );
+
+    let tls_plain = &l4.tcp_ports[&40005];
+    assert!(
+        tls_plain.servers.is_empty(),
+        "transport disables the raw fast path"
+    );
+    let route = &tls_plain.routes[0];
+    let transport = route.transport.as_ref().unwrap();
+    assert_eq!(transport.dial_timeout, Some(Duration::from_secs(3)));
+    assert_eq!(
+        transport.termination_delay,
+        Some(Duration::from_millis(200))
+    );
+    assert!(transport.tls.as_ref().unwrap().server_name.is_some());
+
+    let udp = &l4.udp_ports[&40053];
+    let mut udp_servers = udp.servers.clone();
+    udp_servers.sort();
+    assert_eq!(udp_servers, vec!["10.0.1.1:53", "10.0.1.2:53"]);
+}

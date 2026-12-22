@@ -528,7 +528,9 @@ fn build_client_from_parsed_tls_config(
     builder.build(https)
 }
 
-fn build_custom_tls_config(tls: &BackendTlsConfig) -> Result<rustls::ClientConfig, ConfigError> {
+pub(crate) fn build_custom_tls_config(
+    tls: &BackendTlsConfig,
+) -> Result<rustls::ClientConfig, ConfigError> {
     crate::tls::ensure_crypto_provider();
 
     let has_custom_cas =

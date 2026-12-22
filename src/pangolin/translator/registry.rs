@@ -470,18 +470,21 @@ impl<'a> ScopedRegistry<'a> {
         &self,
         raw_ref: &str,
         owner: ProviderScope,
-    ) -> Option<&'a TraefikTcpServersTransport> {
-        let lookup = |scope: ProviderScope, n: &str| match scope {
-            ProviderScope::File => self
-                .file
-                .tcp
-                .as_ref()
-                .and_then(|t| t.servers_transports.get(n)),
-            ProviderScope::Http => self
-                .http
-                .tcp
-                .as_ref()
-                .and_then(|t| t.servers_transports.get(n)),
+    ) -> Option<(&'a TraefikTcpServersTransport, ProviderScope)> {
+        let lookup = |scope: ProviderScope, n: &str| {
+            match scope {
+                ProviderScope::File => self
+                    .file
+                    .tcp
+                    .as_ref()
+                    .and_then(|t| t.servers_transports.get(n)),
+                ProviderScope::Http => self
+                    .http
+                    .tcp
+                    .as_ref()
+                    .and_then(|t| t.servers_transports.get(n)),
+            }
+            .map(|t| (t, scope))
         };
         let name = match split_provider_ref(raw_ref) {
             ProviderRef::External(_, _) => return None,

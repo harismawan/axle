@@ -91,9 +91,22 @@ impl TcpPassiveHealth {
         if max_attempts == 0 {
             return candidates;
         }
+        let push_distinct =
+            |candidates: &mut smallvec::SmallVec<[usize; TCP_FAILOVER_MAX_ATTEMPTS]>,
+             idx: usize| {
+                if !candidates
+                    .iter()
+                    .any(|&c| servers[c].as_str() == servers[idx].as_str())
+                {
+                    candidates.push(idx);
+                }
+            };
         if !self.any_ejected.load(Ordering::Acquire) {
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
+            for offset in 0..servers.len() {
+                push_distinct(&mut candidates, (start_idx + offset) % servers.len());
+                if candidates.len() >= max_attempts {
+                    break;
+                }
             }
             return candidates;
         }
@@ -102,23 +115,29 @@ impl TcpPassiveHealth {
         if guard.is_empty() {
             self.any_ejected.store(false, Ordering::Release);
             drop(guard);
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
+            for offset in 0..servers.len() {
+                push_distinct(&mut candidates, (start_idx + offset) % servers.len());
+                if candidates.len() >= max_attempts {
+                    break;
+                }
             }
             return candidates;
         }
         for offset in 0..servers.len() {
             let idx = (start_idx + offset) % servers.len();
             if !guard.contains_key(servers[idx].as_str()) {
-                candidates.push(idx);
+                push_distinct(&mut candidates, idx);
                 if candidates.len() >= max_attempts {
                     return candidates;
                 }
             }
         }
         if candidates.is_empty() {
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
+            for offset in 0..servers.len() {
+                push_distinct(&mut candidates, (start_idx + offset) % servers.len());
+                if candidates.len() >= max_attempts {
+                    break;
+                }
             }
         }
         candidates
@@ -322,6 +341,132 @@ pub fn enforce_tcp_middlewares(
     Some(guards)
 }
 
+/// Outbound dial / TLS settings compiled from a Traefik TCP `serversTransport`.
+#[cfg(feature = "pangolin")]
+#[derive(Clone)]
+pub struct TcpUpstreamTransport {
+    pub dial_timeout: Option<Duration>,
+    pub keep_alive: Option<Duration>,
+    /// `Some(d)`: once one direction reaches EOF, give the other direction `d` before closing.
+    pub termination_delay: Option<Duration>,
+    pub tls: Option<TcpUpstreamTls>,
+    /// Stable digest of every input (including loaded PEM bytes) used for reload equality.
+    pub fingerprint: String,
+}
+
+#[cfg(feature = "pangolin")]
+#[derive(Clone)]
+pub struct TcpUpstreamTls {
+    pub connector: tokio_rustls::TlsConnector,
+    pub server_name: Option<rustls::pki_types::ServerName<'static>>,
+}
+
+#[cfg(feature = "pangolin")]
+impl std::fmt::Debug for TcpUpstreamTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpUpstreamTransport")
+            .field("dial_timeout", &self.dial_timeout)
+            .field("keep_alive", &self.keep_alive)
+            .field("termination_delay", &self.termination_delay)
+            .field("tls", &self.tls.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl PartialEq for TcpUpstreamTransport {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl Eq for TcpUpstreamTransport {}
+
+/// Upstream TCP connection, optionally wrapped in client TLS (`servers[].tls: true`).
+#[cfg(feature = "pangolin")]
+enum TcpUpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+#[cfg(feature = "pangolin")]
+impl AsyncRead for TcpUpstreamStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl AsyncWrite for TcpUpstreamStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::Tls(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Derive the TLS `ServerName` for an upstream `host:port` / `[v6]:port` address.
+#[cfg(feature = "pangolin")]
+fn server_name_for_addr(addr: &str) -> Option<rustls::pki_types::ServerName<'static>> {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once(']')?.0
+    } else {
+        addr.rsplit_once(':').map_or(addr, |(h, _)| h)
+    };
+    rustls::pki_types::ServerName::try_from(host.to_string()).ok()
+}
+
 /// Single compiled Traefik TCP router entry on a multi-router TCP listener or `websecure` passthrough.
 #[cfg(feature = "pangolin")]
 #[derive(Clone)]
@@ -337,6 +482,7 @@ pub struct TcpRoute {
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
     pub tls_options: Option<crate::tls::TlsServerOptions>,
     pub middlewares: Vec<CompiledTcpMiddleware>,
+    pub transport: Option<Arc<TcpUpstreamTransport>>,
     rr: Arc<AtomicUsize>,
     health: Arc<TcpPassiveHealth>,
     tls_acceptor_cache: Arc<Mutex<Option<(u64, tokio_rustls::TlsAcceptor)>>>,
@@ -356,6 +502,7 @@ impl std::fmt::Debug for TcpRoute {
             .field("tls_mode", &self.tls_mode)
             .field("tls_auth", &self.tls_auth)
             .field("middlewares", &self.middlewares)
+            .field("transport", &self.transport)
             .finish()
     }
 }
@@ -372,6 +519,7 @@ pub struct TcpRouteSpec {
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
     pub middlewares: Vec<CompiledTcpMiddleware>,
+    pub transport: Option<Arc<TcpUpstreamTransport>>,
 }
 
 #[cfg(feature = "pangolin")]
@@ -389,6 +537,7 @@ impl TcpRoute {
             tls_auth: spec.tls_auth,
             tls_options: None,
             middlewares: spec.middlewares,
+            transport: spec.transport,
             rr: Arc::new(AtomicUsize::new(0)),
             health: Arc::new(TcpPassiveHealth::default()),
             tls_acceptor_cache: Arc::new(Mutex::new(None)),
@@ -415,9 +564,18 @@ impl TcpRoute {
             peer,
             &self.rr,
             &self.health,
+            TcpDialOptions {
+                timeout: self.transport.as_ref().and_then(|t| t.dial_timeout),
+                keep_alive: self.transport.as_ref().and_then(|t| t.keep_alive),
+            },
             conn_shutdown,
         )
         .await
+    }
+
+    #[inline]
+    fn termination_delay(&self) -> Option<Duration> {
+        self.transport.as_ref().and_then(|t| t.termination_delay)
     }
 }
 
@@ -435,6 +593,7 @@ impl PartialEq for TcpRoute {
             && self.tls_auth == other.tls_auth
             && self.tls_options == other.tls_options
             && self.middlewares == other.middlewares
+            && self.transport == other.transport
     }
 }
 
@@ -563,6 +722,12 @@ async fn connect_upstream_tcp_once(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TcpDialOptions {
+    timeout: Option<Duration>,
+    keep_alive: Option<Duration>,
+}
+
 /// Connect to an L4 TCP upstream with multi-server failover (up to `TCP_FAILOVER_MAX_ATTEMPTS`),
 /// aggregate connect timeout (`TCP_FAILOVER_TOTAL_TIMEOUT`), and passive connect-failure cooldown.
 async fn connect_upstream_tcp_failover<'a>(
@@ -571,14 +736,17 @@ async fn connect_upstream_tcp_failover<'a>(
     peer: SocketAddr,
     rr: &AtomicUsize,
     health: &TcpPassiveHealth,
+    dial: TcpDialOptions,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) -> Option<(TcpStream, &'a str)> {
     if servers.is_empty() {
         return None;
     }
+    let per_attempt_timeout = dial.timeout.unwrap_or(TCP_CONNECT_TIMEOUT);
+    let keep_alive = dial.keep_alive;
     let start_idx = starting_tcp_server_index(servers.len(), sticky_ip, peer, rr);
     let started = Instant::now();
-    let total_deadline = started + TCP_FAILOVER_TOTAL_TIMEOUT;
+    let total_deadline = started + TCP_FAILOVER_TOTAL_TIMEOUT.max(per_attempt_timeout);
     let candidates = health.ordered_candidates(servers, start_idx, started);
 
     for idx in candidates {
@@ -587,10 +755,14 @@ async fn connect_upstream_tcp_failover<'a>(
         if remaining.is_zero() {
             break;
         }
-        let attempt_timeout = remaining.min(TCP_CONNECT_TIMEOUT);
+        let attempt_timeout = remaining.min(per_attempt_timeout);
         let target_addr = servers[idx].as_str();
         match connect_upstream_tcp_once(target_addr, attempt_timeout, conn_shutdown).await {
             TcpConnectOutcome::Connected(stream) => {
+                if let Some(ka) = keep_alive.filter(|d| !d.is_zero()) {
+                    let _ = socket2::SockRef::from(&stream)
+                        .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(ka));
+                }
                 health.mark_healthy(target_addr, Instant::now());
                 return Some((stream, target_addr));
             }
@@ -603,8 +775,8 @@ async fn connect_upstream_tcp_failover<'a>(
     None
 }
 
-async fn write_bounded(
-    outbound: &mut TcpStream,
+async fn write_bounded<W: AsyncWrite + Unpin>(
+    outbound: &mut W,
     data: &[u8],
     target_addr: &str,
     label: &'static str,
@@ -633,12 +805,52 @@ async fn write_bounded(
     }
 }
 
+/// Bidirectional copy that half-closes the peer when one direction reaches EOF, then allows the
+/// remaining direction at most `delay` before closing (Traefik `serversTransport.terminationDelay`).
+async fn copy_bidirectional_with_termination_delay<A, B>(
+    a: A,
+    b: B,
+    delay: Duration,
+) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_rd, mut a_wr) = tokio::io::split(a);
+    let (mut b_rd, mut b_wr) = tokio::io::split(b);
+    let a_to_b = async {
+        let mut rd = tokio::io::BufReader::with_capacity(TCP_COPY_BUF_BYTES, &mut a_rd);
+        let res = tokio::io::copy_buf(&mut rd, &mut b_wr).await;
+        let _ = b_wr.shutdown().await;
+        res.map(|_| ())
+    };
+    let b_to_a = async {
+        let mut rd = tokio::io::BufReader::with_capacity(TCP_COPY_BUF_BYTES, &mut b_rd);
+        let res = tokio::io::copy_buf(&mut rd, &mut a_wr).await;
+        let _ = a_wr.shutdown().await;
+        res.map(|_| ())
+    };
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+    tokio::select! {
+        res = &mut a_to_b => {
+            let _ = tokio::time::timeout(delay, &mut b_to_a).await;
+            res
+        }
+        res = &mut b_to_a => {
+            let _ = tokio::time::timeout(delay, &mut a_to_b).await;
+            res
+        }
+    }
+}
+
 async fn pump_bidirectional<I, O>(
     inbound: I,
     outbound: O,
     peer_addr: SocketAddr,
     target_addr: &str,
     resolve_drain_timeout: impl FnOnce() -> Duration,
+    termination_delay: Option<Duration>,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin,
@@ -664,12 +876,21 @@ async fn pump_bidirectional<I, O>(
             }
         }
     };
-    let copy_fut = tokio::io::copy_bidirectional_with_sizes(
-        &mut in_io,
-        &mut out_io,
-        TCP_COPY_BUF_BYTES,
-        TCP_COPY_BUF_BYTES,
-    );
+    let copy_fut = async {
+        match termination_delay {
+            Some(delay) => {
+                copy_bidirectional_with_termination_delay(&mut in_io, &mut out_io, delay).await
+            }
+            None => tokio::io::copy_bidirectional_with_sizes(
+                &mut in_io,
+                &mut out_io,
+                TCP_COPY_BUF_BYTES,
+                TCP_COPY_BUF_BYTES,
+            )
+            .await
+            .map(|_| ()),
+        }
+    };
     tokio::pin!(idle_fut);
     tokio::pin!(copy_fut);
 
@@ -931,6 +1152,7 @@ pub async fn serve_matched_passthrough_stream<S>(
         peer_addr,
         target_addr,
         resolve_drain_timeout,
+        route.termination_delay(),
         &mut conn_shutdown,
     )
     .await;
@@ -1046,6 +1268,7 @@ async fn serve_multi_router_tcp_conn(
             peer_addr,
             target_addr,
             || runtime.tcp_drain_timeout(),
+            route.termination_delay(),
             &mut conn_shutdown,
         )
         .await;
@@ -1085,6 +1308,7 @@ async fn serve_multi_router_tcp_conn(
             peer_addr,
             target_addr,
             || runtime.tcp_drain_timeout(),
+            route.termination_delay(),
             &mut conn_shutdown,
         )
         .await;
@@ -1099,7 +1323,7 @@ async fn connect_and_prepare_upstream<'a>(
     sni: Option<&str>,
     runtime: &L4RuntimeContext,
     conn_shutdown: &mut watch::Receiver<bool>,
-) -> Option<(TcpStream, &'a str)> {
+) -> Option<(TcpUpstreamStream, &'a str)> {
     let (mut outbound, target_addr) = route
         .connect_upstream_failover(peer_addr, conn_shutdown)
         .await?;
@@ -1128,7 +1352,39 @@ async fn connect_and_prepare_upstream<'a>(
             return None;
         }
     }
-    Some((outbound, target_addr))
+    let Some(tls) = route.transport.as_ref().and_then(|t| t.tls.as_ref()) else {
+        return Some((TcpUpstreamStream::Plain(outbound), target_addr));
+    };
+    let Some(server_name) = tls
+        .server_name
+        .clone()
+        .or_else(|| server_name_for_addr(target_addr))
+    else {
+        warn!(
+            router = %route.router_name,
+            target = target_addr,
+            "cannot derive TLS server name for L4 TCP upstream; set serversTransport.tls.serverName"
+        );
+        return None;
+    };
+    let handshake = tokio::select! {
+        _ = conn_shutdown.changed() => return None,
+        res = tokio::time::timeout(
+            TCP_TLS_HANDSHAKE_TIMEOUT,
+            tls.connector.connect(server_name, outbound),
+        ) => res,
+    };
+    match handshake {
+        Ok(Ok(stream)) => Some((TcpUpstreamStream::Tls(Box::new(stream)), target_addr)),
+        Ok(Err(e)) => {
+            debug!(router = %route.router_name, target = target_addr, error = %e, "L4 TCP upstream TLS handshake failed");
+            None
+        }
+        Err(_) => {
+            debug!(router = %route.router_name, target = target_addr, "L4 TCP upstream TLS handshake timed out");
+            None
+        }
+    }
 }
 
 /// Serve an already-bound `TcpListener` (either single-listener fallback or a per-core
@@ -1201,6 +1457,7 @@ pub async fn serve_tcp_proxy_listener(
                         peer_addr,
                         &rr,
                         &health,
+                        TcpDialOptions::default(),
                         &mut conn_shutdown,
                     )
                     .await
@@ -1252,6 +1509,7 @@ pub async fn serve_tcp_proxy_listener(
                         peer_addr,
                         target_addr,
                         || runtime_conn.tcp_drain_timeout(),
+                        None,
                         &mut conn_shutdown,
                     )
                     .await;
@@ -1284,6 +1542,28 @@ pub async fn serve_tcp_proxy_listener(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn termination_delay_closes_half_open_tunnel() {
+        let (client, mut client_peer) = tokio::io::duplex(1024);
+        let (upstream, mut upstream_peer) = tokio::io::duplex(1024);
+        let pump = tokio::spawn(super::copy_bidirectional_with_termination_delay(
+            client,
+            upstream,
+            Duration::from_millis(50),
+        ));
+        client_peer.write_all(b"bye").await.unwrap();
+        client_peer.shutdown().await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = upstream_peer.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"bye");
+        let res = tokio::time::timeout(Duration::from_secs(2), pump).await;
+        assert!(
+            res.is_ok(),
+            "tunnel must close within terminationDelay after half-close"
+        );
+        drop(upstream_peer);
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

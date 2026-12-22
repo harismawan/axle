@@ -1339,13 +1339,28 @@ fn build_api_tcp_service(
             .as_ref()
             .map(|v| sanitize_json_value(Some("sticky"), v)),
     });
+    let weighted = svc.weighted.as_ref().map(|w| {
+        serde_json::json!({
+            "services": w
+                .services
+                .iter()
+                .map(|e| serde_json::json!({ "name": e.name, "weight": e.weight.unwrap_or(1) }))
+                .collect::<Vec<_>>(),
+        })
+    });
     ApiTcpService {
+        kind: if weighted.is_some() {
+            "weighted"
+        } else {
+            "loadbalancer"
+        }
+        .to_string(),
         load_balancer,
+        weighted,
         status: "enabled".to_string(),
         used_by,
         name: qname,
         provider: provider.to_string(),
-        kind: "loadbalancer".to_string(),
         error: Vec::new(),
     }
 }
@@ -1388,13 +1403,28 @@ fn build_api_udp_service(
             .as_ref()
             .map(|v| sanitize_json_value(Some("sticky"), v)),
     });
+    let weighted = svc.weighted.as_ref().map(|w| {
+        serde_json::json!({
+            "services": w
+                .services
+                .iter()
+                .map(|e| serde_json::json!({ "name": e.name, "weight": e.weight.unwrap_or(1) }))
+                .collect::<Vec<_>>(),
+        })
+    });
     ApiUdpService {
+        kind: if weighted.is_some() {
+            "weighted"
+        } else {
+            "loadbalancer"
+        }
+        .to_string(),
         load_balancer,
+        weighted,
         status: "enabled".to_string(),
         used_by,
         name: qname,
         provider: provider.to_string(),
-        kind: "loadbalancer".to_string(),
         error: Vec::new(),
     }
 }

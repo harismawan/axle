@@ -260,12 +260,14 @@ pub fn synthesize_dashboard_config(
         "pp-transport-v1".to_string(),
         TraefikTcpServersTransport {
             proxy_protocol: Some(TraefikProxyProtocol { version: 1 }),
+            ..Default::default()
         },
     );
     tcp_transports.insert(
         "pp-transport-v2".to_string(),
         TraefikTcpServersTransport {
             proxy_protocol: Some(TraefikProxyProtocol { version: 2 }),
+            ..Default::default()
         },
     );
 

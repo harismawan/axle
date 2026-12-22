@@ -262,6 +262,8 @@ pub struct ApiTcpRouter {
 pub struct ApiTcpService {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load_balancer: Option<ApiTcpLoadBalancer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weighted: Option<serde_json::Value>,
     pub status: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<String>,
@@ -303,6 +305,8 @@ pub struct ApiUdpRouter {
 pub struct ApiUdpService {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load_balancer: Option<ApiUdpLoadBalancer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weighted: Option<serde_json::Value>,
     pub status: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<String>,

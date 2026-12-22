@@ -1054,6 +1054,16 @@ pub struct TraefikTcpInFlightConn {
 pub struct TraefikTcpService {
     #[serde(default)]
     pub load_balancer: Option<TraefikTcpLoadBalancer>,
+    #[serde(default)]
+    pub weighted: Option<TraefikL4WeightedService>,
+}
+
+/// TCP/UDP `weighted` service (`services: [{name, weight}]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikL4WeightedService {
+    #[serde(default)]
+    pub services: Vec<TraefikWeightedServiceEntry>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1072,6 +1082,34 @@ pub struct TraefikTcpLoadBalancer {
 pub struct TraefikTcpServersTransport {
     #[serde(default)]
     pub proxy_protocol: Option<TraefikProxyProtocol>,
+    #[serde(default)]
+    pub dial_timeout: Option<String>,
+    #[serde(default)]
+    pub dial_keep_alive: Option<String>,
+    #[serde(default)]
+    pub termination_delay: Option<String>,
+    #[serde(default)]
+    pub tls: Option<TraefikTcpTransportTls>,
+    /// Unrecognized keys (e.g. `spiffe`) fail routers using this transport closed.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTcpTransportTls {
+    #[serde(default)]
+    pub server_name: Option<String>,
+    #[serde(default)]
+    pub insecure_skip_verify: Option<bool>,
+    #[serde(default, rename = "rootCAs", alias = "rootCas")]
+    pub root_cas: Vec<String>,
+    #[serde(default)]
+    pub certificates: Vec<TraefikTransportCert>,
+    #[serde(default, rename = "peerCertURI", alias = "peerCertUri")]
+    pub peer_cert_uri: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1104,6 +1142,8 @@ pub struct TraefikUdpRouter {
 pub struct TraefikUdpService {
     #[serde(default)]
     pub load_balancer: Option<TraefikUdpLoadBalancer>,
+    #[serde(default)]
+    pub weighted: Option<TraefikL4WeightedService>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1120,6 +1160,9 @@ pub struct TraefikUdpLoadBalancer {
 pub struct TraefikL4Server {
     #[serde(default)]
     pub address: String,
+    /// TCP only: dial this server over TLS (settings from `serversTransport.tls`).
+    #[serde(default)]
+    pub tls: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

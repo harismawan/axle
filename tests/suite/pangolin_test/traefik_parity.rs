@@ -129,3 +129,88 @@ http:
         Some("max-age=600")
     );
 }
+
+#[tokio::test]
+async fn test_tcp_weighted_service_dials_tls_upstreams() {
+    let (cert, key) = generate_self_signed_pem_pair("db.internal");
+    let (up_a, _stop_a) = spawn_tls_echo_backend(&cert, &key, "a").await;
+    let (up_b, _stop_b) = spawn_tls_echo_backend(&cert, &key, "b").await;
+    let ca_path = std::env::temp_dir().join(format!(
+        "axle_tcp_tls_ca_{}_{}.pem",
+        std::process::id(),
+        up_a.port()
+    ));
+    std::fs::write(&ca_path, &cert).unwrap();
+
+    let port = find_free_tcp_port();
+    let yaml = format!(
+        r#"
+tcp:
+  routers:
+    db:
+      rule: "HostSNI(`*`)"
+      entryPoints: [tcp-{port}]
+      service: db-w
+  services:
+    db-a:
+      loadBalancer:
+        serversTransport: tls-tr
+        servers: [{{address: "{up_a}", tls: true}}]
+    db-b:
+      loadBalancer:
+        serversTransport: tls-tr
+        servers: [{{address: "{up_b}", tls: true}}]
+    db-w:
+      weighted:
+        services:
+          - {{name: db-a, weight: 3}}
+          - {{name: db-b, weight: 1}}
+  serversTransports:
+    tls-tr:
+      dialTimeout: 2s
+      tls:
+        serverName: db.internal
+        rootCAs: ["{ca}"]
+"#,
+        ca = ca_path.display()
+    );
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&yaml).unwrap();
+    let mut opts = parity_opts(Vec::new());
+    opts.allow_raw_resources = true;
+    opts.insecure_skip_verify = false;
+    let tr = translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
+    assert!(tr.l4_state.tcp_ports.contains_key(&port));
+    let l4_mgr = axle::proxy::l4::L4Manager::with_workers(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        1,
+    );
+    l4_mgr.reconcile(&tr.l4_state);
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut hits = std::collections::HashMap::new();
+    for i in 0..8 {
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tcp.write_all(format!("ping{i}").as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = String::from_utf8(buf).unwrap();
+        let (tag, payload) = reply.split_once(':').unwrap();
+        assert_eq!(payload, format!("ping{i}"));
+        *hits.entry(tag.to_string()).or_insert(0) += 1;
+    }
+    assert_eq!(hits.get("a"), Some(&6), "{hits:?}");
+    assert_eq!(hits.get("b"), Some(&2), "{hits:?}");
+
+    tokio::task::spawn_blocking(move || l4_mgr.shutdown_all())
+        .await
+        .unwrap();
+    let _ = std::fs::remove_file(&ca_path);
+}
