@@ -52,7 +52,7 @@ use crate::middleware::traefik_http::secure_headers::{CompiledSecureHeaders, Sec
 use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };
-use crate::pangolin::regex::SimpleRegex;
+use crate::pangolin::regex::{RegexReplacer, SimpleRegex};
 use crate::pangolin::rule::{DomainSet, RuleSyntax, TraefikRule};
 use crate::pangolin::tcp_rule::TraefikTcpRule;
 use crate::pangolin::traefik_types::{

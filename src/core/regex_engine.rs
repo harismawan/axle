@@ -1,18 +1,22 @@
 //! Compact, zero-dependency, memoized pure-Rust regular expression engine
 //! supporting Traefik `HostRegexp`, `PathRegexp`, `HeadersRegexp`, `QueryRegexp`,
-//! and `replacePathRegex` (`$1`..`$15` / `${1}`..`${15}` capture replacements).
+//! and `replacePathRegex` / `redirectRegex` with Go replacement templates (`$1`, `${name}`, `$$`).
 //!
 //! Supported syntax:
 //! - Anchors: `^`, `$`
 //! - Wildcards & character classes: `.`, `[abc]`, `[a-z0-9_-]`, `[^.]`, `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, escaped literals
 //! - Quantifiers: `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}` (greedy and lazy `*?`, `+?`, `??`)
-//! - Grouping & alternation: `(...)` (capturing), `(?:...)` (non-capturing), `(?i:...)`, `(?P<name>...)` (Go named capture), `|`
+//! - Grouping & alternation: `(...)` (capturing), `(?:...)` (non-capturing), `(?i:...)`, `(?P<name>...)` / `(?<name>...)` (named), `|`
 //! - Leading case-insensitive flag: `(?i)`
 //!
 //! Evaluation uses `(pc, char_index)` visited memoization + a hard instruction & step cap
 //! to eliminate both zero-width infinite loops (e.g. `(a?)*b`) and catastrophic backtracking.
 
-const MAX_CAPTURES: usize = 16;
+use std::collections::HashMap;
+
+/// Different groups that a replacement template may refer to. Matching keeps the position of each for
+/// every alternative it follows.
+const MAX_REFERENCED_GROUPS: usize = 64;
 const MAX_PROG_LEN: usize = 4096;
 const MAX_REGEX_DEPTH: usize = 64;
 const MAX_REPLACE_OUTPUT_FLOOR: usize = 65_536;
@@ -26,7 +30,22 @@ pub struct OutputTooLong;
 pub struct SimpleRegex {
     raw: String,
     prog: Vec<Inst>,
-    num_groups: usize,
+    /// Positions that `Inst::Save` stores: start and end of the match, then of each group needed.
+    num_slots: usize,
+}
+
+/// A regex with the replacement template for its matches, as in Go's `Regexp.ReplaceAllString`.
+#[derive(Debug, Clone)]
+pub struct RegexReplacer {
+    regex: SimpleRegex,
+    template: Vec<TemplatePart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TemplatePart {
+    Text(String),
+    /// The first slots of the groups with the name used. The first that took part in the match counts.
+    Group(Vec<usize>),
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +66,26 @@ enum Inst {
     Jump(usize),
     Save(usize),
     Match,
+}
+
+impl Inst {
+    #[inline]
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::Char { ch: expected, ci } => {
+                if *ci {
+                    ch.eq_ignore_ascii_case(expected)
+                } else {
+                    ch == *expected
+                }
+            }
+            Self::Any => ch != '\n',
+            Self::Class { negated, ci, items } => {
+                items.iter().any(|it| it.matches(ch, *ci)) != *negated
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +167,8 @@ enum Ast {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
-    next_group: usize,
+    /// Name of each group, starting with the whole match.
+    groups: Vec<Option<String>>,
     ci: bool,
 }
 
@@ -137,7 +177,7 @@ impl Parser {
         Self {
             chars: pattern.chars().collect(),
             pos: 0,
-            next_group: 1,
+            groups: vec![None],
             ci: initial_ci,
         }
     }
@@ -185,13 +225,20 @@ impl Parser {
         }
     }
 
-    fn alloc_group(&mut self) -> Option<usize> {
-        let g = self.next_group;
-        if g < MAX_CAPTURES {
-            self.next_group += 1;
-            Some(g)
-        } else {
-            None
+    fn add_group(&mut self, name: Option<String>) -> Option<usize> {
+        self.groups.push(name);
+        Some(self.groups.len() - 1)
+    }
+
+    /// Parse the rest of `(?P<name>` after the `<`.
+    fn parse_group_name(&mut self) -> Result<String, String> {
+        let mut name = String::new();
+        loop {
+            match self.next() {
+                Some('>') if !name.is_empty() => return Ok(name),
+                Some(c) if c.is_ascii_alphanumeric() || c == '_' => name.push(c),
+                _ => return Err("invalid group name in regex".to_string()),
+            }
         }
     }
 
@@ -229,14 +276,14 @@ impl Parser {
                     None
                 }
                 Some('P') if self.chars.get(self.pos + 1) == Some(&'<') => {
-                    // Go named capture group `(?P<name>...)`
                     self.pos += 2;
-                    while let Some(ch) = self.next() {
-                        if ch == '>' {
-                            break;
-                        }
-                    }
-                    self.alloc_group()
+                    let name = self.parse_group_name()?;
+                    self.add_group(Some(name))
+                }
+                Some('<') => {
+                    self.next();
+                    let name = self.parse_group_name()?;
+                    self.add_group(Some(name))
                 }
                 Some('i') | Some('-') => {
                     // Inline flag `(?i)` / `(?-i)` or scoped `(?i:...)` / `(?-i:...)`
@@ -273,7 +320,7 @@ impl Parser {
                 _ => return Err("unsupported '(?...)' regex group".to_string()),
             }
         } else {
-            self.alloc_group()
+            self.add_group(None)
         };
 
         let body = self.parse_alt(depth)?;
@@ -520,7 +567,13 @@ impl Parser {
 
 const MAX_COMPILE_STEPS: usize = 32_768;
 
-fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(), String> {
+/// `slots` holds the first slot of each group whose position is needed.
+fn compile_ast(
+    ast: &Ast,
+    prog: &mut Vec<Inst>,
+    steps: &mut usize,
+    slots: &HashMap<usize, usize>,
+) -> Result<(), String> {
     *steps += 1;
     if *steps > MAX_COMPILE_STEPS || prog.len() > MAX_PROG_LEN {
         return Err("regex exceeds maximum compiled instruction limit".to_string());
@@ -538,7 +591,7 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
         Ast::EndAnchor => prog.push(Inst::EndAnchor),
         Ast::Seq(items) => {
             for item in items {
-                compile_ast(item, prog, steps)?;
+                compile_ast(item, prog, steps, slots)?;
             }
         }
         Ast::Alt(branches) => {
@@ -552,14 +605,14 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
                     let split_pos = prog.len();
                     prog.push(Inst::Split(0, 0));
                     let left_start = prog.len();
-                    compile_ast(branch, prog, steps)?;
+                    compile_ast(branch, prog, steps, slots)?;
                     let jmp_pos = prog.len();
                     prog.push(Inst::Jump(0));
                     jump_ends.push(jmp_pos);
                     let right_start = prog.len();
                     prog[split_pos] = Inst::Split(left_start, right_start);
                 } else {
-                    compile_ast(branch, prog, steps)?;
+                    compile_ast(branch, prog, steps, slots)?;
                 }
             }
             let end = prog.len();
@@ -568,12 +621,12 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
             }
         }
         Ast::Group { index, body } => {
-            if let Some(g) = *index {
-                prog.push(Inst::Save(g * 2));
-                compile_ast(body, prog, steps)?;
-                prog.push(Inst::Save(g * 2 + 1));
+            if let Some(&slot) = index.as_ref().and_then(|index| slots.get(index)) {
+                prog.push(Inst::Save(slot));
+                compile_ast(body, prog, steps, slots)?;
+                prog.push(Inst::Save(slot + 1));
             } else {
-                compile_ast(body, prog, steps)?;
+                compile_ast(body, prog, steps, slots)?;
             }
         }
         Ast::Repeat {
@@ -583,14 +636,14 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
             lazy,
         } => {
             for _ in 0..*min {
-                compile_ast(body, prog, steps)?;
+                compile_ast(body, prog, steps, slots)?;
             }
             match max {
                 None => {
                     let split_pos = prog.len();
                     prog.push(Inst::Split(0, 0));
                     let body_start = prog.len();
-                    compile_ast(body, prog, steps)?;
+                    compile_ast(body, prog, steps, slots)?;
                     prog.push(Inst::Jump(split_pos));
                     let after = prog.len();
                     prog[split_pos] = if *lazy {
@@ -604,7 +657,7 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
                         let split_pos = prog.len();
                         prog.push(Inst::Split(0, 0));
                         let body_start = prog.len();
-                        compile_ast(body, prog, steps)?;
+                        compile_ast(body, prog, steps, slots)?;
                         let after = prog.len();
                         prog[split_pos] = if *lazy {
                             Inst::Split(after, body_start)
@@ -623,11 +676,28 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
 }
 
 const UNSET_SLOT: u32 = u32::MAX;
-type CompactSlots = [u32; MAX_CAPTURES * 2];
 
-struct PikeThread {
-    pc: usize,
-    slots: CompactSlots,
+/// Instructions to go on with at the current position, by priority, each with its own slots.
+#[derive(Default)]
+struct Threads {
+    pcs: Vec<usize>,
+    slots: Vec<u32>,
+}
+
+impl Threads {
+    fn clear(&mut self) {
+        self.pcs.clear();
+        self.slots.clear();
+    }
+}
+
+enum Pending {
+    Visit(usize),
+    /// Undo the `Save` that the instructions visited since then have followed.
+    Restore {
+        slot: usize,
+        value: u32,
+    },
 }
 
 #[derive(Default)]
@@ -641,20 +711,78 @@ struct IsMatchScratch {
 
 #[derive(Default)]
 struct PikeScratch {
-    curr: Vec<PikeThread>,
-    next: Vec<PikeThread>,
+    curr: Threads,
+    next: Threads,
     seen: Vec<u32>,
-    eps_stack: Vec<(usize, CompactSlots)>,
+    pending: Vec<Pending>,
     gen: u32,
+    slots: Vec<u32>,
+    /// Slots of the match found.
+    found: Vec<u32>,
+}
+
+impl PikeScratch {
+    fn next_gen(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.seen.fill(0);
+            self.gen = 1;
+        }
+    }
+
+    /// Follow `pc` without consuming input at `pos`, and add what it leads to to `next`.
+    fn add_thread(&mut self, prog: &[Inst], pc: usize, pos: usize, len: usize) {
+        self.pending.push(Pending::Visit(pc));
+        while let Some(pending) = self.pending.pop() {
+            let mut pc = match pending {
+                Pending::Visit(pc) => pc,
+                Pending::Restore { slot, value } => {
+                    self.slots[slot] = value;
+                    continue;
+                }
+            };
+            while self.seen[pc] != self.gen {
+                self.seen[pc] = self.gen;
+                match &prog[pc] {
+                    Inst::Jump(target) => pc = *target,
+                    Inst::Split(a, b) => {
+                        self.pending.push(Pending::Visit(*b));
+                        pc = *a;
+                    }
+                    Inst::Save(slot) => {
+                        let value = std::mem::replace(&mut self.slots[*slot], pos as u32);
+                        self.pending.push(Pending::Restore { slot: *slot, value });
+                        pc += 1;
+                    }
+                    Inst::StartAnchor if pos == 0 => pc += 1,
+                    Inst::EndAnchor if pos == len => pc += 1,
+                    Inst::StartAnchor | Inst::EndAnchor => break,
+                    Inst::Match | Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
+                        self.next.pcs.push(pc);
+                        self.next.slots.extend_from_slice(&self.slots);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
     static IS_MATCH_SCRATCH: std::cell::RefCell<IsMatchScratch> =
         std::cell::RefCell::new(IsMatchScratch::default());
+    static PIKE_SCRATCH: std::cell::RefCell<PikeScratch> =
+        std::cell::RefCell::new(PikeScratch::default());
 }
 
 impl SimpleRegex {
     pub fn new(raw: &str) -> Result<Self, String> {
+        let (ast, _) = Self::parse(raw)?;
+        Self::compile(raw, &ast, &HashMap::new())
+    }
+
+    /// Returns the names of the groups, too.
+    fn parse(raw: &str) -> Result<(Ast, Vec<Option<String>>), String> {
         let mut parser = Parser::new(raw, false);
         let ast = parser.parse_alt(0)?;
         if parser.pos < parser.chars.len() {
@@ -663,16 +791,20 @@ impl SimpleRegex {
                 parser.chars[parser.pos]
             ));
         }
+        Ok((ast, parser.groups))
+    }
+
+    fn compile(raw: &str, ast: &Ast, slots: &HashMap<usize, usize>) -> Result<Self, String> {
         let mut prog = Vec::new();
         let mut compile_steps = 0usize;
         prog.push(Inst::Save(0));
-        compile_ast(&ast, &mut prog, &mut compile_steps)?;
+        compile_ast(ast, &mut prog, &mut compile_steps, slots)?;
         prog.push(Inst::Save(1));
         prog.push(Inst::Match);
         Ok(Self {
             raw: raw.to_string(),
             prog,
-            num_groups: parser.next_group,
+            num_slots: 2 + 2 * slots.len(),
         })
     }
 
@@ -773,25 +905,7 @@ impl SimpleRegex {
                 next.clear();
 
                 for &pc in curr.iter() {
-                    let matched = match &self.prog[pc] {
-                        Inst::Char {
-                            ch: expected,
-                            ci: is_ci,
-                        } => {
-                            if *is_ci {
-                                ch.eq_ignore_ascii_case(expected)
-                            } else {
-                                ch == *expected
-                            }
-                        }
-                        Inst::Any => ch != '\n',
-                        Inst::Class {
-                            negated,
-                            ci: is_ci,
-                            items,
-                        } => items.iter().any(|it| it.matches(ch, *is_ci)) != *negated,
-                        _ => false,
-                    };
+                    let matched = self.prog[pc].matches(ch);
                     if matched
                         && add_pc(
                             &self.prog,
@@ -823,243 +937,97 @@ impl SimpleRegex {
         })
     }
 
-    pub fn captures(&self, haystack: &str) -> Option<Vec<Option<(usize, usize)>>> {
-        let chars: Vec<(usize, char)> = haystack.char_indices().collect();
-        let mut scratch = PikeScratch::default();
-        self.pike_captures_from(&chars, haystack.len(), 0, &mut scratch)
-    }
-
-    /// Linear-space `O(P)` PikeVM simulation with exact Go RE2 / Perl leftmost-first capture
-    /// semantics. Uses compact 128-byte `u32` capture slots and reuses `PikeScratch` across
-    /// repeated matches in `replace_all`.
-    fn pike_captures_from(
-        &self,
-        chars: &[(usize, char)],
-        byte_len: usize,
-        start_char_offset: usize,
-        sc: &mut PikeScratch,
-    ) -> Option<Vec<Option<(usize, usize)>>> {
-        let anchored_start = matches!(self.prog.get(1), Some(Inst::StartAnchor));
-        if anchored_start && start_char_offset > 0 {
-            return None;
-        }
-        if start_char_offset > chars.len() || byte_len >= UNSET_SLOT as usize {
-            return None;
-        }
-
-        let prog_len = self.prog.len();
-        sc.curr.clear();
-        sc.next.clear();
-        sc.eps_stack.clear();
-        if sc.seen.len() < prog_len {
-            sc.seen.resize(prog_len, 0);
-        }
-        let PikeScratch {
-            curr,
-            next,
-            seen,
-            eps_stack,
-            gen,
-        } = sc;
-        let mut best_match: Option<CompactSlots> = None;
-
-        let add_thread = |prog: &[Inst],
-                          start_pc: usize,
-                          start_slots: CompactSlots,
-                          ci: usize,
-                          g: u32,
-                          list: &mut Vec<PikeThread>,
-                          seen: &mut [u32],
-                          eps_stack: &mut Vec<(usize, CompactSlots)>| {
-            let byte_pos = chars.get(ci).map(|&(b, _)| b).unwrap_or(byte_len) as u32;
-            eps_stack.clear();
-            eps_stack.push((start_pc, start_slots));
-            while let Some((pc, mut slots)) = eps_stack.pop() {
-                if seen[pc] == g {
-                    continue;
-                }
-                seen[pc] = g;
-                match &prog[pc] {
-                    Inst::Jump(target) => eps_stack.push((*target, slots)),
-                    Inst::Split(a, b) => {
-                        // Push `b` first so `a` (higher priority) is popped and processed first.
-                        eps_stack.push((*b, slots));
-                        eps_stack.push((*a, slots));
-                    }
-                    Inst::Save(slot) => {
-                        slots[*slot] = byte_pos;
-                        eps_stack.push((pc + 1, slots));
-                    }
-                    Inst::StartAnchor => {
-                        if ci == 0 {
-                            eps_stack.push((pc + 1, slots));
-                        }
-                    }
-                    Inst::EndAnchor => {
-                        if ci == chars.len() {
-                            eps_stack.push((pc + 1, slots));
-                        }
-                    }
-                    Inst::Match | Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
-                        list.push(PikeThread { pc, slots });
-                    }
-                }
-            }
-        };
-
-        *gen = gen.wrapping_add(1);
-        if *gen == 0 {
-            seen.fill(0);
-            *gen = 1;
-        }
-        add_thread(
-            &self.prog,
-            0,
-            [UNSET_SLOT; MAX_CAPTURES * 2],
-            start_char_offset,
-            *gen,
-            curr,
-            seen,
-            eps_stack,
-        );
-
-        for ci in start_char_offset..=chars.len() {
-            let cur_ch = chars.get(ci).map(|&(_, ch)| ch);
-            *gen = gen.wrapping_add(1);
-            if *gen == 0 {
-                seen.fill(0);
-                *gen = 1;
-            }
-            next.clear();
-
-            for th in curr.drain(..) {
-                match &self.prog[th.pc] {
-                    Inst::Match => {
-                        best_match = Some(th.slots);
-                        break;
-                    }
-                    Inst::Char {
-                        ch: expected,
-                        ci: is_ci,
-                    } => {
-                        let Some(ch) = cur_ch else {
-                            continue;
-                        };
-                        let ok = if *is_ci {
-                            ch.eq_ignore_ascii_case(expected)
-                        } else {
-                            ch == *expected
-                        };
-                        if ok {
-                            add_thread(
-                                &self.prog,
-                                th.pc + 1,
-                                th.slots,
-                                ci + 1,
-                                *gen,
-                                next,
-                                seen,
-                                eps_stack,
-                            );
-                        }
-                    }
-                    Inst::Any => {
-                        let Some(ch) = cur_ch else {
-                            continue;
-                        };
-                        if ch != '\n' {
-                            add_thread(
-                                &self.prog,
-                                th.pc + 1,
-                                th.slots,
-                                ci + 1,
-                                *gen,
-                                next,
-                                seen,
-                                eps_stack,
-                            );
-                        }
-                    }
-                    Inst::Class {
-                        negated,
-                        ci: is_ci,
-                        items,
-                    } => {
-                        let Some(ch) = cur_ch else {
-                            continue;
-                        };
-                        if items.iter().any(|it| it.matches(ch, *is_ci)) != *negated {
-                            add_thread(
-                                &self.prog,
-                                th.pc + 1,
-                                th.slots,
-                                ci + 1,
-                                *gen,
-                                next,
-                                seen,
-                                eps_stack,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if best_match.is_none() && !anchored_start && ci < chars.len() {
-                add_thread(
-                    &self.prog,
-                    0,
-                    [UNSET_SLOT; MAX_CAPTURES * 2],
-                    ci + 1,
-                    *gen,
-                    next,
-                    seen,
-                    eps_stack,
-                );
-            }
-
-            std::mem::swap(curr, next);
-            if curr.is_empty() && (best_match.is_some() || anchored_start) {
-                break;
-            }
-        }
-
-        best_match.map(|slots| {
-            let mut groups = Vec::with_capacity(self.num_groups);
-            for g in 0..self.num_groups {
-                let s = slots[g * 2];
-                let e = slots[g * 2 + 1];
-                if s != UNSET_SLOT && e != UNSET_SLOT {
-                    groups.push(Some((s as usize, e as usize)));
-                } else {
-                    groups.push(None);
-                }
-            }
-            groups
+    /// Start and end of the leftmost match, chosen among several as Go and Perl do.
+    pub fn find(&self, haystack: &str) -> Option<(usize, usize)> {
+        PIKE_SCRATCH.with(|cell| {
+            let scratch = &mut *cell.borrow_mut();
+            let found = self.search(haystack, 0, scratch);
+            found.then(|| (scratch.found[0] as usize, scratch.found[1] as usize))
         })
     }
 
-    /// Replace all non-overlapping matches in `haystack` (matching Traefik Go `ReplaceAllString`)
-    /// supporting `$0`..`$15`, `${1}`..`${15}`, and `$$`. Returns `Ok(None)` if nothing matched.
-    pub fn replace_all(
-        &self,
-        haystack: &str,
-        replacement: &str,
-    ) -> Result<Option<String>, OutputTooLong> {
-        self.replace_all_with_source(haystack, haystack, None, replacement)
+    /// Linear-space `O(P)` PikeVM simulation with exact Go RE2 / Perl leftmost-first capture
+    /// semantics. Looks for a match from the byte position `from` on and leaves its slots in
+    /// `scratch.found`.
+    fn search(&self, haystack: &str, from: usize, scratch: &mut PikeScratch) -> bool {
+        let len = haystack.len();
+        let anchored_start = matches!(self.prog.get(1), Some(Inst::StartAnchor));
+        if anchored_start && from > 0 || len >= UNSET_SLOT as usize {
+            return false;
+        }
+        let width = self.num_slots;
+        if scratch.seen.len() < self.prog.len() {
+            scratch.seen.resize(self.prog.len(), 0);
+        }
+        scratch.slots.clear();
+        scratch.slots.resize(width, UNSET_SLOT);
+        scratch.next.clear();
+        scratch.next_gen();
+        scratch.add_thread(&self.prog, 0, from, len);
+
+        let mut found = false;
+        let mut pos = from;
+        loop {
+            let mut curr = std::mem::take(&mut scratch.curr);
+            std::mem::swap(&mut curr, &mut scratch.next);
+            scratch.next.clear();
+            scratch.next_gen();
+            let ch = haystack[pos..].chars().next();
+            let next_pos = pos + ch.map_or(0, char::len_utf8);
+            for (i, &pc) in curr.pcs.iter().enumerate() {
+                let slots = &curr.slots[i * width..][..width];
+                let inst = &self.prog[pc];
+                if matches!(inst, Inst::Match) {
+                    scratch.found.clear();
+                    scratch.found.extend_from_slice(slots);
+                    found = true;
+                    break;
+                }
+                if ch.is_some_and(|ch| inst.matches(ch)) {
+                    scratch.slots.copy_from_slice(slots);
+                    scratch.add_thread(&self.prog, pc + 1, next_pos, len);
+                }
+            }
+            if !found && !anchored_start && ch.is_some() {
+                scratch.slots.fill(UNSET_SLOT);
+                scratch.add_thread(&self.prog, 0, next_pos, len);
+            }
+            scratch.curr = curr;
+            let is_done = scratch.next.pcs.is_empty() && (found || anchored_start);
+            if ch.is_none() || is_done {
+                return found;
+            }
+            pos = next_pos;
+        }
+    }
+}
+
+impl RegexReplacer {
+    pub fn new(pattern: &str, template: &str) -> Result<Self, String> {
+        let (ast, groups) = SimpleRegex::parse(pattern)?;
+        let mut slots = HashMap::new();
+        let template = parse_template(template, &groups, &mut slots)?;
+        Ok(Self {
+            regex: SimpleRegex::compile(pattern, &ast, &slots)?,
+            template,
+        })
+    }
+
+    /// Replace all non-overlapping matches in `haystack`. Returns `Ok(None)` if nothing matched.
+    pub fn replace_all(&self, haystack: &str) -> Result<Option<String>, OutputTooLong> {
+        self.replace_all_with_source(haystack, haystack, None)
     }
 
     /// Match against `match_haystack` (e.g. `%2F`-decoded path) while slicing unmatched segments
-    /// and capture groups (`$1..$N`) from `source_haystack` using `byte_map` (length
-    /// `match_haystack.len() + 1`), preserving raw encodings such as `%2F` in captured remainders.
+    /// and groups from `source_haystack` using `byte_map` (length `match_haystack.len() + 1`),
+    /// preserving raw encodings such as `%2F` in captured remainders.
     pub fn replace_all_mapped(
         &self,
         match_haystack: &str,
         source_haystack: &str,
         byte_map: &[usize],
-        replacement: &str,
     ) -> Result<Option<String>, OutputTooLong> {
-        self.replace_all_with_source(match_haystack, source_haystack, Some(byte_map), replacement)
+        self.replace_all_with_source(match_haystack, source_haystack, Some(byte_map))
     }
 
     fn replace_all_with_source(
@@ -1067,152 +1035,160 @@ impl SimpleRegex {
         haystack: &str,
         source: &str,
         byte_map: Option<&[usize]>,
-        replacement: &str,
     ) -> Result<Option<String>, OutputTooLong> {
-        let chars: Vec<(usize, char)> = haystack.char_indices().collect();
         let max_out_bytes = source.len().saturating_mul(4).max(MAX_REPLACE_OUTPUT_FLOOR);
-
+        let source_between = |start: usize, end: usize| {
+            let map = |at: usize| byte_map.map_or(at, |map| map[at]);
+            &source[map(start)..map(end)]
+        };
         let mut out = String::new();
-        let mut last_byte_end = 0usize;
-        let mut search_ci = 0usize;
+        let mut push = |text: &str| {
+            if out.len().saturating_add(text.len()) > max_out_bytes {
+                return Err(OutputTooLong);
+            }
+            out.push_str(text);
+            Ok(())
+        };
+        let after_char = |at: usize| at + haystack[at..].chars().next().map_or(1, char::len_utf8);
+
+        let mut last_end = 0usize;
+        let mut from = 0usize;
         let mut matched_any = false;
         let mut last_match_nonempty = false;
-        let map_off = |off: usize| byte_map.map_or(off, |m| m[off]);
-
-        let mut scratch = PikeScratch::default();
-        while search_ci <= chars.len() {
-            let Some(caps) =
-                self.pike_captures_from(&chars, haystack.len(), search_ci, &mut scratch)
-            else {
-                break;
-            };
-            let Some((m_start, m_end)) = caps.first().copied().flatten() else {
-                break;
-            };
-            // Go RE2 parity: skip a zero-length match immediately following a non-empty match
-            // at the exact same byte position (e.g. `a*` over `"ab"` -> `"XbX"`, not `"XXbX"`).
-            if m_start == m_end && last_match_nonempty && m_start == last_byte_end {
-                if search_ci >= chars.len() {
-                    break;
+        PIKE_SCRATCH.with(|cell| {
+            let scratch = &mut *cell.borrow_mut();
+            while from <= haystack.len() && self.regex.search(haystack, from, scratch) {
+                let (start, end) = (scratch.found[0] as usize, scratch.found[1] as usize);
+                // Go RE2 parity: skip a zero-length match immediately following a non-empty match
+                // at the exact same byte position (e.g. `a*` over `"ab"` -> `"XbX"`, not `"XXbX"`).
+                if start == end && last_match_nonempty && start == last_end {
+                    last_match_nonempty = false;
+                    from = after_char(from);
+                    continue;
                 }
-                search_ci += 1;
-                last_match_nonempty = false;
-                continue;
-            }
-            matched_any = true;
-            let prefix = &source[map_off(last_byte_end)..map_off(m_start)];
-            if out.len().saturating_add(prefix.len()) > max_out_bytes {
-                return Err(OutputTooLong);
-            }
-            out.push_str(prefix);
-            let ok = if let Some(map) = byte_map {
-                let mapped_caps: Vec<Option<(usize, usize)>> = caps
-                    .iter()
-                    .map(|c| c.map(|(s, e)| (map[s], map[e])))
-                    .collect();
-                expand_replacement_bounded(
-                    source,
-                    replacement,
-                    &mapped_caps,
-                    &mut out,
-                    max_out_bytes,
-                )
-            } else {
-                expand_replacement_bounded(source, replacement, &caps, &mut out, max_out_bytes)
-            };
-            if !ok {
-                return Err(OutputTooLong);
-            }
-            last_byte_end = m_end;
-
-            let end_ci = chars
-                .binary_search_by_key(&m_end, |&(b, _)| b)
-                .unwrap_or_else(|i| i);
-            if m_end == m_start {
-                last_match_nonempty = false;
-                if end_ci >= chars.len() {
-                    break;
+                matched_any = true;
+                push(source_between(last_end, start))?;
+                for part in &self.template {
+                    match part {
+                        TemplatePart::Text(text) => push(text)?,
+                        TemplatePart::Group(slots) => {
+                            let positions = |&slot: &usize| {
+                                let (start, end) = (scratch.found[slot], scratch.found[slot + 1]);
+                                (start != UNSET_SLOT && end != UNSET_SLOT)
+                                    .then_some((start as usize, end as usize))
+                            };
+                            if let Some((start, end)) = slots.iter().find_map(positions) {
+                                push(source_between(start, end))?;
+                            }
+                        }
+                    }
                 }
-                search_ci = end_ci + 1;
-            } else {
-                last_match_nonempty = true;
-                search_ci = end_ci;
+                last_end = end;
+                last_match_nonempty = end > start;
+                from = if last_match_nonempty {
+                    end
+                } else {
+                    after_char(end)
+                };
             }
-        }
-
+            Ok(())
+        })?;
         if !matched_any {
             return Ok(None);
         }
-        let tail = &source[map_off(last_byte_end)..];
-        if out.len().saturating_add(tail.len()) > max_out_bytes {
-            return Err(OutputTooLong);
-        }
-        out.push_str(tail);
+        push(source_between(last_end, haystack.len()))?;
         Ok(Some(out))
     }
 }
 
-fn expand_replacement_bounded(
-    haystack: &str,
-    replacement: &str,
-    caps: &[Option<(usize, usize)>],
-    out: &mut String,
-    max_out_bytes: usize,
-) -> bool {
-    let bytes = replacement.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'$' {
-                if out.len() + 1 > max_out_bytes {
-                    return false;
-                }
-                out.push('$');
-                i += 2;
-                continue;
-            }
-            if bytes[i + 1] == b'{' {
-                if let Some(close_rel) = replacement[i + 2..].find('}') {
-                    let inner = &replacement[i + 2..i + 2 + close_rel];
-                    if let Ok(idx) = inner.parse::<usize>() {
-                        if let Some(Some((gs, ge))) = caps.get(idx) {
-                            let seg = &haystack[*gs..*ge];
-                            if out.len().saturating_add(seg.len()) > max_out_bytes {
-                                return false;
-                            }
-                            out.push_str(seg);
-                        }
-                        i = i + 2 + close_rel + 1;
-                        continue;
-                    }
-                }
-            } else if bytes[i + 1].is_ascii_digit() {
-                let start_d = i + 1;
-                let mut end_d = start_d;
-                while end_d < bytes.len() && bytes[end_d].is_ascii_digit() {
-                    end_d += 1;
-                }
-                if let Ok(idx) = replacement[start_d..end_d].parse::<usize>() {
-                    if let Some(Some((gs, ge))) = caps.get(idx) {
-                        let seg = &haystack[*gs..*ge];
-                        if out.len().saturating_add(seg.len()) > max_out_bytes {
-                            return false;
-                        }
-                        out.push_str(seg);
-                    }
-                    i = end_d;
-                    continue;
-                }
-            }
+/// Parse a replacement template by the rules of Go's `Regexp.Expand`. `$name` takes as many letters,
+/// digits and underscores as follow, so `$1x` is `${1x}` and not `${1}x`. Names and numbers that the
+/// regex does not have stand for nothing, and a `$` that no name follows for itself. Assigns the slots
+/// of the groups used, which `slots` maps.
+fn parse_template(
+    template: &str,
+    groups: &[Option<String>],
+    slots: &mut HashMap<usize, usize>,
+) -> Result<Vec<TemplatePart>, String> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('$') {
+        text.push_str(before);
+        if let Some(after) = after.strip_prefix('$') {
+            text.push('$');
+            rest = after;
+            continue;
         }
-        let ch = replacement[i..].chars().next().unwrap();
-        if out.len().saturating_add(ch.len_utf8()) > max_out_bytes {
-            return false;
+        let Some((name, after)) = parse_reference(after)? else {
+            text.push('$');
+            rest = after;
+            continue;
+        };
+        rest = after;
+        let is_number = (name == "0" || !name.starts_with('0'))
+            && name.len() <= 9
+            && name.bytes().all(|b| b.is_ascii_digit());
+        let used: Vec<usize> = if is_number {
+            let group = name.parse().ok();
+            group.filter(|g| *g < groups.len()).into_iter().collect()
+        } else {
+            let has_name = |g: &usize| groups[*g].as_deref() == Some(name);
+            (0..groups.len()).filter(has_name).collect()
+        };
+        if used.is_empty() {
+            continue;
         }
-        out.push(ch);
-        i += ch.len_utf8();
+        if !text.is_empty() {
+            parts.push(TemplatePart::Text(std::mem::take(&mut text)));
+        }
+        let mut slot_of = |group: usize| match group {
+            0 => 0,
+            _ => {
+                let next = 2 + 2 * slots.len();
+                *slots.entry(group).or_insert(next)
+            }
+        };
+        parts.push(TemplatePart::Group(
+            used.into_iter().map(&mut slot_of).collect(),
+        ));
+        if slots.len() > MAX_REFERENCED_GROUPS {
+            return Err(format!(
+                "replacement refers to more than {MAX_REFERENCED_GROUPS} different groups"
+            ));
+        }
     }
-    true
+    text.push_str(rest);
+    if !text.is_empty() {
+        parts.push(TemplatePart::Text(text));
+    }
+    Ok(parts)
+}
+
+/// Split `name` or `{name}` off the start of `text`, which follows a `$`. `None` if there is none.
+fn parse_reference(text: &str) -> Result<Option<(&str, &str)>, String> {
+    let (braced, text) = match text.strip_prefix('{') {
+        Some(text) => (true, text),
+        None => (false, text),
+    };
+    let end = text
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(text.len());
+    let (name, rest) = text.split_at(end);
+    // Which of them are letters or digits is a matter of Unicode tables that are not available here,
+    // and no group has such a name.
+    if !name.is_ascii() {
+        return Err(format!(
+            "unsupported character after '$' in replacement: '{name}'; write '${{1}}' to separate a group from the text after it"
+        ));
+    }
+    if name.is_empty() {
+        return Ok(None);
+    }
+    Ok(match braced {
+        true => rest.strip_prefix('}').map(|rest| (name, rest)),
+        false => Some((name, rest)),
+    })
 }
 
 #[cfg(test)]
@@ -1239,44 +1215,130 @@ mod tests {
 
     #[test]
     fn replaces_all_occurrences_and_multi_digit_captures() {
-        let re = SimpleRegex::new(r"/foo").unwrap();
-        assert_eq!(
-            re.replace_all("/foo/bar/foo", "/baz").unwrap().as_deref(),
-            Some("/baz/bar/baz")
-        );
+        assert_eq!(replace("/foo", "/baz", "/foo/bar/foo"), "/baz/bar/baz");
+        let ten = "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)";
+        assert_eq!(replace(ten, "$10-$1", "abcdefghij"), "j-a");
+        assert_eq!(replace("$", "/x", "/ab"), "/ab/x");
+    }
 
-        let re10 = SimpleRegex::new(r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)").unwrap();
+    fn replace(pattern: &str, template: &str, text: &str) -> String {
+        let replacer = RegexReplacer::new(pattern, template).unwrap();
+        replacer.replace_all(text).unwrap().unwrap()
+    }
+
+    /// The results are those of `regexp.ReplaceAllString` in Go 1.27.
+    #[test]
+    #[rustfmt::skip]
+    fn replacement_templates_follow_the_rules_of_go() {
+        for (pattern, template, text, expected) in [
+            (r"(a)(b)", r"$1$2", r"ab", r"ab"),
+            (r"(a)(b)", r"$1x", r"ab", r""),
+            (r"(a)(b)", r"${1}x", r"ab", r"ax"),
+            (r"(a)", r"$1abc", r"a", r""),
+            (r"(a)", r"$1_", r"a", r""),
+            (r"(a)", r"$1-$1", r"a", r"a-a"),
+            (r"(a)", r"$1/x", r"a", r"a/x"),
+            (r"(a)", r"$0$0", r"a", r"aa"),
+            (r"(a)", r"$$1", r"a", r"$1"),
+            (r"(a)", r"$$$1", r"a", r"$a"),
+            (r"(a)", r"$", r"a", r"$"),
+            (r"(a)", r"x$", r"a", r"x$"),
+            (r"(a)", r"$ $1", r"a", r"$ a"),
+            (r"(a)", r"$-", r"a", r"$-"),
+            (r"(a)", r"$/$1", r"a", r"$/a"),
+            (r"(a)", r"${1", r"a", r"${1"),
+            (r"(a)", r"${}", r"a", r"${}"),
+            (r"(a)", r"${1x}", r"a", r""),
+            (r"(a)", r"${1-}", r"a", r"${1-}"),
+            (r"(a)", r"${ 1}", r"a", r"${ 1}"),
+            (r"(a)", r"${", r"a", r"${"),
+            (r"(a)", r"{$1}", r"a", r"{a}"),
+            (r"(a)", r"${$1}", r"a", r"${a}"),
+            (r"(a)", r"[$2]", r"a", r"[]"),
+            (r"(a)", r"[$99999999999]", r"a", r"[]"),
+            (r"(a)", r"[$01]", r"a", r"[]"),
+            (r"(a)", r"[${01}]", r"a", r"[]"),
+            (r"(a)", r"[$00]", r"a", r"[]"),
+            (r"(a)", r"[$x]", r"a", r"[]"),
+            (r"(a)", r"[${x}]", r"a", r"[]"),
+            (r"(a)", r"[$_]", r"a", r"[]"),
+            (r"(?P<n>a)(?P<m>b)", r"$m$n", r"ab", r"ba"),
+            (r"(?P<n>a)(?P<m>b)", r"${m}x${n}", r"ab", r"bxa"),
+            (r"(?P<n>a)(?P<m>b)", r"$mx", r"ab", r""),
+            (r"(?P<n>a)", r"$1$n", r"a", r"aa"),
+            (r"(?P<n>a)", r"$N", r"a", r""),
+            (r"(?P<x>a)|(?P<x>b)", r"[$x]", r"ab", r"[a][b]"),
+            (r"(?P<x>a)(?P<x>b)", r"[$x]", r"ab", r"[a]"),
+            (r"(?P<01>a)", r"[$01]", r"a", r"[a]"),
+            (r"(?P<1>a)(b)", r"[$1]", r"ab", r"[a]"),
+            (r"(?P<2>a)(b)", r"[$2]", r"ab", r"[b]"),
+            (r"(?P<1234567890>a)", r"[$1234567890]", r"a", r"[a]"),
+            (r"(?P<123456789>a)", r"[$123456789]", r"a", r"[]"),
+            (r"(a)|(b)", r"[$1$2]", r"ab", r"[a][b]"),
+            (r"(a)?b", r"[$1]", r"b", r"[]"),
+            (r"(?:(a)|b)*", r"[$1]", r"ab", r"[a]"),
+            (r"(1)(2)(3)(4)(5)(6)(7)(8)(9)(a)(b)(c)(d)(e)(f)(g)(h)", r"$17-$16-$15-$1", r"123456789abcdefgh", r"h-g-f-1"),
+            (r"((((((((((((((((((x))))))))))))))))))", r"$18$19", r"x", r"x"),
+            (r"^/foo/(.*)", r"/bar/$1", r"/foo/baz", r"/bar/baz"),
+            (r"^https?://www\.(.+)", r"https://${1}", r"http://www.example.com/a?b=c", r"https://example.com/a?b=c"),
+            (r"^http://localhost/(.*)", r"http://mydomain/${1}", r"http://localhost/x/y", r"http://mydomain/x/y"),
+            (r"^https?://host/(.*)", r"https://new/$1/tail", r"https://host/a", r"https://new/a/tail"),
+            (r"^/api/(v[0-9]+)/(.*)", r"/$2/$1", r"/api/v2/users", r"/users/v2"),
+            (r"^(https?)://([^/]+)/?$", r"$1://$2/login", r"https://a.example.com/", r"https://a.example.com/login"),
+            (r"(?<name>a)", r"$name", r"a", r"a"),
+        ] {
+            assert_eq!(replace(pattern, template, text), expected, "{pattern} {template}");
+        }
+    }
+
+    #[test]
+    fn replacements_that_cannot_follow_go_are_rejected() {
+        let error = |pattern: &str, template: &str| RegexReplacer::new(pattern, template).err();
+        // Go decides by Unicode tables whether these belong to the name.
+        for template in ["$1\u{e9}", "${\u{e9}}", "$\u{b2}"] {
+            assert!(error("(a)", template).unwrap().contains("${1}"));
+        }
+        assert_eq!(replace("(a)", "${1}\u{e9}$-\u{e9}", "a"), "a\u{e9}$-\u{e9}");
+
+        let groups = "(a)".repeat(MAX_REFERENCED_GROUPS + 1);
+        let refs = |n: usize| (1..=n).map(|g| format!("${{{g}}}")).collect::<String>();
+        let text = "a".repeat(MAX_REFERENCED_GROUPS + 1);
         assert_eq!(
-            re10.replace_all("abcdefghij", "$10-$1").unwrap().as_deref(),
-            Some("j-a")
+            replace(&groups, &refs(MAX_REFERENCED_GROUPS), &text).len(),
+            MAX_REFERENCED_GROUPS
         );
+        let too_many = error(&groups, &refs(MAX_REFERENCED_GROUPS + 1));
+        assert!(too_many.unwrap().contains("more than 64 different groups"));
+
+        for pattern in ["(?P<a", "(?P<>a)", "(?P<a-b>a)", "(?<a", "(?<=a)", "(?<!a)"] {
+            assert!(SimpleRegex::new(pattern).is_err(), "{pattern}");
+        }
     }
 
     #[test]
     fn overlong_output_is_not_reported_as_no_match() {
         let cap = MAX_REPLACE_OUTPUT_FLOOR;
-        let one = SimpleRegex::new("_").unwrap();
         let ten = "x".repeat(10);
-        assert_eq!(one.replace_all("abc", &ten), Ok(None));
-        let fits = one.replace_all(&"_".repeat(cap / 10), &ten);
+        let with = |pattern: &str, template: &str| RegexReplacer::new(pattern, template).unwrap();
+        let one = with("_", &ten);
+        assert_eq!(one.replace_all("abc"), Ok(None));
+        let fits = one.replace_all(&"_".repeat(cap / 10));
         assert_eq!(fits.unwrap().unwrap().len(), cap / 10 * 10);
-        let many = one.replace_all(&"_".repeat(cap / 10 + 1), &ten);
+        let many = one.replace_all(&"_".repeat(cap / 10 + 1));
         assert_eq!(many, Err(OutputTooLong), "in a replacement");
         let (kept, large) = ("a".repeat(10_000), "x".repeat(60_000));
-        let between = one.replace_all(&format!("_{kept}_"), &large);
+        let one_large = with("_", &large);
+        let between = one_large.replace_all(&format!("_{kept}_"));
         assert_eq!(between, Err(OutputTooLong), "between two matches");
-        let tail = one.replace_all(&format!("_{kept}"), &large);
+        let tail = one_large.replace_all(&format!("_{kept}"));
         assert_eq!(tail, Err(OutputTooLong), "after the last match");
 
-        let all = SimpleRegex::new("^(.*)$").unwrap();
-        assert_eq!(
-            all.replace_all(&"a".repeat(8000), &"$1".repeat(9)),
-            Err(OutputTooLong)
-        );
+        let all = with("^(.*)$", &"$1".repeat(9));
+        assert_eq!(all.replace_all(&"a".repeat(8000)), Err(OutputTooLong));
         let map: Vec<usize> = (0..=8000).collect();
         let source = "_".repeat(8000);
         assert_eq!(
-            one.replace_all_mapped(&source, &source, &map, &ten),
+            one.replace_all_mapped(&source, &source, &map),
             Err(OutputTooLong)
         );
     }

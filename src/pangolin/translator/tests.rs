@@ -108,10 +108,9 @@ fn preserves_ordered_path_ops_across_strip_add_and_regex() {
         path_ops: vec![
             CompiledPathOp::StripPrefix(vec!["/v1".into(), "/v2".into()]).into(),
             CompiledPathOp::AddPrefix("/internal".into()).into(),
-            CompiledPathOp::ReplacePathRegex {
-                regex: SimpleRegex::new(r"^/internal/users/(.*)$").unwrap(),
-                replacement: "/u/$1".into(),
-            }
+            CompiledPathOp::ReplacePathRegex(
+                RegexReplacer::new(r"^/internal/users/(.*)$", "/u/$1").unwrap(),
+            )
             .into(),
         ],
         ..Default::default()

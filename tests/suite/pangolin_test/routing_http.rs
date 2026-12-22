@@ -1149,10 +1149,9 @@ http:
     );
 
     let pg_regex_ep = axle::config::compiled::CompiledPangolinEndpoint {
-        path_ops: vec![axle::config::compiled::CompiledPathOp::ReplacePathRegex {
-            regex: axle::pangolin::regex::SimpleRegex::new("^/api/v1/(.*)").unwrap(),
-            replacement: "/$1".into(),
-        }
+        path_ops: vec![axle::config::compiled::CompiledPathOp::ReplacePathRegex(
+            axle::pangolin::regex::RegexReplacer::new("^/api/v1/(.*)", "/$1").unwrap(),
+        )
         .into()],
         ..Default::default()
     };
@@ -1248,10 +1247,9 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
 
     // 1. ReplacePathRegex leading `%2F` normalization under allow_encoded_slash
     let pg_regex_ep = axle::config::compiled::CompiledPangolinEndpoint {
-        path_ops: vec![axle::config::compiled::CompiledPathOp::ReplacePathRegex {
-            regex: axle::pangolin::regex::SimpleRegex::new("^/api/v1").unwrap(),
-            replacement: "".into(),
-        }
+        path_ops: vec![axle::config::compiled::CompiledPathOp::ReplacePathRegex(
+            axle::pangolin::regex::RegexReplacer::new("^/api/v1", "").unwrap(),
+        )
         .into()],
         ..Default::default()
     };
@@ -1263,8 +1261,8 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
 
     // 1b. redirectRegex rejects unsafe/protocol-relative targets and relative self-loops
     let open_rr = axle::config::compiled::CompiledRedirectRegex {
-        regex: axle::pangolin::regex::SimpleRegex::new("^https?://[^/]+/go/(.*)").unwrap(),
-        replacement: "$1".into(),
+        replacer: axle::pangolin::regex::RegexReplacer::new("^https?://[^/]+/go/(.*)", "$1")
+            .unwrap(),
         status: http::StatusCode::FOUND,
     };
     assert!(open_rr
@@ -1290,8 +1288,8 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
         .unwrap()
         .is_none());
     let rel_rr = axle::config::compiled::CompiledRedirectRegex {
-        regex: axle::pangolin::regex::SimpleRegex::new("^https?://[^/]+(/.*)").unwrap(),
-        replacement: "/auth/org".into(),
+        replacer: axle::pangolin::regex::RegexReplacer::new("^https?://[^/]+(/.*)", "/auth/org")
+            .unwrap(),
         status: http::StatusCode::FOUND,
     };
     assert_eq!(

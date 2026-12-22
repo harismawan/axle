@@ -1,5 +1,5 @@
 use super::*;
-use crate::regex_engine::OutputTooLong;
+use crate::regex_engine::{OutputTooLong, RegexReplacer};
 
 /// Ordered Traefik/Pangolin path rewrite operation evaluated in exact middleware chain order.
 #[derive(Debug, Clone)]
@@ -8,10 +8,7 @@ pub enum CompiledPathOp {
     StripPrefixRegex(Vec<crate::pangolin::regex::SimpleRegex>),
     AddPrefix(String),
     ReplacePath(String),
-    ReplacePathRegex {
-        regex: crate::pangolin::regex::SimpleRegex,
-        replacement: String,
-    },
+    ReplacePathRegex(RegexReplacer),
 }
 
 /// `SameSite` attribute for Traefik/Pangolin sticky session cookies.
@@ -113,8 +110,7 @@ impl CompiledStickyCookie {
 
 #[derive(Debug, Clone)]
 pub struct CompiledRedirectRegex {
-    pub regex: crate::pangolin::regex::SimpleRegex,
-    pub replacement: String,
+    pub replacer: RegexReplacer,
     pub status: StatusCode,
 }
 
@@ -129,7 +125,7 @@ impl CompiledRedirectRegex {
         full_url: &str,
         incoming_pq: &str,
     ) -> Result<Option<(StatusCode, HeaderValue)>, OutputTooLong> {
-        let target = self.regex.replace_all(full_url, &self.replacement)?;
+        let target = self.replacer.replace_all(full_url)?;
         Ok(target.and_then(|target| self.checked_target(target, full_url, incoming_pq)))
     }
 
@@ -265,21 +261,14 @@ impl CompiledPangolinEndpoint {
                         let raw_end = if allow_encoded_slash {
                             if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur)
                             {
-                                re.captures(&decoded)
-                                    .and_then(|c| c.first().copied().flatten())
+                                re.find(&decoded)
                                     .filter(|&(s, _)| s == 0)
                                     .and_then(|(_, e)| byte_map.get(e).copied())
                             } else {
-                                re.captures(&cur)
-                                    .and_then(|c| c.first().copied().flatten())
-                                    .filter(|&(s, _)| s == 0)
-                                    .map(|(_, e)| e)
+                                re.find(&cur).filter(|&(s, _)| s == 0).map(|(_, e)| e)
                             }
                         } else {
-                            re.captures(&cur)
-                                .and_then(|c| c.first().copied().flatten())
-                                .filter(|&(s, _)| s == 0)
-                                .map(|(_, e)| e)
+                            re.find(&cur).filter(|&(s, _)| s == 0).map(|(_, e)| e)
                         };
                         if let Some(end) = raw_end {
                             cur = normalize_rewritten_path(&cur[end..], allow_encoded_slash);
@@ -313,15 +302,15 @@ impl CompiledPangolinEndpoint {
                     };
                     changed = true;
                 }
-                CompiledPathOp::ReplacePathRegex { regex, replacement } => {
+                CompiledPathOp::ReplacePathRegex(replacer) => {
                     let replaced = if allow_encoded_slash {
                         if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur) {
-                            regex.replace_all_mapped(&decoded, &cur, &byte_map, replacement)
+                            replacer.replace_all_mapped(&decoded, &cur, &byte_map)
                         } else {
-                            regex.replace_all(&cur, replacement)
+                            replacer.replace_all(&cur)
                         }
                     } else {
-                        regex.replace_all(&cur, replacement)
+                        replacer.replace_all(&cur)
                     };
                     if let Some(replaced) = replaced? {
                         cur = if replaced.starts_with('/') {
