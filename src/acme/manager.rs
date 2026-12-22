@@ -29,6 +29,10 @@ use tokio::sync::{watch, Notify};
 use tracing::{debug, info, warn};
 
 const RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60); // 1 hour
+/// A certificate that was replaced in the configuration but is still served stands in for its hosts
+/// until it has this long left. That is enough for the hourly check to order an ACME certificate for
+/// them, and no order is made while the operator is still replacing files.
+const HELD_CERT_RESERVE: Duration = Duration::from_secs(24 * 60 * 60);
 const FAILURE_BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(3600);
 
@@ -743,7 +747,14 @@ impl AcmeManager {
             self.rebuild_with(&mut tracked, &files);
         }
         drop(tracked);
-        if orders_changed && self.cfg.enabled {
+        self.wake_worker(orders_changed, file_certs_changed);
+    }
+
+    /// Let the ACME worker look at the orders now, instead of at its next hourly check, if there may
+    /// be something to issue: new orders, or hosts that lost the file certificate they had.
+    fn wake_worker(&self, orders_changed: bool, file_certs_changed: bool) {
+        if self.cfg.enabled && (orders_changed || file_certs_changed && self.has_uncovered_order())
+        {
             self.notify.notify_one();
         }
     }
@@ -783,6 +794,8 @@ impl AcmeManager {
             );
             self.rebuild_with(&mut tracked, &files);
         }
+        drop(tracked);
+        self.wake_worker(false, file_certs_changed);
     }
 
     /// Build the latest `SniCertResolver` + `TlsAcceptor` + optional `PerHostTlsConfig` and
@@ -1006,11 +1019,20 @@ impl AcmeManager {
             certs
                 .values()
                 .any(|c| !c.needs_renewal() && san_list_covers_domain(&c.sans, needed))
-                || file_certs
-                    .served
-                    .iter()
-                    .any(|f| !f.cert.is_expired() && san_list_covers_domain(&f.cert.sans, needed))
+                || file_certs.served.iter().any(|f| {
+                    let usable = if f.held_for.is_empty() {
+                        !f.cert.is_expired()
+                    } else {
+                        !f.cert.expires_within(HELD_CERT_RESERVE)
+                    };
+                    usable && san_list_covers_domain(&f.cert.sans, needed)
+                })
         })
+    }
+
+    fn has_uncovered_order(&self) -> bool {
+        let orders = self.desired_orders.read();
+        orders.iter().any(|order| !self.is_order_covered(order))
     }
 
     /// Run the background ACME issuance and renewal worker until `shutdown` fires.
