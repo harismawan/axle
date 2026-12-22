@@ -482,22 +482,6 @@ pub(super) fn read_transport_client_cert_pair(
 
 use crate::util::{gcd_u128, lcm_u128};
 
-/// Hide credentials, the query and the fragment of a rejected server URL.
-fn redact_server_url(url: &str) -> String {
-    use crate::config::redact_url_userinfo;
-    let Some(i) = url.find(['?', '#']) else {
-        return redact_url_userinfo(url).into_owned();
-    };
-    // With an `@` after it, this may be the query or a character of the password.
-    if url[i..].contains('@') {
-        let redacted = redact_url_userinfo(url);
-        let scheme = redacted.split_once("[REDACTED]@").map_or("", |(s, _)| s);
-        return format!("{scheme}[REDACTED]");
-    }
-    let before = redact_url_userinfo(&url[..i]);
-    format!("{before}{}[REDACTED]", &url[i..=i])
-}
-
 #[derive(Clone, Copy)]
 struct ServiceResolveCtx<'a> {
     reg: &'a ScopedRegistry<'a>,
@@ -762,7 +746,7 @@ fn build_load_balancer_plan(
     if let Some((url, reason)) = skipped.first() {
         warn!(
             provider = svc_scope.tag(),
-            url = %clip(&redact_server_url(url), 256),
+            url = %clip(&crate::config::redact_configured_url(url), 256),
             reason,
             count = skipped.len(),
             "skipping invalid Pangolin backend server URLs"
@@ -1460,54 +1444,6 @@ fn build_failover_plan(
             } else {
                 ServicePlan::status(503)
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::redact_server_url;
-
-    #[test]
-    fn rejected_server_urls_hide_credentials_query_and_fragment() {
-        for (url, logged) in [
-            ("ftp://10.0.0.5/a", "ftp://10.0.0.5/a"),
-            ("ftp://u:SECRET@10.0.0.5/a", "ftp://[REDACTED]@10.0.0.5/a"),
-            (
-                "http://10.0.0.5/hook?key=SECRET",
-                "http://10.0.0.5/hook?[REDACTED]",
-            ),
-            (
-                "http://u:SECRET@10.0.0.5/a#SECRET",
-                "http://[REDACTED]@10.0.0.5/a#[REDACTED]",
-            ),
-            (
-                "http://10.0.0.5/hook?notify=ops@example.com&key=SECRET",
-                "http://[REDACTED]",
-            ),
-            (
-                "http://10.0.0.5/hook#ops@example.com&key=SECRET",
-                "http://[REDACTED]",
-            ),
-            ("http://u:SEC?RET@10.0.0.5/a", "http://[REDACTED]"),
-            (
-                "http://u:SEC?RET@10.0.0.5/a?key=SECRET",
-                "http://[REDACTED]",
-            ),
-            ("admin:SECRET@http://10.0.0.5", "[REDACTED]://10.0.0.5"),
-            (
-                "admin:SECRET@http://10.0.0.5?key=SECRET",
-                "[REDACTED]://10.0.0.5?[REDACTED]",
-            ),
-            (
-                "admin:SECRET@http://10.0.0.5/?x=a@b",
-                "[REDACTED]://[REDACTED]",
-            ),
-            ("u:SECRET@host/a", "[REDACTED]@host/a"),
-            ("u:SECRET@host?x=a@b", "[REDACTED]"),
-            ("u:SECRET@x://host?x=a@b", "[REDACTED]://[REDACTED]"),
-        ] {
-            assert_eq!(redact_server_url(url), logged, "{url}");
         }
     }
 }

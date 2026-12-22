@@ -56,7 +56,7 @@ pub const DEFAULT_CF_IPS: &[&str] = &[
 ];
 
 /// Configuration for the native Pangolin Badger middleware (`fosrl/badger` v1.8.0 compatible).
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BadgerConfig {
     #[serde(default)]
@@ -95,6 +95,17 @@ pub struct BadgerConfig {
     pub remote_role_header: Option<String>,
 }
 
+impl std::fmt::Debug for BadgerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let api_base_url = crate::config::redact_configured_url(&self.api_base_url);
+        f.debug_struct("BadgerConfig")
+            .field("api_base_url", &api_base_url)
+            .field("disable_forward_auth", &self.disable_forward_auth)
+            .field("trust_ip", &self.trust_ip)
+            .finish_non_exhaustive()
+    }
+}
+
 struct ResolvedClientIp {
     real_ip: String,
     is_trusted: bool,
@@ -103,7 +114,7 @@ struct ResolvedClientIp {
 }
 
 /// Pre-compiled Badger middleware runtime state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CompiledBadger {
     exchange_url: String,
     verify_url: String,
@@ -125,6 +136,16 @@ pub struct CompiledBadger {
     remote_role_header: HeaderName,
     timeout: Duration,
     warn_throttle: std::sync::Arc<crate::util::LogThrottle>,
+}
+
+impl std::fmt::Debug for CompiledBadger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verify_url = crate::config::redact_configured_url(&self.verify_url);
+        f.debug_struct("CompiledBadger")
+            .field("verify_url", &verify_url)
+            .field("disable_forward_auth", &self.disable_forward_auth)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Request and response mutations emitted by Badger when a request is allowed upstream.
@@ -610,7 +631,7 @@ impl CompiledBadger {
                     if let Some(suppressed) = self.warn_throttle.should_log() {
                         warn!(
                             error = %e,
-                            url = %crate::config::redact_url_userinfo(&self.exchange_url),
+                            url = %crate::config::redact_configured_url(&self.exchange_url),
                             suppressed,
                             "badger exchange-session HTTP call failed"
                         );
@@ -774,7 +795,7 @@ impl CompiledBadger {
                 if let Some(suppressed) = self.warn_throttle.should_log() {
                     warn!(
                         error = %e,
-                        url = %crate::config::redact_url_userinfo(&self.verify_url),
+                        url = %crate::config::redact_configured_url(&self.verify_url),
                         suppressed,
                         "badger verify-session HTTP call failed"
                     );

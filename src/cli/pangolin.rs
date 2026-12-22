@@ -176,7 +176,7 @@ impl std::fmt::Debug for PangolinCliArgs {
         f.debug_struct("PangolinCliArgs")
             .field(
                 "endpoint",
-                &axle::config::redact_url_userinfo(&self.endpoint),
+                &axle::config::redact_configured_url(&self.endpoint),
             )
             .field("poll_interval", &self.poll_interval)
             .field(
@@ -188,7 +188,7 @@ impl std::fmt::Debug for PangolinCliArgs {
                 &self
                     .api_base_url
                     .as_deref()
-                    .map(axle::config::redact_url_userinfo),
+                    .map(axle::config::redact_configured_url),
             )
             .field("dynamic_config", &self.dynamic_config)
             .field("listen", &self.listen)

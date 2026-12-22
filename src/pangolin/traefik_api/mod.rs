@@ -879,8 +879,7 @@ fn build_api_http_service(
             .servers
             .iter()
             .map(|s| {
-                let safe_url =
-                    crate::pangolin::access_log::redact_url_secrets(s.url.trim()).into_owned();
+                let safe_url = crate::config::redact_configured_url(s.url.trim());
                 if !safe_url.is_empty() {
                     server_status.insert(safe_url.clone(), "UP".to_string());
                 }
@@ -1239,10 +1238,9 @@ fn build_api_http_middleware(
         );
     }
     if let Some(fa) = &mw.forward_auth {
-        insert_typed(
-            "forwardAuth",
-            serde_json::to_value(fa).unwrap_or(serde_json::Value::Null),
-        );
+        let mut value = serde_json::to_value(fa).unwrap_or(serde_json::Value::Null);
+        value["address"] = crate::config::redact_configured_url(&fa.address).into();
+        insert_typed("forwardAuth", value);
     }
     if let Some(buf) = &mw.buffering {
         insert_typed(

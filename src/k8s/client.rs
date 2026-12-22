@@ -175,7 +175,7 @@ pub struct KubeClient {
 
 impl fmt::Debug for KubeClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted = crate::config::redact_url_userinfo(&self.base_url);
+        let redacted = crate::config::redact_configured_url(&self.base_url);
         f.debug_struct("KubeClient")
             .field("base_url", &redacted)
             .field("token", &self.token)
@@ -367,9 +367,12 @@ impl KubeClient {
         crate::tls::ensure_crypto_provider();
 
         let base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
-        let parsed_uri: Uri = base_url
-            .parse()
-            .map_err(|e| KubeError::Config(format!("invalid API server URL '{base_url}': {e}")))?;
+        let parsed_uri: Uri = base_url.parse().map_err(|e| {
+            KubeError::Config(format!(
+                "invalid API server URL '{}': {e}",
+                crate::config::redact_configured_url(&base_url)
+            ))
+        })?;
         if !matches!(parsed_uri.scheme_str(), Some("http" | "https")) {
             return Err(KubeError::Config(format!(
                 "API server URL '{base_url}' must use http:// or https://"
@@ -404,7 +407,7 @@ impl KubeClient {
             && !parsed_uri.host().is_some_and(crate::util::is_loopback_host)
         {
             warn!(
-                api_server = %crate::config::redact_url_userinfo(&base_url),
+                api_server = %crate::config::redact_configured_url(&base_url),
                 "sending Kubernetes bearer token over cleartext non-loopback HTTP"
             );
         }
@@ -467,9 +470,12 @@ impl KubeClient {
         if let Some(tok) = self.token.current(force_token_reload).await {
             builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
         }
-        builder
-            .body(Full::new(body))
-            .map_err(|e| KubeError::Http(format!("failed to build request for '{url}': {e}")))
+        builder.body(Full::new(body)).map_err(|e| {
+            KubeError::Http(format!(
+                "failed to build request for '{}': {e}",
+                crate::config::redact_configured_url(&url)
+            ))
+        })
     }
 
     async fn send_request_with_auth_retry_deadline(

@@ -155,7 +155,7 @@ pub(super) fn validate_cli_tracing(tracing: &mut axle::config::TracingConfig) ->
         if !valid_url {
             eprintln!(
                 "error: invalid --tracing-endpoint '{}' (expected http:// or https:// URL)",
-                axle::config::redact_url_userinfo(ep)
+                axle::config::redact_configured_url(ep)
             );
             return Err(2);
         }

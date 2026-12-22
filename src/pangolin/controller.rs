@@ -83,7 +83,7 @@ impl std::fmt::Debug for PangolinControllerConfig {
         f.debug_struct("PangolinControllerConfig")
             .field(
                 "endpoint",
-                &crate::config::redact_url_userinfo(&self.endpoint),
+                &crate::config::redact_configured_url(&self.endpoint),
             )
             .field("poll_interval", &self.poll_interval)
             .field(
@@ -92,7 +92,7 @@ impl std::fmt::Debug for PangolinControllerConfig {
             )
             .field(
                 "api_base_url",
-                &crate::config::redact_url_userinfo(&self.api_base_url),
+                &crate::config::redact_configured_url(&self.api_base_url),
             )
             .field("dynamic_config_path", &self.dynamic_config_path)
             .field("dashboard_domain", &self.dashboard_domain)
@@ -488,7 +488,7 @@ pub fn spawn_pangolin_reconciler(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         info!(
-            endpoint = %crate::config::redact_url_userinfo(&cfg.endpoint),
+            endpoint = %crate::config::redact_configured_url(&cfg.endpoint),
             poll_interval_ms = cfg.poll_interval.as_millis() as u64,
             allow_raw_resources = cfg.allow_raw_resources,
             tls_enabled = tls_mode,
@@ -519,7 +519,7 @@ pub fn spawn_pangolin_reconciler(
                         .metrics
                         .record_controller_reconcile("pangolin", false);
                     warn!(
-                        endpoint = %crate::config::redact_url_userinfo(&cfg.endpoint),
+                        endpoint = %crate::config::redact_configured_url(&cfg.endpoint),
                         error = %e,
                         "failed to poll Pangolin traefik-config"
                     );
@@ -959,7 +959,7 @@ async fn fetch_pangolin_config(
             && !uri.host().is_some_and(crate::util::is_loopback_host)
         {
             warn!(
-                endpoint = %crate::config::redact_url_userinfo(endpoint),
+                endpoint = %crate::config::redact_configured_url(endpoint),
                 "sending Pangolin config_token over cleartext non-loopback HTTP"
             );
         }

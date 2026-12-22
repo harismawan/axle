@@ -36,7 +36,7 @@ const HELD_CERT_RESERVE: Duration = Duration::from_secs(24 * 60 * 60);
 const FAILURE_BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(3600);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcmeManagerConfig {
     /// Whether TLS is active on the primary listener at all (false in `--no-tls` mode).
     pub tls_enabled: bool,
@@ -60,6 +60,25 @@ pub struct AcmeManagerConfig {
     pub dns_propagation_delay: Duration,
     /// Optional ACME External Account Binding (EAB — RFC 8555 §7.3.4) credentials.
     pub eab: Option<AcmeEabConfig>,
+}
+
+impl std::fmt::Debug for AcmeManagerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcmeManagerConfig")
+            .field("tls_enabled", &self.tls_enabled)
+            .field("enabled", &self.enabled)
+            .field("email", &self.email)
+            .field(
+                "directory_url",
+                &crate::config::redact_configured_url(&self.directory_url),
+            )
+            .field("storage_dir", &self.storage_dir)
+            .field("dns_provider", &self.dns_provider)
+            .field("default_challenge", &self.default_challenge)
+            .field("resolver_challenges", &self.resolver_challenges)
+            .field("eab", &self.eab)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AcmeManagerConfig {

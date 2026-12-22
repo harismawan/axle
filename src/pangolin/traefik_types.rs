@@ -1044,7 +1044,7 @@ pub struct TraefikForwardAuth {
 
 impl std::fmt::Debug for TraefikForwardAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let safe_addr = crate::config::redact_url_userinfo(&self.address);
+        let safe_addr = crate::config::redact_configured_url(&self.address);
         f.debug_struct("TraefikForwardAuth")
             .field("address", &safe_addr)
             .field("trust_forward_header", &self.trust_forward_header)

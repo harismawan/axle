@@ -5,9 +5,7 @@ pub(super) fn sanitize_badger(badger: &BadgerConfig) -> serde_json::Value {
     if !badger.api_base_url.is_empty() {
         map.insert(
             "apiBaseUrl".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&badger.api_base_url).into_owned(),
-            ),
+            serde_json::Value::String(crate::config::redact_configured_url(&badger.api_base_url)),
         );
     }
     if !badger.user_session_cookie_name.is_empty() {
@@ -85,10 +83,7 @@ pub(super) fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
     if !cs.crowdsec_lapi_host.is_empty() {
         map.insert(
             "crowdsecLapiHost".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&cs.crowdsec_lapi_host)
-                    .into_owned(),
-            ),
+            serde_json::Value::String(crate::config::redact_configured_url(&cs.crowdsec_lapi_host)),
         );
     }
     if !cs.crowdsec_lapi_key.is_empty() {
@@ -111,10 +106,9 @@ pub(super) fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
     if !cs.crowdsec_appsec_host.is_empty() {
         map.insert(
             "crowdsecAppsecHost".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&cs.crowdsec_appsec_host)
-                    .into_owned(),
-            ),
+            serde_json::Value::String(crate::config::redact_configured_url(
+                &cs.crowdsec_appsec_host,
+            )),
         );
     }
     map.insert(
@@ -218,10 +212,7 @@ pub(super) fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
     if !cs.captcha_verify_url.is_empty() {
         map.insert(
             "captchaVerifyUrl".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&cs.captcha_verify_url)
-                    .into_owned(),
-            ),
+            serde_json::Value::String(crate::config::redact_configured_url(&cs.captcha_verify_url)),
         );
     }
     let mut extra_keys: Vec<&String> = cs.extra.keys().collect();

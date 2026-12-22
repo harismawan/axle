@@ -73,7 +73,7 @@ pub(super) fn validate_backend(
 
     for (h_idx, entry) in backend.hosts.iter().enumerate() {
         let host = entry.url();
-        let safe_host = crate::config::redact_url_userinfo(host);
+        let safe_host = crate::config::redact_configured_url(host);
         if !host.starts_with("http://") && !host.starts_with("https://") {
             errors.push(format!(
                 "{b_prefix}: host '{safe_host}' must start with http:// or https://"

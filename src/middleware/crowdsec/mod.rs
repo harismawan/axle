@@ -197,8 +197,8 @@ pub struct CrowdSecConfig {
 
 impl std::fmt::Debug for CrowdSecConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let safe_lapi = crate::config::redact_url_userinfo(&self.crowdsec_lapi_host);
-        let safe_appsec = crate::config::redact_url_userinfo(&self.crowdsec_appsec_host);
+        let safe_lapi = crate::config::redact_configured_url(&self.crowdsec_lapi_host);
+        let safe_appsec = crate::config::redact_configured_url(&self.crowdsec_appsec_host);
         f.debug_struct("CrowdSecConfig")
             .field("enabled", &self.enabled)
             .field("crowdsec_mode", &self.crowdsec_mode)
@@ -679,7 +679,7 @@ impl CompiledCrowdSec {
 
         let lapi_base_url = if lapi_enabled {
             let url = normalize_host_url(&cfg.crowdsec_lapi_scheme, &cfg.crowdsec_lapi_host);
-            let safe_url = crate::config::redact_url_userinfo(&url);
+            let safe_url = crate::config::redact_configured_url(&url);
             let test_uri = format!("{url}/v1/decisions");
             let parsed = test_uri
                 .parse::<http::Uri>()
@@ -704,7 +704,7 @@ impl CompiledCrowdSec {
                 "{}/",
                 normalize_host_url(&cfg.crowdsec_appsec_scheme, &cfg.crowdsec_appsec_host)
             );
-            let safe_url = crate::config::redact_url_userinfo(&url);
+            let safe_url = crate::config::redact_configured_url(&url);
             let parsed = url
                 .parse::<http::Uri>()
                 .map_err(|e| format!("invalid crowdsecAppsecHost URI '{safe_url}': {e}"))?;
@@ -766,7 +766,7 @@ impl CompiledCrowdSec {
                 provider.default_verify_url().to_string()
             } else {
                 let u = cfg.captcha_verify_url.trim().to_string();
-                let safe_u = crate::config::redact_url_userinfo(&u);
+                let safe_u = crate::config::redact_configured_url(&u);
                 let parsed = u
                     .parse::<http::Uri>()
                     .map_err(|e| format!("invalid captchaVerifyUrl '{safe_u}': {e}"))?;

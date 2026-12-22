@@ -39,7 +39,7 @@ impl std::fmt::Debug for InfluxDb2Target {
         f.debug_struct("InfluxDb2Target")
             .field(
                 "address",
-                &crate::config::redact_url_userinfo(&self.address),
+                &crate::config::redact_configured_url(&self.address),
             )
             .field("token", &"[REDACTED]")
             .field("org", &self.org)
@@ -60,7 +60,7 @@ impl std::fmt::Debug for OtlpTarget {
         f.debug_struct("OtlpTarget")
             .field(
                 "endpoint",
-                &crate::config::redact_url_userinfo(&self.endpoint),
+                &crate::config::redact_configured_url(&self.endpoint),
             )
             .field("header_names", &names)
             .finish()
@@ -103,7 +103,10 @@ impl MetricsExportConfig {
                 .rsplit_once(':')
                 .and_then(|(h, p)| (!h.is_empty()).then(|| p.parse::<u16>().ok())?);
             if port.is_none_or(|p| p == 0) {
-                return Err(format!("invalid StatsD address '{}'", t.address));
+                return Err(format!(
+                    "invalid StatsD address '{}'",
+                    crate::config::redact_configured_url(&t.address)
+                ));
             }
         }
         let urls = self
@@ -118,7 +121,7 @@ impl MetricsExportConfig {
             if !ok {
                 return Err(format!(
                     "invalid metrics endpoint '{}' (expected http:// or https:// URL)",
-                    crate::config::redact_url_userinfo(url)
+                    crate::config::redact_configured_url(url)
                 ));
             }
         }
