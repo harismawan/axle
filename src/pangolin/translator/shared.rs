@@ -1238,6 +1238,45 @@ mod tests {
     }
 
     #[test]
+    fn errors_services_from_the_poll_do_not_use_up_the_file_budget() {
+        // Reading `costly` takes most of one router's budget, and twenty of them more than a total.
+        let costly = json!({ "weighted": { "services": [
+            { "name": "x".repeat(15_000_000), "weight": 0 },
+            { "name": "app" }
+        ] } });
+        let names: Vec<String> = (0..20).map(|i| format!("m{i}")).collect();
+        let mut routers = json!({});
+        let mut errors = json!({});
+        for name in &names {
+            routers[name] = http_routers(&[name], &["r"])["r"].clone();
+            errors[name] = json!({ "errors": {
+                "status": ["500"], "service": "costly@http", "query": "/"
+            } });
+        }
+        let file = json!({
+            "http": { "routers": routers, "middlewares": errors, "services": app_service() },
+            "tcp": {
+                "routers": { "db": {
+                    "rule": "HostSNI(`*`)", "service": "db", "entryPoints": ["tcp-7001"]
+                } },
+                "services": { "db": { "loadBalancer": {
+                    "servers": vec![json!({ "address": "127.0.0.1:1" }); 60_000]
+                } } }
+            }
+        });
+        let mut services = app_service();
+        services["costly"] = costly;
+        let out = translate_with(file, json!({ "http": { "services": services } }), &opts());
+        let failed = |e: &&EndpointConfig| e.static_status == Some(500);
+        assert_eq!(
+            out.gateway_config.endpoints.iter().filter(failed).count(),
+            3,
+            "the @http total pays for 17 of them"
+        );
+        assert!(out.l4_state.tcp_ports.contains_key(&7001));
+    }
+
+    #[test]
     fn oversized_or_unusable_tls_lists_are_rejected_or_dropped() {
         let translate_option = |option: Value| {
             let out = translate(json!({

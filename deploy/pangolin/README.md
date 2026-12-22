@@ -41,7 +41,7 @@
 - **Service expansion (all routers):** resolving one router's service may use 65,536 units, and all resolutions of a provider together 1,048,576. `@file` and `@http` have separate totals.
   - A unit is one service, listed child, server, or root CA, or 256 bytes of configuration.
   - The `rootCAs` of an HTTP `serversTransport` are parsed once and shared. They count once, against a limit of 65,536 units of their own and the total of the provider that defines the transport, not against each router.
-  - An `errors` middleware resolves its own service once for all routers that use it. This counts in the same way, against the provider that defines the middleware.
+  - An `errors` middleware resolves its own service once for all routers that use it. This counts in the same way, against `@http` if the middleware or the service is defined there, otherwise against `@file`.
   - A router compiled separately for HTTP and HTTPS (different `--web-middlewares` and `--websecure-middlewares`, or a middleware that depends on the scheme, such as `redirectScheme`) resolves its service twice.
   - HTTP routers are resolved first, then TCP, then UDP, each in name order. Routers beyond a limit fail closed with a logged warning.
 - **Durations:** values over 64 characters are invalid.

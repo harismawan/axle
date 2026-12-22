@@ -1196,11 +1196,16 @@ fn compile_errors(
         .reg
         .resolve_service(&err_mw.service, mw_scope)
         .ok_or_else(|| format!("unknown service '{name}'"))?;
-    // Charged to the provider of the middleware: the result is shared, so it must not depend on
-    // which router happens to come first.
+    // The result is shared, so who pays must not depend on which router happens to come first.
+    // Remote configuration must not use up what `@file` routers may spend.
+    let payer = if err_svc_scope == ProviderScope::Http {
+        ProviderScope::Http
+    } else {
+        mw_scope
+    };
     let err_plan = build_backend_for_service(
         (err_svc, err_svc_scope),
-        mw_scope,
+        payer,
         ctx.reg,
         ctx.opts,
         None,
