@@ -208,9 +208,13 @@ pub(super) fn normalize_rewritten_path(raw: &str, allow_encoded_slash: bool) -> 
     }
 }
 
+/// Longest path after any rewrite, which is also the longest URI the `http` crate accepts.
+pub const MAX_REWRITTEN_PATH_BYTES: usize = u16::MAX as usize - 1;
+
 impl CompiledPangolinEndpoint {
     /// Execute all configured path rewrite operations in exact Traefik middleware order,
-    /// always normalizing empty or non-leading-slash outputs to start with `'/'`.
+    /// always normalizing empty or non-leading-slash outputs to start with `'/'`. A result longer
+    /// than [`MAX_REWRITTEN_PATH_BYTES`] may be incomplete and must not be used.
     pub fn apply_path_ops(&self, path: &str) -> Option<String> {
         self.apply_path_ops_with_options(path, false)
     }
@@ -313,6 +317,10 @@ impl CompiledPangolinEndpoint {
                         changed = true;
                     }
                 }
+            }
+            // Repeated rewrites can multiply the length, so stop before it gets out of hand.
+            if cur.len() > MAX_REWRITTEN_PATH_BYTES {
+                break;
             }
         }
         changed.then_some(cur)

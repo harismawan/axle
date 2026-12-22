@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - For all routers, including `@file`, the service configuration a router expands to, the total per provider, and the number of middlewares (1024, also for TCP routers) are bounded; routers beyond a limit fail closed.
   - `alpnProtocols` with more than 16 different names, or a name over 255 bytes, makes the TLS option fail closed.
   - More than 1024 custom header entries in one `headers` middleware, or 1024 headers set or removed by all of a router's together, fail closed with `500`; so does a `rateLimit` `requestHeaderName` over 256 bytes.
+  - More than 1024 `stripPrefix` and `stripPrefixRegex` entries in total in one router, or more than 1024 `forwardAuth` header and cookie list entries, fail closed with `500`. Repeated middlewares count each time.
+  - A request whose path grows beyond 65,534 bytes while it is rewritten is answered with `414`. Previously, repeated `replacePathRegex` or `addPrefix` middlewares could exhaust memory with one request.
   - `Host` overrides and health check host names over 260 bytes, `healthCheck.path` over 2048 bytes, `healthCheck.method` over 32 bytes, and durations over 64 characters are treated as invalid. `healthCheck.headers` beyond 8 KiB are skipped.
 - **Secrets in `axle pangolin` logs**: the query string and fragment of a rejected backend server URL are no longer logged, and `serversTransport.certificates` entries containing inline PEM are rejected without echoing the key.
 - **Data-plane, HTTP/3, and timeout hardening**:

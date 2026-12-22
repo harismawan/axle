@@ -868,8 +868,84 @@ mod tests {
             3,
             "the last use answers 401"
         );
+        assert_eq!(count(&["keep", "remove", "keep", "keep"]), 3);
         assert_eq!(count(&["remove", "remove"]), 2);
         assert_eq!(count(&["replace", "replace"]), 2);
+    }
+
+    #[test]
+    fn list_entries_that_every_use_walks_are_limited_per_router() {
+        let names = |prefix: &str, count: usize| -> Vec<String> {
+            (0..count).map(|i| format!("{prefix}{i}")).collect()
+        };
+        let auth = |list: &str, count: usize| {
+            let mut settings = json!({ "address": "http://127.0.0.1:1/" });
+            settings[list] = json!(names("x-", count));
+            json!({ "forwardAuth": settings })
+        };
+        let status = |refs: &[&str]| {
+            let tr = translate(json!({ "http": {
+                "middlewares": {
+                    "strip": { "stripPrefix": { "prefixes": names("/p", 512) } },
+                    "regex": { "stripPrefixRegex": { "regex": names("/r", 512) } },
+                    "both": {
+                        "stripPrefix": { "prefixes": names("/p", 512) },
+                        "stripPrefixRegex": { "regex": names("/r", 513) }
+                    },
+                    "one": { "stripPrefix": { "prefixes": ["/one"] } },
+                    "add": { "addPrefix": { "prefix": "/a" } },
+                    // Rejected for its length, before the invalid patterns are compiled.
+                    "huge": { "stripPrefixRegex": { "regex": vec!["("; 1025] } },
+                    "chain": { "chain": { "middlewares": ["one", "one"] } },
+                    "response": auth("authResponseHeaders", 512),
+                    "request": auth("authRequestHeaders", 512),
+                    "cookies": auth("addAuthCookiesToResponse", 1),
+                    "plain": auth("authResponseHeaders", 0)
+                },
+                "routers": http_routers(refs, &["r"]),
+                "services": app_service()
+            } }));
+            tr.gateway_config.endpoints[0].static_status
+        };
+        assert_eq!(status(&["strip", "add", "regex", "add"]), None);
+        assert_eq!(status(&["strip", "strip"]), None);
+        assert_eq!(status(&["strip", "regex", "one"]), Some(500));
+        assert_eq!(status(&["both"]), Some(500));
+        assert_eq!(status(&["one"; 1024]), None);
+        assert_eq!(status(&["chain"; 512]), None);
+        assert_eq!(
+            status(&[&["strip"][..], &["chain"; 257]].concat()),
+            Some(500)
+        );
+
+        assert_eq!(status(&["response", "request", "plain"]), None);
+        assert_eq!(status(&["response", "request", "cookies"]), Some(500));
+        assert_eq!(status(&["response"; 3]), Some(500));
+
+        let logs = captured_logs(|| assert_eq!(status(&["huge"; 1000]), Some(500)));
+        assert_eq!(logs.matches("invalid middleware;").count(), 1, "{logs}");
+        assert!(logs.contains("more than 1024 entries in total"), "{logs}");
+    }
+
+    #[test]
+    fn repeated_rewrites_cannot_grow_the_path_without_limit() {
+        use crate::config::compiled::MAX_REWRITTEN_PATH_BYTES as MAX;
+        let rewritten = |mw: Value, count: usize| {
+            let tr = translate(json!({ "http": {
+                "middlewares": { "m": mw },
+                "routers": http_routers(&vec!["m"; count], &["r"]),
+                "services": app_service()
+            } }));
+            let pg = tr.pangolin_extras[0].as_ref().unwrap();
+            pg.apply_path_ops("/ab").unwrap().len()
+        };
+        let double = json!({ "replacePathRegex": { "regex": "^(.*)$", "replacement": "$1$1" } });
+        assert_eq!(rewritten(double.clone(), 14), 3 << 14);
+        // Without the limit this is 3 * 2^20 bytes, and 1024 uses exhaust the memory.
+        assert!((MAX + 1..=2 * MAX).contains(&rewritten(double, 20)));
+        let long = json!({ "addPrefix": { "prefix": format!("/{}", "p".repeat(16_000)) } });
+        assert_eq!(rewritten(long.clone(), 4), 4 * 16_001 + 3);
+        assert_eq!(rewritten(long, 1000), 5 * 16_001 + 3);
     }
 
     #[test]
@@ -903,6 +979,85 @@ mod tests {
             .map(|s| s.ssl_only_headers_for(&request, false, true)[0].1.clone())
             .collect();
         assert_eq!(sent, ["max-age=2", "max-age=1"]);
+    }
+
+    #[test]
+    fn repeated_headers_middlewares_keep_cors_allowed_hosts_and_removals() {
+        let headers = |origin: &str, hosts: [&str; 2], set: &str, remove: &str| {
+            json!({ "headers": {
+                "accessControlAllowOriginList": [origin],
+                "allowedHosts": hosts,
+                "customRequestHeaders": { set: "v", remove: "" },
+                "customResponseHeaders": { set: "v", remove: "" }
+            } })
+        };
+        let mut routers = http_routers(&["one", "two", "one"], &["a"]);
+        routers["b"] = http_routers(&["one"], &["b"])["b"].clone();
+        let tr = translate(json!({ "http": {
+            "middlewares": {
+                "one": headers("https://one.example.com", ["one", "both"], "x-one", "x-two"),
+                "two": headers("https://two.example.com", ["two", "both"], "x-two", "x-one")
+            },
+            "routers": routers,
+            "services": app_service()
+        } }));
+        let [aba, one] = [0, 1].map(|i| &tr.gateway_config.endpoints[i].precompiled);
+        assert!(Arc::ptr_eq(
+            aba.cors.as_ref().unwrap(),
+            one.cors.as_ref().unwrap()
+        ));
+        for parts in [aba, one] {
+            let headers = parts.headers.as_ref().unwrap();
+            assert_eq!(&*headers.set_request, [("x-one", "v")].map(header));
+            assert_eq!(&*headers.set_response, [("x-one", "v")].map(header));
+            assert_eq!(&*headers.remove_request, ["x-two"]);
+            assert_eq!(&*headers.remove_response, ["x-two"]);
+        }
+        let allowed = |host: &str| {
+            let checks = &tr.pangolin_extras[0].as_ref().unwrap().secure_headers;
+            assert_eq!(checks.len(), 2);
+            let request = http::HeaderMap::new();
+            checks
+                .iter()
+                .all(|c| c.host_allowed(Some(host), &request, false))
+        };
+        assert!(allowed("both"));
+        assert!(!allowed("one") && !allowed("two"), "both lists apply");
+    }
+
+    #[test]
+    fn middlewares_shared_with_the_entry_point_chain_run_once() {
+        let mut opts = opts();
+        opts.web_middlewares = vec!["common@file".into()];
+        let headers = |value: &str| json!({ "customResponseHeaders": { "X-Resp": value } });
+        let mut routers = http_routers(&["common", "other", "chain"], &["r"]);
+        routers["only"] = http_routers(&["other", "chain"], &["only"])["only"].clone();
+        let tr = translate_with(
+            json!({ "http": {
+                "middlewares": {
+                    "common": {
+                        "ipAllowList": { "sourceRange": ["127.0.0.0/8"] },
+                        "headers": headers("common"),
+                        "addPrefix": { "prefix": "/a" }
+                    },
+                    "other": { "headers": headers("other") },
+                    "chain": { "chain": { "middlewares": ["common"] } }
+                },
+                "routers": routers,
+                "services": app_service()
+            } }),
+            json!({}),
+            &opts,
+        );
+        assert_eq!(tr.gateway_config.endpoints.len(), 2);
+        for (ep, pg) in tr.gateway_config.endpoints.iter().zip(&tr.pangolin_extras) {
+            assert_eq!(ep.static_status, None);
+            let pg = pg.as_ref().unwrap();
+            assert_eq!(pg.ip_allow_lists.len(), 1);
+            assert_eq!(pg.path_ops.len(), 2, "each use adds the prefix");
+            let set = &ep.precompiled.headers.as_ref().unwrap().set_response;
+            assert_eq!(&**set, [("x-resp", "common")].map(header));
+        }
     }
 
     fn header(

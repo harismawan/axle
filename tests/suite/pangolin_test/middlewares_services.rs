@@ -2943,3 +2943,73 @@ async fn test_pangolin_weighted_mirroring_and_failover_services() {
     let _ = stop_tx.send(());
     let _ = gw_srv.await;
 }
+
+#[tokio::test]
+async fn test_pangolin_rewritten_path_too_long_is_rejected() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let (backend, _stop_backend) = spawn_http_mock(move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async { Response::new(full_body("ok")) }
+    })
+    .await;
+    let config: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({ "http": {
+        "middlewares": { "double": { "replacePathRegex": {
+            "regex": "^(.*)$", "replacement": "$1$1"
+        } } },
+        "routers": { "r": {
+            "rule": "Host(`r.example.com`)",
+            "service": "s",
+            "entryPoints": ["web"],
+            "middlewares": vec!["double"; 1000]
+        } },
+        "services": { "s": { "loadBalancer": {
+            "servers": [{ "url": format!("http://{backend}") }]
+        } } }
+    } }))
+    .unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1".into(),
+        insecure_skip_verify: false,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
+    };
+    let tr = translate_pangolin_configs(&Default::default(), &config, &opts);
+    let state = GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let holder = Arc::new(ArcSwap::from_pointee(state));
+        let _ = serve_with_listener(listener, holder, None, async move {
+            let _ = stop_rx.changed().await;
+        })
+        .await;
+    });
+    let response = reqwest::Client::new()
+        .get(format!("http://{addr}/ab"))
+        .header(HOST, "r.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 414);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let _ = stop_tx.send(true);
+}

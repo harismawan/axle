@@ -25,7 +25,7 @@ pub use fingerprint::{FileStamps, PoolConfigFingerprint};
 #[cfg(feature = "pangolin")]
 pub use pangolin::{
     CompiledPangolinEndpoint, CompiledPathOp, CompiledRedirectRegex, CompiledStickyCookie,
-    CookieSameSite, RouterObservability, StickyCookieSpec,
+    CookieSameSite, RouterObservability, StickyCookieSpec, MAX_REWRITTEN_PATH_BYTES,
 };
 pub use path_security::{
     validate_request_path, validate_request_path_with_options, validate_route_param,

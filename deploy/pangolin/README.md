@@ -48,12 +48,15 @@
 - **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed. TCP routers may list at most 1024 middlewares; a router with more stays bound to its ports and rejects every connection.
 - **Weighted TCP/UDP services:** at most 1024 distinct servers.
 
-Single values that would be copied for every router (all routers):
+Limits on single settings (all routers):
 
 | Setting | Limit | Above the limit |
 | --- | --- | --- |
 | `tls.options.*.alpnProtocols` | 16 different names of up to 255 bytes | Hosts and routes using the option reject connections |
 | `headers` middleware | 1024 custom header entries per middleware, and 1024 set or removed headers in total per router | Router answers `500` |
+| `stripPrefix` `prefixes` and `stripPrefixRegex` `regex` | 1024 entries in total per router, counting repeated middlewares each time | Router answers `500` |
+| `forwardAuth` `authResponseHeaders`, `authRequestHeaders` and `addAuthCookiesToResponse` | 1024 entries in total per router, counting repeated middlewares each time | Router answers `500` |
+| Path after any rewrite | 65,534 bytes | Request is answered with `414` |
 | `rateLimit` `sourceCriterion.requestHeaderName` | 256 bytes | Router answers `500` |
 | `Host` set through `customRequestHeaders` | 260 bytes | Ignored, the client's `Host` is forwarded |
 | `healthCheck.hostname`, `Host` in `healthCheck.headers` | 260 bytes | Ignored |
@@ -78,7 +81,7 @@ Single values that would be copied for every router (all routers):
 
 - Middlewares, `tls.options` and `serversTransport` certificates are translated once per configuration reload and shared by every router that references them, so a large `ipAllowList` or CA bundle is not multiplied by the number of routers. Each HTTPS host, and each TCP route on its first connection, still builds its own TLS configuration from the shared options. Service server lists and rules are copied for each router, and for each port of a TCP/UDP router. The [limits above](#configuration-limits) bound the server lists per router, not per port.
 - Rate limits, circuit breakers, `digestAuth` nonces, `forwardAuth`/`errors` connection pools, `errors` round-robin positions and TLS session caches stay separate per router, host or TCP route. `inFlightReq` counts all routers that use the same middleware together. So does TCP `inFlightConn`, except that a reload which changes only some of the TCP ports leaves the unchanged ports with their previous counter.
-- Repeating a middleware in one router does not repeat its work on every request or connection where that cannot change the result: `ipAllowList` (HTTP and TCP), `basicAuth`, `headers`, `redirectRegex`, `errors`, `inFlightReq`, Badger, CrowdSec and GeoBlock. Every use counts for `digestAuth`, `forwardAuth`, path rewrites and TCP `inFlightConn`, and for `basicAuth` after one that removes or replaces `Authorization`.
+- Repeating a middleware in one router does not repeat its work on every request or connection where that cannot change the result: `ipAllowList` (HTTP and TCP), `basicAuth`, `headers`, `redirectRegex`, `errors`, `inFlightReq`, Badger, CrowdSec and GeoBlock. Every use counts for `digestAuth`, `forwardAuth`, path rewrites and TCP `inFlightConn`. A `basicAuth` runs again after one that removes or replaces `Authorization`.
 - Local files, including those of TCP `serversTransport` entries, are read again on every reload, but not once per router.
 - A `serversTransport` whose client certificate or key cannot be loaded makes only the services that use it fail. So does a certificate that does not belong to the key, but only for services that connect with TLS (an `https://` server or an HTTPS health check). HTTP services answer `503`, routers with an `errors` middleware pointing at such a service answer `500`, and TCP routers are not bound. Everything else is applied, and the services work again at the next poll after the files are fixed. When replacing both files, a poll between the two writes sees such a mismatch, so replace them quickly or use a new pair of paths.
 - Client CA files (`clientAuth.caFiles`) are also checked by a task of their own every `--poll-interval`, so a change applies within one interval plus the time to read the files and rebuild the TLS state. This does not depend on the Pangolin server answering, on the configuration being valid, or on a usable server certificate. When a file changes on disk, new handshakes use the new contents, sessions can no longer be resumed, and further requests on open HTTPS connections to the affected hosts get `421 Misdirected Request`. Responses in progress, WebSockets and TCP tunnels that are already open are not closed; restart Axle to end them.

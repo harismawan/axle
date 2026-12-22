@@ -37,12 +37,25 @@ pub(super) struct CompiledHttpMiddlewareChain {
     problems: ProblemLog,
     /// Shared parts already in this chain whose repetition would only repeat work per request.
     used: std::collections::HashSet<*const ()>,
-    /// Whether a `basicAuth` so far changes the `Authorization` header that later ones read.
-    basic_auth_edits_authorization: bool,
+    /// Like `used`, for the `basicAuth` uses that read the current `Authorization` header.
+    used_basic_auths: std::collections::HashSet<*const CompiledBasicAuth>,
+    /// Entries of `stripPrefix` and `stripPrefixRegex`, counting every use.
+    strip_prefix_entries: usize,
+    /// Entries of the `forwardAuth` header and cookie lists, counting every use.
+    forward_auth_entries: usize,
 }
 
 /// Header entries accepted in one `headers` middleware, and in total for one router.
 const MAX_HEADER_ENTRIES: usize = 1024;
+
+/// Entries that one router's `stripPrefix` and `stripPrefixRegex` middlewares may have in total.
+/// Every use tries them one by one for each request, and dropping a repeated use could change the
+/// path.
+const MAX_STRIP_PREFIX_ENTRIES: usize = 1024;
+
+/// Entries that the header and cookie lists of one router's `forwardAuth` middlewares may have in
+/// total. Every use walks its lists for each request.
+const MAX_FORWARD_AUTH_ENTRIES: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct RouterMwCompileCtx<'a> {
@@ -289,9 +302,23 @@ impl CompiledHttpMiddlewareChain {
                 self.header_layers.push(layer);
             }
         }
-        let ops = shared.path_ops.compile(mw, || compile_path_ops(mw));
-        if let Some(ops) = self.check(ctx, mw_ref, "path rewrite", ops) {
-            self.path_ops.extend(ops.iter().cloned());
+        let prefixes = mw.strip_prefix.as_ref().map_or(0, |s| s.prefixes.len())
+            + mw.strip_prefix_regex.as_ref().map_or(0, |s| s.regex.len());
+        self.strip_prefix_entries = self.strip_prefix_entries.saturating_add(prefixes);
+        if prefixes > 0 && self.strip_prefix_entries > MAX_STRIP_PREFIX_ENTRIES {
+            self.fail(
+                ctx,
+                mw_ref,
+                "stripPrefix",
+                &format!(
+                    "the router's stripPrefix and stripPrefixRegex middlewares have more than {MAX_STRIP_PREFIX_ENTRIES} entries in total"
+                ),
+            );
+        } else {
+            let ops = shared.path_ops.compile(mw, || compile_path_ops(mw));
+            if let Some(ops) = self.check(ctx, mw_ref, "path rewrite", ops) {
+                self.path_ops.extend(ops.iter().cloned());
+            }
         }
         if let Some(ptc) = &mw.pass_tls_client_cert {
             self.pass_tls_client_cert = Some(CompiledPassTlsClientCert::from_traefik(ptc));
@@ -583,8 +610,10 @@ impl CompiledHttpMiddlewareChain {
                 CompiledBasicAuth::compile(ba, allow_users_file).map(Arc::new)
             });
             if let Some(compiled) = self.check(ctx, mw_ref, "basicAuth", compiled) {
-                if self.first_use(&compiled) || self.basic_auth_edits_authorization {
-                    self.basic_auth_edits_authorization |= compiled.edits_authorization();
+                if self.used_basic_auths.insert(Arc::as_ptr(&compiled)) {
+                    if compiled.edits_authorization() {
+                        self.used_basic_auths.clear();
+                    }
                     self.basic_auths.push(compiled);
                 }
             }
@@ -602,6 +631,21 @@ impl CompiledHttpMiddlewareChain {
         }
 
         if let Some(fa) = &mw.forward_auth {
+            let entries = fa.auth_response_headers.len()
+                + fa.auth_request_headers.len()
+                + fa.add_auth_cookies_to_response.len();
+            self.forward_auth_entries = self.forward_auth_entries.saturating_add(entries);
+            if entries > 0 && self.forward_auth_entries > MAX_FORWARD_AUTH_ENTRIES {
+                self.fail(
+                    ctx,
+                    mw_ref,
+                    "forwardAuth",
+                    &format!(
+                        "the router's forwardAuth middlewares list more than {MAX_FORWARD_AUTH_ENTRIES} headers and cookies in total"
+                    ),
+                );
+                return;
+            }
             let compiled = shared
                 .forward_auths
                 .compile(fa, || {

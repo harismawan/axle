@@ -2,7 +2,9 @@ use super::{
     ensure_endpoint_deadline, error_json, full_body, read_incoming_body_bounded,
     resolve_effective_scheme, GatewayState, IncomingReqBody, ProxyBody,
 };
-use crate::config::compiled::{CompiledEndpoint, CompiledPangolinEndpoint};
+use crate::config::compiled::{
+    CompiledEndpoint, CompiledPangolinEndpoint, MAX_REWRITTEN_PATH_BYTES,
+};
 use crate::middleware::auth::ClientCertIdentity;
 use crate::middleware::traefik_http::grpc_web;
 use crate::middleware::traefik_http::in_flight::InFlightGuard;
@@ -686,6 +688,11 @@ pub(super) async fn execute_pangolin_chain(
     // Apply ordered Traefik path rewrite operations (`stripPrefix`, `addPrefix`, `replacePathRegex`).
     if let Some(rewritten) = pg.apply_path_ops_with_options(path, state.config.allow_encoded_slash)
     {
+        if rewritten.len() > MAX_REWRITTEN_PATH_BYTES {
+            let mut resp = error_json(StatusCode::URI_TOO_LONG, "rewritten path too long");
+            endpoint.apply_response_headers(resp.headers_mut());
+            return PangolinChainOutcome::Respond(resp);
+        }
         pangolin_ov.get_or_insert_with(Box::default).path = Some(rewritten);
     }
 
