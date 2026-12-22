@@ -503,14 +503,7 @@ fn build_service_plan(
         &svc.mirroring,
         &svc.failover,
     ) {
-        (Some(lb), None, None, None) => build_load_balancer_plan(
-            lb,
-            svc_scope,
-            ctx.reg,
-            ctx.opts,
-            ctx.host_override,
-            ctx.clear_host,
-        ),
+        (Some(lb), None, None, None) => build_load_balancer_plan(lb, svc_scope, ctx),
         (None, Some(weighted), None, None) => {
             build_weighted_plan(weighted, svc_scope, ctx, depth, visited)
         }
@@ -520,7 +513,13 @@ fn build_service_plan(
         (None, None, None, Some(failover)) => {
             build_failover_plan(failover, svc_scope, ctx, depth, visited)
         }
-        (None, None, None, None) => ServicePlan::invalid(),
+        (None, None, None, None) => {
+            warn!(
+                provider = svc_scope.tag(),
+                "Traefik HTTP service has no supported service type; failing closed with 503"
+            );
+            ServicePlan::invalid()
+        }
         _ => {
             warn!(
                 provider = svc_scope.tag(),
@@ -531,14 +530,19 @@ fn build_service_plan(
     }
 }
 
-pub(super) fn build_load_balancer_plan(
+fn build_load_balancer_plan(
     lb: &TraefikHttpLoadBalancer,
     svc_scope: ProviderScope,
-    reg: &ScopedRegistry<'_>,
-    opts: &TranslatorOptions,
-    host_override: Option<&str>,
-    clear_host: bool,
+    ctx: &ServiceResolveCtx<'_>,
 ) -> ServicePlan {
+    let &ServiceResolveCtx {
+        reg,
+        opts,
+        host_override,
+        clear_host,
+        budget,
+        ..
+    } = ctx;
     let mut plain_host_urls = Vec::new();
     let mut saw_h2c = false;
     let mut saw_http = false;
@@ -697,6 +701,11 @@ pub(super) fn build_load_balancer_plan(
             })
             .map(String::from);
 
+        // Parsing repeats for every router and may leave nothing in the plan to charge for.
+        let ca_bytes = t.root_cas.iter().map(String::len).sum();
+        if !budget.charge(t.root_cas.len(), ca_bytes) {
+            return ServicePlan::invalid();
+        }
         for raw_ca in &t.root_cas {
             let entry = raw_ca.trim();
             if entry.is_empty() {

@@ -35,6 +35,13 @@
 
 `--https-redirect` (also set by the import) only redirects hosts named by a router `Host`/`HostRegexp` rule; other hosts get `404`, so it cannot be used as an open redirect.
 
+## Configuration Limits
+
+- **Polled document (`@http`):** object keys and strings may be at most 16 KiB, or 512 KiB for values containing PEM. A larger one rejects the whole document and the previous configuration stays active.
+- **Service expansion (all routers):** one router may use 65,536 units and all routers of a provider together 1,048,576. A unit is one service, listed child, server, or root CA, or 256 bytes of configuration. `@file` and `@http` have separate totals. Routers are resolved in name order; those beyond a limit fail closed with a logged warning.
+- **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed.
+- **Weighted TCP/UDP services:** at most 1024 distinct servers.
+
 ## Not Supported
 
 - The Traefik dashboard UI (the read-only REST API is available).

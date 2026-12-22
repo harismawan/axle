@@ -772,15 +772,25 @@ fn import_metrics(root: &Section<'_>, args: &mut Args) {
     if metrics.has("prometheus") {
         let prom = metrics.section("prometheus");
         prom.ignore(&LABEL_OPTIONS);
-        prom.ignore(&["entryPoint"]);
+        let ep = prom.string("entryPoint");
+        let on_proxy_port = ep.is_some_and(|ep| {
+            let http = format!("--http-entrypoint={ep}");
+            let https = format!("--https-entrypoint={ep}");
+            args.0.iter().any(|a| *a == http || *a == https)
+        });
         let served = args
             .0
             .iter()
             .any(|a| a.starts_with("--admin-listen=") || a.starts_with("--traefik-api-listen="));
-        if !served {
+        if on_proxy_port {
             prom.warn(
                 "entryPoint",
-                "no dedicated listener was imported for /metrics; set --admin-listen",
+                "/metrics is not served on this entry point; scrape the --admin-listen or --traefik-api-listen address",
+            );
+        } else if !served {
+            prom.warn(
+                "entryPoint",
+                "no listener was imported for /metrics; it needs --admin-listen",
             );
         }
         args.flag("--traefik-metrics");
@@ -1152,6 +1162,7 @@ certificatesResolvers: {r: {acme: {storage: /le/certs.json, dnsChallenge: {provi
                 .args
                 .iter()
                 .any(|a| a == "--admin-listen=0.0.0.0:8082"));
+            assert!(!import.warnings.iter().any(|w| w.contains("/metrics")));
             assert!(!import
                 .args
                 .iter()
@@ -1161,17 +1172,28 @@ certificatesResolvers: {r: {acme: {storage: /le/certs.json, dnsChallenge: {provi
 
     #[test]
     fn warns_when_nothing_serves_metrics() {
-        let warned = |ep: &str| {
+        let warned = |ep: &str, insecure_api: bool, text: &str| {
             import_traefik_static_config(&format!(
-                "entryPoints: {{web: {{address: ':80'}}, websecure: {{address: ':443'}}}}\n\
+                "api: {{insecure: {insecure_api}}}\n\
+                 entryPoints: {{web: {{address: ':80'}}, websecure: {{address: ':443'}}}}\n\
                  metrics: {{prometheus: {ep}}}\n"
             ))
             .unwrap()
             .warnings
             .iter()
-            .any(|w| w.contains("set --admin-listen"))
+            .any(|w| w.contains(text))
         };
-        assert!(warned("{}") && warned("{entryPoint: traefik}") && warned("{entryPoint: web}"));
+        for ep in ["{}", "{entryPoint: traefik}"] {
+            assert!(warned(ep, false, "needs --admin-listen"), "{ep}");
+            assert!(!warned(ep, true, "/metrics"), "{ep}");
+        }
+        for insecure_api in [false, true] {
+            assert!(warned(
+                "{entryPoint: web}",
+                insecure_api,
+                "not served on this entry point"
+            ));
+        }
     }
 
     #[test]

@@ -609,7 +609,12 @@ pub fn spawn_pangolin_reconciler(
             let http_cfg: TraefikDynamicConfig = if polled_bytes.is_empty() {
                 TraefikDynamicConfig::default()
             } else {
-                match crate::pangolin::remote_config::parse_remote_config(&polled_bytes) {
+                let parsed = tokio::task::spawn_blocking(move || {
+                    crate::pangolin::remote_config::parse_remote_config(&polled_bytes)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                match parsed {
                     Ok(c) => c,
                     Err(e) => {
                         worker_state

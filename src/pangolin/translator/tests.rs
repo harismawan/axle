@@ -1819,15 +1819,25 @@ fn resolution_budget_charges_overruns_and_separates_providers() {
             "refused work is nearly free"
         );
     }
+    let exact = remote();
+    assert!(exact.charge(65_536, 0) && !exact.is_exhausted());
     let exhausted = (0..100).position(|_| !remote().charge(65_536, 0));
-    assert_eq!(exhausted, Some(15), "routers share one total per provider");
-    assert!(reg.service_budget(ProviderScope::File).charge(65_536, 0));
+    assert_eq!(exhausted, Some(14), "routers share one total per provider");
+    let local = reg.service_budget(ProviderScope::File);
+    assert!(!local.charge_done(1 << 27), "2^19 units exceed one router");
+    let left = (0..100).position(|_| !reg.service_budget(ProviderScope::File).charge(65_536, 0));
+    assert_eq!(left, Some(8), "work already done counts in full");
 }
 
 #[test]
 fn oversized_strings_and_repeated_references_stay_cheap() {
     use serde_json::json;
     let long = "a".repeat(4 * 1024 * 1024);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_pem = rcgen::CertificateParams::default()
+        .self_signed(&ca_key)
+        .unwrap()
+        .pem();
     let leaf = json!({"loadBalancer": {
         "servers": [{"url": "http://10.0.0.1:80"}],
         "healthCheck": {"path": "/", "hostname": long},
@@ -1846,6 +1856,8 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
                 "mirrored": host("b", "mirrored"),
                 "mirrored-small": host("d", "mirrored-small"),
                 "bad-mirror": host("e", "bad-mirror"),
+                "rejected": host("f", "rejected"),
+                "costly-ca": host("g", "costly-ca"),
                 "ok": host("c", "ok-fan"),
             },
             "services": {
@@ -1856,10 +1868,14 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
                 "mirrored": mirroring("leaf", 100),
                 "mirrored-small": mirroring("ok-leaf", 100),
                 "bad-mirror": mirroring("rejected", 1),
+                "costly-ca": {"loadBalancer": {
+                    "serversTransport": "costly", "servers": [{"url": "http://10.0.0.4:80"}]
+                }},
                 "rejected": {"loadBalancer": {
                     "strategy": "nope", "servers": [{"url": "http://10.0.0.3:80"}]
                 }},
             },
+            "serversTransports": {"costly": {"rootCAs": vec![ca_pem; 70_000]}},
         },
         "tcp": {
             "routers": {"db": {"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41100"], "service": "fan"}},
@@ -1896,7 +1912,52 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
         None,
         "a rejected mirror is skipped"
     );
+    assert_eq!(
+        status("costly-ca@http"),
+        Some(503),
+        "certificates are charged before parsing, even for plain-HTTP servers"
+    );
+    for (name, rejected) in [("rejected@http", true), ("bad-mirror@http", false)] {
+        let errs = &out.api_snapshot.http_routers[name].error;
+        assert_eq!(
+            errs.iter().any(|m| m.contains("configuration rejected")),
+            rejected,
+            "{name}: {errs:?}"
+        );
+    }
     assert_eq!(out.l4_state.tcp_ports[&41100].servers, ["10.0.0.1:1"]);
+}
+
+#[test]
+fn tcp_transport_errors_stay_short_and_overlong_names_are_rejected() {
+    use serde_json::json;
+    let extra: serde_json::Map<String, serde_json::Value> = (0..1000)
+        .map(|i| (format!("{i:04}{}", "k".repeat(10_000)), json!(1)))
+        .collect();
+    let svc = |transport: &str| {
+        json!({"loadBalancer": {
+            "serversTransport": transport, "servers": [{"address": "10.0.0.1:1", "tls": true}]
+        }})
+    };
+    let router =
+        |svc: &str| json!({"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41101"], "service": svc});
+    let cfg: TraefikDynamicConfig = serde_json::from_value(json!({"tcp": {
+        "routers": {"a": router("a"), "b": router("b"), "c": router("c")},
+        "services": {"a": svc("top"), "b": svc("tls"), "c": svc(&"n".repeat(600))},
+        "serversTransports": {"top": extra.clone(), "tls": {"tls": extra}},
+    }}))
+    .unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &cfg, &test_opts());
+    for (name, text) in [
+        ("a@http", "unsupported TCP serversTransport"),
+        ("b@http", "unsupported serversTransport.tls"),
+        ("c@http", "overlong serversTransport name"),
+    ] {
+        let errs = &out.api_snapshot.tcp_routers[name].error;
+        assert!(errs[0].contains(text), "{errs:?}");
+        assert!(errs[0].len() < 2048, "{name}: {}", errs[0].len());
+    }
+    assert!(!out.l4_state.tcp_ports.contains_key(&41101));
 }
 
 #[test]
@@ -1925,5 +1986,7 @@ fn middleware_chain_fan_out_is_bounded() {
     let (out, broken) = flatten("m8");
     assert!(broken && out.len() < 2 * 1024 + 50, "{}", out.len());
     assert!(flatten("e8").1);
+    let (out, broken) = reg.flatten_middlewares(&vec!["m0".into(); 5000], ProviderScope::Http, 0);
+    assert!(broken && out.len() == 1025, "{}", out.len());
     assert!(started.elapsed() < Duration::from_secs(5));
 }

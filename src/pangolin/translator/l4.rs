@@ -511,6 +511,16 @@ fn resolve_udp_service(
     Ok(resolved)
 }
 
+/// The first few keys, shortened: the resulting error is repeated for every router.
+fn abbreviate_keys<'k>(keys: impl Iterator<Item = &'k String>) -> Vec<String> {
+    let mut keys: Vec<&String> = keys.collect();
+    keys.sort_unstable();
+    keys.iter()
+        .take(16)
+        .map(|k| k.chars().take(64).collect())
+        .collect()
+}
+
 /// Compile a TCP `serversTransport` into runtime dial/TLS settings. Returns `Ok(None)` when the
 /// transport only configures PROXY protocol (keeping the zero-overhead listener fast path).
 pub(super) fn compile_tcp_upstream_transport(
@@ -521,11 +531,9 @@ pub(super) fn compile_tcp_upstream_transport(
 ) -> CompiledTcpTransport {
     use sha2::{Digest as _, Sha256};
     if !t.extra.is_empty() {
-        let mut keys: Vec<&str> = t.extra.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        keys.truncate(16);
         return Err(format!(
-            "unsupported TCP serversTransport option(s) {keys:?}"
+            "unsupported TCP serversTransport option(s) {:?}",
+            abbreviate_keys(t.extra.keys())
         ));
     }
     let parse_dur = |raw: &Option<String>, label: &str| -> Result<Option<Duration>, String> {
@@ -561,10 +569,9 @@ pub(super) fn compile_tcp_upstream_transport(
     let tls = if servers_use_tls {
         let tcfg = t.tls.clone().unwrap_or_default();
         if !tcfg.extra.is_empty() {
-            let mut keys: Vec<&str> = tcfg.extra.keys().map(String::as_str).collect();
-            keys.sort_unstable();
             return Err(format!(
-                "unsupported serversTransport.tls option(s) {keys:?}"
+                "unsupported serversTransport.tls option(s) {:?}",
+                abbreviate_keys(tcfg.extra.keys())
             ));
         }
         if tcfg
@@ -744,6 +751,7 @@ pub(super) fn translate_l4_state(
                 let resolved = match resolve_tcp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
                     Err(e) => {
+                        warn!(router = %router_name, provider = scope.tag(), error = %e, "invalid TCP service; router disabled");
                         tcp_router_errors
                             .entry(qualified_name)
                             .or_default()
@@ -996,6 +1004,7 @@ pub(super) fn translate_l4_state(
                 let resolved = match resolve_udp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
                     Err(e) => {
+                        warn!(router = %router_name, provider = scope.tag(), error = %e, "invalid UDP service; router disabled");
                         udp_router_errors
                             .entry(qualified_name)
                             .or_default()

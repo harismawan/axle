@@ -38,7 +38,9 @@ const MAX_ROUTER_RESOLUTION_COST: usize = 65_536;
 const MAX_TOTAL_RESOLUTION_COST: usize = 1 << 20;
 
 pub(super) struct ResolutionBudget<'a> {
+    scope: ProviderScope,
     router: Cell<usize>,
+    refused: Cell<bool>,
     total: &'a Cell<usize>,
 }
 
@@ -55,14 +57,23 @@ impl ResolutionBudget<'_> {
     }
 
     pub(super) fn is_exhausted(&self) -> bool {
-        self.router.get() == 0
+        self.refused.get()
     }
 
     fn take(&self, cost: usize, on_overrun: usize) -> bool {
-        let within = cost <= self.router.get() && cost <= self.total.get();
+        let refused = self.refused.get();
+        let within = !refused && cost <= self.router.get() && cost <= self.total.get();
+        if within {
+            self.router.set(self.router.get() - cost);
+        } else if !refused {
+            self.refused.set(true);
+            warn!(
+                provider = self.scope.tag(),
+                provider_total_exhausted = cost > self.total.get(),
+                "router's services expand to too much configuration; failing closed"
+            );
+        }
         let used = if within { cost } else { on_overrun };
-        self.router
-            .set(if within { self.router.get() - cost } else { 0 });
         self.total.set(self.total.get().saturating_sub(used));
         within
     }
@@ -88,7 +99,9 @@ impl<'a> ScopedRegistry<'a> {
     /// Budget for one router defined by `router_scope`.
     pub(super) fn service_budget(&self, router_scope: ProviderScope) -> ResolutionBudget<'_> {
         ResolutionBudget {
+            scope: router_scope,
             router: Cell::new(MAX_ROUTER_RESOLUTION_COST),
+            refused: Cell::new(false),
             total: match router_scope {
                 ProviderScope::File => &self.file_resolution_budget,
                 ProviderScope::Http => &self.http_resolution_budget,

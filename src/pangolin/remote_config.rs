@@ -25,6 +25,38 @@ impl<'de> Deserialize<'de> for BoundedStrings {
 
 struct Walk;
 
+fn check_len<E: Error>(s: &str, limit: usize) -> Result<BoundedStrings, E> {
+    if s.len() > limit {
+        return Err(E::custom(format_args!(
+            "string of {} bytes exceeds the {limit}-byte limit",
+            s.len()
+        )));
+    }
+    Ok(BoundedStrings)
+}
+
+struct BoundedKey;
+
+impl<'de> Deserialize<'de> for BoundedKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(WalkKey)
+    }
+}
+
+struct WalkKey;
+
+impl Visitor<'_> for WalkKey {
+    type Value = BoundedKey;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object key")
+    }
+
+    fn visit_str<E: Error>(self, s: &str) -> Result<BoundedKey, E> {
+        check_len(s, MAX_STRING_BYTES).map(|_| BoundedKey)
+    }
+}
+
 impl<'de> Visitor<'de> for Walk {
     type Value = BoundedStrings;
 
@@ -33,18 +65,16 @@ impl<'de> Visitor<'de> for Walk {
     }
 
     fn visit_str<E: Error>(self, s: &str) -> Result<BoundedStrings, E> {
-        let limit = if s.trim_start().starts_with("-----BEGIN ") {
-            MAX_PEM_BYTES
-        } else {
-            MAX_STRING_BYTES
-        };
-        if s.len() > limit {
-            return Err(E::custom(format_args!(
-                "string of {} bytes exceeds the {limit}-byte limit",
-                s.len()
-            )));
-        }
-        Ok(BoundedStrings)
+        // Bundles may start with comments, which the certificate loader accepts too.
+        let is_pem = s.len() > MAX_STRING_BYTES && s.contains("-----BEGIN ");
+        check_len(
+            s,
+            if is_pem {
+                MAX_PEM_BYTES
+            } else {
+                MAX_STRING_BYTES
+            },
+        )
     }
 
     fn visit_bool<E: Error>(self, _: bool) -> Result<BoundedStrings, E> {
@@ -73,10 +103,7 @@ impl<'de> Visitor<'de> for Walk {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BoundedStrings, A::Error> {
-        while map
-            .next_entry::<BoundedStrings, BoundedStrings>()?
-            .is_some()
-        {}
+        while map.next_entry::<BoundedKey, BoundedStrings>()?.is_some() {}
         Ok(BoundedStrings)
     }
 }
@@ -92,6 +119,7 @@ mod tests {
             serde_json::json!({"http": {"routers": {"r": {"service": long}}}}),
             serde_json::json!({"http": {"services": {long.clone(): {}}}}),
             serde_json::json!({"unknown": [[{"x": long}]]}),
+            serde_json::json!({"unknown": {format!("-----BEGIN {long}"): 1}}),
         ] {
             let err = parse_remote_config(json.to_string().as_bytes()).unwrap_err();
             assert!(err.contains("exceeds the 16384-byte limit"), "{err}");
@@ -101,7 +129,10 @@ mod tests {
 
     #[test]
     fn accepts_ordinary_documents_and_ca_bundles() {
-        let pem = format!("-----BEGIN CERTIFICATE-----\n{}", "A".repeat(300 * 1024));
+        let pem = format!(
+            "# Issuer: Example\n-----BEGIN CERTIFICATE-----\n{}",
+            "A".repeat(300 * 1024)
+        );
         let json = serde_json::json!({"http": {
             "routers": {"r": {"rule": "Host(`a`)", "service": "s", "priority": 100, "tls": null}},
             "serversTransports": {"t": {"rootCAs": [pem], "insecureSkipVerify": false}}
