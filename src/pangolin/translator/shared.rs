@@ -1166,6 +1166,77 @@ mod tests {
         assert_eq!(statuses(40_000), vec![Some(503); 400]);
     }
 
+    #[tokio::test]
+    async fn mismatched_client_certificate_only_affects_its_users() {
+        let dir =
+            std::env::temp_dir().join(format!("axle_mismatched_identity_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let identity =
+            || rcgen::generate_simple_self_signed(vec!["up.example.com".to_string()]).unwrap();
+        let (id, other) = (identity(), identity());
+        std::fs::write(path("cert.pem"), id.cert.pem()).unwrap();
+        std::fs::write(path("key.pem"), other.signing_key.serialize_pem()).unwrap();
+
+        let certificates = json!([{ "certFile": path("cert.pem"), "keyFile": path("key.pem") }]);
+        let mut routers = http_routers(&[], &["mtls", "plain"]);
+        routers["mtls"]["service"] = json!("mtls");
+        routers["errors"] = http_routers(&["errors"], &["errors"])["errors"].clone();
+        let tcp_router = |port: u16, service: &str| {
+            json!({
+                "rule": "HostSNI(`*`)",
+                "service": service,
+                "entryPoints": [format!("tcp-{port}")]
+            })
+        };
+        let mut services = app_service();
+        services["mtls"] = json!({ "loadBalancer": {
+            "serversTransport": "mtls",
+            "servers": [{ "url": "https://127.0.0.1:1" }]
+        } });
+        let file = json!({
+            "http": {
+                "serversTransports": { "mtls": { "certificates": certificates } },
+                "middlewares": { "errors": { "errors": {
+                    "status": ["500"], "service": "mtls", "query": "/"
+                } } },
+                "routers": routers,
+                "services": services
+            },
+            "tcp": {
+                "serversTransports": { "mtls": { "tls": { "certificates": certificates } } },
+                "routers": { "mtls": tcp_router(7001, "mtls"), "plain": tcp_router(7002, "plain") },
+                "services": {
+                    "mtls": { "loadBalancer": {
+                        "serversTransport": "mtls",
+                        "servers": [{ "address": "127.0.0.1:1", "tls": true }]
+                    } },
+                    "plain": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } }
+                }
+            }
+        });
+        let reload = || {
+            let tr = translate_with(file.clone(), json!({}), &opts());
+            let ports: BTreeSet<u16> = tr.l4_state.tcp_ports.keys().copied().collect();
+            let names: Vec<_> = tr.route_specs.iter().map(|r| r.0.clone()).collect();
+            let state = compile_gateway(tr);
+            let status = |name: &str| {
+                let i = names.iter().position(|n| n == name).unwrap();
+                state.config.endpoints[i].static_status.map(|s| s.as_u16())
+            };
+            let http = [
+                status("mtls@file"),
+                status("errors@file"),
+                status("plain@file"),
+            ];
+            (http, ports.into_iter().collect::<Vec<_>>())
+        };
+        assert_eq!(reload(), ([Some(503), Some(500), None], vec![7002]));
+        std::fs::write(path("key.pem"), id.signing_key.serialize_pem()).unwrap();
+        assert_eq!(reload(), ([None; 3], vec![7001, 7002]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn oversized_or_unusable_tls_lists_are_rejected_or_dropped() {
         let translate_option = |option: Value| {

@@ -424,8 +424,11 @@ fn compile_transport_tls(
         if cf.is_empty() || kf.is_empty() {
             return Err("certificates entry missing certFile or keyFile".into());
         }
-        read_transport_client_cert_pair(cf, kf)?;
+        let (cert_pem, key_pem) = read_transport_client_cert_pair(cf, kf)?;
         if tls.client_cert_file.is_none() {
+            // The backend's TLS client would refuse a mismatch, and with it the whole reload.
+            crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, cf)
+                .map_err(|e| e.to_string())?;
             tls.client_cert_file = Some(cf.to_string());
             tls.client_key_file = Some(kf.to_string());
         } else {

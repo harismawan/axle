@@ -1,4 +1,5 @@
-//! Client CA files replaced on disk while `axle pangolin` is running.
+//! Client CA files and upstream client certificates replaced on disk while `axle pangolin` is
+//! running.
 
 use super::*;
 use axle::pangolin::controller::PangolinControllerHandles;
@@ -311,6 +312,52 @@ async fn unrelated_reloads_keep_the_tls_state() {
     eventually!(endpoints() == before + 1, "unrelated router added");
     assert_eq!(gw.tls_generation(), generation);
     assert!(gw.https_ok(&gw.client(&ca, &[])).await);
+}
+
+#[tokio::test]
+async fn mismatched_upstream_client_certificate_does_not_block_reloads() {
+    let gw = Gateway::start("mismatch", "https", &ClientCa::new()).await;
+    let (cert, _) = generate_self_signed_pem_pair("up.example.com");
+    let (_, other_key) = generate_self_signed_pem_pair("up.example.com");
+    let (cert_path, key_path) = (gw.dir.join("up.crt"), gw.dir.join("up.key"));
+    std::fs::write(&cert_path, cert).unwrap();
+    std::fs::write(&key_path, other_key).unwrap();
+
+    let mut dynamic: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&gw.dynamic_config).unwrap()).unwrap();
+    let router = |service: &str| {
+        serde_json::json!({
+            "rule": format!("Host(`{service}.example.com`)"),
+            "service": service,
+            "entryPoints": ["web"]
+        })
+    };
+    let http = &mut dynamic["http"];
+    http["serversTransports"] = serde_json::json!({ "up": {
+        "certificates": [{ "certFile": cert_path, "keyFile": key_path }]
+    } });
+    http["routers"]["up"] = router("up");
+    http["routers"]["plain"] = router("plain");
+    http["services"]["up"] = serde_json::json!({ "loadBalancer": {
+        "serversTransport": "up", "servers": [{ "url": "https://127.0.0.1:1" }]
+    } });
+    http["services"]["plain"] =
+        serde_json::json!({ "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:1" }] } });
+    std::fs::write(&gw.dynamic_config, dynamic.to_string()).unwrap();
+
+    let status = |name: &str| {
+        let state = gw.handles.state_holder.load();
+        let path = format!("/__pangolin/{name}@file");
+        let endpoint = state.config.endpoints.iter().find(|e| e.path == path)?;
+        Some(endpoint.static_status.map(|s| s.as_u16()))
+    };
+    eventually!(status("plain") == Some(None), "unrelated router added");
+    assert_eq!(status("up"), Some(Some(503)));
+
+    let (cert, key) = generate_self_signed_pem_pair("up.example.com");
+    std::fs::write(&cert_path, cert).unwrap();
+    std::fs::write(&key_path, key).unwrap();
+    eventually!(status("up") == Some(None), "matching files picked up");
 }
 
 #[tokio::test]
