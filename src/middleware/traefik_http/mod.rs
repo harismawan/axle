@@ -26,6 +26,7 @@ use crate::pangolin::traefik_types::{
     TraefikPassTlsClientCertInfo,
 };
 pub(crate) use crate::util::is_hop_by_hop_or_framing;
+use crate::util::IpSet;
 use http::header::{HeaderMap, HeaderName};
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -140,7 +141,7 @@ pub(crate) fn parse_canonical_ip_net(raw: &str) -> Result<IpNet, String> {
 pub enum CompiledIpStrategy {
     Default,
     Depth(usize),
-    ExcludedIps(std::sync::Arc<[IpNet]>),
+    ExcludedIps(std::sync::Arc<IpSet>),
 }
 
 impl CompiledIpStrategy {
@@ -154,11 +155,10 @@ impl CompiledIpStrategy {
             }
         }
         if !cfg.excluded_ips.is_empty() {
-            let mut nets = Vec::with_capacity(cfg.excluded_ips.len());
-            for raw in &cfg.excluded_ips {
-                nets.push(parse_canonical_ip_net(raw)?);
-            }
-            return Ok(Self::ExcludedIps(nets.into()));
+            let excluded = cfg.excluded_ips.iter();
+            let excluded = excluded.map(|raw| parse_canonical_ip_net(raw));
+            let excluded = excluded.collect::<Result<IpSet, _>>()?;
+            return Ok(Self::ExcludedIps(excluded.into()));
         }
         Ok(Self::Default)
     }
@@ -204,7 +204,7 @@ impl CompiledIpStrategy {
                 None
             }
             Self::ExcludedIps(excluded) => {
-                if !(is_l7_trusted || excluded.iter().any(|net| net.contains(&canon_peer))) {
+                if !(is_l7_trusted || excluded.contains(canon_peer)) {
                     return Some(canon_peer);
                 }
                 for hv in headers.get_all("x-forwarded-for").iter().rev() {
@@ -217,7 +217,7 @@ impl CompiledIpStrategy {
                             return None;
                         }
                         let ip = trimmed.parse::<IpAddr>().ok()?.to_canonical();
-                        if !excluded.iter().any(|net| net.contains(&ip)) {
+                        if !excluded.contains(ip) {
                             return Some(ip);
                         }
                     }

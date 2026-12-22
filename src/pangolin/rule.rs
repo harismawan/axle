@@ -1,7 +1,7 @@
 use crate::pangolin::regex::{RegexBudget, SimpleRegex};
 pub(crate) use crate::util::strip_host_port;
+use crate::util::IpSet;
 use http::{HeaderMap, Method};
-use ipnet::IpNet;
 use std::net::IpAddr;
 
 /// Traefik router `ruleSyntax` (`v3` default; `v2` enables Go `gorilla/mux` templates such as
@@ -52,7 +52,7 @@ enum RuleExpr {
     Path(Vec<String>),
     PathPrefix(Vec<String>),
     PathRegexp(Vec<SimpleRegex>),
-    ClientIp(Vec<IpNet>),
+    ClientIp(IpSet),
     Method(Vec<Method>),
     Headers { name: String, value: String },
     HeadersRegexp { name: String, pattern: SimpleRegex },
@@ -503,7 +503,7 @@ fn eval_expr(expr: &RuleExpr, input: &RuleInput<'_>) -> bool {
             prefixes.iter().any(|p| matches_path_prefix(input.path, p))
         }
         RuleExpr::PathRegexp(res) => res.iter().any(|re| re.is_match_within(input.path, budget)),
-        RuleExpr::ClientIp(nets) => nets.iter().any(|net| net.contains(&input.client_ip)),
+        RuleExpr::ClientIp(nets) => nets.contains(input.client_ip),
         RuleExpr::Method(methods) => methods.iter().any(|m| m == input.method),
         RuleExpr::Headers { name, value } => input
             .headers
@@ -754,14 +754,11 @@ pub(crate) fn compile_ci_host_regexes(
     Ok(compiled)
 }
 
-pub(crate) fn compile_client_ip_nets(args: Vec<String>) -> Result<Vec<IpNet>, String> {
-    let mut nets = Vec::with_capacity(args.len());
-    for raw in args {
-        let net = crate::util::parse_canonical_ip_net(&raw)
-            .ok_or_else(|| format!("invalid ClientIP '{raw}'"))?;
-        nets.push(net);
-    }
-    Ok(nets)
+pub(crate) fn compile_client_ip_nets(args: Vec<String>) -> Result<IpSet, String> {
+    let nets = args.iter().map(|raw| {
+        crate::util::parse_canonical_ip_net(raw).ok_or_else(|| format!("invalid ClientIP '{raw}'"))
+    });
+    nets.collect()
 }
 
 struct Parser<'a, F> {

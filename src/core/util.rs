@@ -596,6 +596,69 @@ pub(crate) fn canonicalize_ip_net(net: IpNet) -> IpNet {
     }
 }
 
+/// IP networks with a lookup that takes logarithmic time. As with `IpNet`, IPv4 networks contain only
+/// IPv4 addresses and IPv6 networks only IPv6 addresses, so canonicalize both before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IpSet {
+    v4: Box<[(u32, u32)]>,
+    v6: Box<[(u128, u128)]>,
+}
+
+impl FromIterator<IpNet> for IpSet {
+    fn from_iter<I: IntoIterator<Item = IpNet>>(nets: I) -> Self {
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        for net in nets {
+            match net {
+                IpNet::V4(net) => v4.push((net.network().into(), net.broadcast().into())),
+                IpNet::V6(net) => v6.push((net.network().into(), net.broadcast().into())),
+            }
+        }
+        Self {
+            v4: join_ranges(v4),
+            v6: join_ranges(v6),
+        }
+    }
+}
+
+impl IpSet {
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) => ranges_contain(&self.v4, ip.into()),
+            IpAddr::V6(ip) => ranges_contain(&self.v6, ip.into()),
+        }
+    }
+}
+
+/// Sort ranges and join those that overlap.
+fn join_ranges<T: Ord + Copy>(mut ranges: Vec<(T, T)>) -> Box<[(T, T)]> {
+    ranges.sort_unstable();
+    let mut joined: Vec<(T, T)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        match joined.last_mut() {
+            Some((_, end)) if first <= *end => *end = last.max(*end),
+            _ => joined.push((first, last)),
+        }
+    }
+    joined.into()
+}
+
+#[inline]
+fn ranges_contain<T: Ord + Copy>(ranges: &[(T, T)], value: T) -> bool {
+    // Faster than a binary search for a few entries.
+    if ranges.len() <= 8 {
+        return ranges
+            .iter()
+            .any(|&(first, last)| first <= value && value <= last);
+    }
+    let after = ranges.partition_point(|&(first, _)| first <= value);
+    after > 0 && value <= ranges[after - 1].1
+}
+
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> `(year, 1..=12, 1..=31)`).
 pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -968,5 +1031,69 @@ mod tests {
             assert!(!shared.eq(&a, &c));
         }
         assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn ip_sets_contain_the_same_addresses_as_their_networks() {
+        // Few different bits, so that networks and addresses overlap often.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32 % below
+        };
+        let mut address = move || -> IpAddr {
+            let low = random(4) << 30 | random(4) << 15 | random(16);
+            let v6 = u128::from(random(4)) << 126 | u128::from(random(4)) << 63 | u128::from(low);
+            match random(3) {
+                0 => std::net::Ipv4Addr::from(low).into(),
+                1 => std::net::Ipv6Addr::from(v6).into(),
+                _ => std::net::Ipv4Addr::from(low).to_ipv6_mapped().into(),
+            }
+        };
+        let mut seen = [0usize; 2];
+        for size in [0, 1, 2, 5, 8, 9, 10, 30, 200].repeat(20) {
+            let nets: Vec<IpNet> = (0..size)
+                .map(|i: usize| {
+                    let ip = address();
+                    let longest = if ip.is_ipv4() { 32 } else { 128 };
+                    // Mostly long prefixes, or everything would be covered.
+                    let prefix = longest - [0, 1, 3, 4, 16, 31, 0, 2][i % 8].min(longest);
+                    canonicalize_ip_net(IpNet::new(ip, prefix).unwrap())
+                })
+                .collect();
+            let set: IpSet = nets.iter().copied().collect();
+            assert_eq!(set.is_empty(), nets.is_empty());
+            let edges = nets.iter().flat_map(|net| [net.network(), net.broadcast()]);
+            let edges: Vec<IpAddr> = edges.collect();
+            for ip in edges.into_iter().chain((0..200).map(|_| address())) {
+                let neighbors = match ip {
+                    IpAddr::V4(ip) => [-1i32, 0, 1]
+                        .map(|d| IpAddr::V4(u32::from(ip).wrapping_add_signed(d).into())),
+                    IpAddr::V6(ip) => [-1i128, 0, 1]
+                        .map(|d| IpAddr::V6(u128::from(ip).wrapping_add_signed(d).into())),
+                };
+                for ip in neighbors.into_iter().flat_map(|ip| [ip, ip.to_canonical()]) {
+                    let expected = nets.iter().any(|net| net.contains(&ip));
+                    assert_eq!(set.contains(ip), expected, "{ip} in {nets:?}");
+                    seen[usize::from(expected)] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 1000), "{seen:?}");
+
+        let all: IpSet = ["0.0.0.0/0", "::/0"]
+            .iter()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        for ip in [
+            "0.0.0.0",
+            "255.255.255.255",
+            "::",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(all.contains(ip.parse().unwrap()));
+        }
     }
 }

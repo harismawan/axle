@@ -93,7 +93,7 @@ pub(super) struct SharedParts {
     /// Abbreviated names of the unrecognized settings of one middleware.
     pub(super) unknown_keys: Memo<HashMap<String, serde_json::Value>, Arc<[String]>>,
     pub(super) unknown_plugin_keys: Memo<TraefikPluginMiddleware, Arc<[String]>>,
-    pub(super) tcp_ip_allow_lists: Memo<TraefikTcpIpAllowList, Compiled<Arc<[IpNet]>>>,
+    pub(super) tcp_ip_allow_lists: Memo<TraefikTcpIpAllowList, Compiled<Arc<IpSet>>>,
     pub(super) ip_allow_lists: Memo<TraefikIpAllowList, Compiled<Arc<CompiledIpAllowList>>>,
     pub(super) basic_auths: Memo<TraefikBasicAuth, Compiled<Arc<CompiledBasicAuth>>>,
     /// Templates: each router gets its own nonces, connection pools and counters.
@@ -537,10 +537,8 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         let first = nets(&mws(7001)[0]);
-        assert_eq!(
-            first.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
-            ["10.0.0.0/8", "192.0.2.1/32"]
-        );
+        let expected = ["10.0.0.0/8", "192.0.2.1/32"].map(|net| net.parse::<IpNet>().unwrap());
+        assert_eq!(*first, expected.into_iter().collect());
         assert!(Arc::ptr_eq(&first, &nets(&mws(7002)[0])));
         assert_eq!(mws(7001).len(), 2, "a repeated list is checked once");
         assert!(matches!(

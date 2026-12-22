@@ -6,7 +6,7 @@ use crate::pangolin::rule::{
     compile_ci_host_regexes, compile_client_ip_nets, compile_v2_host_regexes,
     extract_domains_from_host_regex, parse_bool_rule, BoolRuleAst, DomainSet, RuleSyntax,
 };
-use ipnet::IpNet;
+use crate::util::IpSet;
 use std::net::IpAddr;
 
 /// Compiled Traefik v3 TCP router rule expression.
@@ -32,7 +32,7 @@ enum TcpRuleExpr {
     Not(Box<TcpRuleExpr>),
     HostSni { hosts: Vec<String>, wildcard: bool },
     HostSniRegexp(Vec<SimpleRegex>),
-    ClientIp(Vec<IpNet>),
+    ClientIp(IpSet),
 }
 
 impl BoolRuleAst for TcpRuleExpr {
@@ -144,7 +144,7 @@ fn eval_tcp_expr(
             Some(s) if !s.is_empty() => res.iter().any(|re| re.is_match_within(s, budget)),
             _ => false,
         },
-        TcpRuleExpr::ClientIp(nets) => nets.iter().any(|net| net.contains(&client_ip)),
+        TcpRuleExpr::ClientIp(nets) => nets.contains(client_ip),
     }
 }
 

@@ -69,6 +69,7 @@ use crate::proxy::l4::udp::UdpTargetSet;
 use crate::proxy::l4::L4DesiredState;
 use crate::tls::TcpRouteTlsAuth;
 use crate::util::canonicalize_ip_net;
+use crate::util::IpSet;
 use ipnet::IpNet;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};

@@ -1,7 +1,7 @@
 use crate::proxy::l4::proxy_protocol::{encode_proxy_header, ProxyProtocolOutVersion};
 use crate::proxy::l4::L4Weights;
+use crate::util::IpSet;
 use arc_swap::ArcSwap;
-use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -306,7 +306,7 @@ impl TcpInFlightLimiter {
 #[derive(Debug, Clone)]
 pub enum CompiledTcpMiddleware {
     /// Allow only client IPs matching at least one canonicalized CIDR (fail-closed if empty).
-    IpAllowList(Arc<[IpNet]>),
+    IpAllowList(Arc<IpSet>),
     /// Bound concurrent connections per client IP with RAII Drop guard.
     InFlightConn(Arc<TcpInFlightLimiter>),
     /// Fail-closed sentinel for unknown, unresolved, or misconfigured TCP middlewares.
@@ -337,7 +337,7 @@ pub fn enforce_tcp_middlewares(
         match mw {
             CompiledTcpMiddleware::RejectAll => return None,
             CompiledTcpMiddleware::IpAllowList(nets) => {
-                if nets.is_empty() || !nets.iter().any(|n| n.contains(&canonical)) {
+                if !nets.contains(canonical) {
                     return None;
                 }
             }
@@ -1952,7 +1952,11 @@ mod tests {
         let weights = |w: u32| Some(Arc::new(L4Weights::new(vec![w, 1])));
         let rule =
             |raw: &str| Arc::new(crate::pangolin::tcp_rule::TraefikTcpRule::parse(raw).unwrap());
-        let allow = |net: &str| CompiledTcpMiddleware::IpAllowList([net.parse().unwrap()].into());
+        let allow = |net: &str| {
+            CompiledTcpMiddleware::IpAllowList(Arc::new(
+                [net.parse().unwrap()].into_iter().collect(),
+            ))
+        };
         let auth = |ca: &str, require| TcpRouteTlsAuth::ClientAuth {
             ca_entries: [ca.to_string()].into(),
             require,
