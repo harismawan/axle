@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Notify};
 use tracing::{debug, info, warn};
 
@@ -333,8 +333,8 @@ pub struct AcmeManager {
     /// Keyed by unique cert fingerprint (`__static__:<fp>` for CLI static certs) to avoid SAN[0] collisions.
     certs: RwLock<BTreeMap<String, StoredCert>>,
     file_certs: RwLock<FileCerts>,
-    /// Fingerprints of the held certificates in the live resolver.
-    live_held: Mutex<BTreeSet<String>>,
+    /// When the first of the certificates in the live resolver expires, in Unix seconds.
+    live_until: AtomicU64,
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
     host_tls_entries: RwLock<Vec<PerHostTlsEntry>>,
     tls_options: RwLock<TlsServerOptions>,
@@ -427,7 +427,7 @@ impl AcmeManager {
             tls_gen: Arc::new(AtomicU64::new(0)),
             certs: RwLock::new(initial_certs),
             file_certs: RwLock::default(),
-            live_held: Mutex::default(),
+            live_until: AtomicU64::new(u64::MAX),
             desired_orders: RwLock::new(BTreeSet::new()),
             host_tls_entries: RwLock::new(Vec::new()),
             tls_options: RwLock::new(TlsServerOptions::default()),
@@ -855,13 +855,14 @@ impl AcmeManager {
     }
 
     /// Rebuild the TLS state if a client CA file in use has other contents than when it was last
-    /// loaded, or can be read again. Independent of configuration reloads and of certificate files,
-    /// so that a CA can be revoked while those fail. Performs blocking file I/O.
+    /// loaded, or can be read again, or if a certificate in use has expired. Independent of
+    /// configuration reloads and of certificate files, so that a CA can be revoked while those fail.
+    /// Performs blocking file I/O.
     pub fn refresh_client_cas(&self) {
         let mut tracked = self.client_cas.lock();
         let files = ClientCaFiles::default();
         let cas_changed = client_cas_changed(&tracked, &files);
-        let certificate_expired = self.held_certificate_expired();
+        let certificate_expired = self.live_certificate_expired();
         if cas_changed || certificate_expired {
             info!(
                 cas_changed,
@@ -869,26 +870,27 @@ impl AcmeManager {
             );
             self.rebuild_with(&mut tracked, &files);
         }
+        drop(tracked);
+        self.wake_worker(false, certificate_expired);
     }
 
-    /// Whether a held certificate that is being served has expired, and a valid one covers one of its
-    /// names. Without that, it stays like any other certificate that expires while in use.
-    fn held_certificate_expired(&self) -> bool {
+    /// Whether a certificate that is being served has expired while a valid one is loaded, which may
+    /// have been left out in favor of it. Rebuilding drops the expired one, so this is true only once
+    /// for each. Without a valid one, expiry alone changes nothing.
+    fn live_certificate_expired(&self) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now < self.live_until.load(Ordering::Acquire) {
+            return false;
+        }
         let certs = self.certs.read();
         let file_certs = self.file_certs.read();
-        let live = self.live_held.lock();
-        let is_valid = |c: &&StoredCert| !c.is_expired();
-        let expired = file_certs
-            .served
-            .iter()
-            .filter(|f| f.is_held() && live.contains(&f.cert.fingerprint) && f.cert.is_expired());
-        expired.flat_map(|f| &f.cert.sans).any(|san| {
-            certs
-                .values()
-                .chain(file_certs.served.iter().map(|f| &f.cert))
-                .filter(is_valid)
-                .any(|c| san_list_covers_domain(&c.sans, san))
-        })
+        let mut loaded = certs
+            .values()
+            .chain(file_certs.served.iter().map(|f| &f.cert));
+        loaded.any(|c| !c.is_expired())
     }
 
     /// Use configured certificate files that could not be loaded before, as soon as they can be.
@@ -976,11 +978,6 @@ impl AcmeManager {
             .filter(|(role, _, _)| !role.held)
             .map(|(_, _, cert)| *cert)
             .collect();
-        *self.live_held.lock() = active
-            .iter()
-            .filter(|(role, _, _)| role.held)
-            .map(|(_, _, cert)| cert.fingerprint.clone())
-            .collect();
         // Held certificates last. Then prefer explicit default store cert first, then newest
         // `not_after_unix`, then static over ACME
         active.sort_by(|a, b| {
@@ -997,6 +994,7 @@ impl AcmeManager {
         let mut entries: Vec<PemCertEntry> = Vec::with_capacity(active.len());
         let mut seen_hosts: BTreeSet<String> = BTreeSet::new();
         let mut has_default = false;
+        let mut live_until = u64::MAX;
 
         for (role, _key, cert) in active {
             let mut hosts = Vec::new();
@@ -1017,6 +1015,7 @@ impl AcmeManager {
             if hosts.is_empty() && !is_default {
                 if cert.sans.is_empty() && may_be_default && !has_default {
                     has_default = true;
+                    live_until = live_until.min(cert.not_after_unix);
                     entries.push(PemCertEntry {
                         hosts: vec![],
                         cert_pem: cert.cert_pem.clone(),
@@ -1026,6 +1025,7 @@ impl AcmeManager {
                 }
                 continue;
             }
+            live_until = live_until.min(cert.not_after_unix);
             entries.push(PemCertEntry {
                 hosts,
                 cert_pem: cert.cert_pem.clone(),
@@ -1033,6 +1033,8 @@ impl AcmeManager {
                 default: is_default,
             });
         }
+
+        self.live_until.store(live_until, Ordering::Release);
 
         if !has_default {
             if let Some(first) = entries.first_mut() {
@@ -1140,16 +1142,21 @@ impl AcmeManager {
         let certs = self.certs.read();
         let file_certs = self.file_certs.read();
         order.all_domains().iter().all(|needed| {
-            certs
+            let covers = |c: &StoredCert| san_list_covers_domain(&c.sans, needed);
+            let mut served = certs
                 .values()
-                .any(|c| !c.needs_renewal() && san_list_covers_domain(&c.sans, needed))
+                .filter(|c| !c.is_expired() && covers(c))
+                .peekable();
+            // A held certificate is not served for this name if there is any other.
+            let held_is_served = served.peek().is_none();
+            served.any(|c| !c.needs_renewal())
                 || file_certs.served.iter().any(|f| {
                     let usable = if f.is_held() {
-                        !f.cert.expires_within(HELD_CERT_RESERVE)
+                        held_is_served && !f.cert.expires_within(HELD_CERT_RESERVE)
                     } else {
                         !f.cert.is_expired()
                     };
-                    usable && san_list_covers_domain(&f.cert.sans, needed)
+                    usable && covers(&f.cert)
                 })
         })
     }

@@ -159,6 +159,25 @@ fn pair_expiring_in(host: &str, left: Duration) -> (String, String) {
     (cert.pem(), key.serialize_pem())
 }
 
+fn store_acme_cert(config: &AcmeManagerConfig, (cert, key): &(String, String)) {
+    let storage = axle::acme::storage::AcmeStorage::new(config.storage_dir.clone()).unwrap();
+    storage
+        .save_cert("stored", cert.as_bytes(), key.as_bytes())
+        .unwrap();
+}
+
+fn use_static_cert(
+    config: &mut AcmeManagerConfig,
+    dir: &std::path::Path,
+    (cert, key): &(String, String),
+) {
+    let paths = (dir.join("static.crt"), dir.join("static.key"));
+    std::fs::write(&paths.0, cert).unwrap();
+    std::fs::write(&paths.1, key).unwrap();
+    config.static_cert_path = Some(paths.0);
+    config.static_key_path = Some(paths.1);
+}
+
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
 const A: &str = "a.example.com";
@@ -305,20 +324,10 @@ fn a_replaced_certificate_gives_way_to_static_and_acme_certificates() {
         let der = CertificateDer::from_pem_slice(other.0.as_bytes()).unwrap();
         let der = Some(der.to_vec());
         let c = Certs::with(&format!("way_{case}"), |config, dir| match source {
-            "static" => {
-                let (cert, key) = (dir.join("static.crt"), dir.join("static.key"));
-                std::fs::write(&cert, &other.0).unwrap();
-                std::fs::write(&key, &other.1).unwrap();
-                config.static_cert_path = Some(cert);
-                config.static_key_path = Some(key);
-            }
+            "static" => use_static_cert(config, dir, &other),
             "acme" => {
                 config.enabled = true;
-                let storage =
-                    axle::acme::storage::AcmeStorage::new(config.storage_dir.clone()).unwrap();
-                storage
-                    .save_cert("stored", other.0.as_bytes(), other.1.as_bytes())
-                    .unwrap();
+                store_acme_cert(config, &other);
             }
             _ => {}
         });
@@ -360,6 +369,68 @@ fn a_replaced_certificate_that_expires_gives_way_without_another_change() {
     assert_eq!(c.served(A), Some(wildcard));
     c.manager.refresh_client_cas();
     assert_eq!(c.generation(), generation + 1, "only once");
+}
+
+#[test]
+fn a_valid_certificate_takes_over_when_the_one_served_expires() {
+    let left = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let mut cases = Vec::new();
+    // The valid certificate is a replaced one that gave way to the other, or a configured one.
+    for source in ["acme", "static", "file", "configured"] {
+        let short = pair_expiring_in(A, left);
+        let der = CertificateDer::from_pem_slice(short.0.as_bytes()).unwrap();
+        let der = Some(der.to_vec());
+        let c = Certs::with(
+            &format!("takes_over_{source}"),
+            |config, dir| match source {
+                "acme" => {
+                    config.enabled = true;
+                    store_acme_cert(config, &short);
+                }
+                "static" => use_static_cert(config, dir, &short),
+                _ => {}
+            },
+        );
+        c.write_pair("short", &short);
+        let valid = if source == "configured" {
+            let wildcard = c.write("wild", "*.example.com");
+            c.configure(&["=short", "wild"]);
+            wildcard
+        } else {
+            let old = c.write("old", A);
+            let short: &[&str] = if source == "file" { &["short"] } else { &[] };
+            c.configure(&[&["=old"], short].concat());
+            c.configure(&[&["=missing"], short].concat());
+            old
+        };
+        assert_eq!(c.served(A), der, "{source}");
+        assert_eq!(c.served("other.test"), der, "{source}: default");
+        cases.push((source, c, valid));
+    }
+    let only = Certs::new("takes_over_only", None);
+    let expired = only.write_pair("short", &pair_expiring_in(A, left));
+    only.configure(&["short"]);
+
+    let generations: Vec<_> = cases.iter().map(|(_, c, _)| c.generation()).collect();
+    for ((source, c, _), generation) in cases.iter().zip(&generations) {
+        c.manager.refresh_client_cas();
+        assert!(started.elapsed() < left, "too slow to test this");
+        assert_eq!(c.generation(), *generation, "{source}: not yet");
+    }
+    std::thread::sleep(left + Duration::from_secs(1) - started.elapsed());
+    for ((source, c, valid), generation) in cases.iter().zip(generations) {
+        for _ in 0..3 {
+            c.manager.refresh_client_cas();
+            assert_eq!(c.served(A).as_ref(), Some(valid), "{source}");
+            assert_eq!(c.served("other.test").as_ref(), Some(valid), "{source}");
+            assert_eq!(c.generation(), generation + 1, "{source}: only once");
+        }
+    }
+    let generation = only.generation();
+    only.manager.refresh_client_cas();
+    assert_eq!(only.generation(), generation, "there is nothing better");
+    assert_eq!(only.served(A), Some(expired));
 }
 
 #[test]
@@ -553,5 +624,40 @@ async fn acme_worker_does_not_wait_for_a_replaced_certificate_to_expire() {
 
     c.configure_with_orders(&["new"], &[A]);
     assert!(c.served(A).is_some());
+    assert!(asks_acme(&requests, Duration::from_secs(10)).await);
+}
+
+#[tokio::test]
+async fn an_acme_certificate_is_renewed_while_it_replaces_a_file_certificate_in_use() {
+    let (directory, requests, _stop_directory) = spawn_acme_directory().await;
+    let stored = pair_expiring_in(A, 48 * HOUR);
+    let c = Certs::with("renewed", |config, _| {
+        config.enabled = true;
+        config.directory_url = directory;
+        store_acme_cert(config, &stored);
+    });
+    let old = c.write("old", A);
+    c.configure_with_orders(&["old"], &[A]);
+    let (_stop, stopped) = watch::channel(false);
+    let client = axle::proxy::l7::client::build_upstream_client(&ServerConfig::default());
+    tokio::spawn(Arc::clone(&c.manager).run_loop(client, stopped));
+    let quiet = Duration::from_millis(400);
+    assert!(!asks_acme(&requests, quiet).await, "covered by the file");
+
+    c.configure_with_orders(&["missing"], &[A]);
+    assert_ne!(c.served(A), Some(old), "the ACME certificate is served");
+    assert!(asks_acme(&requests, Duration::from_secs(10)).await);
+}
+
+#[tokio::test]
+async fn acme_worker_wakes_up_when_a_file_certificate_expires() {
+    let left = Duration::from_secs(8);
+    let (c, requests, _stops) = start_covered("wake_expired", pair_expiring_in(A, left)).await;
+    c.write("b", B);
+    c.configure_with_orders(&["a", "b"], &[A]);
+    assert!(!asks_acme(&requests, Duration::from_millis(400)).await);
+    tokio::time::sleep(left).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    c.manager.refresh_client_cas();
     assert!(asks_acme(&requests, Duration::from_secs(10)).await);
 }
