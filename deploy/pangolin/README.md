@@ -60,7 +60,7 @@ Limits on single settings (all routers):
 | `redirectRegex` target | 4 times the length of the requested URL, but at least 65,536 bytes | Request is answered with `414` |
 | Regexes and `Query` rules when finding the route | See [below](#regex-limits) | Request is answered with `414`, or `431` if header values took most of the work; a TCP connection is closed |
 | Regexes that rewrite the path, and `redirectRegex` | See [below](#regex-limits) | Request is answered with `414` |
-| `authResponseHeadersRegex` of `forwardAuth` | See [below](#regex-limits) | Request is answered with `502` |
+| `authResponseHeadersRegex` of `forwardAuth` | See [below](#regex-limits) | Request is answered with `431` if the client's header names take too much work, with `502` if those of the auth server do |
 | `replacePathRegex` and `redirectRegex` `replacement` | References to 64 different groups. A letter or digit outside ASCII directly after `$1` or `$name` is invalid, write `${1}` or `${name}` | Router answers `500` |
 | `rateLimit` `sourceCriterion.requestHeaderName` | 256 bytes | Router answers `500` |
 | `Host` set through `customRequestHeaders` | 260 bytes | Ignored, the client's `Host` is forwarded |

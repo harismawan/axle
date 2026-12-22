@@ -304,3 +304,51 @@ async fn no_other_https_passthrough_router_is_used_after_the_limit() {
     assert_eq!(known.as_deref(), Some("lower:hello"));
     assert_eq!(tls_echo(addr, &cert, &long_host()).await, None);
 }
+
+#[tokio::test]
+async fn forward_auth_fails_closed_if_header_names_take_too_much_work() {
+    let long = "a".repeat(30_000);
+    let name = long.clone();
+    let (auth, _stop_auth) = spawn_http_mock(move |req| {
+        let is_long = req.uri().path() == "/long";
+        let name = if is_long {
+            name.clone()
+        } else {
+            "x-extra".into()
+        };
+        async move {
+            Response::builder()
+                .header(name, "1")
+                .header("x-user", "alice")
+                .body(full_body(""))
+                .unwrap()
+        }
+    })
+    .await;
+    let (service, hits, _stop_backend) = spawn_counting_backend().await;
+    let auth = |path: &str| {
+        json!({ "forwardAuth": {
+            "address": format!("http://{auth}{path}"),
+            "authResponseHeadersRegex": format!("^x-user$|{HEAVY}")
+        } })
+    };
+    let config = json!({ "http": {
+        "middlewares": { "short": auth("/short"), "long": auth("/long") },
+        "routers": {
+            "short": router("PathPrefix(`/short`)", &["short"]),
+            "long": router("PathPrefix(`/long`)", &["long"])
+        },
+        "services": { "s": service }
+    } });
+    let (addr, _stop) = serve(ServerConfig::default(), config, None).await;
+    let spoofed = [(long.as_str(), "1"), ("x-user", "admin")];
+    for (path, headers, status) in [
+        ("/long", &[][..], 502),
+        ("/short", &spoofed[..], 431),
+        ("/short", &spoofed[1..], 200),
+    ] {
+        let resp = send(addr, "GET", path, headers).await;
+        assert_eq!(resp.status(), status, "{path}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
