@@ -1109,6 +1109,39 @@ fn build_api_http_middleware(
         if let Some(v) = hdrs.add_vary_header {
             hmap.insert("addVaryHeader".to_string(), serde_json::Value::Bool(v));
         }
+        if !hdrs.allowed_hosts.is_empty() {
+            hmap.insert(
+                "allowedHosts".to_string(),
+                serde_json::json!(hdrs.allowed_hosts),
+            );
+        }
+        if !hdrs.hosts_proxy_headers.is_empty() {
+            hmap.insert(
+                "hostsProxyHeaders".to_string(),
+                serde_json::json!(hdrs.hosts_proxy_headers),
+            );
+        }
+        if !hdrs.ssl_proxy_headers.is_empty() {
+            hmap.insert(
+                "sslProxyHeaders".to_string(),
+                sanitize_header_map(&hdrs.ssl_proxy_headers),
+            );
+        }
+        for (key, val) in [
+            ("customBrowserXSSValue", &hdrs.custom_browser_xss_value),
+            (
+                "contentSecurityPolicyReportOnly",
+                &hdrs.content_security_policy_report_only,
+            ),
+            ("publicKey", &hdrs.public_key),
+        ] {
+            if let Some(v) = val {
+                hmap.insert(key.to_string(), serde_json::Value::String(v.clone()));
+            }
+        }
+        if let Some(v) = hdrs.is_development {
+            hmap.insert("isDevelopment".to_string(), serde_json::Value::Bool(v));
+        }
         cfg.insert("headers".to_string(), serde_json::Value::Object(hmap));
         if kind.is_empty() {
             kind = "headers".to_string();

@@ -31,6 +31,7 @@ pub(super) struct CompiledHttpMiddlewareChain {
     pub(super) max_request_body_bytes: Option<usize>,
     pub(super) max_response_body_bytes: Option<usize>,
     pub(super) content_type_auto_detect: Option<bool>,
+    pub(super) secure_headers: Vec<Arc<CompiledSecureHeaders>>,
     pub(super) any_failed: bool,
 }
 
@@ -445,6 +446,22 @@ impl CompiledHttpMiddlewareChain {
         mw_ref: &str,
         hdrs: &crate::pangolin::traefik_types::TraefikHeadersMiddleware,
     ) {
+        if !hdrs.extra.is_empty() {
+            let mut unknown: Vec<&str> = hdrs.extra.keys().map(String::as_str).collect();
+            unknown.sort_unstable();
+            warn!(
+                router = %ctx.router_name,
+                provider = ctx.scope.tag(),
+                middleware = %mw_ref,
+                unsupported_keys = ?unknown,
+                "headers middleware uses unsupported option(s); failing closed with 500"
+            );
+            self.any_failed = true;
+            return;
+        }
+        let is_dev = hdrs.is_development == Some(true);
+        let on_https = ctx.effective_proto == Some(ListenerProtocol::Https);
+        let mut ssl_only: Vec<(http::header::HeaderName, http::HeaderValue)> = Vec::new();
         let mut req_keys: Vec<&String> = hdrs.custom_request_headers.keys().collect();
         req_keys.sort();
         for k in req_keys {
@@ -519,22 +536,49 @@ impl CompiledHttpMiddlewareChain {
                 apply_shorthand_resp("Referrer-Policy", val.trim().to_string());
             }
         }
-        if let Some(secs) = hdrs.sts_seconds {
-            let emit_hsts = ctx.effective_proto == Some(ListenerProtocol::Https)
-                || hdrs.force_sts_header == Some(true);
-            if secs > 0 && emit_hsts {
-                let mut hsts = format!("max-age={secs}");
-                if hdrs.sts_include_subdomains == Some(true) {
-                    hsts.push_str("; includeSubDomains");
-                }
-                if hdrs.sts_preload == Some(true) {
-                    hsts.push_str("; preload");
-                }
+        if let Some(secs) = hdrs.sts_seconds.filter(|&s| s > 0 && !is_dev) {
+            let mut hsts = format!("max-age={secs}");
+            if hdrs.sts_include_subdomains == Some(true) {
+                hsts.push_str("; includeSubDomains");
+            }
+            if hdrs.sts_preload == Some(true) {
+                hsts.push_str("; preload");
+            }
+            if on_https || hdrs.force_sts_header == Some(true) {
                 apply_shorthand_resp("Strict-Transport-Security", hsts);
+            } else if let Ok(hv) = http::HeaderValue::from_str(&hsts) {
+                ssl_only.push((http::header::STRICT_TRANSPORT_SECURITY, hv));
             }
         }
-        if hdrs.browser_xss_filter == Some(true) {
+        if let Some(pk) = hdrs
+            .public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !is_dev)
+        {
+            if on_https {
+                apply_shorthand_resp("Public-Key-Pins", pk.to_string());
+            } else if let Ok(hv) = http::HeaderValue::from_str(pk) {
+                ssl_only.push((http::header::HeaderName::from_static("public-key-pins"), hv));
+            }
+        }
+        if let Some(v) = hdrs
+            .custom_browser_xss_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            apply_shorthand_resp("X-XSS-Protection", v.to_string());
+        } else if hdrs.browser_xss_filter == Some(true) {
             apply_shorthand_resp("X-XSS-Protection", "1; mode=block".to_string());
+        }
+        if let Some(ref val) = hdrs.content_security_policy_report_only {
+            if !val.trim().is_empty() {
+                apply_shorthand_resp(
+                    "Content-Security-Policy-Report-Only",
+                    val.trim().to_string(),
+                );
+            }
         }
         if let Some(ref val) = hdrs.content_security_policy {
             if !val.trim().is_empty() {
@@ -603,6 +647,27 @@ impl CompiledHttpMiddlewareChain {
                     );
                     self.any_failed = true;
                 }
+            }
+        }
+
+        let allowed_hosts: &[String] = if is_dev { &[] } else { &hdrs.allowed_hosts };
+        match CompiledSecureHeaders::compile(SecureHeadersSpec {
+            allowed_hosts,
+            hosts_proxy_headers: &hdrs.hosts_proxy_headers,
+            ssl_proxy_headers: &hdrs.ssl_proxy_headers,
+            ssl_only_response_headers: ssl_only,
+        }) {
+            Ok(Some(compiled)) => self.secure_headers.push(Arc::new(compiled)),
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    router = %ctx.router_name,
+                    provider = ctx.scope.tag(),
+                    middleware = %mw_ref,
+                    error = %e,
+                    "invalid allowedHosts/hostsProxyHeaders/sslProxyHeaders in headers middleware; failing closed with 500"
+                );
+                self.any_failed = true;
             }
         }
     }

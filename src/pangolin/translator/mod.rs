@@ -43,6 +43,7 @@ use crate::middleware::traefik_http::errors::CompiledErrors;
 use crate::middleware::traefik_http::forward_auth::CompiledForwardAuth;
 use crate::middleware::traefik_http::in_flight::CompiledInFlightReq;
 use crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList;
+use crate::middleware::traefik_http::secure_headers::{CompiledSecureHeaders, SecureHeadersSpec};
 use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };

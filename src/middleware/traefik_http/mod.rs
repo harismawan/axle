@@ -7,6 +7,7 @@
 //! - `forwardAuth`
 //! - `inFlightReq` (RAII Drop guard concurrency limiter)
 //! - `errors` (custom error pages from backend services)
+//! - `headers` request-time checks (`allowedHosts`, `sslProxyHeaders`-gated HSTS/HPKP)
 //! - Shared IP strategy, bounded regular-file reader, `passTLSClientCert` options, and RFC 1321 MD5.
 
 pub mod basic_auth;
@@ -16,6 +17,7 @@ pub mod errors;
 pub mod forward_auth;
 pub mod in_flight;
 pub mod ip_allow_list;
+pub mod secure_headers;
 
 use crate::pangolin::traefik_types::{
     TraefikDistinguishedName, TraefikIpStrategy, TraefikPassTlsClientCert,

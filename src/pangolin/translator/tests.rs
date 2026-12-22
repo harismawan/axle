@@ -1173,3 +1173,115 @@ http:
         .any(|n| n.starts_with("v2-by-default@file")));
     assert!(!v2_default.iter().any(|n| n.starts_with("bad-syntax@file")));
 }
+
+#[test]
+fn headers_middleware_runtime_fields_and_fail_closed_unknown_keys() {
+    let yaml = r#"
+http:
+  middlewares:
+    secure:
+      headers:
+        allowedHosts: ["app.example.com"]
+        hostsProxyHeaders: ["X-Forwarded-Host"]
+        sslProxyHeaders:
+          X-Forwarded-Proto: https
+        stsSeconds: 31536000
+        publicKey: 'pin-sha256="abc"; max-age=60'
+        customBrowserXSSValue: "0"
+        contentSecurityPolicyReportOnly: "default-src 'self'"
+    dev:
+      headers:
+        isDevelopment: true
+        allowedHosts: ["app.example.com"]
+        stsSeconds: 60
+    legacy:
+      headers:
+        sslRedirect: true
+  routers:
+    secure-http:
+      rule: "Host(`app.example.com`)"
+      entryPoints: [web]
+      middlewares: [secure]
+      service: svc
+    secure-https:
+      rule: "Host(`app.example.com`) && PathPrefix(`/s`)"
+      entryPoints: [websecure]
+      middlewares: [secure]
+      service: svc
+      tls: {}
+    dev:
+      rule: "Host(`dev.example.com`)"
+      entryPoints: [websecure]
+      middlewares: [dev]
+      service: svc
+      tls: {}
+    legacy:
+      rule: "Host(`legacy.example.com`)"
+      entryPoints: [websecure]
+      middlewares: [legacy]
+      service: svc
+      tls: {}
+  services:
+    svc:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.0.1:80"
+"#;
+    let cfg: TraefikDynamicConfig = serde_saphyr::from_str(yaml).unwrap();
+    let out = translate_pangolin_configs(&cfg, &TraefikDynamicConfig::default(), &test_opts());
+    let find = |name: &str| {
+        let idx = out
+            .route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap();
+        (
+            &out.gateway_config.endpoints[idx],
+            out.pangolin_extras[idx].as_ref().unwrap(),
+        )
+    };
+
+    let (http_ep, http_pg) = find("secure-http@file");
+    assert_eq!(http_pg.secure_headers.len(), 1);
+    assert!(!http_ep
+        .set_response_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("strict-transport-security")
+            || k.eq_ignore_ascii_case("public-key-pins")));
+    let mut proxied = http::HeaderMap::new();
+    proxied.insert("x-forwarded-proto", "https".parse().unwrap());
+    let ssl_only = http_pg.secure_headers[0].ssl_only_headers_for(&proxied, false, true);
+    assert_eq!(ssl_only.len(), 2);
+    assert_eq!(
+        http_ep
+            .set_response_headers
+            .get("X-XSS-Protection")
+            .map(String::as_str),
+        Some("0")
+    );
+
+    let (https_ep, https_pg) = find("secure-https@file");
+    assert!(https_ep
+        .set_response_headers
+        .contains_key("Strict-Transport-Security"));
+    assert!(https_ep
+        .set_response_headers
+        .contains_key("Public-Key-Pins"));
+    assert!(https_ep
+        .set_response_headers
+        .contains_key("Content-Security-Policy-Report-Only"));
+    assert!(!https_pg.secure_headers[0].host_allowed(
+        Some("evil.example.com"),
+        &http::HeaderMap::new(),
+        false
+    ));
+
+    let (dev_ep, dev_pg) = find("dev@file");
+    assert!(dev_pg.secure_headers.is_empty());
+    assert!(!dev_ep
+        .set_response_headers
+        .contains_key("Strict-Transport-Security"));
+
+    let (legacy_ep, _) = find("legacy@file");
+    assert_eq!(legacy_ep.static_status, Some(500));
+}

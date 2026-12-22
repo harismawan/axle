@@ -176,6 +176,8 @@ pub struct CompiledPangolinEndpoint {
     pub content_type_auto_detect: Option<bool>,
     pub rate_limit_ip_strategy: Option<crate::middleware::traefik_http::CompiledIpStrategy>,
     pub rate_limit_use_host: bool,
+    pub secure_headers:
+        Vec<Arc<crate::middleware::traefik_http::secure_headers::CompiledSecureHeaders>>,
 }
 
 pub(super) fn normalize_rewritten_path(raw: &str, allow_encoded_slash: bool) -> String {

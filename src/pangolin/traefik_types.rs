@@ -582,6 +582,28 @@ pub struct TraefikHeadersMiddleware {
     pub access_control_max_age: Option<i64>,
     #[serde(default)]
     pub add_vary_header: Option<bool>,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub hosts_proxy_headers: Vec<String>,
+    #[serde(default)]
+    pub ssl_proxy_headers: HashMap<String, String>,
+    #[serde(
+        default,
+        rename = "customBrowserXSSValue",
+        alias = "customBrowserXssValue"
+    )]
+    pub custom_browser_xss_value: Option<String>,
+    #[serde(default)]
+    pub content_security_policy_report_only: Option<String>,
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub is_development: Option<bool>,
+    /// Unrecognized keys (including Traefik v2-only `sslRedirect`/`sslHost`/`featurePolicy`)
+    /// fail the middleware closed instead of silently dropping a security control.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl TraefikHeadersMiddleware {

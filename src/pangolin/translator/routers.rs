@@ -157,7 +157,10 @@ fn translate_single_http_router(
         reg.resolve_middleware(m, s).is_some_and(|(mw, _)| {
             mw.redirect_scheme.is_some()
                 || mw.headers.as_ref().is_some_and(|h| {
-                    h.sts_seconds.is_some_and(|secs| secs > 0) && h.force_sts_header != Some(true)
+                    (h.sts_seconds.is_some_and(|secs| secs > 0) && h.force_sts_header != Some(true))
+                        || h.public_key
+                            .as_deref()
+                            .is_some_and(|k| !k.trim().is_empty())
                 })
         })
     };
@@ -416,6 +419,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         content_type_auto_detect: mw_chain.content_type_auto_detect,
         rate_limit_ip_strategy: mw_chain.rate_limit_ip_strategy,
         rate_limit_use_host: mw_chain.rate_limit_use_host,
+        secure_headers: mw_chain.secure_headers,
     };
 
     acc.endpoints.push(ep);
