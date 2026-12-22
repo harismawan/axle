@@ -379,6 +379,9 @@ pub(super) struct TransportTls {
     ca_pems: crate::config::PemBundles,
     client_cert_file: Option<String>,
     client_key_file: Option<String>,
+    /// Why the client certificate cannot be used. Plain-HTTP servers never load it, so this only
+    /// fails services that connect with TLS.
+    client_cert_error: Option<String>,
 }
 
 fn compile_transport_tls(
@@ -428,8 +431,10 @@ fn compile_transport_tls(
         let (cert_pem, key_pem) = read_transport_client_cert_pair(cf, kf)?;
         if tls.client_cert_file.is_none() {
             // The backend's TLS client would refuse a mismatch, and with it the whole reload.
-            crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, cf)
-                .map_err(|e| e.to_string())?;
+            tls.client_cert_error =
+                crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, cf)
+                    .err()
+                    .map(|e| e.to_string());
             tls.client_cert_file = Some(cf.to_string());
             tls.client_key_file = Some(kf.to_string());
         } else {
@@ -986,7 +991,16 @@ fn build_load_balancer_plan(
         ca_pems,
         client_cert_file,
         client_key_file,
+        client_cert_error,
     } = &*transport_tls;
+    if let Some(error) = client_cert_error.as_ref().filter(|_| any_https) {
+        warn!(
+            provider = svc_scope.tag(),
+            error = %clip(error, 512),
+            "unusable serversTransport client certificate; failing closed with 503"
+        );
+        return ServicePlan::invalid();
+    }
     let has_custom_root_cas = !ca_files.is_empty() || !ca_pems.is_empty();
     let tls_cfg = if any_https {
         let insecure = match explicit_insecure {

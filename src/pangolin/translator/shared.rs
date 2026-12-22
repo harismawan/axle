@@ -1289,8 +1289,10 @@ mod tests {
         std::fs::write(path("key.pem"), other.signing_key.serialize_pem()).unwrap();
 
         let certificates = json!([{ "certFile": path("cert.pem"), "keyFile": path("key.pem") }]);
-        let mut routers = http_routers(&[], &["mtls", "plain"]);
-        routers["mtls"]["service"] = json!("mtls");
+        let mut routers = http_routers(&[], &["mtls", "plain", "http", "h2c", "health"]);
+        for name in ["mtls", "http", "h2c", "health"] {
+            routers[name]["service"] = json!(name);
+        }
         routers["errors"] = http_routers(&["errors"], &["errors"])["errors"].clone();
         let tcp_router = |port: u16, service: &str| {
             json!({
@@ -1300,10 +1302,18 @@ mod tests {
             })
         };
         let mut services = app_service();
-        services["mtls"] = json!({ "loadBalancer": {
-            "serversTransport": "mtls",
-            "servers": [{ "url": "https://127.0.0.1:1" }]
-        } });
+        let service = |url: &str, health: Value| {
+            json!({ "loadBalancer": {
+                "serversTransport": "mtls", "servers": [{ "url": url }], "healthCheck": health
+            } })
+        };
+        services["mtls"] = service("https://127.0.0.1:1", Value::Null);
+        services["http"] = service("http://127.0.0.1:1", json!({ "path": "/" }));
+        services["h2c"] = service("h2c://127.0.0.1:1", Value::Null);
+        services["health"] = service(
+            "http://127.0.0.1:1",
+            json!({ "path": "/", "scheme": "https" }),
+        );
         let file = json!({
             "http": {
                 "serversTransports": { "mtls": { "certificates": certificates } },
@@ -1334,16 +1344,22 @@ mod tests {
                 let i = names.iter().position(|n| n == name).unwrap();
                 state.config.endpoints[i].static_status.map(|s| s.as_u16())
             };
-            let http = [
-                status("mtls@file"),
-                status("errors@file"),
-                status("plain@file"),
-            ];
+            let http = ["mtls", "health", "errors", "http", "h2c", "plain"]
+                .map(|name| status(&format!("{name}@file")));
             (http, ports.into_iter().collect::<Vec<_>>())
         };
-        assert_eq!(reload(), ([Some(503), Some(500), None], vec![7002]));
+        assert_eq!(
+            reload(),
+            (
+                [Some(503), Some(503), Some(500), None, None, None],
+                vec![7002]
+            )
+        );
         std::fs::write(path("key.pem"), id.signing_key.serialize_pem()).unwrap();
-        assert_eq!(reload(), ([None; 3], vec![7001, 7002]));
+        assert_eq!(reload(), ([None; 6], vec![7001, 7002]));
+        std::fs::remove_file(path("key.pem")).unwrap();
+        let unreadable = [Some(503), Some(503), Some(500), Some(503), Some(503), None];
+        assert_eq!(reload(), (unreadable, vec![7002]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
