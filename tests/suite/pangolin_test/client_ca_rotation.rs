@@ -716,7 +716,7 @@ impl Manager {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..3 {
-                self.manager.refresh_tls_files();
+                self.manager.refresh_client_cas();
             }
         });
         let logs = sink.0.read().clone();
@@ -735,7 +735,7 @@ fn client_ca_file_unreadable_during_a_reload_is_loaded_later() {
     assert_eq!(m.generation(), before);
 
     m.write_new_ca();
-    m.manager.refresh_tls_files();
+    m.manager.refresh_client_cas();
     let first = m.policy();
     assert_ne!(first, rejecting);
     assert_eq!(m.generation(), before + 1);
@@ -743,7 +743,7 @@ fn client_ca_file_unreadable_during_a_reload_is_loaded_later() {
     assert_eq!(m.generation(), before + 1);
 
     m.write_new_ca();
-    m.manager.refresh_tls_files();
+    m.manager.refresh_client_cas();
     assert!(![rejecting, first].contains(&m.policy()));
 }
 
@@ -767,7 +767,7 @@ fn unusable_server_certificates_do_not_block_client_ca_changes() {
         assert_eq!(served(), certificate, "live certificates are kept");
         let (policy, generation) = (m.policy(), m.generation());
         m.write_new_ca();
-        m.manager.refresh_tls_files();
+        m.manager.refresh_client_cas();
         assert_ne!(m.policy(), policy);
         assert_eq!(m.generation(), generation + 1);
         assert_eq!(served(), certificate);

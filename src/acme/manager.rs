@@ -19,7 +19,7 @@ use crate::tls::{
     MAX_TLS_FILE_BYTES,
 };
 use arc_swap::ArcSwap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -165,6 +165,27 @@ struct FileCert {
     /// Not empty if the certificate is no longer configured, but still served because these new
     /// files cannot be loaded.
     held_for: BTreeSet<CertPaths>,
+    /// Used to be the default of the store, and still acts as such because the new default cannot be
+    /// loaded.
+    stands_in_as_default: bool,
+}
+
+impl FileCert {
+    fn is_held(&self) -> bool {
+        !self.held_for.is_empty()
+    }
+
+    fn is_default(&self) -> bool {
+        self.cert_ref.is_default || self.stands_in_as_default
+    }
+}
+
+/// A configured certificate with the outcome of reading its files.
+type LoadedCert = (FileTlsCertRef, Result<StoredCert, String>);
+
+fn load_file_certs(configured: &[FileTlsCertRef]) -> Vec<LoadedCert> {
+    let load = |r: &FileTlsCertRef| (r.clone(), r.load(false));
+    configured.iter().map(load).collect()
 }
 
 #[derive(Default)]
@@ -173,18 +194,22 @@ struct FileCerts {
     served: Vec<FileCert>,
     /// Configured files that cannot be loaded, and why.
     failing: BTreeMap<CertPaths, String>,
+    /// Counts the changes made to this, to notice them while reading files without a lock.
+    revision: u64,
 }
 
 impl FileCerts {
-    /// Load the `configured` certificates. Files that cannot be loaded, perhaps only because they are
-    /// being replaced, leave the previous certificate in place: the one loaded from the same paths,
-    /// or, for new paths, all those that the same update removed.
-    fn reload(&self, configured: Vec<FileTlsCertRef>) -> Self {
-        let mut served = Vec::with_capacity(configured.len());
+    /// Use the certificates in `loaded` from now on. Files that could not be loaded, perhaps only
+    /// because they are being replaced, leave the previous certificate in place: the one loaded from
+    /// the same paths, or, for new paths, all those that the same update removed.
+    fn replaced_by(&self, loaded: Vec<LoadedCert>) -> Self {
+        let mut served = Vec::with_capacity(loaded.len());
         let mut failing = BTreeMap::new();
-        for cert_ref in &configured {
+        let mut configured = Vec::with_capacity(loaded.len());
+        for (cert_ref, outcome) in loaded {
+            configured.push(cert_ref.clone());
             let paths = cert_ref.paths();
-            let cert = match cert_ref.load(false) {
+            let cert = match outcome {
                 Ok(cert) => {
                     if self.failing.contains_key(&paths) {
                         info!(cert = %cert_ref.cert_file, "@file TLS certificate can be loaded again");
@@ -210,10 +235,22 @@ impl FileCerts {
                 }
             };
             served.push(FileCert {
-                cert_ref: cert_ref.clone(),
+                cert_ref,
                 cert,
                 held_for: BTreeSet::new(),
+                stands_in_as_default: false,
             });
+        }
+        let wants_default = configured.iter().any(|r| r.is_default);
+        if wants_default && !served.iter().any(|f| f.cert_ref.is_default) {
+            let mut previous = self.served.iter().filter(|f| f.is_default());
+            let previous = previous.find_map(|old| {
+                let paths = old.cert_ref.paths();
+                served.iter().position(|f| f.cert_ref.paths() == paths)
+            });
+            if let Some(at) = previous {
+                served[at].stands_in_as_default = true;
+            }
         }
 
         let known: HashSet<CertPaths> = self.configured.iter().map(|r| r.paths()).collect();
@@ -222,9 +259,15 @@ impl FileCerts {
             if current.contains(&old.cert_ref.paths()) {
                 continue;
             }
+            // It waits for the files that this update brought, or, if it has been waiting already,
+            // only if they replace some of those it waited for.
+            let is_replaced = old.held_for.is_empty()
+                || old.held_for.iter().any(|paths| !current.contains(paths));
             let held_for: BTreeSet<CertPaths> = failing
                 .keys()
-                .filter(|paths| old.held_for.contains(*paths) || !known.contains(*paths))
+                .filter(|paths| {
+                    old.held_for.contains(*paths) || is_replaced && !known.contains(*paths)
+                })
                 .cloned()
                 .collect();
             if held_for.is_empty() {
@@ -245,20 +288,22 @@ impl FileCerts {
                 cert_ref: old.cert_ref.clone(),
                 cert: old.cert.clone(),
                 held_for,
+                stands_in_as_default: false,
             });
         }
         Self {
             configured,
             served,
             failing,
+            revision: self.revision + 1,
         }
     }
 
     fn serves_the_same(&self, other: &Self) -> bool {
         self.served.len() == other.served.len()
             && self.served.iter().zip(&other.served).all(|(a, b)| {
-                a.cert_ref.is_default == b.cert_ref.is_default
-                    && a.held_for.is_empty() == b.held_for.is_empty()
+                a.is_default() == b.is_default()
+                    && a.is_held() == b.is_held()
                     && a.cert.fingerprint == b.cert.fingerprint
                     && a.cert.cert_pem == b.cert.cert_pem
             })
@@ -288,6 +333,8 @@ pub struct AcmeManager {
     /// Keyed by unique cert fingerprint (`__static__:<fp>` for CLI static certs) to avoid SAN[0] collisions.
     certs: RwLock<BTreeMap<String, StoredCert>>,
     file_certs: RwLock<FileCerts>,
+    /// Fingerprints of the held certificates in the live resolver.
+    live_held: Mutex<BTreeSet<String>>,
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
     host_tls_entries: RwLock<Vec<PerHostTlsEntry>>,
     tls_options: RwLock<TlsServerOptions>,
@@ -380,6 +427,7 @@ impl AcmeManager {
             tls_gen: Arc::new(AtomicU64::new(0)),
             certs: RwLock::new(initial_certs),
             file_certs: RwLock::default(),
+            live_held: Mutex::default(),
             desired_orders: RwLock::new(BTreeSet::new()),
             host_tls_entries: RwLock::new(Vec::new()),
             tls_options: RwLock::new(TlsServerOptions::default()),
@@ -719,8 +767,8 @@ impl AcmeManager {
         if !self.cfg.tls_enabled {
             return;
         }
-        let mut tracked = self.client_cas.lock();
-        let file_certs_changed = self.reload_file_certs(file_tls_certs);
+        let (mut tracked, loaded) = self.load_and_lock(&file_tls_certs);
+        let file_certs_changed = self.replace_file_certs(loaded);
         let host_tls_changed = {
             let mut guard = self.host_tls_entries.write();
             if !same_host_tls_entries(&guard, &host_tls_entries) {
@@ -778,43 +826,103 @@ impl AcmeManager {
         }
     }
 
-    /// Load the configured certificate files and tell whether other certificates are served now.
-    /// Call it with `client_cas` locked, which keeps out other reloads.
-    fn reload_file_certs(&self, configured: Vec<FileTlsCertRef>) -> bool {
-        let next = self.file_certs.read().reload(configured);
+    /// Read the certificate files and lock `client_cas`. The files are read before locking, so that a
+    /// file system that does not answer cannot hold up a client CA change.
+    fn load_and_lock(
+        &self,
+        configured: &[FileTlsCertRef],
+    ) -> (MutexGuard<'_, TrackedClientCas>, Vec<LoadedCert>) {
+        let mut revision = self.file_certs.read().revision;
+        loop {
+            let loaded = load_file_certs(configured);
+            let tracked = self.client_cas.lock();
+            let current = self.file_certs.read().revision;
+            if current == revision {
+                return (tracked, loaded);
+            }
+            // Files may have been replaced and used since they were read here.
+            revision = current;
+        }
+    }
+
+    /// Tells whether other certificates are served now. Call it with `client_cas` locked.
+    fn replace_file_certs(&self, loaded: Vec<LoadedCert>) -> bool {
         let mut guard = self.file_certs.write();
+        let next = guard.replaced_by(loaded);
         let changed = !guard.serves_the_same(&next);
         *guard = next;
         changed
     }
 
     /// Rebuild the TLS state if a client CA file in use has other contents than when it was last
-    /// loaded, or if one of these or a certificate file can be read again. Independent of
-    /// configuration reloads, so that a CA can be revoked while those fail. Performs blocking file
-    /// I/O.
-    pub fn refresh_tls_files(&self) {
+    /// loaded, or can be read again. Independent of configuration reloads and of certificate files,
+    /// so that a CA can be revoked while those fail. Performs blocking file I/O.
+    pub fn refresh_client_cas(&self) {
         let mut tracked = self.client_cas.lock();
-        let loadable = {
-            let certs = self.file_certs.read();
-            let is_failing = |r: &&FileTlsCertRef| certs.failing.contains_key(&r.paths());
-            let mut failing = certs.configured.iter().filter(is_failing);
-            failing
-                .any(|r| r.load(true).is_ok())
-                .then(|| certs.configured.clone())
-        };
-        let file_certs_changed = loadable.is_some_and(|refs| self.reload_file_certs(refs));
         let files = ClientCaFiles::default();
         let cas_changed = client_cas_changed(&tracked, &files);
-        if file_certs_changed || cas_changed {
+        let certificate_expired = self.held_certificate_expired();
+        if cas_changed || certificate_expired {
             info!(
-                certificates = file_certs_changed,
-                client_cas = cas_changed,
-                "local TLS files changed; rebuilding TLS state"
+                cas_changed,
+                certificate_expired, "client CAs or certificates changed; rebuilding TLS state"
             );
             self.rebuild_with(&mut tracked, &files);
         }
+    }
+
+    /// Whether a held certificate that is being served has expired, and a valid one covers one of its
+    /// names. Without that, it stays like any other certificate that expires while in use.
+    fn held_certificate_expired(&self) -> bool {
+        let certs = self.certs.read();
+        let file_certs = self.file_certs.read();
+        let live = self.live_held.lock();
+        let is_valid = |c: &&StoredCert| !c.is_expired();
+        let expired = file_certs
+            .served
+            .iter()
+            .filter(|f| f.is_held() && live.contains(&f.cert.fingerprint) && f.cert.is_expired());
+        expired.flat_map(|f| &f.cert.sans).any(|san| {
+            certs
+                .values()
+                .chain(file_certs.served.iter().map(|f| &f.cert))
+                .filter(is_valid)
+                .any(|c| san_list_covers_domain(&c.sans, san))
+        })
+    }
+
+    /// Use configured certificate files that could not be loaded before, as soon as they can be.
+    /// Independent of configuration reloads. Performs blocking file I/O.
+    pub fn refresh_certificates(&self) {
+        let (configured, failing, revision) = {
+            let certs = self.file_certs.read();
+            let is_failing = |r: &&FileTlsCertRef| certs.failing.contains_key(&r.paths());
+            let failing: Vec<_> = certs
+                .configured
+                .iter()
+                .filter(is_failing)
+                .cloned()
+                .collect();
+            if failing.is_empty() {
+                return;
+            }
+            (certs.configured.clone(), failing, certs.revision)
+        };
+        if !failing.iter().any(|r| r.load(true).is_ok()) {
+            return;
+        }
+        let loaded = load_file_certs(&configured);
+        let mut tracked = self.client_cas.lock();
+        if self.file_certs.read().revision != revision {
+            // A reload has read the files meanwhile, perhaps later than this did.
+            return;
+        }
+        let changed = self.replace_file_certs(loaded);
+        if changed {
+            self.rebuild_with(&mut tracked, &ClientCaFiles::default());
+        }
         drop(tracked);
-        self.wake_worker(false, file_certs_changed);
+        self.wake_worker(false, changed);
     }
 
     /// Build the latest `SniCertResolver` + `TlsAcceptor` + optional `PerHostTlsConfig` and
@@ -841,48 +949,46 @@ impl AcmeManager {
         struct CertRole {
             /// 2 = explicit default store cert, 1 = @file/CLI static cert, 0 = ACME cert
             tier: u8,
+            /// Only serves names, or acts as the default, where no other certificate can.
             held: bool,
-            may_be_default: bool,
         }
         // Collect all active non-expired certs
         let mut active: Vec<(CertRole, String, &StoredCert)> =
             Vec::with_capacity(certs_guard.len() + file_certs_guard.served.len());
-        // Certificates that are only served until their replacement loads give way to configured ones.
-        let configured: Vec<&FileCert> = file_certs_guard
-            .served
-            .iter()
-            .filter(|f| f.held_for.is_empty() && !f.cert.is_expired())
-            .collect();
-        let has_configured_default = configured.iter().any(|f| f.cert_ref.is_default);
         for (idx, file) in file_certs_guard.served.iter().enumerate() {
-            let cert = &file.cert;
-            if !cert.is_expired() {
-                let held = !file.held_for.is_empty();
-                let is_default = file.cert_ref.is_default && !(held && has_configured_default);
-                let role = CertRole {
-                    tier: if is_default { 2 } else { 1 },
-                    held,
-                    may_be_default: is_default || !held || configured.is_empty(),
-                };
-                active.push((role, format!("__file__{idx}:{}", cert.fingerprint), cert));
-            }
+            let role = CertRole {
+                tier: if file.is_default() { 2 } else { 1 },
+                held: file.is_held(),
+            };
+            let key = format!("__file__{idx}:{}", file.cert.fingerprint);
+            active.push((role, key, &file.cert));
         }
         for (key, cert) in certs_guard.iter() {
-            if !cert.is_expired() {
-                let role = CertRole {
-                    tier: u8::from(key.starts_with("__static__:")),
-                    held: false,
-                    may_be_default: true,
-                };
-                active.push((role, key.clone(), cert));
-            }
+            let role = CertRole {
+                tier: u8::from(key.starts_with("__static__:")),
+                held: false,
+            };
+            active.push((role, key.clone(), cert));
         }
-        // Prefer explicit default store cert first, then newest `not_after_unix`, then static over ACME
+        active.retain(|(_, _, cert)| !cert.is_expired());
+        let others: Vec<&StoredCert> = active
+            .iter()
+            .filter(|(role, _, _)| !role.held)
+            .map(|(_, _, cert)| *cert)
+            .collect();
+        *self.live_held.lock() = active
+            .iter()
+            .filter(|(role, _, _)| role.held)
+            .map(|(_, _, cert)| cert.fingerprint.clone())
+            .collect();
+        // Held certificates last. Then prefer explicit default store cert first, then newest
+        // `not_after_unix`, then static over ACME
         active.sort_by(|a, b| {
             let a_store_def = a.0.tier == 2;
             let b_store_def = b.0.tier == 2;
-            b_store_def
-                .cmp(&a_store_def)
+            a.0.held
+                .cmp(&b.0.held)
+                .then_with(|| b_store_def.cmp(&a_store_def))
                 .then_with(|| b.2.not_after_unix.cmp(&a.2.not_after_unix))
                 .then_with(|| b.0.tier.cmp(&a.0.tier))
                 .then_with(|| a.1.cmp(&b.1))
@@ -895,22 +1001,21 @@ impl AcmeManager {
         for (role, _key, cert) in active {
             let mut hosts = Vec::new();
             for san in &cert.sans {
-                let replaced = role.held
-                    && configured
-                        .iter()
-                        .any(|f| san_list_covers_domain(&f.cert.sans, san));
+                let replaced =
+                    role.held && others.iter().any(|c| san_list_covers_domain(&c.sans, san));
                 if !replaced && seen_hosts.insert(san.clone()) {
                     hosts.push(san.clone());
                 }
             }
-            let is_default = if role.tier >= 1 && role.may_be_default && !has_default {
+            let may_be_default = !role.held || others.is_empty();
+            let is_default = if role.tier >= 1 && may_be_default && !has_default {
                 has_default = true;
                 true
             } else {
                 false
             };
             if hosts.is_empty() && !is_default {
-                if cert.sans.is_empty() && role.may_be_default && !has_default {
+                if cert.sans.is_empty() && may_be_default && !has_default {
                     has_default = true;
                     entries.push(PemCertEntry {
                         hosts: vec![],
@@ -1039,10 +1144,10 @@ impl AcmeManager {
                 .values()
                 .any(|c| !c.needs_renewal() && san_list_covers_domain(&c.sans, needed))
                 || file_certs.served.iter().any(|f| {
-                    let usable = if f.held_for.is_empty() {
-                        !f.cert.is_expired()
-                    } else {
+                    let usable = if f.is_held() {
                         !f.cert.expires_within(HELD_CERT_RESERVE)
+                    } else {
+                        !f.cert.is_expired()
                     };
                     usable && san_list_covers_domain(&f.cert.sans, needed)
                 })

@@ -58,18 +58,25 @@ impl Drop for Certs {
 
 impl Certs {
     fn new(name: &str, acme_directory: Option<String>) -> Self {
+        Self::with(name, |config, _| {
+            config.enabled = acme_directory.is_some();
+            config.directory_url = acme_directory.unwrap_or_default();
+        })
+    }
+
+    fn with(name: &str, configure: impl FnOnce(&mut AcmeManagerConfig, &std::path::Path)) -> Self {
         let dir = std::env::temp_dir().join(format!("axle_certs_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let mut config = AcmeManagerConfig {
+            tls_enabled: true,
+            email: "ops@example.com".into(),
+            storage_dir: dir.join("acme"),
+            ..Default::default()
+        };
+        configure(&mut config, &dir);
         let manager = AcmeManager::new(
-            AcmeManagerConfig {
-                tls_enabled: true,
-                enabled: acme_directory.is_some(),
-                email: "ops@example.com".into(),
-                directory_url: acme_directory.unwrap_or_default(),
-                storage_dir: dir.join("acme"),
-                ..Default::default()
-            },
+            config,
             Arc::new(AcmeChallengeStore::new()),
             Arc::new(ArcSwap::from_pointee(None)),
         )
@@ -175,18 +182,18 @@ fn replaced_certificates_are_served_until_the_new_files_load() {
     let generation = c.generation();
     let pair = generate_self_signed_pem_pair(A);
     let logs = logged(|| {
-        c.manager.refresh_tls_files();
+        c.manager.refresh_certificates();
         std::fs::write(c.path("a2", "crt"), "-----BEGIN CERT").unwrap();
-        c.manager.refresh_tls_files();
+        c.manager.refresh_certificates();
         c.write_pair("a2", &(pair.0.clone(), generate_self_signed_pem_pair(A).1));
-        c.manager.refresh_tls_files();
+        c.manager.refresh_certificates();
     });
     assert_eq!(logs, "", "checks are quiet");
     assert_eq!(c.generation(), generation, "and do not rebuild");
     assert_eq!(c.served(A).unwrap(), old_a);
 
     let new_a = c.write_pair("a2", &pair);
-    c.manager.refresh_tls_files();
+    c.manager.refresh_certificates();
     assert_eq!(
         c.served(A).unwrap(),
         new_a,
@@ -224,7 +231,7 @@ fn the_only_certificate_survives_every_kind_of_failure() {
         c.configure(&["=newer"]);
         assert_eq!(c.served(A).as_ref(), Some(&old), "{failure}");
         let newer = c.write("newer", A);
-        c.manager.refresh_tls_files();
+        c.manager.refresh_certificates();
         assert_eq!(c.served(A), Some(newer), "{failure}");
     }
 }
@@ -258,7 +265,7 @@ fn without_a_previous_certificate_nothing_is_served_until_the_files_load() {
     c.configure(&["a"]);
     assert_eq!(c.served(A), None);
     let cert = c.write("a", A);
-    c.manager.refresh_tls_files();
+    c.manager.refresh_certificates();
     assert_eq!(c.served(A), Some(cert));
 }
 
@@ -274,18 +281,167 @@ fn configured_certificates_take_precedence_over_replaced_ones() {
         assert_eq!(c.served(A).as_ref(), Some(&wildcard), "covered by it");
         assert_eq!(c.served("other.test").as_ref(), Some(&wildcard), "default");
     }
+}
 
-    let c = Certs::new("precedence_default", None);
-    let old_default = c.write("old", "default.test");
-    c.configure(&["=old"]);
-    let other = c.write("other", B);
-    c.configure(&["=missing", "other"]);
-    assert_eq!(c.served(B), Some(other));
-    assert_eq!(
-        c.served("other.test"),
-        Some(old_default),
-        "the new default is not there yet"
-    );
+#[test]
+fn a_replaced_certificate_gives_way_to_static_and_acme_certificates() {
+    // All of these expire earlier than the replaced one, which would win otherwise.
+    for (source, host) in [
+        ("static", A),
+        ("static", "*.example.com"),
+        ("acme", A),
+        ("acme", "*.example.com"),
+        ("static", B),
+        ("acme", B),
+        ("file", B),
+    ] {
+        let case = format!("{source}_{}", host.replace(['*', '.'], "_"));
+        let other = pair_expiring_in(host, 100 * 24 * HOUR);
+        let der = CertificateDer::from_pem_slice(other.0.as_bytes()).unwrap();
+        let der = Some(der.to_vec());
+        let c = Certs::with(&format!("way_{case}"), |config, dir| match source {
+            "static" => {
+                let (cert, key) = (dir.join("static.crt"), dir.join("static.key"));
+                std::fs::write(&cert, &other.0).unwrap();
+                std::fs::write(&key, &other.1).unwrap();
+                config.static_cert_path = Some(cert);
+                config.static_key_path = Some(key);
+            }
+            "acme" => {
+                config.enabled = true;
+                let storage =
+                    axle::acme::storage::AcmeStorage::new(config.storage_dir.clone()).unwrap();
+                storage
+                    .save_cert("stored", other.0.as_bytes(), other.1.as_bytes())
+                    .unwrap();
+            }
+            _ => {}
+        });
+        let old = c.write("old", A);
+        let configured: &[&str] = if source == "file" {
+            c.write_pair("other", &other);
+            &["other"]
+        } else {
+            &[]
+        };
+        c.configure(&[&["=old"], configured].concat());
+        assert_eq!(c.served(A).as_ref(), Some(&old), "{case}: configured");
+        c.configure(&[&["=missing"], configured].concat());
+        if host == B {
+            assert_eq!(c.served(A).as_ref(), Some(&old), "{case}: only this one");
+            assert_eq!(c.served(B), der, "{case}");
+        } else {
+            assert_eq!(c.served(A), der, "{case}");
+        }
+        assert_eq!(c.served("other.test"), der, "{case}: default");
+    }
+}
+
+#[test]
+fn a_replaced_certificate_that_expires_gives_way_without_another_change() {
+    let c = Certs::new("expires", None);
+    let short = c.write_pair("short", &pair_expiring_in(A, Duration::from_secs(6)));
+    let wildcard = c.write("wild", "*.example.com");
+    c.configure(&["short", "wild"]);
+    c.configure(&["missing"]);
+    c.manager.refresh_client_cas();
+    let generation = c.generation();
+    assert_eq!(c.served(A), Some(short), "the exact name wins");
+    c.manager.refresh_client_cas();
+    assert_eq!(c.generation(), generation, "nothing to do yet");
+
+    std::thread::sleep(Duration::from_secs(7));
+    c.manager.refresh_client_cas();
+    assert_eq!(c.served(A), Some(wildcard));
+    c.manager.refresh_client_cas();
+    assert_eq!(c.generation(), generation + 1, "only once");
+}
+
+#[test]
+fn unrelated_failures_do_not_prolong_the_use_of_a_replaced_certificate() {
+    let c = Certs::new("unrelated", None);
+    let old = c.write("old", A);
+    c.configure(&["old"]);
+    c.configure(&["new"]);
+    c.configure(&["new", "unrelated"]);
+    assert_eq!(c.served(A).as_ref(), Some(&old));
+    let new = c.write_pair("new", &pair_expiring_in(B, 100 * HOUR));
+    c.manager.refresh_certificates();
+    assert_eq!(c.served(B), Some(new));
+    assert_eq!(c.manager.active_certs_metadata().len(), 1, "old is gone");
+}
+
+#[test]
+fn the_previous_default_keeps_its_role_until_the_new_one_loads() {
+    let c = Certs::new("role", None);
+    let long = c.write("other", B);
+    let old = c.write_pair("old", &pair_expiring_in(A, 100 * HOUR));
+    c.configure(&["=old", "other"]);
+    let default = || c.served("other.test");
+    assert_eq!(default().as_ref(), Some(&old));
+    // Among ordinary certificates, the one that expires last would be the default.
+    c.configure(&["=new", "other", "old"]);
+    assert_eq!(default().as_ref(), Some(&old));
+    c.configure(&["=newer", "other", "old"]);
+    assert_eq!(default().as_ref(), Some(&old), "replaced once more");
+    let newer = c.write_pair("newer", &pair_expiring_in(A, 200 * HOUR));
+    c.manager.refresh_certificates();
+    assert_eq!(default(), Some(newer));
+
+    c.configure(&["=old", "other"]);
+    c.configure(&["other", "old"]);
+    assert_eq!(default(), Some(long), "no default is configured any more");
+}
+
+/// Checking many large files that are not certificates takes a while.
+#[test]
+fn client_cas_are_checked_while_certificate_files_are_being_read() {
+    let c = Certs::new("slow", None);
+    let ca = c.path("ca", "pem");
+    std::fs::write(&ca, generate_self_signed_pem_pair("ca.test").0).unwrap();
+    c.write("big", A);
+    std::fs::write(c.path("big", "crt"), "x\n".repeat(2 << 20)).unwrap();
+    let refs = vec![
+        FileTlsCertRef {
+            cert_file: c.path("big", "crt"),
+            key_file: c.path("big", "key"),
+            is_default: false,
+        };
+        12
+    ];
+    let options = axle::tls::TlsServerOptions {
+        default_client_auth: Some((vec![ca.clone()], true)),
+        ..Default::default()
+    };
+    // As the reload of a configuration does.
+    let reload = || {
+        let cas = [ca.clone()].into();
+        c.manager.update_desired_full(
+            Default::default(),
+            vec![],
+            Some(options.clone()),
+            refs.clone(),
+            cas,
+        );
+    };
+    reload();
+    let generation = c.generation();
+    let reading = std::sync::atomic::AtomicBool::new(true);
+    let checks: [&(dyn Fn() + Sync); 2] = [&reload, &|| c.manager.refresh_certificates()];
+    for (n, check) in checks.into_iter().enumerate() {
+        std::fs::write(&ca, generate_self_signed_pem_pair("ca.test").0).unwrap();
+        reading.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                check();
+                reading.store(false, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            c.manager.refresh_client_cas();
+            assert_eq!(c.generation(), generation + 1 + n as u64);
+            assert!(reading.load(Ordering::SeqCst), "did not wait for the files");
+        });
+    }
 }
 
 /// Counts the requests of an ACME client, which starts by fetching the directory.

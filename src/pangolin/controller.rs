@@ -451,22 +451,29 @@ pub fn spawn_pangolin_reconciler(
     let poll_interval = cfg.poll_interval.max(Duration::from_millis(200));
 
     // Separate from the poller, so that revoking a client CA does not wait for a Pangolin server that
-    // is slow, failing, or sending configuration that cannot be applied.
+    // is slow, failing, or sending configuration that cannot be applied. Separate from each other, so
+    // that it does not wait for a file system with certificates that does not answer either.
     if tls_mode {
-        let ca_acme = Arc::clone(&acme_manager);
-        let mut ca_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(poll_interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = ca_shutdown.changed() => break,
-                    _ = interval.tick() => {}
+        let refreshes: [fn(&AcmeManager); 2] = [
+            AcmeManager::refresh_client_cas,
+            AcmeManager::refresh_certificates,
+        ];
+        for refresh in refreshes {
+            let manager = Arc::clone(&acme_manager);
+            let mut stop = shutdown.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(poll_interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = interval.tick() => {}
+                    }
+                    let manager = Arc::clone(&manager);
+                    let _ = tokio::task::spawn_blocking(move || refresh(&manager)).await;
                 }
-                let acme_bg = Arc::clone(&ca_acme);
-                let _ = tokio::task::spawn_blocking(move || acme_bg.refresh_tls_files()).await;
-            }
-        });
+            });
+        }
     }
 
     // Spawn Pangolin polling & reconciliation worker
