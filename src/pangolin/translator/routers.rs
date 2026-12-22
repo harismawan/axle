@@ -1,4 +1,4 @@
-use super::http_middlewares::{compile_router_middlewares, RouterMwCompileCtx};
+use super::http_middlewares::{compile_router_middlewares, same_redis, RouterMwCompileCtx};
 use super::services::{build_backend_for_service, ServicePlan};
 use super::tls::{collect_cert_orders, collect_host_tls_options, HostTlsCollectOut};
 use super::*;
@@ -10,11 +10,11 @@ pub(super) struct HttpRouterTranslateAcc {
     pub(super) pangolin_extras: Vec<Option<CompiledPangolinEndpoint>>,
     pub(super) route_specs: Vec<(String, TraefikRule, i64, Option<ListenerProtocol>)>,
     pub(super) cert_orders: BTreeSet<DesiredCertOrder>,
-    pub(super) mtls_host_map: BTreeMap<String, (Vec<String>, bool)>,
-    pub(super) host_tls_map: BTreeMap<String, crate::tls::TlsServerOptions>,
+    pub(super) mtls_host_map: BTreeMap<String, (Arc<[String]>, bool)>,
+    pub(super) host_tls_map: BTreeMap<String, Arc<crate::tls::TlsServerOptions>>,
     pub(super) router_errors: HashMap<String, Vec<String>>,
     /// Single Redis backend shared by every `rateLimit.redis` middleware in this snapshot.
-    pub(super) rate_limit_redis: Option<crate::config::ClusterRedisConfig>,
+    pub(super) rate_limit_redis: Option<Arc<crate::config::ClusterRedisConfig>>,
 }
 
 struct RouterProtoEmitCtx<'a> {
@@ -211,7 +211,7 @@ fn translate_single_http_router(
 fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRouterTranslateAcc) {
     let mut mw_chain = compile_router_middlewares(
         &RouterMwCompileCtx {
-            router_name: ctx.router_name,
+            router_name: clip(ctx.router_name, 256),
             scope: ctx.scope,
             effective_proto: ctx.effective_proto,
             reg: ctx.reg,
@@ -228,7 +228,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
     {
         match &acc.rate_limit_redis {
             None => acc.rate_limit_redis = Some(redis),
-            Some(existing) if *existing == redis => {}
+            Some(existing) if same_redis(existing, &redis) => {}
             Some(_) => {
                 warn!(
                     router = %ctx.router_name,
@@ -240,11 +240,9 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         }
     }
 
-    let host_override = remove_case_insensitive(&mut mw_chain.req_headers, "host");
-    let clear_host = mw_chain
-        .remove_req_headers
-        .iter()
-        .any(|h| h.eq_ignore_ascii_case("host"));
+    let merged = Arc::clone(&mw_chain.headers);
+    let host_override = merged.host_override.as_deref();
+    let clear_host = merged.clear_host;
 
     let clean_service = strip_provider_suffix(&ctx.router.service);
     let is_noop_service =
@@ -287,7 +285,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
                     ctx.scope,
                     ctx.reg,
                     ctx.opts,
-                    host_override.as_deref(),
+                    host_override,
                     clear_host,
                 );
                 if plan.backends.is_empty() {
@@ -306,7 +304,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
                 ctx.scope,
                 ctx.reg,
                 ctx.opts,
-                host_override.as_deref(),
+                host_override,
                 clear_host,
             ),
             None => {
@@ -413,17 +411,16 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         listener_protocol: ctx.effective_proto,
         method: "ANY".to_string(),
         max_body_bytes: mw_chain.max_request_body_bytes,
-        compression: mw_chain.compression,
-        cors: mw_chain.cors,
         timeout: endpoint_timeout,
         output_encoding: OutputEncoding::NoOp,
         rate_limit: mw_chain.rate_limit,
         input_headers: Some(vec!["*".to_string()]),
         input_query_strings: Some(vec!["*".to_string()]),
-        request_headers: mw_chain.req_headers,
-        remove_request_headers: mw_chain.remove_req_headers,
-        set_response_headers: mw_chain.set_resp_headers,
-        remove_response_headers: mw_chain.remove_resp_headers,
+        precompiled: PrecompiledParts {
+            headers: Some(Arc::clone(&merged.headers)),
+            cors: mw_chain.cors,
+            compression: mw_chain.compression,
+        },
         redirect: mw_chain.redirect_cfg,
         static_status: effective_static_status,
         mirror,
@@ -457,7 +454,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         content_type_auto_detect: mw_chain.content_type_auto_detect,
         rate_limit_ip_strategy: mw_chain.rate_limit_ip_strategy,
         rate_limit_use_host: mw_chain.rate_limit_use_host,
-        secure_headers: mw_chain.secure_headers,
+        secure_headers: merged.secure_headers.clone(),
         grpc_web: mw_chain.grpc_web,
         grpc_web_cors: mw_chain.grpc_web_cors,
         observability: ctx
@@ -541,15 +538,4 @@ fn resolve_listener_protocol(
         (true, true) => ResolvedEntryPoints::Both,
         (false, false) => ResolvedEntryPoints::Unmatched,
     }
-}
-
-pub(super) fn remove_case_insensitive(
-    map: &mut HashMap<String, String>,
-    key_lower: &str,
-) -> Option<String> {
-    let found_key = map
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case(key_lower))
-        .cloned()?;
-    map.remove(&found_key)
 }

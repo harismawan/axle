@@ -12,13 +12,14 @@ use crate::acme::storage::{
 use crate::proxy::l7::client::UpstreamClient;
 use crate::server::TlsAcceptorHolder;
 use crate::tls::{
-    build_tls_acceptor_with_resolver_and_options, read_bounded_private_key_file,
-    read_bounded_tls_file, PemCertEntry, PerHostTlsConfig, PerHostTlsEntry, SniCertResolver,
-    TlsServerOptions, MAX_TLS_FILE_BYTES,
+    build_rejecting_tls_acceptor, build_tls_acceptor_with_client_cas, local_client_ca_files,
+    read_bounded_private_key_file, read_bounded_tls_file, same_host_tls_entries, ClientCaFiles,
+    PemCertEntry, PerHostTlsConfig, PerHostTlsEntry, SniCertResolver, TlsServerOptions,
+    MAX_TLS_FILE_BYTES,
 };
 use arc_swap::ArcSwap;
-use parking_lot::RwLock;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -98,14 +99,21 @@ pub struct FileTlsCertRef {
 
 impl DesiredCertOrder {
     pub fn all_domains(&self) -> Vec<String> {
+        let mut seen = HashSet::from([self.main.as_str()]);
         let mut out = vec![self.main.clone()];
-        for s in &self.sans {
-            if !out.contains(s) {
-                out.push(s.clone());
-            }
-        }
+        out.extend(self.sans.iter().filter(|s| seen.insert(s)).cloned());
         out
     }
+}
+
+/// Client CA files and the digests of the contents the live TLS state was built from (`None` when a
+/// file could not be read).
+type TrackedClientCas = BTreeMap<String, Option<[u8; 32]>>;
+
+fn client_cas_changed(tracked: &TrackedClientCas, files: &ClientCaFiles) -> bool {
+    tracked
+        .iter()
+        .any(|(path, loaded)| files.digest(path) != *loaded)
 }
 
 type PerHostTlsCallback = Arc<dyn Fn(Option<Arc<PerHostTlsConfig>>) + Send + Sync>;
@@ -126,6 +134,10 @@ pub struct AcmeManager {
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
     host_tls_entries: RwLock<Vec<PerHostTlsEntry>>,
     tls_options: RwLock<TlsServerOptions>,
+    /// The local client CA files in use. Held while rebuilding the TLS state, so a slower rebuild
+    /// cannot bring back CAs that a later one has dropped, and while replacing the settings a rebuild
+    /// reads, so it never sees half of them. Always locked before the locks of those settings.
+    client_cas: Mutex<TrackedClientCas>,
     notify: Notify,
     on_tls_updated: RwLock<Option<PerHostTlsCallback>>,
     orders_ok: AtomicU64,
@@ -214,6 +226,7 @@ impl AcmeManager {
             desired_orders: RwLock::new(BTreeSet::new()),
             host_tls_entries: RwLock::new(Vec::new()),
             tls_options: RwLock::new(TlsServerOptions::default()),
+            client_cas: Mutex::default(),
             notify: Notify::new(),
             on_tls_updated: RwLock::new(None),
             orders_ok: AtomicU64::new(0),
@@ -511,21 +524,40 @@ impl AcmeManager {
                 opts.default_client_auth = Some((cas, req));
                 PerHostTlsEntry {
                     host,
-                    options: opts,
+                    options: Arc::new(opts),
                 }
             })
             .collect();
-        self.update_desired_full(orders, host_entries, tls_options, Vec::new());
+        let client_ca_files = host_entries
+            .iter()
+            .map(|entry| &*entry.options)
+            .chain(tls_options.as_ref())
+            .flat_map(local_client_ca_files)
+            .cloned()
+            .collect();
+        self.update_desired_full(
+            orders,
+            host_entries,
+            tls_options,
+            Vec::new(),
+            client_ca_files,
+        );
     }
 
     /// Full TLS reconciliation update: desired ACME cert orders, per-host named `tls.options`,
     /// default `TlsServerOptions`, and `@file`-only `tls.certificates` / `tls.stores` references.
+    ///
+    /// `client_ca_files` lists every local client CA file used by any HTTP or TCP router. Changed
+    /// contents rebuild the TLS state even if the options, which only hold the paths, are equal:
+    /// this starts a new TLS generation for TCP routes, drops resumable sessions, and changes the
+    /// policy hash that open HTTPS connections are checked against. Performs blocking file I/O.
     pub fn update_desired_full(
         &self,
         orders: BTreeSet<DesiredCertOrder>,
         host_tls_entries: Vec<PerHostTlsEntry>,
         tls_options: Option<TlsServerOptions>,
         file_tls_certs: Vec<FileTlsCertRef>,
+        client_ca_files: BTreeSet<String>,
     ) {
         if !self.cfg.tls_enabled {
             return;
@@ -596,6 +628,7 @@ impl AcmeManager {
             }
         }
 
+        let mut tracked = self.client_cas.lock();
         let file_certs_changed = {
             let mut guard = self.file_certs.write();
             let same = guard.len() == loaded_file_certs.len()
@@ -616,7 +649,7 @@ impl AcmeManager {
         };
         let host_tls_changed = {
             let mut guard = self.host_tls_entries.write();
-            if *guard != host_tls_entries {
+            if !same_host_tls_entries(&guard, &host_tls_entries) {
                 *guard = host_tls_entries;
                 true
             } else {
@@ -643,18 +676,52 @@ impl AcmeManager {
                 false
             }
         };
-        if file_certs_changed || host_tls_changed || opts_changed {
-            self.rebuild_tls_acceptor();
+        *tracked = client_ca_files
+            .into_iter()
+            .map(|path| {
+                let loaded = tracked.get(&path).copied().flatten();
+                (path, loaded)
+            })
+            .collect();
+        let files = ClientCaFiles::default();
+        if file_certs_changed
+            || host_tls_changed
+            || opts_changed
+            || client_cas_changed(&tracked, &files)
+        {
+            self.rebuild_with(&mut tracked, &files);
         }
+        drop(tracked);
         if orders_changed && self.cfg.enabled {
             self.notify.notify_one();
         }
     }
 
+    /// Rebuild the TLS state if a client CA file in use has other contents than when it was last
+    /// loaded, or can be read again. Independent of configuration reloads, so that a CA can be
+    /// revoked while those fail. Performs blocking file I/O.
+    pub fn refresh_client_cas(&self) {
+        let mut tracked = self.client_cas.lock();
+        let files = ClientCaFiles::default();
+        if client_cas_changed(&tracked, &files) {
+            info!("client CA files changed; rebuilding TLS state");
+            self.rebuild_with(&mut tracked, &files);
+        }
+    }
+
     /// Build the latest `SniCertResolver` + `TlsAcceptor` + optional `PerHostTlsConfig` and
-    /// atomically swap them into live listeners. Never clobbers an active healthy `tls_holder`
-    /// with an empty resolver on error, and isolates per-host TLS option failures fail-closed.
+    /// atomically swap them into live listeners. If certificates were loaded but `SniCertResolver`
+    /// accepts none of them, the live ones are kept; if none were loaded or all have expired, the
+    /// resolver becomes empty and handshakes fail. Isolates per-host TLS option failures fail-closed.
     pub fn rebuild_tls_acceptor(&self) -> Option<Arc<PerHostTlsConfig>> {
+        self.rebuild_with(&mut self.client_cas.lock(), &ClientCaFiles::default())
+    }
+
+    fn rebuild_with(
+        &self,
+        tracked: &mut TrackedClientCas,
+        ca_files: &ClientCaFiles,
+    ) -> Option<Arc<PerHostTlsConfig>> {
         if !self.cfg.tls_enabled {
             return None;
         }
@@ -764,11 +831,13 @@ impl AcmeManager {
                     match SniCertResolver::from_pem_entries(&valid_entries) {
                         Ok(r) => Arc::new(r),
                         Err(e2) => {
+                            // Go on with the live certificates: TLS options and client CAs must
+                            // still take effect, or a revoked CA would stay trusted.
                             warn!(
                                 error = %e2,
-                                "no valid TLS certificates could be loaded; keeping previous live TLS acceptor"
+                                "none of the loaded TLS certificates can be served; keeping the live certificates"
                             );
-                            return None;
+                            self.sni_resolver.load_full()
                         }
                     }
                 }
@@ -779,10 +848,11 @@ impl AcmeManager {
         // Build the new `TlsAcceptor` BEFORE committing `sni_resolver` / `live_tls_options`.
         // If `tls_opts` contains incompatible TLS settings (e.g. TLS 1.2 max with TLS 1.3-only
         // ciphers/curves), fail closed rather than retaining a permissive previous acceptor.
-        let acceptor = match build_tls_acceptor_with_resolver_and_options(
+        let acceptor = match build_tls_acceptor_with_client_cas(
             Arc::clone(&resolver),
             None,
             &tls_opts,
+            ca_files,
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -791,22 +861,14 @@ impl AcmeManager {
                     "TLS options invalid while rebuilding acceptor; installing fail-closed TLS acceptor"
                 );
                 tls_opts.fail_closed = true;
-                match build_tls_acceptor_with_resolver_and_options(
-                    Arc::clone(&resolver),
-                    None,
-                    &tls_opts,
-                ) {
-                    Ok(a) => a,
-                    Err(e2) => {
-                        warn!(
-                            error = %e2,
-                            "failed to construct fail-closed TLS acceptor; keeping previous live TLS state"
-                        );
-                        return None;
-                    }
-                }
+                build_rejecting_tls_acceptor(&tls_opts)
             }
         };
+        // Before the new generation is visible: TCP routes read the files themselves from then on, and
+        // a change after this point must still be noticed.
+        for (path, loaded) in tracked.iter_mut() {
+            *loaded = ca_files.digest(path);
+        }
         self.sni_resolver.store(Arc::clone(&resolver));
         self.live_tls_options.store(Arc::new(tls_opts.clone()));
         self.tls_gen.fetch_add(1, Ordering::Release);
@@ -817,8 +879,12 @@ impl AcmeManager {
             || tls_opts.fail_closed
             || tls_opts.has_non_default_policy()
         {
-            let ph =
-                PerHostTlsConfig::build_with_per_host_options(resolver, &host_tls_guard, &tls_opts);
+            let ph = PerHostTlsConfig::build_with_client_cas(
+                resolver,
+                &host_tls_guard,
+                &tls_opts,
+                ca_files,
+            );
             ph.has_mtls_hosts().then(|| Arc::new(ph))
         } else {
             None

@@ -6,6 +6,7 @@ use crate::config::compiled::{CompiledEndpoint, CompiledPangolinEndpoint};
 use crate::middleware::auth::ClientCertIdentity;
 use crate::middleware::traefik_http::grpc_web;
 use crate::middleware::traefik_http::in_flight::InFlightGuard;
+use crate::regex_engine::OutputTooLong;
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
@@ -63,6 +64,13 @@ pub(super) enum PangolinChainOutcome {
         in_flight_guards: SmallVec<[InFlightGuard; 2]>,
     },
     Respond(Response<ProxyBody>),
+}
+
+#[cold]
+fn too_long_response(endpoint: &CompiledEndpoint, message: &str) -> PangolinChainOutcome {
+    let mut resp = error_json(StatusCode::URI_TOO_LONG, message);
+    endpoint.apply_response_headers(resp.headers_mut());
+    PangolinChainOutcome::Respond(resp)
 }
 
 fn strip_spoofed_auth_header(
@@ -618,7 +626,10 @@ pub(super) async fn execute_pangolin_chain(
             };
             let full_url = format!("{incoming_scheme}://{req_host}{pq}");
             for rr in &pg.redirect_regexes {
-                if let Some((status, location)) = rr.evaluate(&full_url, pq.as_ref()) {
+                let Ok(redirect) = rr.evaluate(&full_url, pq.as_ref()) else {
+                    return too_long_response(endpoint, "redirect target too long");
+                };
+                if let Some((status, location)) = redirect {
                     let mut resp = Response::builder()
                         .status(status)
                         .header(LOCATION, location)
@@ -684,9 +695,12 @@ pub(super) async fn execute_pangolin_chain(
     }
 
     // Apply ordered Traefik path rewrite operations (`stripPrefix`, `addPrefix`, `replacePathRegex`).
-    if let Some(rewritten) = pg.apply_path_ops_with_options(path, state.config.allow_encoded_slash)
-    {
-        pangolin_ov.get_or_insert_with(Box::default).path = Some(rewritten);
+    match pg.apply_path_ops_with_options(path, state.config.allow_encoded_slash) {
+        Ok(None) => {}
+        Ok(Some(rewritten)) => {
+            pangolin_ov.get_or_insert_with(Box::default).path = Some(rewritten);
+        }
+        Err(OutputTooLong) => return too_long_response(endpoint, "rewritten path too long"),
     }
 
     PangolinChainOutcome::Continue {

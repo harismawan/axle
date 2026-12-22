@@ -186,6 +186,13 @@ pub(super) fn compile_sticky_cookie(
     ))
 }
 
+/// Longest `Host` sent upstream: a DNS name (253 bytes) with a port.
+const MAX_HOST_BYTES: usize = 260;
+/// Health check settings are copied for every router that uses the service.
+const MAX_HEALTH_CHECK_PATH_BYTES: usize = 2048;
+const MAX_HEALTH_CHECK_METHOD_BYTES: usize = 32;
+const MAX_HEALTH_CHECK_HEADER_BYTES: usize = 8 * 1024;
+
 pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> {
     let grpc = match hc.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         None => false,
@@ -207,7 +214,10 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
             .map(str::trim)
             .filter(|p| !p.is_empty())?
     };
-    if !path.starts_with('/') || path.contains('#') || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    if !path.starts_with('/')
+        || path.contains('#')
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || path.len() > MAX_HEALTH_CHECK_PATH_BYTES
     {
         warn!(path = %clip(path, 128), "ignoring invalid Traefik loadBalancer.healthCheck.path");
         return None;
@@ -228,8 +238,8 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .and_then(|m| match http::Method::from_bytes(m.as_bytes()) {
-            Ok(_) => Some(m.to_string()),
-            Err(_) => {
+            Ok(_) if m.len() <= MAX_HEALTH_CHECK_METHOD_BYTES => Some(m.to_string()),
+            _ => {
                 warn!(method = %clip(m, 128), "ignoring invalid Traefik healthCheck.method");
                 None
             }
@@ -263,7 +273,10 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .and_then(|h| {
-            if h.parse::<http::uri::Authority>().is_ok() && http::HeaderValue::from_str(h).is_ok() {
+            if h.len() <= MAX_HOST_BYTES
+                && h.parse::<http::uri::Authority>().is_ok()
+                && http::HeaderValue::from_str(h).is_ok()
+            {
                 Some(h.to_string())
             } else {
                 warn!(hostname = %clip(h, 128), "ignoring invalid Traefik healthCheck.hostname");
@@ -272,35 +285,59 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         });
 
     let mut headers = HashMap::new();
+    let mut header_budget = MAX_HEALTH_CHECK_HEADER_BYTES;
+    let mut over_budget = 0usize;
+    let mut invalid: Vec<&str> = Vec::new();
     let mut header_keys: Vec<&String> = hc.headers.keys().collect();
     header_keys.sort();
     for k in header_keys {
         let v = &hc.headers[k];
+        // Counted like an HTTP/2 header list (RFC 9113 section 6.5.2).
+        let Some(left) = header_budget.checked_sub(k.len() + v.len() + 32) else {
+            over_budget += 1;
+            continue;
+        };
         let Ok(hn) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
-            warn!(header = %clip(k, 128), "skipping invalid Traefik healthCheck.headers name");
+            invalid.push(k);
             continue;
         };
         if is_forbidden_pangolin_header(hn.as_str()) {
-            warn!(header = %clip(k, 128), "skipping forbidden hop-by-hop Traefik healthCheck.headers entry");
+            invalid.push(k);
             continue;
         }
         if hn == http::header::HOST {
             let trimmed = v.trim();
             if trimmed.is_empty()
+                || trimmed.len() > MAX_HOST_BYTES
                 || trimmed.parse::<http::uri::Authority>().is_err()
                 || http::HeaderValue::from_str(trimmed).is_err()
             {
-                warn!(header = %clip(k, 128), value = %clip(v, 128), "skipping invalid Host entry in Traefik healthCheck.headers");
+                invalid.push(k);
                 continue;
             }
             headers.insert(hn.as_str().to_string(), trimmed.to_string());
+            header_budget = left;
             continue;
         }
         if http::HeaderValue::from_str(v).is_err() {
-            warn!(header = %clip(k, 128), "skipping invalid Traefik healthCheck.headers value");
+            invalid.push(k);
             continue;
         }
         headers.insert(hn.as_str().to_string(), v.clone());
+        header_budget = left;
+    }
+    if let Some(first) = invalid.first() {
+        warn!(
+            count = invalid.len(),
+            header = %clip(first, 128),
+            "skipping Traefik healthCheck.headers entries with an invalid or hop-by-hop/framing name or an invalid value"
+        );
+    }
+    if over_budget > 0 {
+        warn!(
+            count = over_budget,
+            "skipping Traefik healthCheck.headers entries beyond {MAX_HEALTH_CHECK_HEADER_BYTES} bytes"
+        );
     }
 
     let (expected_status, accept_2xx_3xx) = match hc.status {
@@ -333,6 +370,81 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         method,
         unhealthy_interval,
     })
+}
+
+/// Certificates of a `serversTransport`, checked by loading them.
+#[derive(Default)]
+pub(super) struct TransportTls {
+    ca_files: Vec<String>,
+    ca_pems: crate::config::PemBundles,
+    client_cert_file: Option<String>,
+    client_key_file: Option<String>,
+    /// Why the client certificate cannot be used. Plain-HTTP servers never load it, so this only
+    /// fails services that connect with TLS.
+    client_cert_error: Option<String>,
+}
+
+fn compile_transport_tls(
+    t: &TraefikHttpServersTransport,
+    t_scope: ProviderScope,
+    budget: &ResolutionBudget<'_>,
+) -> Result<Arc<TransportTls>, String> {
+    let ca_bytes = t.root_cas.iter().map(String::len).sum();
+    if !budget.charge(t.root_cas.len(), ca_bytes) {
+        return Err("rootCAs are too large".into());
+    }
+    let mut tls = TransportTls::default();
+    let mut ca_pems = Vec::new();
+    for raw_ca in &t.root_cas {
+        let entry = raw_ca.trim();
+        if entry.is_empty() {
+            return Err("empty entry in rootCAs".into());
+        }
+        if entry.contains("-----BEGIN ") {
+            crate::tls::load_root_cert_store_from_bytes(
+                entry.as_bytes(),
+                "inline rootCA",
+                "serversTransport.rootCAs",
+            )
+            .map_err(|e| e.to_string())?;
+            ca_pems.push(entry.to_string());
+        } else {
+            if t_scope == ProviderScope::Http {
+                return Err("remote @http rootCAs may only contain inline PEM certificates, not local file paths".into());
+            }
+            crate::tls::load_root_cert_store(entry, "serversTransport.rootCAs")
+                .map_err(|e| e.to_string())?;
+            tls.ca_files.push(entry.to_string());
+        }
+    }
+    tls.ca_pems = ca_pems.into();
+
+    if !t.certificates.is_empty() && t_scope == ProviderScope::Http {
+        return Err("remote @http certificates are disallowed (local filesystem paths)".into());
+    }
+    for cert in &t.certificates {
+        let cf = cert.cert_file.trim();
+        let kf = cert.key_file.trim();
+        if cf.is_empty() || kf.is_empty() {
+            return Err("certificates entry missing certFile or keyFile".into());
+        }
+        let (cert_pem, key_pem) = read_transport_client_cert_pair(cf, kf)?;
+        if tls.client_cert_file.is_none() {
+            // The backend's TLS client would refuse a mismatch, and with it the whole reload.
+            tls.client_cert_error =
+                crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, cf)
+                    .err()
+                    .map(|e| e.to_string());
+            tls.client_cert_file = Some(cf.to_string());
+            tls.client_key_file = Some(kf.to_string());
+        } else {
+            debug!(
+                cert_file = %cf,
+                "multiple serversTransport.certificates entries configured; using first client certificate pair"
+            );
+        }
+    }
+    Ok(Arc::new(tls))
 }
 
 /// Read and validate a client certificate/key file pair, returning the raw PEM bytes.
@@ -370,6 +482,26 @@ pub(super) fn read_transport_client_cert_pair(
 
 use crate::util::{gcd_u128, lcm_u128};
 
+/// Hide credentials, the query and the fragment of a rejected server URL.
+fn redact_server_url(url: &str) -> String {
+    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+    if scheme.is_some_and(|s| !s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return "[REDACTED]".into();
+    }
+    let Some(i) = url.find(['?', '#']) else {
+        return crate::config::redact_url_userinfo(url).into_owned();
+    };
+    // With an `@` after it, this may be the query or a character of the password.
+    if url[i..].contains('@') {
+        return match scheme {
+            Some(scheme) => format!("{scheme}://[REDACTED]"),
+            None => "[REDACTED]".into(),
+        };
+    }
+    let before = crate::config::redact_url_userinfo(&url[..i]);
+    format!("{before}{}[REDACTED]", &url[i..=i])
+}
+
 #[derive(Clone, Copy)]
 struct ServiceResolveCtx<'a> {
     reg: &'a ScopedRegistry<'a>,
@@ -387,8 +519,9 @@ impl ServiceResolveCtx<'_> {
     }
 }
 
-/// Length of the serialized backends: unlike a sum over chosen fields, it cannot miss one.
-fn backend_config_bytes(plan: &ServicePlan) -> usize {
+/// Length of the serialized backends: unlike a sum over chosen fields, it cannot miss one. Inline
+/// CA certificates are left out because all copies of a plan share them.
+fn backend_config_bytes(plan: &mut ServicePlan) -> usize {
     struct Counter(usize);
     impl std::io::Write for Counter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -399,6 +532,25 @@ fn backend_config_bytes(plan: &ServicePlan) -> usize {
             Ok(())
         }
     }
+    fn swap_ca_pems(plan: &mut ServicePlan, pems: &mut [crate::config::PemBundles]) {
+        let tls = plan
+            .backends
+            .iter_mut()
+            .chain(&mut plan.fallback_backends)
+            .chain(plan.mirror.iter_mut().map(|m| &mut m.backend))
+            .chain(plan.extra_mirrors.iter_mut().map(|m| &mut m.backend))
+            .filter_map(|b| b.tls.as_mut());
+        for (tls, pems) in tls.zip(pems) {
+            std::mem::swap(&mut tls.ca_pems, pems);
+        }
+    }
+    let backends = plan.backends.len()
+        + plan.fallback_backends.len()
+        + usize::from(plan.mirror.is_some())
+        + plan.extra_mirrors.len();
+    let mut ca_pems = vec![Default::default(); backends];
+    swap_ca_pems(plan, &mut ca_pems);
+
     let mut counter = Counter(0);
     let parts = (
         &plan.backends,
@@ -406,10 +558,12 @@ fn backend_config_bytes(plan: &ServicePlan) -> usize {
         &plan.mirror,
         &plan.extra_mirrors,
     );
-    match serde_json::to_writer(&mut counter, &parts) {
+    let bytes = match serde_json::to_writer(&mut counter, &parts) {
         Ok(()) => counter.0,
         Err(_) => usize::MAX,
-    }
+    };
+    swap_ca_pems(plan, &mut ca_pems);
+    bytes
 }
 
 /// Charge for reading `svc` itself, excluding the services it references. Entry counts come first
@@ -481,7 +635,7 @@ fn resolve_service_plan(
     if plan.cyclic {
         return Rc::new(plan);
     }
-    plan.bytes = backend_config_bytes(&plan);
+    plan.bytes = backend_config_bytes(&mut plan);
     if svc.load_balancer.is_some() && !ctx.budget.charge_done(plan.bytes) {
         plan = ServicePlan::invalid();
     }
@@ -540,7 +694,6 @@ fn build_load_balancer_plan(
         opts,
         host_override,
         clear_host,
-        budget,
         ..
     } = ctx;
     let mut plain_host_urls = Vec::new();
@@ -548,47 +701,44 @@ fn build_load_balancer_plan(
     let mut saw_http = false;
     let mut saw_https = false;
 
+    let mut skipped: Vec<(&str, &str)> = Vec::new();
+    let mut skip = |url, reason| {
+        skipped.push((url, reason));
+        None
+    };
     let weighted_hosts: Vec<HostEntry> = lb
         .servers
         .iter()
         .filter_map(|s| {
             let raw = s.url.trim().trim_end_matches('/');
-            if raw.is_empty() || raw.contains('#') || raw.bytes().any(|b| b.is_ascii_whitespace()) {
-                if !raw.is_empty() {
-                    warn!(url = %crate::config::redact_url_userinfo(raw), "skipping malformed Pangolin backend server URL");
-                }
+            if raw.is_empty() {
                 return None;
             }
+            if raw.contains('#') || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+                return skip(raw, "malformed");
+            }
             let Ok(u) = raw.parse::<http::Uri>() else {
-                warn!(url = %crate::config::redact_url_userinfo(raw), "skipping malformed Pangolin backend server URL");
-                return None;
+                return skip(raw, "malformed");
             };
             let (scheme_lower, is_h2c, is_https) = match u.scheme_str() {
                 Some(sc) if sc.eq_ignore_ascii_case("http") => ("http", false, false),
                 Some(sc) if sc.eq_ignore_ascii_case("https") => ("https", false, true),
                 Some(sc) if sc.eq_ignore_ascii_case("h2c") => ("http", true, false),
                 _ => {
-                    warn!(url = %crate::config::redact_url_userinfo(raw), "skipping unsupported Pangolin backend server URL scheme");
-                    return None;
+                    return skip(raw, "unsupported scheme");
                 }
             };
             let Some(auth) = u.authority() else {
-                warn!(url = %crate::config::redact_url_userinfo(raw), "skipping malformed Pangolin backend server URL (missing authority)");
-                return None;
+                return skip(raw, "missing authority");
             };
             if u.query().is_some() {
-                warn!(url = %crate::config::redact_url_userinfo(raw), "skipping malformed Pangolin backend server URL (query not permitted)");
-                return None;
+                return skip(raw, "query not permitted");
             }
             let base_path = if s.preserve_path == Some(true) {
                 let p = u.path().trim_end_matches('/');
                 if !p.is_empty() {
                     if crate::config::compiled::validate_request_path(p).is_err() {
-                        warn!(
-                            url = %crate::config::redact_url_userinfo(raw),
-                            "skipping Pangolin backend server URL with unsafe preservePath base path"
-                        );
-                        return None;
+                        return skip(raw, "unsafe preservePath base path");
                     }
                     p
                 } else {
@@ -612,6 +762,16 @@ fn build_load_balancer_plan(
             })
         })
         .collect();
+
+    if let Some((url, reason)) = skipped.first() {
+        warn!(
+            provider = svc_scope.tag(),
+            url = %clip(&redact_server_url(url), 256),
+            reason,
+            count = skipped.len(),
+            "skipping invalid Pangolin backend server URLs"
+        );
+    }
 
     if weighted_hosts.is_empty() {
         return ServicePlan::status(503);
@@ -662,10 +822,7 @@ fn build_load_balancer_plan(
         None => None,
     };
 
-    let mut ca_files: Vec<String> = Vec::new();
-    let mut ca_pems: Vec<String> = Vec::new();
-    let mut client_cert_file: Option<String> = None;
-    let mut client_key_file: Option<String> = None;
+    let mut transport_tls: Arc<TransportTls> = Arc::default();
     let mut server_name: Option<String> = None;
     let mut explicit_insecure: Option<bool> = None;
     let mut http1_only = false;
@@ -695,97 +852,26 @@ fn build_load_balancer_plan(
                 if rustls::pki_types::ServerName::try_from((*sn).to_string()).is_ok() {
                     true
                 } else {
-                    warn!(server_name = %sn, "ignoring invalid Pangolin serversTransport serverName");
+                    warn!(server_name = %clip(sn, 128), "ignoring invalid Pangolin serversTransport serverName");
                     false
                 }
             })
             .map(String::from);
 
-        // Parsing repeats for every router and may leave nothing in the plan to charge for.
-        let ca_bytes = t.root_cas.iter().map(String::len).sum();
-        if !budget.charge(t.root_cas.len(), ca_bytes) {
-            return ServicePlan::invalid();
-        }
-        for raw_ca in &t.root_cas {
-            let entry = raw_ca.trim();
-            if entry.is_empty() {
+        // Parsed once for all routers, so charged to the provider and not to the router that
+        // happens to come first.
+        let tls = reg.shared.transport_tls.compile(t, || {
+            compile_transport_tls(t, t_scope, &reg.service_budget(t_scope))
+        });
+        match tls {
+            Ok(tls) => transport_tls = tls,
+            Err(e) => {
                 warn!(
                     provider = t_scope.tag(),
-                    "empty entry in serversTransport.rootCAs; failing closed with 503"
+                    error = %e,
+                    "invalid serversTransport; failing closed with 503"
                 );
                 return ServicePlan::invalid();
-            }
-            if entry.contains("-----BEGIN ") {
-                if let Err(e) = crate::tls::load_root_cert_store_from_bytes(
-                    entry.as_bytes(),
-                    "inline rootCA",
-                    "serversTransport.rootCAs",
-                ) {
-                    warn!(
-                        provider = t_scope.tag(),
-                        error = %e,
-                        "invalid inline PEM in serversTransport.rootCAs; failing closed with 503"
-                    );
-                    return ServicePlan::invalid();
-                }
-                ca_pems.push(entry.to_string());
-            } else {
-                if t_scope == ProviderScope::Http {
-                    warn!(
-                        provider = t_scope.tag(),
-                        "remote @http serversTransport.rootCAs may only contain inline PEM certificates, not local file paths; failing closed with 503"
-                    );
-                    return ServicePlan::invalid();
-                }
-                if let Err(e) = crate::tls::load_root_cert_store(entry, "serversTransport.rootCAs")
-                {
-                    warn!(
-                        provider = t_scope.tag(),
-                        path = %entry,
-                        error = %e,
-                        "failed to load @file serversTransport.rootCAs file; failing closed with 503"
-                    );
-                    return ServicePlan::invalid();
-                }
-                ca_files.push(entry.to_string());
-            }
-        }
-
-        if !t.certificates.is_empty() {
-            if t_scope == ProviderScope::Http {
-                warn!(
-                    provider = t_scope.tag(),
-                    "remote @http serversTransport.certificates is disallowed (local filesystem paths); failing closed with 503"
-                );
-                return ServicePlan::invalid();
-            }
-            for cert in &t.certificates {
-                let cf = cert.cert_file.trim();
-                let kf = cert.key_file.trim();
-                if cf.is_empty() || kf.is_empty() {
-                    warn!(
-                        provider = t_scope.tag(),
-                        "serversTransport.certificates entry missing certFile or keyFile; failing closed with 503"
-                    );
-                    return ServicePlan::invalid();
-                }
-                if let Err(e) = read_transport_client_cert_pair(cf, kf) {
-                    warn!(
-                        provider = t_scope.tag(),
-                        error = %e,
-                        "invalid @file serversTransport.certificates pair; failing closed with 503"
-                    );
-                    return ServicePlan::invalid();
-                }
-                if client_cert_file.is_none() {
-                    client_cert_file = Some(cf.to_string());
-                    client_key_file = Some(kf.to_string());
-                } else {
-                    debug!(
-                        cert_file = %cf,
-                        "multiple serversTransport.certificates entries configured; using first client certificate pair"
-                    );
-                }
             }
         }
 
@@ -875,6 +961,7 @@ fn build_load_balancer_plan(
     let (preserve_host, host_header) = if let Some(explicit_host) = host_override {
         let trimmed = explicit_host.trim();
         if !trimmed.is_empty()
+            && trimmed.len() <= MAX_HOST_BYTES
             && http::HeaderValue::from_str(trimmed).is_ok()
             && trimmed.parse::<http::uri::Authority>().is_ok()
         {
@@ -889,12 +976,31 @@ fn build_load_balancer_plan(
         (true, None)
     };
 
-    let health_check = lb.health_check.as_ref().and_then(translate_health_check);
+    let health_check = lb.health_check.as_ref().and_then(|hc| {
+        reg.shared
+            .health_checks
+            .get(hc, || translate_health_check(hc))
+    });
     let any_https = saw_https
         || health_check
             .as_ref()
             .and_then(|hc| hc.scheme.as_deref())
             .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+    let TransportTls {
+        ca_files,
+        ca_pems,
+        client_cert_file,
+        client_key_file,
+        client_cert_error,
+    } = &*transport_tls;
+    if let Some(error) = client_cert_error.as_ref().filter(|_| any_https) {
+        warn!(
+            provider = svc_scope.tag(),
+            error = %clip(error, 512),
+            "unusable serversTransport client certificate; failing closed with 503"
+        );
+        return ServicePlan::invalid();
+    }
     let has_custom_root_cas = !ca_files.is_empty() || !ca_pems.is_empty();
     let tls_cfg = if any_https {
         let insecure = match explicit_insecure {
@@ -910,10 +1016,10 @@ fn build_load_balancer_plan(
         if insecure || server_name.is_some() || has_custom_root_cas || client_cert_file.is_some() {
             Some(BackendTlsConfig {
                 ca_file: None,
-                ca_files,
-                ca_pems,
-                client_cert_file,
-                client_key_file,
+                ca_files: ca_files.clone(),
+                ca_pems: ca_pems.clone(),
+                client_cert_file: client_cert_file.clone(),
+                client_key_file: client_key_file.clone(),
                 server_name,
                 insecure_skip_verify: insecure,
             })
@@ -1358,6 +1464,48 @@ fn build_failover_plan(
             } else {
                 ServicePlan::status(503)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_server_url;
+
+    #[test]
+    fn rejected_server_urls_hide_credentials_query_and_fragment() {
+        for (url, logged) in [
+            ("ftp://10.0.0.5/a", "ftp://10.0.0.5/a"),
+            ("ftp://u:SECRET@10.0.0.5/a", "ftp://[REDACTED]@10.0.0.5/a"),
+            (
+                "http://10.0.0.5/hook?key=SECRET",
+                "http://10.0.0.5/hook?[REDACTED]",
+            ),
+            (
+                "http://u:SECRET@10.0.0.5/a#SECRET",
+                "http://[REDACTED]@10.0.0.5/a#[REDACTED]",
+            ),
+            (
+                "http://10.0.0.5/hook?notify=ops@example.com&key=SECRET",
+                "http://[REDACTED]",
+            ),
+            (
+                "http://10.0.0.5/hook#ops@example.com&key=SECRET",
+                "http://[REDACTED]",
+            ),
+            ("http://u:SEC?RET@10.0.0.5/a", "http://[REDACTED]"),
+            (
+                "http://u:SEC?RET@10.0.0.5/a?key=SECRET",
+                "http://[REDACTED]",
+            ),
+            ("admin:SECRET@http://10.0.0.5", "[REDACTED]"),
+            ("admin:SECRET@http://10.0.0.5?key=SECRET", "[REDACTED]"),
+            ("admin:SECRET@http://10.0.0.5/?x=a@b", "[REDACTED]"),
+            ("u:SECRET@host/a", "[REDACTED]@host/a"),
+            ("u:SECRET@host?x=a@b", "[REDACTED]"),
+            ("u:SECRET@x://host?x=a@b", "[REDACTED]"),
+        ] {
+            assert_eq!(redact_server_url(url), logged, "{url}");
         }
     }
 }

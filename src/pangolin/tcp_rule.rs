@@ -4,7 +4,7 @@
 use crate::pangolin::regex::SimpleRegex;
 use crate::pangolin::rule::{
     compile_ci_host_regexes, compile_client_ip_nets, compile_v2_host_regexes,
-    extract_domains_from_host_regex, parse_bool_rule, BoolRuleAst, RuleSyntax,
+    extract_domains_from_host_regex, parse_bool_rule, BoolRuleAst, DomainSet, RuleSyntax,
 };
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -95,9 +95,9 @@ impl TraefikTcpRule {
     /// Extract exact and wildcard DNS domains from `HostSNI(...)` and `HostSNIRegexp(...)`
     /// clauses for ACME certificate orders and per-host mTLS matching (excluding `*`).
     pub fn extract_domains(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = DomainSet::default();
         collect_tcp_domains(&self.expr, &mut out);
-        out
+        out.into_vec()
     }
 }
 
@@ -134,7 +134,7 @@ fn expr_needs_sni(expr: &TcpRuleExpr) -> bool {
     }
 }
 
-fn collect_tcp_domains(expr: &TcpRuleExpr, out: &mut Vec<String>) {
+fn collect_tcp_domains(expr: &TcpRuleExpr, out: &mut DomainSet) {
     match expr {
         TcpRuleExpr::And(items) | TcpRuleExpr::Or(items) => {
             for item in items {
@@ -145,8 +145,8 @@ fn collect_tcp_domains(expr: &TcpRuleExpr, out: &mut Vec<String>) {
         TcpRuleExpr::HostSni { hosts, .. } => {
             for h in hosts {
                 let norm = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                if !norm.is_empty() && norm != "*" && !out.contains(&norm) {
-                    out.push(norm);
+                if !norm.is_empty() && norm != "*" {
+                    out.insert(norm);
                 }
             }
         }

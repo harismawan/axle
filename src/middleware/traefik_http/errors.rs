@@ -5,8 +5,7 @@ use crate::config::{BackendConfig, ServerConfig};
 use crate::pangolin::traefik_types::TraefikErrors;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{
-    build_custom_upstream_client_with_mode, parse_connection_headers, UpstreamBody, UpstreamClient,
-    UpstreamProtocolMode,
+    parse_connection_headers, ParsedUpstreamTls, UpstreamBody, UpstreamClient, UpstreamProtocolMode,
 };
 use crate::proxy::l7::{full_body, ProxyBody};
 use http::header::{HeaderMap, HeaderName, HeaderValue, HOST};
@@ -21,14 +20,15 @@ const ERROR_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct CompiledErrors {
-    ranges: Vec<(u16, u16)>,
+    ranges: Arc<[(u16, u16)]>,
     /// `statusRewrites` sorted narrowest range first so exact codes win over broad ranges.
-    rewrites: Vec<((u16, u16), StatusCode)>,
-    query_template: String,
-    hosts: Vec<String>,
+    rewrites: Arc<[((u16, u16), StatusCode)]>,
+    query_template: Arc<str>,
+    hosts: Arc<[String]>,
     preserve_host: bool,
     host_header: Option<HeaderValue>,
     rr_counter: Arc<AtomicUsize>,
+    tls: Option<Arc<ParsedUpstreamTls>>,
     custom_client: Option<UpstreamClient>,
 }
 
@@ -69,9 +69,11 @@ fn parse_status_range(raw: &str) -> Result<(u16, u16), String> {
 }
 
 impl CompiledErrors {
-    pub fn compile(
+    /// `tls` holds the parsed `backend.tls`, which several middlewares may share.
+    pub(crate) fn compile(
         cfg: &TraefikErrors,
         backend: &BackendConfig,
+        tls: Option<Arc<ParsedUpstreamTls>>,
         server_cfg: &ServerConfig,
     ) -> Result<Self, String> {
         if cfg.status.is_empty() {
@@ -123,29 +125,31 @@ impl CompiledErrors {
             .as_deref()
             .and_then(|h| HeaderValue::from_str(h).ok());
 
-        let custom_client = if let Some(tls_cfg) = &backend.tls {
-            Some(
-                build_custom_upstream_client_with_mode(
-                    server_cfg,
-                    tls_cfg,
-                    UpstreamProtocolMode::Auto,
-                )
-                .map_err(|e| format!("failed to build errors service TLS client: {e}"))?,
-            )
-        } else {
-            None
-        };
-
         Ok(Self {
-            ranges,
-            rewrites,
-            query_template,
-            hosts,
+            ranges: ranges.into(),
+            rewrites: rewrites.into(),
+            query_template: query_template.into(),
+            hosts: hosts.into(),
             preserve_host: backend.preserve_host,
             host_header,
-            rr_counter: Arc::new(AtomicUsize::new(0)),
-            custom_client,
-        })
+            rr_counter: Arc::default(),
+            tls,
+            custom_client: None,
+        }
+        .with_own_state(server_cfg))
+    }
+
+    /// The same settings with a separate round-robin position and connection pool, for another
+    /// router.
+    pub(crate) fn with_own_state(&self, server_cfg: &ServerConfig) -> Self {
+        Self {
+            rr_counter: Arc::default(),
+            custom_client: self
+                .tls
+                .as_ref()
+                .map(|tls| tls.build_client(server_cfg, UpstreamProtocolMode::Auto)),
+            ..self.clone()
+        }
     }
 
     #[inline]
@@ -295,5 +299,38 @@ mod tests {
         let mut legit = HeaderMap::new();
         legit.insert("x-axle-error-page", recursion_guard_token().clone());
         assert!(CompiledErrors::has_recursion_guard(&legit));
+    }
+
+    #[test]
+    fn routers_sharing_an_error_page_keep_their_own_state() {
+        let backend = BackendConfig {
+            hosts: vec![crate::config::HostEntry::Url("https://127.0.0.1:1".into())],
+            tls: Some(crate::config::BackendTlsConfig {
+                insecure_skip_verify: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cfg = TraefikErrors {
+            status: vec!["500-599".into()],
+            ..Default::default()
+        };
+        let tls = ParsedUpstreamTls::parse(backend.tls.as_ref().unwrap()).unwrap();
+        let a = CompiledErrors::compile(
+            &cfg,
+            &backend,
+            Some(Arc::new(tls)),
+            &ServerConfig::default(),
+        )
+        .unwrap();
+        let b = a.with_own_state(&ServerConfig::default());
+        assert!(Arc::ptr_eq(&a.hosts, &b.hosts) && Arc::ptr_eq(&a.ranges, &b.ranges));
+        assert!(Arc::ptr_eq(
+            a.tls.as_ref().unwrap(),
+            b.tls.as_ref().unwrap()
+        ));
+        assert!(a.custom_client.is_some() && b.custom_client.is_some());
+        a.rr_counter.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(b.rr_counter.load(Ordering::Relaxed), 0);
     }
 }

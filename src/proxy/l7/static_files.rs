@@ -1900,17 +1900,18 @@ fn static_error(status: StatusCode, msg: &str, is_head: bool) -> Response<ProxyB
 }
 
 fn negotiate_default_precompressed_ordered(req_headers: &HeaderMap) -> SmallVec<[Encoding; 2]> {
-    let default_comp = CompiledCompression {
-        enabled: true,
-        min_bytes: 0,
-        gzip: true,
-        brotli: true,
-        excluded_content_types: Vec::new(),
-        included_content_types: Vec::new(),
-        default_encoding: None,
-        prefer_gzip: false,
-    };
-    default_comp.negotiate_ordered(req_headers)
+    static DEFAULT: std::sync::LazyLock<CompiledCompression> =
+        std::sync::LazyLock::new(|| CompiledCompression {
+            enabled: true,
+            min_bytes: 0,
+            gzip: true,
+            brotli: true,
+            excluded_content_types: Default::default(),
+            included_content_types: Default::default(),
+            default_encoding: None,
+            prefer_gzip: false,
+        });
+    DEFAULT.negotiate_ordered(req_headers)
 }
 
 fn build_not_modified_response(

@@ -9,6 +9,7 @@ mod l4;
 mod registry;
 mod routers;
 mod services;
+mod shared;
 mod tls;
 
 #[cfg(test)]
@@ -21,12 +22,14 @@ use http_middlewares::{
 pub(crate) use l4::resolve_l4_entrypoint_port;
 use l4::*;
 use registry::*;
-use routers::{remove_case_insensitive, translate_http_routers, HttpRouterTranslateAcc};
+use routers::{translate_http_routers, HttpRouterTranslateAcc};
+use shared::*;
 use tls::*;
 
 use crate::acme::manager::{DesiredCertOrder, FileTlsCertRef};
 use crate::config::compiled::{
-    CompiledPangolinEndpoint, CompiledPathOp, CompiledStickyCookie, CookieSameSite,
+    CompiledPangolinEndpoint, CompiledPathOp, CompiledRedirectRegex, CompiledStickyCookie,
+    CookieSameSite, PrecompiledParts, StaticHeaders,
 };
 use crate::config::{
     BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig, CorsConfig,
@@ -35,6 +38,8 @@ use crate::config::{
     ServerConfig,
 };
 use crate::middleware::badger::{BadgerConfig, CompiledBadger};
+use crate::middleware::compression::CompiledCompression;
+use crate::middleware::cors::CompiledCors;
 use crate::middleware::crowdsec::CompiledCrowdSec;
 use crate::middleware::geoblock::CompiledGeoBlock;
 use crate::middleware::traefik_http::basic_auth::CompiledBasicAuth;
@@ -48,7 +53,7 @@ use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };
 use crate::pangolin::regex::SimpleRegex;
-use crate::pangolin::rule::{RuleSyntax, TraefikRule};
+use crate::pangolin::rule::{DomainSet, RuleSyntax, TraefikRule};
 use crate::pangolin::tcp_rule::TraefikTcpRule;
 use crate::pangolin::traefik_types::{
     strip_provider_suffix, TraefikCircuitBreaker, TraefikDynamicConfig, TraefikHealthCheck,
@@ -108,6 +113,38 @@ fn abbreviate_keys<S: AsRef<str>>(keys: impl IntoIterator<Item = S>) -> Vec<Stri
         .collect()
 }
 
+/// Limits the log lines about one router's middlewares. A router can repeat a broken reference any
+/// number of times, directly or through a shared chain, so repeats are not logged.
+#[derive(Default)]
+struct ProblemLog {
+    /// Distinct `(reference, kind)` problems seen so far.
+    seen: std::collections::HashSet<(String, &'static str)>,
+}
+
+impl ProblemLog {
+    /// Distinct middleware problems logged for each router and protocol.
+    const MAX_LOGGED: usize = 8;
+
+    /// Record a problem and tell whether to log it.
+    fn should_log(&mut self, mw_ref: &str, kind: &'static str) -> bool {
+        self.seen.insert((clip(mw_ref, 128).to_string(), kind))
+            && self.seen.len() <= Self::MAX_LOGGED
+    }
+
+    /// Log how many problems were left out.
+    fn finish(&self, router_name: &str, scope: ProviderScope) {
+        let not_shown = self.seen.len().saturating_sub(Self::MAX_LOGGED);
+        if not_shown > 0 {
+            warn!(
+                router = %clip(router_name, 256),
+                provider = scope.tag(),
+                not_shown,
+                "router has more middleware problems than are logged"
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TranslatorOptions {
     pub server: ServerConfig,
@@ -141,10 +178,12 @@ pub struct TranslatedPangolin {
     pub pangolin_extras: Vec<Option<CompiledPangolinEndpoint>>,
     pub route_specs: Vec<(String, TraefikRule, i64, Option<ListenerProtocol>)>,
     pub cert_orders: BTreeSet<DesiredCertOrder>,
-    pub mtls_hosts: Vec<(String, Vec<String>, bool)>,
+    pub mtls_hosts: Vec<(String, Arc<[String]>, bool)>,
     pub host_tls_entries: Vec<crate::tls::PerHostTlsEntry>,
     pub default_tls_options: crate::tls::TlsServerOptions,
     pub file_tls_certs: Vec<FileTlsCertRef>,
+    /// Local client CA files of every `tls.options` entry in use, by HTTP or TCP routers.
+    pub client_ca_files: BTreeSet<String>,
     pub l4_state: L4DesiredState,
     /// TCP TLS passthrough routes bound to the HTTPS entrypoint (e.g. `websecure` on `:443`),
     /// sorted by priority descending.
@@ -396,7 +435,7 @@ pub fn translate_pangolin_configs_with_caches(
         (L4DesiredState::default(), Vec::new())
     };
 
-    let mtls_hosts: Vec<(String, Vec<String>, bool)> = acc
+    let mtls_hosts: Vec<(String, Arc<[String]>, bool)> = acc
         .mtls_host_map
         .into_iter()
         .map(|(h, (cas, req))| (h, cas, req))
@@ -420,7 +459,7 @@ pub fn translate_pangolin_configs_with_caches(
         let off = crate::config::ClusterToggle { enabled: false };
         crate::config::ClusterConfig {
             enabled: true,
-            redis,
+            redis: redis.as_ref().clone(),
             rate_limit: Default::default(),
             cache: crate::config::ClusterCacheConfig {
                 enabled: false,
@@ -458,6 +497,7 @@ pub fn translate_pangolin_configs_with_caches(
         l4: Default::default(),
     };
 
+    let client_ca_files = reg.shared.client_ca_files(&default_tls_options);
     let compiled_crowdsecs = reg.export_crowdsec_cache();
     let compiled_geoblocks = reg.export_geoblock_cache();
     let middleware_errors = reg.export_middleware_errors();
@@ -483,6 +523,7 @@ pub fn translate_pangolin_configs_with_caches(
         host_tls_entries,
         default_tls_options,
         file_tls_certs,
+        client_ca_files,
         l4_state,
         https_tcp_passthrough,
         compiled_crowdsecs,

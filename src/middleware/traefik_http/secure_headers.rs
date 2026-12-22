@@ -4,6 +4,7 @@
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const MAX_ALLOWED_HOSTS: usize = 1024;
 const MAX_PROXY_HEADERS: usize = 32;
@@ -18,9 +19,9 @@ pub struct SecureHeadersSpec<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub struct CompiledSecureHeaders {
-    allowed_hosts: Vec<String>,
-    hosts_proxy_headers: Vec<HeaderName>,
-    ssl_proxy_headers: Vec<(HeaderName, String)>,
+    allowed_hosts: Arc<[String]>,
+    hosts_proxy_headers: Arc<[HeaderName]>,
+    ssl_proxy_headers: Arc<[(HeaderName, String)]>,
     ssl_only_response_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
@@ -71,11 +72,17 @@ impl CompiledSecureHeaders {
             return Ok(None);
         }
         Ok(Some(Self {
-            allowed_hosts,
-            hosts_proxy_headers,
-            ssl_proxy_headers,
+            allowed_hosts: allowed_hosts.into(),
+            hosts_proxy_headers: hosts_proxy_headers.into(),
+            ssl_proxy_headers: ssl_proxy_headers.into(),
             ssl_only_response_headers,
         }))
+    }
+
+    pub fn has_ssl_only_header(&self, name: &HeaderName) -> bool {
+        self.ssl_only_response_headers
+            .iter()
+            .any(|(n, _)| n == name)
     }
 
     /// Forget an SSL-only header that a later `customResponseHeaders` entry sets or removes.

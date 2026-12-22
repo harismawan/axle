@@ -137,7 +137,13 @@ pub(super) fn collect_default_generated_cert_order(
     });
 }
 
-pub(super) fn validate_tls_versions_ciphers_and_curves(
+/// Upper bound on distinct `alpnProtocols` entries. rustls keeps the list by value per host.
+const MAX_ALPN_PROTOCOLS: usize = 16;
+/// Longest protocol name the ALPN extension can carry (RFC 7301).
+const MAX_ALPN_NAME_BYTES: usize = 255;
+
+/// Check and normalize a translated option, marking it `fail_closed` if it cannot be honored.
+fn validate_tls_versions_ciphers_curves_and_alpn(
     out: &mut crate::tls::TlsServerOptions,
     opt_label: &str,
 ) {
@@ -153,7 +159,7 @@ pub(super) fn validate_tls_versions_ciphers_and_curves(
     {
         warn!(
             option = %opt_label,
-            cipher_suites = ?out.cipher_suites,
+            cipher_suites = ?abbreviate_keys(&out.cipher_suites),
             "tls.options cipherSuites has no supported suites; failing closed"
         );
         out.fail_closed = true;
@@ -166,11 +172,44 @@ pub(super) fn validate_tls_versions_ciphers_and_curves(
     {
         warn!(
             option = %opt_label,
-            curve_preferences = ?out.curve_preferences,
+            curve_preferences = ?abbreviate_keys(&out.curve_preferences),
             "tls.options curvePreferences has no supported groups; failing closed"
         );
         out.fail_closed = true;
     }
+    // Unsupported names are never negotiated, and each host and route handles these lists itself.
+    keep_supported(&mut out.cipher_suites, |s| {
+        crate::tls::resolve_cipher_suite(s).is_some()
+    });
+    keep_supported(
+        &mut out.curve_preferences,
+        crate::tls::is_supported_kx_group,
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    let alpn: Vec<&str> = out
+        .alpn_protocols
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty() && seen.insert(*p))
+        .collect();
+    if alpn.len() > MAX_ALPN_PROTOCOLS || alpn.iter().any(|p| p.len() > MAX_ALPN_NAME_BYTES) {
+        warn!(
+            option = %opt_label,
+            count = alpn.len(),
+            "tls.options alpnProtocols has more than {MAX_ALPN_PROTOCOLS} protocols or a name longer than {MAX_ALPN_NAME_BYTES} bytes; failing closed"
+        );
+        out.alpn_protocols = Vec::new();
+        out.fail_closed = true;
+    } else {
+        out.alpn_protocols = alpn.into_iter().map(String::from).collect();
+    }
+}
+
+/// Drop unsupported and repeated TLS algorithm names, keeping the order.
+fn keep_supported(names: &mut Vec<String>, supported: impl Fn(&str) -> bool) {
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| supported(name) && seen.insert(name.trim().to_ascii_lowercase()));
 }
 
 /// Apply `clientAuth` from a Traefik TLS option onto `out`, failing closed identically for both
@@ -188,7 +227,7 @@ pub(super) fn apply_tls_client_auth(
     let Some(require) = parse_client_auth_type(auth_type) else {
         warn!(
             option = %opt_label,
-            client_auth_type = %auth_type,
+            client_auth_type = %clip(auth_type, 128),
             provider = scope.tag(),
             "unrecognized mTLS clientAuthType; failing closed"
         );
@@ -259,7 +298,7 @@ pub(super) fn extract_default_tls_options(
                     Ok(is_13) => out.min_tls13 = is_13,
                     Err(e) => {
                         warn!(
-                            error = %e,
+                            error = %clip(&e, 256),
                             provider = scope.tag(),
                             "invalid tls.options.default.minVersion; failing closed"
                         );
@@ -277,7 +316,7 @@ pub(super) fn extract_default_tls_options(
                     Ok(is_12) => out.max_tls12 = is_12,
                     Err(e) => {
                         warn!(
-                            error = %e,
+                            error = %clip(&e, 256),
                             provider = scope.tag(),
                             "invalid tls.options.default.maxVersion; failing closed"
                         );
@@ -326,7 +365,7 @@ pub(super) fn extract_default_tls_options(
             }
         }
     }
-    validate_tls_versions_ciphers_and_curves(&mut out, "default");
+    validate_tls_versions_ciphers_curves_and_alpn(&mut out, "default");
     out
 }
 
@@ -381,18 +420,19 @@ pub(super) fn collect_cert_orders(
     collect_cert_orders_from_domains(&tls.domains, tls.cert_resolver.as_deref(), &domains, out);
 }
 
-pub(super) fn merge_mtls_host_entry(
-    out: &mut BTreeMap<String, (Vec<String>, bool)>,
+fn merge_mtls_host_entry(
+    out: &mut BTreeMap<String, (Arc<[String]>, bool)>,
     domain: String,
-    ca_files: Vec<String>,
+    ca_files: Arc<[String]>,
     require: bool,
+    reg: &ScopedRegistry<'_>,
 ) {
     match out.get_mut(&domain) {
         None => {
             out.insert(domain, (ca_files, require));
         }
         Some((existing_cas, existing_req)) => {
-            if *existing_cas == ca_files && *existing_req == require {
+            if *existing_req == require && reg.shared.same(existing_cas, &ca_files) {
                 return;
             }
             // Never silently downgrade a required mTLS host or replace an incompatible CA bundle
@@ -402,37 +442,37 @@ pub(super) fn merge_mtls_host_entry(
                     host = %domain,
                     "conflicting per-host mTLS tls.options across routers on shared host; failing closed"
                 );
-                *existing_cas = Vec::new();
+                *existing_cas = Arc::clone(&reg.shared.reject_tls().client_cas);
                 *existing_req = true;
             }
         }
     }
 }
 
-pub(super) fn merge_host_tls_entry(
-    out: &mut BTreeMap<String, crate::tls::TlsServerOptions>,
+fn merge_host_tls_entry(
+    out: &mut BTreeMap<String, Arc<crate::tls::TlsServerOptions>>,
     domain: String,
-    opts: crate::tls::TlsServerOptions,
+    opts: Arc<crate::tls::TlsServerOptions>,
+    reg: &ScopedRegistry<'_>,
 ) {
     match out.get_mut(&domain) {
         None => {
             out.insert(domain, opts);
         }
         Some(existing) => {
-            if *existing == opts {
+            if reg.shared.same(existing, &opts) {
                 return;
             }
             warn!(
                 host = %domain,
                 "conflicting per-host tls.options across routers on shared host; failing closed"
             );
-            existing.fail_closed = true;
-            existing.default_client_auth = Some((Vec::new(), true));
+            *existing = Arc::clone(&reg.shared.reject_tls().options);
         }
     }
 }
 
-pub(super) fn translate_named_tls_option(
+fn translate_named_tls_option(
     opt: &TraefikTlsOption,
     opt_scope: ProviderScope,
     opt_label: &str,
@@ -443,7 +483,7 @@ pub(super) fn translate_named_tls_option(
         match crate::tls::parse_tls_min_version_is_13(min_v) {
             Ok(is_13) => compiled.min_tls13 = is_13,
             Err(e) => {
-                warn!(option = %opt_label, error = %e, "invalid tls.options minVersion; failing closed");
+                warn!(option = %opt_label, error = %clip(&e, 256), "invalid tls.options minVersion; failing closed");
                 compiled.fail_closed = true;
             }
         }
@@ -452,7 +492,7 @@ pub(super) fn translate_named_tls_option(
         match crate::tls::parse_tls_max_version_is_12(max_v) {
             Ok(is_12) => compiled.max_tls12 = is_12,
             Err(e) => {
-                warn!(option = %opt_label, error = %e, "invalid tls.options maxVersion; failing closed");
+                warn!(option = %opt_label, error = %clip(&e, 256), "invalid tls.options maxVersion; failing closed");
                 compiled.fail_closed = true;
             }
         }
@@ -469,7 +509,7 @@ pub(super) fn translate_named_tls_option(
     if !opt.alpn_protocols.is_empty() {
         compiled.alpn_protocols = opt.alpn_protocols.clone();
     }
-    validate_tls_versions_ciphers_and_curves(&mut compiled, opt_label);
+    validate_tls_versions_ciphers_curves_and_alpn(&mut compiled, opt_label);
 
     let mtls_req = opt
         .client_auth
@@ -495,8 +535,8 @@ pub(super) fn parse_client_auth_type(auth_type: &str) -> Option<bool> {
 }
 
 pub(super) struct HostTlsCollectOut<'a> {
-    pub(super) mtls_out: &'a mut BTreeMap<String, (Vec<String>, bool)>,
-    pub(super) host_tls_out: &'a mut BTreeMap<String, crate::tls::TlsServerOptions>,
+    pub(super) mtls_out: &'a mut BTreeMap<String, (Arc<[String]>, bool)>,
+    pub(super) host_tls_out: &'a mut BTreeMap<String, Arc<crate::tls::TlsServerOptions>>,
 }
 
 pub(super) fn collect_host_tls_options(
@@ -512,19 +552,23 @@ pub(super) fn collect_host_tls_options(
         mtls_out,
         host_tls_out,
     } = out;
-    let mut domains = rule.extract_domains();
+    let mut domains = DomainSet::default();
+    for d in rule.extract_domains() {
+        domains.insert(d);
+    }
     for d in &tls.domains {
         let main = d.main.trim().trim_end_matches('.').to_ascii_lowercase();
-        if !main.is_empty() && !domains.contains(&main) {
-            domains.push(main);
+        if !main.is_empty() {
+            domains.insert(main);
         }
         for s in &d.sans {
             let norm = s.trim().trim_end_matches('.').to_ascii_lowercase();
-            if !norm.is_empty() && !domains.contains(&norm) {
-                domains.push(norm);
+            if !norm.is_empty() {
+                domains.insert(norm);
             }
         }
     }
+    let domains = domains.into_vec();
 
     let trimmed_opt = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
     let is_implicit_default = match trimmed_opt {
@@ -537,49 +581,84 @@ pub(super) fn collect_host_tls_options(
         // Implicit default: apply default.clientAuth if defined (non-clientAuth fields of
         // `tls.options.default` are already applied to the default ServerConfig).
         let (o, sc) = reg.resolve_default_tls_option_with_client_auth(owner)?;
-        let (mut compiled, mtls_req) = translate_named_tls_option(o, sc, "default");
-        // Keep listener-level default protocol/curve/cipher/sni settings alongside default clientAuth.
-        compiled.min_tls13 = default_tls_options.min_tls13;
-        compiled.max_tls12 = default_tls_options.max_tls12;
-        compiled.cipher_suites = default_tls_options.cipher_suites.clone();
-        compiled.curve_preferences = default_tls_options.curve_preferences.clone();
-        compiled.sni_strict = default_tls_options.sni_strict;
-        compiled.alpn_protocols = default_tls_options.alpn_protocols.clone();
-        compiled.fail_closed |= default_tls_options.fail_closed;
-        if let Some((ref cas, req)) = compiled.default_client_auth {
+        let compiled = reg.shared.implicit_tls_options.get(o, || {
+            let (mut compiled, mtls_req) = translate_named_tls_option(o, sc, "default");
+            // Keep listener-level default protocol/curve/cipher/sni settings alongside default clientAuth.
+            compiled.min_tls13 = default_tls_options.min_tls13;
+            compiled.max_tls12 = default_tls_options.max_tls12;
+            compiled.cipher_suites = default_tls_options.cipher_suites.clone();
+            compiled.curve_preferences = default_tls_options.curve_preferences.clone();
+            compiled.sni_strict = default_tls_options.sni_strict;
+            compiled.alpn_protocols = default_tls_options.alpn_protocols.clone();
+            compiled.fail_closed |= default_tls_options.fail_closed;
+            SharedTlsOption::new(compiled, mtls_req)
+        });
+        if let Some(req) = compiled.requires_client_cert() {
             for domain in &domains {
-                merge_mtls_host_entry(mtls_out, domain.clone(), cas.clone(), req);
-                merge_host_tls_entry(host_tls_out, domain.clone(), compiled.clone());
+                merge_mtls_host_entry(
+                    mtls_out,
+                    domain.clone(),
+                    Arc::clone(&compiled.client_cas),
+                    req,
+                    reg,
+                );
+                merge_host_tls_entry(
+                    host_tls_out,
+                    domain.clone(),
+                    Arc::clone(&compiled.options),
+                    reg,
+                );
             }
         }
-        return mtls_req;
+        return compiled.mtls_req;
     }
 
     let raw = trimmed_opt.unwrap();
     let Some((opt, opt_scope)) = reg.resolve_tls_option(raw, owner) else {
         warn!(
-            option = %raw,
+            option = %clip(raw, 128),
             provider = owner.tag(),
             "router references unknown tls.options; failing closed"
         );
-        let fail_opts = crate::tls::TlsServerOptions {
-            default_client_auth: Some((Vec::new(), true)),
-            fail_closed: true,
-            ..Default::default()
-        };
+        let reject = reg.shared.reject_tls();
         for domain in domains {
-            merge_mtls_host_entry(mtls_out, domain.clone(), Vec::new(), true);
-            merge_host_tls_entry(host_tls_out, domain, fail_opts.clone());
+            merge_mtls_host_entry(
+                mtls_out,
+                domain.clone(),
+                Arc::clone(&reject.client_cas),
+                true,
+                reg,
+            );
+            merge_host_tls_entry(host_tls_out, domain, Arc::clone(&reject.options), reg);
         }
         return Some(true);
     };
 
-    let (compiled, mtls_req) = translate_named_tls_option(opt, opt_scope, raw);
+    let compiled = shared_tls_option(opt, opt_scope, raw, reg);
     for domain in domains {
-        if let Some((ref cas, req)) = compiled.default_client_auth {
-            merge_mtls_host_entry(mtls_out, domain.clone(), cas.clone(), req);
+        if let Some(req) = compiled.requires_client_cert() {
+            merge_mtls_host_entry(
+                mtls_out,
+                domain.clone(),
+                Arc::clone(&compiled.client_cas),
+                req,
+                reg,
+            );
         }
-        merge_host_tls_entry(host_tls_out, domain, compiled.clone());
+        merge_host_tls_entry(host_tls_out, domain, Arc::clone(&compiled.options), reg);
     }
-    mtls_req
+    compiled.mtls_req
+}
+
+/// Compile a named option on first use, so its values are copied and logged only once.
+pub(super) fn shared_tls_option(
+    opt: &TraefikTlsOption,
+    opt_scope: ProviderScope,
+    raw_ref: &str,
+    reg: &ScopedRegistry<'_>,
+) -> Arc<SharedTlsOption> {
+    reg.shared.tls_options.get(opt, || {
+        let (options, mtls_req) = translate_named_tls_option(opt, opt_scope, clip(raw_ref, 128));
+        SharedTlsOption::new(options, mtls_req)
+    })
 }

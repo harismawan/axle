@@ -14,7 +14,7 @@ use crate::pangolin::translator::{
     synthesize_dashboard_config, translate_pangolin_configs,
     translate_pangolin_configs_with_caches, TranslatorOptions,
 };
-use crate::proxy::l4::tcp::L4RuntimeContext;
+use crate::proxy::l4::tcp::{same_tcp_routes, L4RuntimeContext};
 use crate::proxy::l4::L4Manager;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{build_upstream_client, UpstreamBody, UpstreamClient};
@@ -358,6 +358,7 @@ pub fn spawn_pangolin_reconciler(
             initial_translated.host_tls_entries.clone(),
             Some(initial_translated.default_tls_options.clone()),
             initial_translated.file_tls_certs.clone(),
+            initial_translated.client_ca_files.clone(),
         );
         // `update_desired_full` already rebuilds when TLS state changed; avoid duplicate rebuild.
         if !has_initial_tls_changes {
@@ -447,6 +448,27 @@ pub fn spawn_pangolin_reconciler(
         tokio::spawn(exporter.run(shutdown.clone()));
     }
 
+    let poll_interval = cfg.poll_interval.max(Duration::from_millis(200));
+
+    // Separate from the poller, so that revoking a client CA does not wait for a Pangolin server that
+    // is slow, failing, or sending configuration that cannot be applied.
+    if tls_mode {
+        let ca_acme = Arc::clone(&acme_manager);
+        let mut ca_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(poll_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ca_shutdown.changed() => break,
+                    _ = interval.tick() => {}
+                }
+                let acme_bg = Arc::clone(&ca_acme);
+                let _ = tokio::task::spawn_blocking(move || acme_bg.refresh_client_cas()).await;
+            }
+        });
+    }
+
     // Spawn Pangolin polling & reconciliation worker
     let worker_state = Arc::clone(&state_holder);
     let worker_acme = Arc::clone(&acme_manager);
@@ -462,7 +484,7 @@ pub fn spawn_pangolin_reconciler(
         let mut last_crowdsecs = initial_crowdsecs;
         let mut last_geoblocks = initial_geoblocks;
         let mut last_watched_files = initial_watched_files;
-        let mut interval = tokio::time::interval(cfg.poll_interval.max(Duration::from_millis(200)));
+        let mut interval = tokio::time::interval(poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         info!(
@@ -710,12 +732,15 @@ pub fn spawn_pangolin_reconciler(
                 Ok(mut next_state) => {
                     next_state.config.startup_tls_enabled = tls_mode;
                     next_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
-                    next_state.https_tcp_passthrough =
-                        if *prev_https_passthrough == translated.https_tcp_passthrough {
-                            prev_https_passthrough
-                        } else {
-                            Arc::new(translated.https_tcp_passthrough)
-                        };
+                    next_state.https_tcp_passthrough = if same_tcp_routes(
+                        &prev_https_passthrough,
+                        &translated.https_tcp_passthrough,
+                        &mut Default::default(),
+                    ) {
+                        prev_https_passthrough
+                    } else {
+                        Arc::new(translated.https_tcp_passthrough)
+                    };
                     let https_passthrough_count = next_state.https_tcp_passthrough.len();
                     let metrics_ref = Arc::clone(&next_state.metrics);
                     // Commit TLS/mTLS (offloaded off async worker since CA file I/O + TLS build
@@ -726,12 +751,14 @@ pub fn spawn_pangolin_reconciler(
                         let host_tls_entries = translated.host_tls_entries;
                         let default_tls_options = translated.default_tls_options;
                         let file_tls_certs = translated.file_tls_certs;
+                        let client_ca_files = translated.client_ca_files;
                         let _ = tokio::task::spawn_blocking(move || {
                             acme_bg.update_desired_full(
                                 cert_orders,
                                 host_tls_entries,
                                 Some(default_tls_options),
                                 file_tls_certs,
+                                client_ca_files,
                             );
                         })
                         .await;

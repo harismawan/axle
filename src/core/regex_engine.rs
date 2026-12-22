@@ -17,6 +17,11 @@ const MAX_PROG_LEN: usize = 4096;
 const MAX_REGEX_DEPTH: usize = 64;
 const MAX_REPLACE_OUTPUT_FLOOR: usize = 65_536;
 
+/// The pattern matched, but the result exceeds the output cap. This is not the same as no match:
+/// treating it so would let a client skip a rewrite by sending a long input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputTooLong;
+
 #[derive(Debug, Clone)]
 pub struct SimpleRegex {
     raw: String,
@@ -1035,9 +1040,12 @@ impl SimpleRegex {
     }
 
     /// Replace all non-overlapping matches in `haystack` (matching Traefik Go `ReplaceAllString`)
-    /// supporting `$0`..`$15`, `${1}`..`${15}`, and `$$`. Returns `None` if nothing matched or
-    /// if replacement expansion exceeds the bounded output cap.
-    pub fn replace_all(&self, haystack: &str, replacement: &str) -> Option<String> {
+    /// supporting `$0`..`$15`, `${1}`..`${15}`, and `$$`. Returns `Ok(None)` if nothing matched.
+    pub fn replace_all(
+        &self,
+        haystack: &str,
+        replacement: &str,
+    ) -> Result<Option<String>, OutputTooLong> {
         self.replace_all_with_source(haystack, haystack, None, replacement)
     }
 
@@ -1050,7 +1058,7 @@ impl SimpleRegex {
         source_haystack: &str,
         byte_map: &[usize],
         replacement: &str,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, OutputTooLong> {
         self.replace_all_with_source(match_haystack, source_haystack, Some(byte_map), replacement)
     }
 
@@ -1060,7 +1068,7 @@ impl SimpleRegex {
         source: &str,
         byte_map: Option<&[usize]>,
         replacement: &str,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, OutputTooLong> {
         let chars: Vec<(usize, char)> = haystack.char_indices().collect();
         let max_out_bytes = source.len().saturating_mul(4).max(MAX_REPLACE_OUTPUT_FLOOR);
 
@@ -1094,7 +1102,7 @@ impl SimpleRegex {
             matched_any = true;
             let prefix = &source[map_off(last_byte_end)..map_off(m_start)];
             if out.len().saturating_add(prefix.len()) > max_out_bytes {
-                return None;
+                return Err(OutputTooLong);
             }
             out.push_str(prefix);
             let ok = if let Some(map) = byte_map {
@@ -1113,7 +1121,7 @@ impl SimpleRegex {
                 expand_replacement_bounded(source, replacement, &caps, &mut out, max_out_bytes)
             };
             if !ok {
-                return None;
+                return Err(OutputTooLong);
             }
             last_byte_end = m_end;
 
@@ -1133,36 +1141,14 @@ impl SimpleRegex {
         }
 
         if !matched_any {
-            return None;
+            return Ok(None);
         }
         let tail = &source[map_off(last_byte_end)..];
         if out.len().saturating_add(tail.len()) > max_out_bytes {
-            return None;
+            return Err(OutputTooLong);
         }
         out.push_str(tail);
-        Some(out)
-    }
-
-    /// Backwards-compatible alias for single-pass replacement when caller expects first match.
-    pub fn replace_first(&self, haystack: &str, replacement: &str) -> Option<String> {
-        let caps = self.captures(haystack)?;
-        let (m_start, m_end) = caps.first().copied().flatten()?;
-        let max_out_bytes = haystack
-            .len()
-            .saturating_mul(4)
-            .max(MAX_REPLACE_OUTPUT_FLOOR);
-        let mut out =
-            String::with_capacity((haystack.len() + replacement.len()).min(max_out_bytes));
-        out.push_str(&haystack[..m_start]);
-        if !expand_replacement_bounded(haystack, replacement, &caps, &mut out, max_out_bytes) {
-            return None;
-        }
-        let tail = &haystack[m_end..];
-        if out.len().saturating_add(tail.len()) > max_out_bytes {
-            return None;
-        }
-        out.push_str(tail);
-        Some(out)
+        Ok(Some(out))
     }
 }
 
@@ -1255,14 +1241,43 @@ mod tests {
     fn replaces_all_occurrences_and_multi_digit_captures() {
         let re = SimpleRegex::new(r"/foo").unwrap();
         assert_eq!(
-            re.replace_all("/foo/bar/foo", "/baz").as_deref(),
+            re.replace_all("/foo/bar/foo", "/baz").unwrap().as_deref(),
             Some("/baz/bar/baz")
         );
 
         let re10 = SimpleRegex::new(r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)").unwrap();
         assert_eq!(
-            re10.replace_all("abcdefghij", "$10-$1").as_deref(),
+            re10.replace_all("abcdefghij", "$10-$1").unwrap().as_deref(),
             Some("j-a")
+        );
+    }
+
+    #[test]
+    fn overlong_output_is_not_reported_as_no_match() {
+        let cap = MAX_REPLACE_OUTPUT_FLOOR;
+        let one = SimpleRegex::new("_").unwrap();
+        let ten = "x".repeat(10);
+        assert_eq!(one.replace_all("abc", &ten), Ok(None));
+        let fits = one.replace_all(&"_".repeat(cap / 10), &ten);
+        assert_eq!(fits.unwrap().unwrap().len(), cap / 10 * 10);
+        let many = one.replace_all(&"_".repeat(cap / 10 + 1), &ten);
+        assert_eq!(many, Err(OutputTooLong), "in a replacement");
+        let (kept, large) = ("a".repeat(10_000), "x".repeat(60_000));
+        let between = one.replace_all(&format!("_{kept}_"), &large);
+        assert_eq!(between, Err(OutputTooLong), "between two matches");
+        let tail = one.replace_all(&format!("_{kept}"), &large);
+        assert_eq!(tail, Err(OutputTooLong), "after the last match");
+
+        let all = SimpleRegex::new("^(.*)$").unwrap();
+        assert_eq!(
+            all.replace_all(&"a".repeat(8000), &"$1".repeat(9)),
+            Err(OutputTooLong)
+        );
+        let map: Vec<usize> = (0..=8000).collect();
+        let source = "_".repeat(8000);
+        assert_eq!(
+            one.replace_all_mapped(&source, &source, &map, &ten),
+            Err(OutputTooLong)
         );
     }
 

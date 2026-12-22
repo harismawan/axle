@@ -944,3 +944,47 @@ mod cluster_mode_tests {
         ));
     }
 }
+
+mod shared_tls_tests {
+    use super::super::*;
+
+    #[test]
+    fn tls_files_are_stamped_once_per_compilation() {
+        let path =
+            std::env::temp_dir().join(format!("axle_file_stamps_{}.pem", std::process::id()));
+        let tls = BackendTlsConfig {
+            ca_files: vec![path.to_str().unwrap().into()],
+            ..Default::default()
+        };
+        let key = |stamps: &mut FileStamps| {
+            let server = ServerConfig::default();
+            CustomTlsClientKey::new(&server, &tls, UpstreamProtocolMode::Auto, stamps)
+        };
+        std::fs::write(&path, "old").unwrap();
+        let mut stamps = FileStamps::default();
+        let old = key(&mut stamps);
+        std::fs::write(&path, "new").unwrap();
+        assert!(key(&mut stamps) == old, "one read per compilation");
+        assert!(
+            key(&mut FileStamps::default()) != old,
+            "the next compilation must notice the change"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inline_ca_bundles_are_shared_and_compared_by_content() {
+        let parse = |pems: &str| -> BackendTlsConfig {
+            serde_json::from_str(&format!(r#"{{ "ca_pems": {pems} }}"#)).unwrap()
+        };
+        let tls = parse(r#"["a", "b"]"#);
+        assert!(std::ptr::eq(&*tls.ca_pems, &*tls.clone().ca_pems));
+        assert_eq!(tls, parse(r#"["a", "b"]"#));
+        assert_ne!(tls, parse(r#"["ab"]"#));
+        assert_eq!(BackendTlsConfig::default(), parse("[]"));
+        assert_eq!(
+            serde_json::to_value(&tls).unwrap()["ca_pems"],
+            serde_json::json!(["a", "b"])
+        );
+    }
+}

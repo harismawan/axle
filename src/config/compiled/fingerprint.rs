@@ -612,9 +612,26 @@ impl PoolConfigFingerprint {
     }
 }
 
-pub(super) fn file_stamp(path: Option<&str>) -> Option<(u64, u64, [u8; 32])> {
+/// Modification time, size and content hash of a TLS file.
+type FileStamp = (u64, u64, [u8; 32]);
+
+/// Stamps taken during one compilation, so files shared by many backends are read once per reload.
+#[derive(Default)]
+pub struct FileStamps(HashMap<String, Option<FileStamp>>);
+
+impl FileStamps {
+    fn get(&mut self, path: &str) -> Option<FileStamp> {
+        if let Some(stamp) = self.0.get(path) {
+            return *stamp;
+        }
+        let stamp = file_stamp(path);
+        self.0.insert(path.to_string(), stamp);
+        stamp
+    }
+}
+
+fn file_stamp(p: &str) -> Option<FileStamp> {
     use sha2::{Digest, Sha256};
-    let p = path?;
     let meta = std::fs::metadata(p).ok()?;
     if !meta.is_file() {
         return None;
@@ -646,8 +663,8 @@ pub(super) struct CustomTlsClientKey {
     pub(super) pool: PoolConfigFingerprint,
     pub(super) tls: BackendTlsConfig,
     pub(super) proto_mode: UpstreamProtocolMode,
-    pub(super) file_stamps: [Option<(u64, u64, [u8; 32])>; 3],
-    pub(super) ca_files_stamps: Vec<Option<(u64, u64, [u8; 32])>>,
+    pub(super) file_stamps: [Option<FileStamp>; 3],
+    pub(super) ca_files_stamps: Vec<Option<FileStamp>>,
 }
 
 impl CustomTlsClientKey {
@@ -655,21 +672,19 @@ impl CustomTlsClientKey {
         server_cfg: &ServerConfig,
         tls: &BackendTlsConfig,
         proto_mode: UpstreamProtocolMode,
+        stamps: &mut FileStamps,
     ) -> Self {
         Self {
             pool: PoolConfigFingerprint::from_server(server_cfg),
             tls: tls.clone(),
             proto_mode,
             file_stamps: [
-                file_stamp(tls.ca_file.as_deref()),
-                file_stamp(tls.client_cert_file.as_deref()),
-                file_stamp(tls.client_key_file.as_deref()),
-            ],
-            ca_files_stamps: tls
-                .ca_files
-                .iter()
-                .map(|p| file_stamp(Some(p.as_str())))
-                .collect(),
+                tls.ca_file.as_deref(),
+                tls.client_cert_file.as_deref(),
+                tls.client_key_file.as_deref(),
+            ]
+            .map(|path| path.and_then(|p| stamps.get(p))),
+            ca_files_stamps: tls.ca_files.iter().map(|p| stamps.get(p)).collect(),
         }
     }
 }

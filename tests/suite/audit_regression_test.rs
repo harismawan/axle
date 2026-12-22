@@ -132,8 +132,8 @@ fn response_cache_drop_and_lazy_variant_memoization_never_leak_global_budget() {
         min_bytes: 16,
         gzip: true,
         brotli: true,
-        excluded_content_types: Vec::new(),
-        included_content_types: Vec::new(),
+        excluded_content_types: Default::default(),
+        included_content_types: Default::default(),
         default_encoding: None,
         prefer_gzip: false,
     };
@@ -877,8 +877,8 @@ fn compression_rfc9110_qvalue_obs_text_etag_and_weighted_host_deny_unknown_field
         min_bytes: 16,
         gzip: true,
         brotli: true,
-        excluded_content_types: Vec::new(),
-        included_content_types: Vec::new(),
+        excluded_content_types: Default::default(),
+        included_content_types: Default::default(),
         default_encoding: None,
         prefer_gzip: false,
     };
@@ -1336,11 +1336,11 @@ fn pangolin_regex_pikevm_bounds_depth_memory_and_replacement_output() {
     let long = format!("{}needle", "x".repeat(50_000));
     assert!(re.is_match(&long));
 
-    // Massive replacement amplification must fail closed with None instead of OOMing.
+    // Massive replacement amplification must fail closed with an error instead of OOMing.
     let amp = SimpleRegex::new(r"^(.*)$").unwrap();
     let big_src = "a".repeat(20_000);
     let huge_repl = "$1".repeat(20);
-    assert!(amp.replace_all(&big_src, &huge_repl).is_none());
+    assert!(amp.replace_all(&big_src, &huge_repl).is_err());
 }
 
 #[cfg(feature = "k8s")]
@@ -3119,10 +3119,10 @@ endpoints:
         Arc::clone(&resolver),
         &[PerHostTlsEntry {
             host: "mtls.example.com".into(),
-            options: TlsServerOptions {
+            options: Arc::new(TlsServerOptions {
                 default_client_auth: Some((vec![ca_ck.cert.pem()], true)),
                 ..Default::default()
-            },
+            }),
         }],
         &TlsServerOptions::default(),
     ));

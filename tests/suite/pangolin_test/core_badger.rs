@@ -1682,7 +1682,10 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         "nested empty repeats must fail compile step cap"
     );
     let star_a = axle::pangolin::regex::SimpleRegex::new("a*").unwrap();
-    assert_eq!(star_a.replace_all("ab", "X").as_deref(), Some("XbX"));
+    assert_eq!(
+        star_a.replace_all("ab", "X").unwrap().as_deref(),
+        Some("XbX")
+    );
 
     // 3. Live HTTP server security & forwarding tests
     let (backend_addr, _sb) = spawn_echo_backend("reg-backend").await;

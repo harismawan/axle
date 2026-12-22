@@ -2632,13 +2632,13 @@ endpoints:
         Some(CompiledPangolinEndpoint {
             router_name: "swr-strip@http".into(),
             service_name: "svc@http".into(),
-            path_ops: vec![CompiledPathOp::StripPrefix(vec!["/v1".into()])],
+            path_ops: vec![CompiledPathOp::StripPrefix(vec!["/v1".into()]).into()],
             ..Default::default()
         }),
         Some(CompiledPangolinEndpoint {
             router_name: "agg-strip@http".into(),
             service_name: "svc@http".into(),
-            path_ops: vec![CompiledPathOp::StripPrefix(vec!["/agg".into()])],
+            path_ops: vec![CompiledPathOp::StripPrefix(vec!["/agg".into()]).into()],
             ..Default::default()
         }),
         Some(CompiledPangolinEndpoint {

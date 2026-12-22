@@ -680,12 +680,24 @@ impl L4Manager {
                 }
             }
 
+            #[cfg(feature = "pangolin")]
+            let mut shared = crate::util::SharedEq::default();
+            // Keeps replaced targets alive for `shared`, which identifies values by address.
+            #[cfg(feature = "pangolin")]
+            let mut replaced = Vec::new();
             for (&addr, target_set) in desired_tcp {
                 let alive = map.get(&addr).is_some_and(|r| !r.task.is_finished());
                 if alive {
                     if let Some(running) = map.get(&addr) {
-                        if running.targets.load().as_ref() != target_set {
+                        let current = running.targets.load_full();
+                        #[cfg(feature = "pangolin")]
+                        let unchanged = current.same_config(target_set, &mut shared);
+                        #[cfg(not(feature = "pangolin"))]
+                        let unchanged = *current == *target_set;
+                        if !unchanged {
                             running.targets.store(Arc::new(target_set.clone()));
+                            #[cfg(feature = "pangolin")]
+                            replaced.push(current);
                             #[cfg(feature = "pangolin")]
                             if !target_set.routes.is_empty() {
                                 info!(listen = %addr, routes = target_set.routes.len(), "hot-swapped L4 TCP routes");

@@ -12,6 +12,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use http::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const NONCE_TTL_SECS: u64 = 300;
@@ -135,12 +136,12 @@ impl NonceReplayState {
 
 #[derive(Clone)]
 pub struct CompiledDigestAuth {
-    users: Vec<DigestUser>,
-    realm: String,
-    escaped_realm: String,
+    users: Arc<[DigestUser]>,
+    realm: Arc<str>,
+    escaped_realm: Arc<str>,
     nonce_key: hmac::Key,
-    nonce_fallback_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    nonce_replay: std::sync::Arc<parking_lot::Mutex<NonceReplayState>>,
+    nonce_fallback_seq: Arc<std::sync::atomic::AtomicU64>,
+    nonce_replay: Arc<parking_lot::Mutex<NonceReplayState>>,
     has_md5: bool,
     has_sha256: bool,
     remove_header: bool,
@@ -167,6 +168,16 @@ pub enum DigestAuthResult {
     Challenge {
         www_authenticate: Vec<HeaderValue>,
     },
+}
+
+fn new_nonce_key() -> Result<hmac::Key, &'static str> {
+    let mut key_bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut key_bytes)
+        .map_err(|_| "CSPRNG failure initializing digestAuth nonce key")?;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+    crate::util::zeroize_bytes(&mut key_bytes);
+    Ok(key)
 }
 
 fn unix_now_secs() -> u64 {
@@ -256,24 +267,27 @@ impl CompiledDigestAuth {
             None => None,
         };
 
-        let mut key_bytes = [0u8; 32];
-        SystemRandom::new()
-            .fill(&mut key_bytes)
-            .map_err(|_| "CSPRNG failure initializing digestAuth nonce key".to_string())?;
-        let nonce_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
-        crate::util::zeroize_bytes(&mut key_bytes);
-
         Ok(Self {
-            users,
-            realm,
-            escaped_realm,
-            nonce_key,
-            nonce_fallback_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            nonce_replay: std::sync::Arc::new(parking_lot::Mutex::new(NonceReplayState::default())),
+            users: users.into(),
+            realm: realm.into(),
+            escaped_realm: escaped_realm.into(),
+            nonce_key: new_nonce_key()?,
+            nonce_fallback_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            nonce_replay: Arc::default(),
             has_md5,
             has_sha256,
             remove_header: cfg.remove_header.unwrap_or(false),
             header_field,
+        })
+    }
+
+    /// The same credentials with separate nonces and replay tracking, for another router.
+    pub(crate) fn with_own_state(&self) -> Result<Self, &'static str> {
+        Ok(Self {
+            nonce_key: new_nonce_key()?,
+            nonce_fallback_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            nonce_replay: Arc::default(),
+            ..self.clone()
         })
     }
 
@@ -423,7 +437,7 @@ impl CompiledDigestAuth {
             }
         };
 
-        if realm != &self.realm {
+        if realm.as_str() != &*self.realm {
             return DigestAuthResult::Challenge {
                 www_authenticate: self.build_challenges(false),
             };
@@ -449,7 +463,7 @@ impl CompiledDigestAuth {
 
         // Scan all configured entries without early return to reduce username timing variance.
         let mut matched_user: Option<&DigestUser> = None;
-        for u in &self.users {
+        for u in self.users.iter() {
             let user_eq = constant_time_eq(u.username.as_bytes(), username.as_bytes());
             if u.alg == requested_alg && u.realm == *realm && user_eq && matched_user.is_none() {
                 matched_user = Some(u);
@@ -778,5 +792,23 @@ mod tests {
         let (prefix, _) = nonce.rsplit_once('.').unwrap();
         let mixed_nonce = format!("{prefix}.{upper_mac}");
         assert!(matches!(mw.verify_nonce(&mixed_nonce), NonceCheck::Invalid));
+    }
+
+    #[test]
+    fn routers_sharing_credentials_keep_their_own_nonces() {
+        let a = CompiledDigestAuth::compile(
+            &TraefikDigestAuth {
+                users: vec!["u:r:0123456789abcdef0123456789abcdef".into()],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let b = a.with_own_state().unwrap();
+        assert!(Arc::ptr_eq(&a.users, &b.users));
+        assert!(!Arc::ptr_eq(&a.nonce_replay, &b.nonce_replay));
+        let nonce = a.issue_nonce();
+        assert!(matches!(a.verify_nonce(&nonce), NonceCheck::Valid { .. }));
+        assert!(matches!(b.verify_nonce(&nonce), NonceCheck::Invalid));
     }
 }
