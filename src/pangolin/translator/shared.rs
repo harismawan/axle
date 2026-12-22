@@ -238,6 +238,16 @@ mod tests {
 
     /// Run `f` and return everything it logged at the default level.
     fn captured_logs(f: impl FnOnce()) -> String {
+        // With a single dispatcher, tracing lets the thread that reaches a log statement first decide
+        // whether it is enabled, even if that is another test without a subscriber. Hence a second one.
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        });
+        std::sync::LazyLock::force(&SECOND);
         #[derive(Clone, Default)]
         struct Sink(Arc<parking_lot::Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {
