@@ -283,8 +283,8 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         match ctx.reg.resolve_service(&ctx.router.service, ctx.scope) {
             Some((svc, svc_scope)) => {
                 let mut plan = build_backend_for_service(
-                    svc,
-                    svc_scope,
+                    (svc, svc_scope),
+                    ctx.scope,
                     ctx.reg,
                     ctx.opts,
                     host_override.as_deref(),
@@ -302,8 +302,8 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
     } else {
         match ctx.reg.resolve_service(&ctx.router.service, ctx.scope) {
             Some((svc, svc_scope)) => build_backend_for_service(
-                svc,
-                svc_scope,
+                (svc, svc_scope),
+                ctx.scope,
                 ctx.reg,
                 ctx.opts,
                 host_override.as_deref(),

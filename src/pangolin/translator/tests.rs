@@ -1192,6 +1192,10 @@ http:
     override-sts:
       headers:
         customResponseHeaders: {Strict-Transport-Security: ""}
+    forced-sts:
+      headers:
+        stsSeconds: 99
+        forceSTSHeader: true
     dev:
       headers:
         isDevelopment: true
@@ -1210,6 +1214,11 @@ http:
       rule: "Host(`app.example.com`)"
       entryPoints: [web]
       middlewares: [secure]
+      service: svc
+    forced:
+      rule: "Host(`f.example.com`)"
+      entryPoints: [web]
+      middlewares: [secure, forced-sts]
       service: svc
     overridden:
       rule: "Host(`o.example.com`)"
@@ -1288,6 +1297,15 @@ http:
             .map(String::as_str),
         Some("0")
     );
+
+    let (forced_ep, forced) = find("forced@file");
+    assert_eq!(
+        forced_ep.set_response_headers["Strict-Transport-Security"],
+        "max-age=99"
+    );
+    let sts = http::header::STRICT_TRANSPORT_SECURITY;
+    let gated = forced.secure_headers[0].ssl_only_headers_for(&proxied, false, true);
+    assert!(gated.iter().all(|(n, _)| *n != sts));
 
     let (_, overridden) = find("overridden@file");
     let names: Vec<_> = overridden.secure_headers[0]
@@ -1391,6 +1409,10 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
         }}),
     );
     services.insert(
+        "long-address".into(),
+        json!({"loadBalancer": {"servers": [{"address": format!("{}:1", "a".repeat(600))}]}}),
+    );
+    services.insert(
         "wide".into(),
         json!({"loadBalancer": {"servers": vec![json!({"address": "a:1"}); 2000]}}),
     );
@@ -1411,6 +1433,7 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
             "typo": router("tls-typo", 41004),
             "numeric": router("numeric", 41005),
             "wide-fan-out": router("wide-fan-out", 41006),
+            "long-address": router("long-address", 41007),
         },
         "services": services,
         "serversTransports": {
@@ -1423,7 +1446,7 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
     assert!(started.elapsed() < Duration::from_secs(5));
     let ports = &out.l4_state.tcp_ports;
     assert_eq!(ports[&41001].servers, ["10.0.0.1:1"]);
-    for port in [41002, 41003, 41004, 41006] {
+    for port in [41002, 41003, 41004, 41006, 41007] {
         assert!(!ports.contains_key(&port), "{port} must fail closed");
     }
     let transport = ports[&41005].routes[0].transport.as_ref().unwrap();
@@ -1734,8 +1757,28 @@ fn http_service_fan_out_is_bounded() {
             json!({"weighted": {"services": vec![child; 10]}}),
         );
     }
+    services.insert(
+        "unknowns".into(),
+        json!({"weighted": {"services": vec![json!({"name": "nope"}); 5000]}}),
+    );
+    services.insert(
+        "many-unknowns".into(),
+        json!({"weighted": {"services": vec![json!({"name": "unknowns"}); 1000]}}),
+    );
+    let empty = json!({"loadBalancer": {"servers": []}});
+    services.insert("empty".into(), empty);
+    services.insert(
+        "empty-failover".into(),
+        json!({"failover": {"service": "empty", "fallback": "empty"}}),
+    );
+    services.insert(
+        "with-empty".into(),
+        json!({"weighted": {"services": [{"name": "s0"}, {"name": "empty-failover"}]}}),
+    );
     let cfg: TraefikDynamicConfig = serde_json::from_value(json!({"http": {
         "routers": {
+            "unknowns": {"rule": "Host(`u.example.com`)", "entryPoints": ["web"], "service": "many-unknowns"},
+            "with-empty": {"rule": "Host(`e.example.com`)", "entryPoints": ["web"], "service": "with-empty"},
             "deep": {"rule": "Host(`d.example.com`)", "entryPoints": ["web"], "service": "s8"},
             "fine": {"rule": "Host(`f.example.com`)", "entryPoints": ["web"], "service": "s2"},
         },
@@ -1751,4 +1794,35 @@ fn http_service_fan_out_is_bounded() {
     };
     assert_eq!(status("deep@http"), Some(503));
     assert_eq!(status("fine@http"), None);
+    assert_eq!(status("unknowns@http"), Some(503));
+    assert_eq!(
+        status("with-empty@http"),
+        None,
+        "empty pools are skipped, not rejected"
+    );
+}
+
+#[test]
+fn remote_config_cannot_exhaust_the_local_resolution_budget() {
+    use serde_json::json;
+    let wide = json!({"weighted": {"services": vec![json!({"name": "nope"}); 60_000]}});
+    let routers: serde_json::Map<String, serde_json::Value> = (0..40)
+        .map(|i| {
+            let router = json!({
+                "rule": format!("Host(`r{i}.example.com`)"), "entryPoints": ["web"], "service": "wide"
+            });
+            (format!("r{i}"), router)
+        })
+        .collect();
+    let remote: TraefikDynamicConfig = serde_json::from_value(json!({"http": {
+        "routers": routers, "services": {"wide": wide}
+    }}))
+    .unwrap();
+    let local: TraefikDynamicConfig = serde_json::from_value(json!({"tcp": {
+        "routers": {"db": {"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41100"], "service": "db"}},
+        "services": {"db": {"loadBalancer": {"servers": [{"address": "10.0.0.1:1"}]}}}
+    }}))
+    .unwrap();
+    let out = translate_pangolin_configs(&local, &remote, &test_opts());
+    assert!(out.l4_state.tcp_ports.contains_key(&41100));
 }

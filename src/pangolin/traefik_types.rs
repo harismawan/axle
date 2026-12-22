@@ -240,7 +240,7 @@ pub struct TraefikHealthCheck {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikResponseForwarding {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub flush_interval: Option<String>,
 }
 

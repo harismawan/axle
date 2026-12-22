@@ -362,7 +362,9 @@ async fn test_grpc_web_binary_and_text_round_trip() {
 http:
   middlewares:
     web: {{grpcWeb: {{allowOrigins: ["https://app.example.com"]}}}}
+    cors: {{headers: {{accessControlAllowOriginList: ["https://admin.example.com"], accessControlAllowMethods: [POST]}}}}
   routers:
+    both: {{rule: "Host(`both.example.com`)", entryPoints: [web], middlewares: [cors, web], service: grpc}}
     g: {{rule: "Host(`g.example.com`)", entryPoints: [web], middlewares: [web], service: grpc}}
   services:
     grpc: {{loadBalancer: {{servers: [{{url: "h2c://{backend_addr}"}}]}}}}
@@ -434,6 +436,39 @@ http:
     let mut decoded = b64.decode(&text[..split]).unwrap();
     decoded.extend(b64.decode(&text[split..]).unwrap());
     assert_eq!(decoded, expected);
+
+    for (origin, credentials) in [
+        ("https://app.example.com", true),
+        ("https://admin.example.com", false),
+    ] {
+        let call = client
+            .post(format!("http://{addr}/pkg.Svc/Echo"))
+            .header(HOST, "both.example.com")
+            .header("origin", origin)
+            .header("content-type", "application/grpc-web+proto")
+            .body(msg.to_vec())
+            .send()
+            .await
+            .unwrap();
+        let preflight = client
+            .request(http::Method::OPTIONS, format!("http://{addr}/pkg.Svc/Echo"))
+            .header(HOST, "both.example.com")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "x-grpc-web")
+            .send()
+            .await
+            .unwrap();
+        for r in [call, preflight] {
+            assert_eq!(r.headers()["access-control-allow-origin"], origin);
+            // Only the grpcWeb policy allows credentials.
+            assert_eq!(
+                r.headers().contains_key("access-control-allow-credentials"),
+                credentials,
+                "{origin}"
+            );
+        }
+    }
 
     let bad = client
         .post(format!("http://{addr}/pkg.Svc/Echo"))

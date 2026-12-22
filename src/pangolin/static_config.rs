@@ -344,13 +344,11 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
         if !is_http && !is_https {
             if ep.udp {
                 args.value("--udp-entrypoint", format!("{}={}", ep.name, ep.port));
-            } else if api_listen.as_deref() == Some(ep.listen.as_str())
-                || ep.name.eq_ignore_ascii_case("traefik")
-            {
+            } else if api_listen.as_deref() == Some(ep.listen.as_str()) {
                 // The imported API listener already serves `/metrics` and `/ping` here.
             } else if metrics_ep.as_deref() == Some(ep.name.as_str()) {
                 args.value("--admin-listen", &ep.listen);
-            } else {
+            } else if !ep.name.eq_ignore_ascii_case("traefik") {
                 args.value("--tcp-entrypoint", format!("{}={}", ep.name, ep.port));
             }
             s.finish();
@@ -1123,6 +1121,23 @@ certificatesResolvers: {r: {acme: {storage: /le/certs.json, dnsChallenge: {provi
             );
             assert!(import.warnings.iter().any(|w| w.contains("tls.domains")));
         }
+    }
+
+    #[test]
+    fn metrics_on_the_traefik_entry_point_keep_a_dedicated_listener() {
+        let import = import_traefik_static_config(
+            "entryPoints: {web: {address: ':80'}, websecure: {address: ':443'}, traefik: {address: ':8082'}}\n\
+             metrics: {prometheus: {entryPoint: traefik}}\n",
+        )
+        .unwrap();
+        assert!(import
+            .args
+            .iter()
+            .any(|a| a == "--admin-listen=0.0.0.0:8082"));
+        assert!(!import
+            .args
+            .iter()
+            .any(|a| a.starts_with("--tcp-entrypoint")));
     }
 
     #[test]

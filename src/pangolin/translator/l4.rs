@@ -156,9 +156,8 @@ type CompiledTcpTransport =
 const MAX_L4_SERVICE_DEPTH: usize = 8;
 /// Distinct server addresses one weighted service may resolve to.
 const MAX_L4_WEIGHTED_TARGETS: usize = 1024;
-/// Services plus nested servers read while resolving one router, so neither nested fan-out nor a
-/// long server list referenced many times can multiply into unbounded work.
-const MAX_L4_RESOLUTION_COST: usize = 65_536;
+/// Longest accepted `host:port` (a DNS name is at most 253 bytes).
+const MAX_L4_ADDRESS_BYTES: usize = 512;
 
 pub(super) struct ResolvedL4Service {
     pub(super) servers: Vec<String>,
@@ -240,14 +239,29 @@ pub(super) fn merge_weighted_l4_children(
     Ok((servers, weights))
 }
 
-fn charge_l4_resolution(cost: &mut usize, depth: usize, servers: usize) -> Result<(), String> {
+fn charge_l4_resolution(
+    budget: &ResolutionBudget<'_>,
+    depth: usize,
+    servers: &[crate::pangolin::traefik_types::TraefikL4Server],
+    weighted: Option<&crate::pangolin::traefik_types::TraefikL4WeightedService>,
+) -> Result<(), String> {
     if depth > MAX_L4_SERVICE_DEPTH {
         return Err("cyclic or overly deep weighted service reference".into());
     }
+    if servers
+        .iter()
+        .any(|s| s.address.trim().len() > MAX_L4_ADDRESS_BYTES)
+    {
+        return Err(format!(
+            "has a server address longer than {MAX_L4_ADDRESS_BYTES} bytes"
+        ));
+    }
     // A directly referenced load balancer is not multiplied, so its servers are free.
-    *cost += 1 + if depth > 0 { servers } else { 0 };
-    if *cost > MAX_L4_RESOLUTION_COST {
-        return Err("nested weighted services expand to too many servers".into());
+    let nested = if depth > 0 { servers.len() } else { 0 };
+    let bytes = nested * MAX_L4_ADDRESS_BYTES / 4;
+    let children = weighted.map_or(0, |w| w.services.len());
+    if !budget.charge(1 + children + nested, bytes) {
+        return Err("nested weighted services expand to too much configuration".into());
     }
     Ok(())
 }
@@ -317,12 +331,13 @@ pub(super) fn resolve_tcp_service(
         ProviderScope,
     ),
     depth: usize,
-    cost: &mut usize,
+    budget: &ResolutionBudget<'_>,
 ) -> Result<ResolvedL4Service, String> {
     charge_l4_resolution(
-        cost,
+        budget,
         depth,
-        svc.load_balancer.as_ref().map_or(0, |lb| lb.servers.len()),
+        svc.load_balancer.as_ref().map_or(&[], |lb| &lb.servers),
+        svc.weighted.as_ref(),
     )?;
     match (&svc.load_balancer, &svc.weighted) {
         (Some(lb), None) => {
@@ -364,7 +379,7 @@ pub(super) fn resolve_tcp_service(
                     .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
                 children.push((
                     w,
-                    resolve_tcp_service(file_cfg, http_cfg, reg, child, depth + 1, cost)?,
+                    resolve_tcp_service(file_cfg, http_cfg, reg, child, depth + 1, budget)?,
                 ));
             }
             let Some((_, first)) = children.first() else {
@@ -407,12 +422,13 @@ pub(super) fn resolve_udp_service(
         ProviderScope,
     ),
     depth: usize,
-    cost: &mut usize,
+    budget: &ResolutionBudget<'_>,
 ) -> Result<ResolvedL4Service, String> {
     charge_l4_resolution(
-        cost,
+        budget,
         depth,
-        svc.load_balancer.as_ref().map_or(0, |lb| lb.servers.len()),
+        svc.load_balancer.as_ref().map_or(&[], |lb| &lb.servers),
+        svc.weighted.as_ref(),
     )?;
     let (servers, weights, sticky) = match (&svc.load_balancer, &svc.weighted) {
         (Some(lb), None) => {
@@ -435,7 +451,7 @@ pub(super) fn resolve_udp_service(
                     .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
                 children.push((
                     w,
-                    resolve_udp_service(file_cfg, http_cfg, child, depth + 1, cost)?,
+                    resolve_udp_service(file_cfg, http_cfg, child, depth + 1, budget)?,
                 ));
             }
             let (servers, weights) = merge_weighted_l4_children(children)?;
@@ -678,18 +694,23 @@ pub(super) fn translate_l4_state(
                         .push(format!("the service \"{}\" does not exist", router.service));
                     continue;
                 };
-                let resolved =
-                    match resolve_tcp_service(file_cfg, http_cfg, reg, (svc, svc_scope), 0, &mut 0)
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tcp_router_errors
-                                .entry(qualified_name)
-                                .or_default()
-                                .push(format!("service \"{}\" {e}", router.service));
-                            continue;
-                        }
-                    };
+                let resolved = match resolve_tcp_service(
+                    file_cfg,
+                    http_cfg,
+                    reg,
+                    (svc, svc_scope),
+                    0,
+                    &reg.service_budget(scope),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tcp_router_errors
+                            .entry(qualified_name)
+                            .or_default()
+                            .push(format!("service \"{}\" {e}", router.service));
+                        continue;
+                    }
+                };
                 let servers = resolved.servers;
                 let weights = resolved
                     .weights
@@ -924,17 +945,22 @@ pub(super) fn translate_l4_state(
                         .push(format!("the service \"{}\" does not exist", router.service));
                     continue;
                 };
-                let resolved =
-                    match resolve_udp_service(file_cfg, http_cfg, (svc, svc_scope), 0, &mut 0) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            udp_router_errors
-                                .entry(qualified_name)
-                                .or_default()
-                                .push(format!("service \"{}\" {e}", router.service));
-                            continue;
-                        }
-                    };
+                let resolved = match resolve_udp_service(
+                    file_cfg,
+                    http_cfg,
+                    (svc, svc_scope),
+                    0,
+                    &reg.service_budget(scope),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        udp_router_errors
+                            .entry(qualified_name)
+                            .or_default()
+                            .push(format!("service \"{}\" {e}", router.service));
+                        continue;
+                    }
+                };
                 let servers = resolved.servers;
                 let mut bound_any_udp = false;
                 for ep in &router.entry_points {

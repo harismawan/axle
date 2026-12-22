@@ -372,22 +372,40 @@ struct ServiceResolveCtx<'a> {
     opts: &'a TranslatorOptions,
     host_override: Option<&'a str>,
     clear_host: bool,
-    /// Services plus nested servers still allowed while resolving one router.
-    budget: &'a std::cell::Cell<usize>,
+    budget: &'a ResolutionBudget<'a>,
 }
 
-/// Bounds the work nested service references can multiply into, well above any real config.
-const MAX_SERVICE_RESOLUTION_COST: usize = 65_536;
+/// `(units, bytes)` copied when a load balancer is reached through a nested reference.
+fn nested_load_balancer_cost(
+    lb: &TraefikHttpLoadBalancer,
+    scope: ProviderScope,
+    reg: &ScopedRegistry<'_>,
+) -> (usize, usize) {
+    let urls: usize = lb.servers.iter().map(|s| s.url.len()).sum();
+    let health: usize = lb.health_check.as_ref().map_or(0, |hc| {
+        hc.path.as_deref().map_or(0, str::len)
+            + hc.headers
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+    });
+    let pems: usize = lb
+        .servers_transport
+        .as_deref()
+        .and_then(|t| reg.resolve_http_transport(t.trim(), scope))
+        .map_or(0, |(t, _)| t.root_cas.iter().map(String::len).sum());
+    (lb.servers.len(), urls + health + pems)
+}
 
 pub(super) fn build_backend_for_service(
-    svc: &TraefikHttpService,
-    svc_scope: ProviderScope,
+    (svc, svc_scope): (&TraefikHttpService, ProviderScope),
+    router_scope: ProviderScope,
     reg: &ScopedRegistry<'_>,
     opts: &TranslatorOptions,
     host_override: Option<&str>,
     clear_host: bool,
 ) -> ServicePlan {
-    let budget = std::cell::Cell::new(MAX_SERVICE_RESOLUTION_COST);
+    let budget = reg.service_budget(router_scope);
     let ctx = ServiceResolveCtx {
         reg,
         opts,
@@ -416,20 +434,20 @@ fn resolve_service_plan(
         return ServicePlan::cyclic_error();
     }
 
+    let references = svc.weighted.as_ref().map_or(0, |w| w.services.len())
+        + svc.mirroring.as_ref().map_or(0, |m| m.mirrors.len());
     // A directly referenced load balancer is not multiplied, so its servers are free.
-    let nested_servers = match &svc.load_balancer {
-        Some(lb) if depth > 0 => lb.servers.len(),
-        _ => 0,
+    let (servers, bytes) = match &svc.load_balancer {
+        Some(lb) if depth > 0 => nested_load_balancer_cost(lb, svc_scope, ctx.reg),
+        _ => (0, 0),
     };
-    let Some(left) = ctx.budget.get().checked_sub(1 + nested_servers) else {
+    if !ctx.budget.charge(1 + references + servers, bytes) {
         warn!(
             provider = svc_scope.tag(),
-            "nested Traefik HTTP services expand to too many servers; failing closed with 503"
+            "nested Traefik HTTP services expand to too much configuration; failing closed with 503"
         );
-        ctx.budget.set(0);
         return ServicePlan::invalid();
-    };
-    ctx.budget.set(left);
+    }
 
     let active_kinds = usize::from(svc.load_balancer.is_some())
         + usize::from(svc.weighted.is_some())
@@ -898,17 +916,14 @@ fn build_weighted_plan(
 ) -> ServicePlan {
     let mut resolved_children: Vec<(u32, BackendConfig, Option<Duration>)> = Vec::new();
     let mut child_fallbacks: Vec<BackendConfig> = Vec::new();
+    let mut unknown: Vec<&str> = Vec::new();
     for entry in &weighted.services {
         let child_weight = entry.weight.unwrap_or(1);
         if child_weight == 0 {
             continue;
         }
         let Some((child_svc, child_scope)) = ctx.reg.resolve_service(&entry.name, svc_scope) else {
-            warn!(
-                child = %entry.name,
-                provider = svc_scope.tag(),
-                "weighted service references unknown child service; skipping child"
-            );
+            unknown.push(&entry.name);
             continue;
         };
         let child_plan = resolve_service_plan(child_svc, child_scope, ctx, depth + 1, visited);
@@ -924,6 +939,15 @@ fn build_weighted_plan(
                 resolved_children.push((child_weight, backend, child_plan.endpoint_timeout));
             }
         }
+    }
+
+    if let Some(first) = unknown.first() {
+        warn!(
+            child = %first,
+            count = unknown.len(),
+            provider = svc_scope.tag(),
+            "weighted service references unknown child services; skipping them"
+        );
     }
 
     if resolved_children.is_empty() {
@@ -1108,7 +1132,7 @@ fn build_mirroring_plan(
             provider = svc_scope.tag(),
             "mirroring service references unknown primary service; returning 503"
         );
-        return ServicePlan::invalid();
+        return ServicePlan::status(503);
     };
     let mut plan = resolve_service_plan(primary_svc, primary_scope, ctx, depth + 1, visited);
     if plan.cyclic {
@@ -1139,16 +1163,13 @@ fn build_mirroring_plan(
         }
     };
 
+    let mut unknown: Vec<&str> = Vec::new();
     for m in &mirroring.mirrors {
         if m.percent == 0 {
             continue;
         }
         let Some((mirror_svc, mirror_scope)) = ctx.reg.resolve_service(&m.name, svc_scope) else {
-            warn!(
-                mirror = %m.name,
-                provider = svc_scope.tag(),
-                "mirroring service references unknown mirror service; skipping mirror"
-            );
+            unknown.push(&m.name);
             continue;
         };
         let mirror_plan = resolve_service_plan(mirror_svc, mirror_scope, ctx, depth + 1, visited);
@@ -1167,6 +1188,15 @@ fn build_mirroring_plan(
                 plan.extra_mirrors.push(cfg);
             }
         }
+    }
+
+    if let Some(first) = unknown.first() {
+        warn!(
+            mirror = %first,
+            count = unknown.len(),
+            provider = svc_scope.tag(),
+            "mirroring service references unknown mirror services; skipping them"
+        );
     }
 
     plan
@@ -1195,6 +1225,10 @@ fn build_failover_plan(
         return ServicePlan::cyclic_error();
     }
 
+    let rejected = [&primary_plan, &fallback_plan]
+        .into_iter()
+        .flatten()
+        .any(|p| p.invalid);
     match (primary_plan, fallback_plan) {
         (Some(mut primary), Some(fallback)) if !primary.backends.is_empty() => {
             primary.fallback_backends.extend(fallback.backends);
@@ -1217,7 +1251,11 @@ fn build_failover_plan(
                 provider = svc_scope.tag(),
                 "failover service has neither resolvable primary nor fallback service; returning 503"
             );
-            ServicePlan::invalid()
+            if rejected {
+                ServicePlan::invalid()
+            } else {
+                ServicePlan::status(503)
+            }
         }
     }
 }

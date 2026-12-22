@@ -75,6 +75,33 @@ impl L4Weights {
         &self.weights
     }
 
+    /// Weighted pick among the servers `usable` accepts (`None` when there are none).
+    pub(crate) fn pick_usable(
+        &self,
+        cursor: usize,
+        usable: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let candidates = || {
+            self.weights
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| usable(*i))
+                .map(|(i, &w)| (i, u64::from(w)))
+        };
+        let total: u64 = candidates().map(|(_, w)| w).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut target = crate::middleware::health::splitmix64(cursor as u64) % total;
+        candidates()
+            .find(|&(_, w)| {
+                let hit = target < w;
+                target = target.saturating_sub(w);
+                hit
+            })
+            .map(|(i, _)| i)
+    }
+
     #[inline]
     pub(crate) fn pick(&self, cursor: usize, servers_len: usize) -> usize {
         self.schedule.pick(cursor, servers_len)

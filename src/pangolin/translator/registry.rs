@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProviderRef<'a> {
@@ -30,6 +31,34 @@ pub(super) enum PluginResolution<T> {
     Failed(String),
 }
 
+/// Work allowed for expanding nested service references, per router and per translation. One
+/// unit is a service, a listed child, a nested server, or 256 bytes of copied configuration.
+/// Each provider's routers draw on their own total, so remote config cannot starve `@file`.
+const MAX_ROUTER_RESOLUTION_COST: usize = 65_536;
+const MAX_TOTAL_RESOLUTION_COST: usize = 1 << 20;
+
+pub(super) struct ResolutionBudget<'a> {
+    router: Cell<usize>,
+    total: &'a Cell<usize>,
+}
+
+impl ResolutionBudget<'_> {
+    /// Returns `false`, permanently for this router, once either limit is exceeded.
+    pub(super) fn charge(&self, units: usize, bytes: usize) -> bool {
+        let cost = units.saturating_add(bytes / 256);
+        let (Some(router), Some(total)) = (
+            self.router.get().checked_sub(cost),
+            self.total.get().checked_sub(cost),
+        ) else {
+            self.router.set(0);
+            return false;
+        };
+        self.router.set(router);
+        self.total.set(total);
+        true
+    }
+}
+
 pub(super) struct ScopedRegistry<'a> {
     file: &'a TraefikDynamicConfig,
     http: &'a TraefikDynamicConfig,
@@ -42,9 +71,22 @@ pub(super) struct ScopedRegistry<'a> {
     http_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
     file_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
     http_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
+    file_resolution_budget: Cell<usize>,
+    http_resolution_budget: Cell<usize>,
 }
 
 impl<'a> ScopedRegistry<'a> {
+    /// Budget for one router defined by `router_scope`.
+    pub(super) fn service_budget(&self, router_scope: ProviderScope) -> ResolutionBudget<'_> {
+        ResolutionBudget {
+            router: Cell::new(MAX_ROUTER_RESOLUTION_COST),
+            total: match router_scope {
+                ProviderScope::File => &self.file_resolution_budget,
+                ProviderScope::Http => &self.http_resolution_budget,
+            },
+        }
+    }
+
     pub(super) fn new(
         file: &'a TraefikDynamicConfig,
         http: &'a TraefikDynamicConfig,
@@ -108,6 +150,8 @@ impl<'a> ScopedRegistry<'a> {
             http_in_flights,
             file_geoblocks,
             http_geoblocks,
+            file_resolution_budget: Cell::new(MAX_TOTAL_RESOLUTION_COST),
+            http_resolution_budget: Cell::new(MAX_TOTAL_RESOLUTION_COST),
         }
     }
 

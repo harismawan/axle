@@ -537,6 +537,11 @@ impl CompiledHttpMiddlewareChain {
                 .retain(|x| !x.eq_ignore_ascii_case(name));
             remove_case_insensitive(&mut self.set_resp_headers, name);
             self.set_resp_headers.insert(name.to_string(), val);
+            if let Ok(header) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+                for earlier in &mut self.secure_headers {
+                    Arc::make_mut(earlier).drop_ssl_only_header(&header);
+                }
+            }
         };
         if hdrs.content_type_nosniff == Some(true) {
             apply_shorthand_resp("X-Content-Type-Options", "nosniff".to_string());
@@ -1262,8 +1267,8 @@ impl CompiledHttpMiddlewareChain {
         match ctx.reg.resolve_service(&err_mw.service, mw_scope) {
             Some((err_svc, err_svc_scope)) => {
                 let err_plan = build_backend_for_service(
-                    err_svc,
-                    err_svc_scope,
+                    (err_svc, err_svc_scope),
+                    ctx.scope,
                     ctx.reg,
                     ctx.opts,
                     None,

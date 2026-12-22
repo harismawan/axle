@@ -76,14 +76,25 @@ impl TcpPassiveHealth {
         }
     }
 
-    #[inline]
-    fn is_ejected(&self, addr: &str, now: Instant) -> bool {
-        self.any_ejected.load(Ordering::Acquire)
-            && self
-                .ejected_until
-                .lock()
-                .get(addr)
-                .is_some_and(|until| *until > now)
+    /// Replace an ejected weighted pick with one drawn by weight from the remaining servers, so
+    /// the ejected share is not dumped on its neighbor in the list.
+    fn repick_weighted(
+        &self,
+        servers: &[String],
+        weights: &L4Weights,
+        picked: usize,
+        cursor: usize,
+        now: Instant,
+    ) -> usize {
+        if !self.any_ejected.load(Ordering::Acquire) {
+            return picked;
+        }
+        let guard = self.ejected_until.lock();
+        let usable = |i: usize| guard.get(&servers[i]).is_none_or(|until| *until <= now);
+        if usable(picked) {
+            return picked;
+        }
+        weights.pick_usable(cursor, usable).unwrap_or(picked)
     }
 
     /// Build an ordered candidate list (up to `TCP_FAILOVER_MAX_ATTEMPTS`) starting from
@@ -738,7 +749,6 @@ struct TcpDialOptions {
     keep_alive: Option<Duration>,
 }
 
-const MAX_WEIGHTED_REPICKS: usize = 32;
 /// Hard ceiling on the aggregate connect budget when a long `dialTimeout` is configured.
 const TCP_FAILOVER_MAX_BUDGET: Duration = Duration::from_secs(60);
 
@@ -773,15 +783,9 @@ async fn connect_upstream_tcp_failover<'a>(
     let started = Instant::now();
     let servers = targets.servers;
     let mut start_idx = targets.starting_index(peer, rr)?;
-    if targets.weights.is_some() {
-        // Follow the weighted schedule past ejected servers so their share is spread by weight
-        // instead of falling entirely on the next server in the list.
-        for _ in 0..MAX_WEIGHTED_REPICKS {
-            if !health.is_ejected(&servers[start_idx], started) {
-                break;
-            }
-            start_idx = targets.starting_index(peer, rr)?;
-        }
+    if let Some(weights) = targets.weights {
+        let cursor = rr.load(Ordering::Relaxed);
+        start_idx = health.repick_weighted(servers, weights, start_idx, cursor, started);
     }
     let candidates = health.ordered_candidates(servers, start_idx, started);
     let (total_budget, first_attempts_cap) = failover_budget(dial.timeout, candidates.len());
@@ -1598,43 +1602,31 @@ mod tests {
         );
         health.mark_failed("b", now);
         assert_eq!(health.ordered_candidates(&servers, 4, now).as_slice(), [0]);
-        assert!(health.is_ejected("b", now) && !health.is_ejected("a", now));
     }
 
-    #[tokio::test]
-    async fn ejected_weighted_server_share_follows_the_weights() {
-        let mut servers = vec!["127.0.0.1:1".to_string()];
-        let mut listeners = Vec::new();
-        for _ in 0..2 {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            servers.push(l.local_addr().unwrap().to_string());
-            listeners.push(l);
-        }
-        let weights = L4Weights::new(vec![2, 1, 1]);
+    #[test]
+    fn ejected_weighted_server_share_follows_the_weights() {
+        let servers = ["a", "b", "c", "d"].map(String::from);
+        let weights = L4Weights::new(vec![100_000, 1, 1, 2]);
         let health = TcpPassiveHealth::default();
-        health.mark_failed_for(&servers[0], Instant::now(), Duration::from_secs(60));
-        let rr = AtomicUsize::new(0);
-        let (_tx, mut shutdown) = watch::channel(false);
-        let mut hits = HashMap::new();
-        for _ in 0..40 {
-            let (_, addr) = connect_upstream_tcp_failover(
-                TcpTargets {
-                    servers: &servers,
-                    weights: Some(&weights),
-                    sticky_ip: false,
-                },
-                "10.0.0.1:1".parse().unwrap(),
-                &rr,
-                &health,
-                TcpDialOptions::default(),
-                &mut shutdown,
-            )
-            .await
-            .unwrap();
-            *hits.entry(addr.to_string()).or_insert(0) += 1;
+        let now = Instant::now();
+        assert_eq!(health.repick_weighted(&servers, &weights, 0, 0, now), 0);
+
+        health.mark_failed("a", now);
+        let mut hits = [0u32; 4];
+        for cursor in 0..8000 {
+            hits[health.repick_weighted(&servers, &weights, 0, cursor, now)] += 1;
         }
-        assert_eq!(hits[&servers[1]], 20, "{hits:?}");
-        assert_eq!(hits[&servers[2]], 20, "{hits:?}");
+        assert_eq!(hits[0], 0);
+        for (hit, expected) in hits[1..].iter().zip([2000u32, 2000, 4000]) {
+            assert!(hit.abs_diff(expected) < 250, "{hits:?}");
+        }
+        assert_eq!(health.repick_weighted(&servers, &weights, 2, 0, now), 2);
+
+        for s in ["b", "c", "d"] {
+            health.mark_failed(s, now);
+        }
+        assert_eq!(health.repick_weighted(&servers, &weights, 0, 0, now), 0);
     }
 
     #[test]
