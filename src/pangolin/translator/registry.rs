@@ -43,20 +43,27 @@ pub(super) struct ResolutionBudget<'a> {
 }
 
 impl ResolutionBudget<'_> {
-    /// Returns `false`, permanently for this router, once either limit is exceeded. An overrun
-    /// uses up what the router had left, so repeating it across routers drains the total too.
+    /// Reserve budget before doing the work. Returns `false`, permanently for this router, once
+    /// either limit is exceeded; the refused work costs the provider nothing.
     pub(super) fn charge(&self, units: usize, bytes: usize) -> bool {
-        let cost = units.saturating_add(bytes / 256);
-        let left = self.router.get();
-        let within = cost <= left && cost <= self.total.get();
-        let used = if within { cost } else { left.max(1) };
-        self.router.set(left.saturating_sub(used));
+        self.take(units.saturating_add(bytes / 256), 1)
+    }
+
+    /// Like [`Self::charge`], for work already done: an overrun still counts toward the total.
+    pub(super) fn charge_done(&self, bytes: usize) -> bool {
+        self.take(bytes / 256, bytes / 256)
+    }
+
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.router.get() == 0
+    }
+
+    fn take(&self, cost: usize, on_overrun: usize) -> bool {
+        let within = cost <= self.router.get() && cost <= self.total.get();
+        let used = if within { cost } else { on_overrun };
+        self.router
+            .set(if within { self.router.get() - cost } else { 0 });
         self.total.set(self.total.get().saturating_sub(used));
-        if !within {
-            tracing::warn!(
-                "Traefik service references expand to too much configuration; failing closed"
-            );
-        }
         within
     }
 }
@@ -558,10 +565,6 @@ impl<'a> ScopedRegistry<'a> {
         }
         let mut out = Vec::with_capacity(names.len().min(MAX_FLATTENED_MIDDLEWARES));
         for raw in names {
-            // A broken chain fails the router, so stop there instead of expanding further.
-            if out.len() >= MAX_FLATTENED_MIDDLEWARES {
-                return (out, true);
-            }
             if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
                 if let Some(chain) = &mw.chain {
                     let has_sibling = mw.has_any_non_chain_field();
@@ -571,13 +574,17 @@ impl<'a> ScopedRegistry<'a> {
                     let (sub, sub_broken) =
                         self.flatten_middlewares(&chain.middlewares, mw_scope, depth + 1);
                     out.extend(sub);
-                    if sub_broken {
+                    // A broken chain fails the router, so stop instead of expanding further.
+                    if sub_broken || out.len() > MAX_FLATTENED_MIDDLEWARES {
                         return (out, true);
                     }
                     continue;
                 }
             }
             out.push((raw.clone(), owner));
+            if out.len() > MAX_FLATTENED_MIDDLEWARES {
+                return (out, true);
+            }
         }
         (out, false)
     }

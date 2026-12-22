@@ -329,6 +329,22 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         }
     };
 
+    if service_plan.invalid {
+        warn!(
+            router = %ctx.router_name,
+            provider = ctx.scope.tag(),
+            "router's service configuration was rejected; returning 503"
+        );
+        let errs = acc
+            .router_errors
+            .entry(ctx.api_router_key.to_string())
+            .or_default();
+        let msg = "service configuration rejected (see logs)".to_string();
+        if !errs.contains(&msg) {
+            errs.push(msg);
+        }
+    }
+
     let ServicePlan {
         mut backends,
         mut fallback_backends,

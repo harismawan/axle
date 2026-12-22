@@ -2320,13 +2320,16 @@ mod tests {
         };
         let pool = HostHealthPool::new(slots, Some(hc), None);
         assert!(pool.apply_remote_ejection("a", Duration::from_secs(120)));
-        assert!(pool.apply_remote_host_down("b", Duration::from_secs(120)));
+        assert!(pool.apply_remote_host_down("b", Duration::from_secs(600)));
         let later = pool.now_ms() + 60_000;
         let hosts = pool.hosts.load();
         assert!(
             hosts[0].is_available(later),
             "HostEject stays capped at 30s"
         );
+        // 2 * 60s between probes plus the 2s probe timeout.
+        assert!(!hosts[1].is_available(pool.now_ms() + 121_000));
+        assert!(hosts[1].is_available(pool.now_ms() + 122_500));
         assert!(!hosts[1].is_available(later));
     }
 

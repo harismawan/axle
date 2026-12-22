@@ -268,6 +268,8 @@ impl L4ResolveCtx<'_> {
         if depth > MAX_L4_SERVICE_DEPTH {
             return Err("cyclic or overly deep weighted service reference".into());
         }
+        let children = weighted.map_or(&[][..], |w| &w.services);
+        self.charge(1 + servers.len() + children.len(), 0)?;
         if servers
             .iter()
             .any(|s| s.address.trim().len() > MAX_L4_ADDRESS_BYTES)
@@ -276,9 +278,8 @@ impl L4ResolveCtx<'_> {
                 "has a server address longer than {MAX_L4_ADDRESS_BYTES} bytes"
             ));
         }
-        let children = weighted.map_or(&[][..], |w| &w.services);
         self.charge(
-            1 + servers.len() + children.len(),
+            0,
             servers.iter().map(|s| s.address.len()).sum::<usize>()
                 + children.iter().map(|c| c.name.len()).sum::<usize>(),
         )
@@ -379,6 +380,13 @@ fn resolve_tcp_service(
             let tls = live().any(|s| s.tls == Some(true));
             if tls && live().any(|s| s.tls != Some(true)) {
                 return Err("mixes TLS and plain-TCP servers".into());
+            }
+            if lb
+                .servers_transport
+                .as_ref()
+                .is_some_and(|t| t.len() > MAX_L4_ADDRESS_BYTES)
+            {
+                return Err("has an overlong serversTransport name".into());
             }
             let transport = lb
                 .servers_transport
@@ -515,6 +523,7 @@ pub(super) fn compile_tcp_upstream_transport(
     if !t.extra.is_empty() {
         let mut keys: Vec<&str> = t.extra.keys().map(String::as_str).collect();
         keys.sort_unstable();
+        keys.truncate(16);
         return Err(format!(
             "unsupported TCP serversTransport option(s) {keys:?}"
         ));

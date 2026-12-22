@@ -609,7 +609,7 @@ pub fn spawn_pangolin_reconciler(
             let http_cfg: TraefikDynamicConfig = if polled_bytes.is_empty() {
                 TraefikDynamicConfig::default()
             } else {
-                match serde_json::from_slice(&polled_bytes) {
+                match crate::pangolin::remote_config::parse_remote_config(&polled_bytes) {
                     Ok(c) => c,
                     Err(e) => {
                         worker_state

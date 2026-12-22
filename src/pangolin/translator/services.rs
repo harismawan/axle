@@ -412,34 +412,19 @@ fn backend_config_bytes(plan: &ServicePlan) -> usize {
     }
 }
 
-/// `(units, bytes)` read while resolving `svc` itself, excluding the services it references.
-fn own_resolution_cost(
-    svc: &TraefikHttpService,
-    scope: ProviderScope,
-    reg: &ScopedRegistry<'_>,
-) -> (usize, usize) {
-    let mut units = 1;
-    let mut bytes = 0;
-    if let Some(w) = &svc.weighted {
-        units += w.services.len();
-        bytes += w.services.iter().map(|e| e.name.len()).sum::<usize>();
-    }
-    if let Some(m) = &svc.mirroring {
-        units += m.mirrors.len();
-        bytes += m.mirrors.iter().map(|e| e.name.len()).sum::<usize>();
-    }
-    if let Some(lb) = &svc.load_balancer {
-        units += lb.servers.len();
-        bytes += lb.servers.iter().map(|s| s.url.len()).sum::<usize>();
-        if let Some(name) = &lb.servers_transport {
-            bytes += name.len();
-            if let Some((t, _)) = reg.resolve_http_transport(name.trim(), scope) {
-                bytes += t.root_cas.iter().map(String::len).sum::<usize>();
-                bytes += t.server_name.as_deref().map_or(0, str::len);
-            }
-        }
-    }
-    (units, bytes)
+/// Charge for reading `svc` itself, excluding the services it references. Entry counts come first
+/// so an exhausted budget is noticed before walking long lists.
+fn charge_own_entries(svc: &TraefikHttpService, budget: &ResolutionBudget<'_>) -> bool {
+    let children = svc.weighted.as_ref().map_or(&[][..], |w| &w.services);
+    let mirrors = svc.mirroring.as_ref().map_or(&[][..], |m| &m.mirrors);
+    let servers = svc.load_balancer.as_ref().map_or(&[][..], |lb| &lb.servers);
+    budget.charge(1 + children.len() + mirrors.len() + servers.len(), 0)
+        && budget.charge(
+            0,
+            children.iter().map(|c| c.name.len()).sum::<usize>()
+                + mirrors.iter().map(|m| m.name.len()).sum::<usize>()
+                + servers.iter().map(|s| s.url.len()).sum::<usize>(),
+        )
 }
 
 pub(super) fn build_backend_for_service(
@@ -485,8 +470,7 @@ fn resolve_service_plan(
         return Rc::new(ServicePlan::cyclic_error());
     }
 
-    let (units, bytes) = own_resolution_cost(svc, svc_scope, ctx.reg);
-    let mut plan = if ctx.budget.charge(units, bytes) {
+    let mut plan = if charge_own_entries(svc, ctx.budget) {
         visited.push(svc_ptr);
         let plan = build_service_plan(svc, svc_scope, ctx, depth, visited);
         visited.pop();
@@ -498,7 +482,7 @@ fn resolve_service_plan(
         return Rc::new(plan);
     }
     plan.bytes = backend_config_bytes(&plan);
-    if svc.load_balancer.is_some() && !ctx.budget.charge(0, plan.bytes) {
+    if svc.load_balancer.is_some() && !ctx.budget.charge_done(plan.bytes) {
         plan = ServicePlan::invalid();
     }
     let plan = Rc::new(plan);
@@ -1266,8 +1250,12 @@ fn build_mirroring_plan(
         if mirror_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
-        if mirror_plan.invalid {
+        if ctx.budget.is_exhausted() {
             return ServicePlan::invalid();
+        }
+        // A broken mirror must not take the primary down; its own resolution logged the reason.
+        if mirror_plan.invalid {
+            continue;
         }
         if !mirror_plan.backends.is_empty() {
             let Some(mut copied) = ctx.copy_plan(&mirror_plan) else {

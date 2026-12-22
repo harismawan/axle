@@ -1809,9 +1809,18 @@ fn resolution_budget_charges_overruns_and_separates_providers() {
         !first.charge(0, 1024 * 1024),
         "bytes count against the router"
     );
-    assert!(!first.charge(1, 0), "an overrun is final for the router");
+    assert!(
+        first.is_exhausted() && !first.charge(1, 0),
+        "an overrun is final for the router"
+    );
+    for _ in 0..500 {
+        assert!(
+            !remote().charge(usize::MAX, 0),
+            "refused work is nearly free"
+        );
+    }
     let exhausted = (0..100).position(|_| !remote().charge(65_536, 0));
-    assert_eq!(exhausted, Some(14), "routers share one total per provider");
+    assert_eq!(exhausted, Some(15), "routers share one total per provider");
     assert!(reg.service_budget(ProviderScope::File).charge(65_536, 0));
 }
 
@@ -1824,22 +1833,31 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
         "healthCheck": {"path": "/", "hostname": long},
     }});
     let children = |name: &str| vec![json!({"name": name}); 20_000];
+    let mirroring = |target: &str, n: usize| {
+        json!({"mirroring": {
+            "service": "ok-leaf", "mirrors": vec![json!({"name": target, "percent": 1}); n],
+        }})
+    };
     let host = |h: &str, svc: &str| json!({"rule": format!("Host(`{h}.example.com`)"), "entryPoints": ["web"], "service": svc});
     let cfg: TraefikDynamicConfig = serde_json::from_value(json!({
         "http": {
             "routers": {
                 "fan": host("a", "fan"),
                 "mirrored": host("b", "mirrored"),
+                "mirrored-small": host("d", "mirrored-small"),
+                "bad-mirror": host("e", "bad-mirror"),
                 "ok": host("c", "ok-fan"),
             },
             "services": {
                 "leaf": leaf,
                 "ok-leaf": {"loadBalancer": {"servers": [{"url": "http://10.0.0.2:80"}]}},
-                "fan": {"weighted": {"services": children("leaf")}},
+                "fan": {"weighted": {"services": vec![json!({"name": "leaf"}); 5_000]}},
                 "ok-fan": {"weighted": {"services": children("ok-leaf")}},
-                "mirrored": {"mirroring": {
-                    "service": "ok-leaf",
-                    "mirrors": vec![json!({"name": "leaf", "percent": 1}); 20_000],
+                "mirrored": mirroring("leaf", 100),
+                "mirrored-small": mirroring("ok-leaf", 100),
+                "bad-mirror": mirroring("rejected", 1),
+                "rejected": {"loadBalancer": {
+                    "strategy": "nope", "servers": [{"url": "http://10.0.0.3:80"}]
                 }},
             },
         },
@@ -1847,7 +1865,7 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
             "routers": {"db": {"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41100"], "service": "fan"}},
             "services": {
                 "leaf": {"loadBalancer": {
-                    "serversTransport": long, "servers": [{"address": "10.0.0.1:1"}]
+                    "servers": [{"address": "10.0.0.1:1"}]
                 }},
                 "fan": {"weighted": {"services": children("leaf")}},
             },
@@ -1866,7 +1884,18 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
         Some(503),
         "each mirror needs its own copy"
     );
+    assert_eq!(status("mirrored-small@http"), None);
+    assert_eq!(
+        status("fan@http"),
+        None,
+        "references share the resolved leaf"
+    );
     assert_eq!(status("ok@http"), None);
+    assert_eq!(
+        status("bad-mirror@http"),
+        None,
+        "a rejected mirror is skipped"
+    );
     assert_eq!(out.l4_state.tcp_ports[&41100].servers, ["10.0.0.1:1"]);
 }
 
@@ -1893,6 +1922,8 @@ fn middleware_chain_fan_out_is_bounded() {
     let flatten = |name: &str| reg.flatten_middlewares(&[name.into()], ProviderScope::Http, 0);
     assert_eq!(flatten("m1").0.len(), 50);
     assert!(!flatten("m1").1);
-    assert!(flatten("m8").1 && flatten("e8").1);
+    let (out, broken) = flatten("m8");
+    assert!(broken && out.len() < 2 * 1024 + 50, "{}", out.len());
+    assert!(flatten("e8").1);
     assert!(started.elapsed() < Duration::from_secs(5));
 }

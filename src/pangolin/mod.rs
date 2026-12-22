@@ -3,6 +3,7 @@ pub mod access_log_options;
 pub mod controller;
 pub mod metrics_export;
 pub use crate::regex_engine as regex;
+mod remote_config;
 pub mod rule;
 pub mod static_config;
 pub mod tcp_rule;

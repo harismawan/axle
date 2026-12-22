@@ -660,10 +660,7 @@ fn import_api_and_ping(root: &Section<'_>, eps: &[EntryPoint], args: &mut Args) 
     let api = root.section("api");
     api.ignore(&["debug", "disableDashboardAd"]);
     if api.bool("dashboard") == Some(true) {
-        api.warn(
-            "dashboard",
-            "the dashboard UI is not included; only the read-only REST API is served",
-        );
+        api.warn("dashboard", "the dashboard UI is not included");
     }
     if api.bool("insecure") == Some(true) {
         args.value("--traefik-api-listen", internal_listen(eps));
@@ -775,13 +772,16 @@ fn import_metrics(root: &Section<'_>, args: &mut Args) {
     if metrics.has("prometheus") {
         let prom = metrics.section("prometheus");
         prom.ignore(&LABEL_OPTIONS);
-        if let Some(ep) = prom.string("entryPoint") {
-            if ["web", "websecure"].contains(&ep.to_ascii_lowercase().as_str()) {
-                prom.warn(
-                    "entryPoint",
-                    "/metrics is served on --admin-listen and --traefik-api-listen only",
-                );
-            }
+        prom.ignore(&["entryPoint"]);
+        let served = args
+            .0
+            .iter()
+            .any(|a| a.starts_with("--admin-listen=") || a.starts_with("--traefik-api-listen="));
+        if !served {
+            prom.warn(
+                "entryPoint",
+                "no dedicated listener was imported for /metrics; set --admin-listen",
+            );
         }
         args.flag("--traefik-metrics");
         prom.finish();
@@ -1157,6 +1157,21 @@ certificatesResolvers: {r: {acme: {storage: /le/certs.json, dnsChallenge: {provi
                 .iter()
                 .any(|a| a.starts_with("--tcp-entrypoint")));
         }
+    }
+
+    #[test]
+    fn warns_when_nothing_serves_metrics() {
+        let warned = |ep: &str| {
+            import_traefik_static_config(&format!(
+                "entryPoints: {{web: {{address: ':80'}}, websecure: {{address: ':443'}}}}\n\
+                 metrics: {{prometheus: {ep}}}\n"
+            ))
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("set --admin-listen"))
+        };
+        assert!(warned("{}") && warned("{entryPoint: traefik}") && warned("{entryPoint: web}"));
     }
 
     #[test]
