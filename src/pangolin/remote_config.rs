@@ -25,12 +25,12 @@ enum Value {
 impl Value {
     fn child(self, key: &str) -> Self {
         let is = |name: &str| key.eq_ignore_ascii_case(name);
-        if is("plugin") {
+        if is("rootCAs") || is("caFiles") {
+            Self::CaList
+        } else if is("plugin") {
             Self::Plugins
         } else if self == Self::Plugins {
             Self::PluginSettings
-        } else if is("rootCAs") || is("caFiles") {
-            Self::CaList
         } else if self == Self::PluginSettings && is("crowdsecLapiTLSCertificateAuthority") {
             Self::Certificate
         } else {
@@ -196,6 +196,7 @@ mod tests {
             let pem = "A".repeat(len);
             [
                 serde_json::json!({"tcp": {"serversTransports": {"t": {"tls": {"rootCAs": [pem]}}}}}),
+                serde_json::json!({"http": {"serversTransports": {"plugin": {"rootCAs": [pem]}}}}),
                 serde_json::json!({"tls": {"options": {"o": {"clientAuth": {"caFiles": [pem]}}}}}),
                 serde_json::json!({"http": {"middlewares": {"plugin": {"plugin": {"crowdsec": {
                     "crowdsecLapiTlsCertificateAuthority": pem

@@ -1293,7 +1293,7 @@ impl CompiledHttpMiddlewareChain {
                     warn!(
                         router = %ctx.router_name,
                         middleware = %mw_ref,
-                        service = %err_mw.service,
+                        service = %clip(&err_mw.service, 128),
                         "errors middleware references service with no valid servers; failing closed with 500"
                     );
                     self.any_failed = true;
@@ -1303,7 +1303,7 @@ impl CompiledHttpMiddlewareChain {
                 warn!(
                     router = %ctx.router_name,
                     middleware = %mw_ref,
-                    service = %err_mw.service,
+                    service = %clip(&err_mw.service, 128),
                     "errors middleware references unknown service; failing closed with 500"
                 );
                 self.any_failed = true;
