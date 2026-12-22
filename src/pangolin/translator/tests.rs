@@ -1733,7 +1733,7 @@ http:
     let web_extra = out.pangolin_extras[web].as_ref().unwrap();
     assert!(web_extra.grpc_web && web_extra.grpc_web_cors.is_some());
     assert!(
-        ep("h-web@file").cors.is_none(),
+        ep("h-web@file").precompiled.cors.is_none(),
         "other traffic keeps its own CORS"
     );
     for bad in ["aa-broken@file", "j-badredis@file", "k-badredis@file"] {
@@ -1834,11 +1834,7 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
         .pem();
     let leaf = json!({"loadBalancer": {
         "servers": [{"url": "http://10.0.0.1:80"}],
-        "healthCheck": {"path": "/", "hostname": long},
-    }});
-    // No single value of a service is copied beyond a few KiB, so only a long list is costly.
-    let wide_leaf = json!({"loadBalancer": {
-        "servers": vec![json!({"url": "http://10.0.0.1:80"}); 10_000],
+        "healthCheck": {"path": "/", "hostname": long, "headers": {"x-large": "a".repeat(8000)}},
     }});
     let children = |name: &str| vec![json!({"name": name}); 20_000];
     let mirroring = |target: &str, n: usize| {
@@ -1860,12 +1856,11 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
             },
             "services": {
                 "leaf": leaf,
-                "wide-leaf": wide_leaf,
                 "ok-leaf": {"loadBalancer": {"servers": [{"url": "http://10.0.0.2:80"}]}},
                 "fan": {"weighted": {"services": vec![json!({"name": "leaf"}); 5_000]}},
                 "ok-fan": {"weighted": {"services": children("ok-leaf")}},
-                "mirrored": mirroring("wide-leaf", 100),
-                "mirrored-small": mirroring("ok-leaf", 100),
+                "mirrored": mirroring("leaf", 3000),
+                "mirrored-small": mirroring("ok-leaf", 3000),
                 "bad-mirror": mirroring("rejected", 1),
                 "costly-ca": {"loadBalancer": {
                     "serversTransport": "costly", "servers": [{"url": "http://10.0.0.4:80"}]
