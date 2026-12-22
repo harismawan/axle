@@ -1334,7 +1334,7 @@ fn pangolin_regex_pikevm_bounds_depth_memory_and_replacement_output() {
     // Long haystack on unanchored pattern must still match accurately (no MAX_STEPS false negative).
     let re = SimpleRegex::new(r"needle$").unwrap();
     let long = format!("{}needle", "x".repeat(50_000));
-    assert!(re.is_match(&long));
+    assert!(re.is_match_within(&long, &axle::regex_engine::RegexBudget::default()));
 
     // Massive replacement amplification must fail closed with an error instead of OOMing.
     let amp = axle::pangolin::regex::RegexReplacer::new(r"^(.*)$", &"$1".repeat(20)).unwrap();
@@ -1595,10 +1595,11 @@ fn pangolin_rule_flat_chain_caps_nodes_and_regex_rejects_invalid_braces() {
         .collect::<Vec<_>>()
         .join(" || ");
     let parsed = TraefikRule::parse(&ok_or).expect("50-clause OR rule should parse");
-    assert!(parsed.matches_host_only(
-        "h49.example.com",
-        &axle::regex_engine::RegexBudget::default()
-    ));
+    let budget = axle::regex_engine::RegexBudget::default();
+    assert_eq!(
+        parsed.matches_host_only("h49.example.com", &budget),
+        Ok(true)
+    );
 
     // Invalid braced quantifiers must fail compilation rather than matching literally.
     assert!(SimpleRegex::new("a{1001}").is_err());

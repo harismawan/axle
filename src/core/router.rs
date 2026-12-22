@@ -9,7 +9,12 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 #[cfg(feature = "pangolin")]
-use crate::regex_engine::{RegexBudget, RegexLimit};
+use crate::regex_engine::RegexBudget;
+
+/// Matching a request against the regexes of the routers takes too much work, so its route is unknown.
+/// Holds the status to answer with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutingLimit(pub http::StatusCode);
 
 /// Borrowed per-request inputs for [`Router::find_traefik_route`].
 #[cfg(feature = "pangolin")]
@@ -22,6 +27,20 @@ pub struct TraefikRouteQuery<'a> {
     pub headers: &'a HeaderMap,
     pub query: Option<&'a str>,
     pub client_ip: std::net::IpAddr,
+}
+
+#[cfg(feature = "pangolin")]
+#[cold]
+fn routing_limit(router: &str) -> RoutingLimit {
+    static WARN_THROTTLE: crate::util::LogThrottle = crate::util::LogThrottle::new(60);
+    if let Some(suppressed) = WARN_THROTTLE.should_log() {
+        tracing::warn!(
+            router = %router,
+            suppressed,
+            "matching a request against the regexes of the routers takes too much work; rejecting it"
+        );
+    }
+    RoutingLimit(http::StatusCode::URI_TOO_LONG)
 }
 
 /// Immutable operator-configured routing map using a per-instance randomly-seeded 64-bit
@@ -1504,7 +1523,7 @@ impl Router {
     pub fn find_traefik_route<'a>(
         &'a self,
         q: &TraefikRouteQuery<'a>,
-    ) -> Result<Option<RouteMatch<'a>>, RegexLimit> {
+    ) -> Result<Option<RouteMatch<'a>>, RoutingLimit> {
         let index = if q.is_tls {
             &self.traefik_https_idx
         } else {
@@ -1531,8 +1550,7 @@ impl Router {
             let r = &self.traefik_routes[route_idx];
             let is_match = r.rule.matches_prepared(&input);
             if budget.is_exhausted() {
-                tracing::debug!(router = %r.name, "matching the rules takes too much work for this request");
-                return Err(RegexLimit::TooMuchWork);
+                return Err(routing_limit(&r.name));
             }
             Ok(is_match.then(|| RouteMatch {
                 endpoint: &r.endpoint,
@@ -1616,20 +1634,25 @@ impl Router {
     }
 
     /// Returns `true` when `raw_host` matches any configured exact or wildcard host tier.
-    pub fn host_is_configured(&self, raw_host: &str) -> bool {
+    /// An error if finding out takes too much work.
+    pub fn host_is_configured(&self, raw_host: &str) -> Result<bool, RoutingLimit> {
         #[cfg(feature = "pangolin")]
         if !self.traefik_routes.is_empty() {
             let budget = RegexBudget::default();
-            return self
-                .traefik_routes
-                .iter()
-                .any(|r| r.rule.matches_host_only(raw_host, &budget));
+            for r in &self.traefik_routes {
+                match r.rule.matches_host_only(raw_host, &budget) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(_) => return Err(routing_limit(&r.name)),
+                }
+            }
+            return Ok(false);
         }
-        self.http.host_is_configured(raw_host)
+        Ok(self.http.host_is_configured(raw_host)
             || self
                 .https
                 .as_ref()
-                .is_some_and(|t| t.host_is_configured(raw_host))
+                .is_some_and(|t| t.host_is_configured(raw_host)))
     }
 
     /// Return the configured catch-all `default_backend` (used only after explicit routes and 405 checks).

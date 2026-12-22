@@ -889,13 +889,13 @@ impl SimpleRegex {
         &self.raw
     }
 
-    /// Linear-space `O(P)` Thompson NFA match check (zero per-call heap allocations via
-    /// streaming `haystack.chars()` and thread-local scratch reuse).
+    #[cfg(test)]
     pub fn is_match(&self, haystack: &str) -> bool {
         self.is_match_within(haystack, &RegexBudget::default())
     }
 
-    /// `false` if `budget` is used up.
+    /// Linear-space `O(P)` Thompson NFA match check (zero per-call heap allocations via
+    /// streaming `haystack.chars()` and thread-local scratch reuse). `false` if `budget` is used up.
     pub fn is_match_within(&self, haystack: &str, budget: &RegexBudget) -> bool {
         let mut steps = 0;
         let is_match = self.is_match_counting(haystack, budget.0.get(), &mut steps);

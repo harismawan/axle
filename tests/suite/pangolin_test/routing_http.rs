@@ -792,14 +792,15 @@ fn test_encoded_slash_routing_entrypoint_fail_closed_and_hsts_shorthand() {
     let private_rule = TraefikRule::parse("Host(`ex.com`) && PathPrefix(`/app/private`)").unwrap();
     let hdrs = http::HeaderMap::new();
     let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-    assert!(private_rule.matches(
+    let is_match = private_rule.try_matches(
         Some("ex.com"),
         &http::Method::GET,
         "/app%2Fprivate/secret",
         &hdrs,
         None,
         ip,
-    ));
+    );
+    assert_eq!(is_match, Ok(true));
     assert!(private_rule.default_priority() > public_rule.default_priority());
 
     // H6 & L8:

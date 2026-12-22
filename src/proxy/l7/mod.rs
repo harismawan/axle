@@ -56,7 +56,7 @@ use crate::proxy::l7::passthrough::{
     WsUpgradeMode,
 };
 use crate::proxy::l7::upstream::{UpstreamRequestCtx, UpstreamRuntime};
-use crate::router::RouteMatch;
+use crate::router::{RouteMatch, RoutingLimit};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, ALT_SVC,
@@ -687,7 +687,13 @@ async fn handle_request_parts(
 
         // Prevent open redirects when all configured routes are host-scoped: only redirect known hosts
         if state.router.has_host_routes() && !state.router.has_unscoped_routes() {
-            let known_host = validated_host.is_some_and(|h| state.router.host_is_configured(h));
+            let known_host = match validated_host.map(|h| state.router.host_is_configured(h)) {
+                Some(Ok(known)) => known,
+                Some(Err(limit)) => {
+                    return Ok(finish_guard.finish_early(routing_limit_response(limit), None));
+                }
+                None => false,
+            };
             if !known_host {
                 return Ok(finish_guard.finish_early(
                     error_json(StatusCode::NOT_FOUND, "endpoint not found"),
@@ -758,20 +764,23 @@ async fn handle_request_parts(
             let preflight_ep = {
                 #[cfg(feature = "pangolin")]
                 if has_traefik {
-                    state
-                        .router
-                        .find_traefik_route(&crate::router::TraefikRouteQuery {
-                            is_tls,
-                            host: req_host,
-                            method: req_method.as_ref().unwrap_or(&Method::OPTIONS),
-                            path,
-                            headers: &parts.headers,
-                            query: parts.uri.query(),
-                            client_ip,
-                        })
-                        .ok()
-                        .flatten()
-                        .map(|m| m.endpoint)
+                    let query = crate::router::TraefikRouteQuery {
+                        is_tls,
+                        host: req_host,
+                        method: req_method.as_ref().unwrap_or(&Method::OPTIONS),
+                        path,
+                        headers: &parts.headers,
+                        query: parts.uri.query(),
+                        client_ip,
+                    };
+                    match state.router.find_traefik_route(&query) {
+                        Ok(found) => found.map(|m| m.endpoint),
+                        Err(limit) => {
+                            let resp =
+                                reject_unroutable(state, client_ip, &parts.headers, limit).await;
+                            return Ok(finish_guard.finish_early(resp, None));
+                        }
+                    }
                 } else {
                     state.router.find_for_preflight_protocol(
                         is_tls,
@@ -1082,20 +1091,8 @@ async fn handle_request_parts(
             };
             #[cfg(feature = "pangolin")]
             let fallback_ep = if state.router.has_traefik_routes() {
-                state
-                    .router
-                    .find_traefik_route(&crate::router::TraefikRouteQuery {
-                        is_tls,
-                        host: req_host,
-                        method: &parts.method,
-                        path,
-                        headers: &parts.headers,
-                        query: parts.uri.query(),
-                        client_ip,
-                    })
-                    .ok()
-                    .flatten()
-                    .map(|m| m.endpoint)
+                // Its rules were tried already, without a result.
+                None
             } else {
                 state
                     .router
@@ -1306,10 +1303,31 @@ fn finalize_buffered_response(
     resp
 }
 
+fn routing_limit_response(limit: RoutingLimit) -> Response<ProxyBody> {
+    let message = "matching this request against the routes takes too much work";
+    error_json(limit.0, message)
+}
+
+/// Answer a request whose route is unknown, within the global rate limit.
+async fn reject_unroutable(
+    state: &GatewayState,
+    client_ip: IpAddr,
+    headers: &HeaderMap,
+    limit: RoutingLimit,
+) -> Response<ProxyBody> {
+    if let Some(rl) = &state.config.global_rate_limit {
+        let limited = enforce_pre_auth_rate_limit(rl, client_ip, headers, &state.metrics, None);
+        if let Some(resp) = limited.await {
+            return resp;
+        }
+    }
+    routing_limit_response(limit)
+}
+
 enum PreMatch<'a> {
     Unresolved,
     /// An error if matching the rules takes too much work, so that the route is unknown.
-    Resolved(Result<Option<RouteMatch<'a>>, crate::regex_engine::RegexLimit>),
+    Resolved(Result<Option<RouteMatch<'a>>, RoutingLimit>),
 }
 
 /// Out-of-line boxed helper for async-IO auth (JWKS/introspection) or `jwt_claim` rate limiting
@@ -1555,22 +1573,9 @@ async fn dispatch_request<'a>(
     };
     let matched = match matched_opt {
         Ok(Some(m)) => m,
-        Err(_) => {
-            if let Some(rl) = &state.config.global_rate_limit {
-                if let Some(resp) = enforce_pre_auth_rate_limit(
-                    rl,
-                    ctx.client_ip,
-                    &parts.headers,
-                    &state.metrics,
-                    None,
-                )
-                .await
-                {
-                    return (resp, None);
-                }
-            }
-            let message = "request URI too long to match against the routes";
-            return (error_json(StatusCode::URI_TOO_LONG, message), None);
+        Err(limit) => {
+            let resp = reject_unroutable(state, ctx.client_ip, &parts.headers, limit).await;
+            return (resp, None);
         }
         Ok(None) => {
             let req_host = if state.router.has_host_routes() {

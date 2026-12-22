@@ -1217,6 +1217,35 @@ pub struct MatchedPassthroughCtx<'a> {
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
+/// The first of `routes`, which are sorted by priority, that matches a connection. An error if that
+/// takes too much work: the route is unknown then, and the connection has to be closed.
+#[cfg(feature = "pangolin")]
+pub(crate) fn find_tcp_route<'a>(
+    routes: &'a [TcpRoute],
+    sni: Option<&str>,
+    client_ip: IpAddr,
+) -> Result<Option<&'a TcpRoute>, crate::regex_engine::RegexLimit> {
+    static WARN_THROTTLE: crate::util::LogThrottle = crate::util::LogThrottle::new(60);
+    let budget = crate::regex_engine::RegexBudget::default();
+    for route in routes {
+        match route.rule.matches_within(sni, client_ip, &budget) {
+            Ok(true) => return Ok(Some(route)),
+            Ok(false) => {}
+            Err(limit) => {
+                if let Some(suppressed) = WARN_THROTTLE.should_log() {
+                    warn!(
+                        router = %route.router_name,
+                        suppressed,
+                        "matching a TCP connection against the regexes of the routers takes too much work; closing it"
+                    );
+                }
+                return Err(limit);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Forward a connection already matched on the HTTPS (`websecure`) listener to a TCP TLS
 /// passthrough backend, enforcing its TCP middlewares, optional outbound PROXY protocol header,
 /// verbatim ClientHello replay, and non-blocking L4 access log emission.
@@ -1356,14 +1385,10 @@ async fn serve_multi_router_tcp_conn(
         (None, Vec::new())
     };
 
-    let budget = crate::regex_engine::RegexBudget::default();
-    let matching = snap.routes.iter().find_map(|r| {
-        let is_match = r
-            .rule
-            .matches_within(sni.as_deref(), peer_addr.ip(), &budget);
-        is_match.map(|is_match| is_match.then_some(r)).transpose()
-    });
-    let Some(route) = matching.and_then(Result::ok) else {
+    let Ok(matching) = find_tcp_route(&snap.routes, sni.as_deref(), peer_addr.ip()) else {
+        return;
+    };
+    let Some(route) = matching else {
         debug!(
             peer = %peer_addr,
             listen = %local_addr,

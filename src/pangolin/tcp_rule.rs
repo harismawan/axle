@@ -74,14 +74,15 @@ impl TraefikTcpRule {
         &self.raw
     }
 
-    /// Evaluate the compiled TCP rule against the peeked TLS ClientHello SNI (if any) and client IP.
-    pub fn matches(&self, sni: Option<&str>, client_ip: IpAddr) -> bool {
+    #[cfg(test)]
+    fn matches(&self, sni: Option<&str>, client_ip: IpAddr) -> bool {
         self.matches_within(sni, client_ip, &RegexBudget::default()) == Ok(true)
     }
 
-    /// Like `matches`, but an error if `budget`, which all rules tried for a connection share, is used
-    /// up, so that the route is unknown.
-    pub(crate) fn matches_within(
+    /// Evaluate the compiled TCP rule against the peeked TLS ClientHello SNI (if any) and client IP.
+    /// An error if `budget`, which all rules tried for a connection share, is used up, so that the
+    /// route is unknown.
+    pub fn matches_within(
         &self,
         sni: Option<&str>,
         client_ip: IpAddr,

@@ -1,4 +1,4 @@
-use crate::pangolin::regex::{RegexBudget, SimpleRegex};
+use crate::pangolin::regex::{RegexBudget, RegexLimit, SimpleRegex};
 pub(crate) use crate::util::strip_host_port;
 use crate::util::IpSet;
 use http::{HeaderMap, Method};
@@ -100,7 +100,8 @@ impl TraefikRule {
         &self.raw
     }
 
-    pub fn matches(
+    #[cfg(test)]
+    fn matches(
         &self,
         host: Option<&str>,
         method: &Method,
@@ -109,6 +110,19 @@ impl TraefikRule {
         query: Option<&str>,
         client_ip: IpAddr,
     ) -> bool {
+        self.try_matches(host, method, path, headers, query, client_ip) == Ok(true)
+    }
+
+    /// Evaluate this rule alone. An error if that takes too much work, so that the result is unknown.
+    pub fn try_matches(
+        &self,
+        host: Option<&str>,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+        query: Option<&str>,
+        client_ip: IpAddr,
+    ) -> Result<bool, RegexLimit> {
         // Match Traefik v3 semantics when `--allow-encoded-slash` is enabled: decode `%2F`/`%2f`
         // into `/` before evaluating Path / PathPrefix / PathRegexp rules so `/app%2Fprivate/x`
         // routes to a protected `PathPrefix(/app/private)` router rather than bypassing into `/app`.
@@ -123,7 +137,10 @@ impl TraefikRule {
             client_ip: client_ip.to_canonical(),
             budget: &budget,
         });
-        is_match && !budget.is_exhausted()
+        match budget.is_exhausted() {
+            true => Err(RegexLimit::TooMuchWork),
+            false => Ok(is_match),
+        }
     }
 
     /// Evaluate against pre-normalized request inputs (used by `Router::find_traefik_route` so
@@ -151,11 +168,14 @@ impl TraefikRule {
         out.into_vec()
     }
 
-    /// `false` if `budget` is used up.
-    pub fn matches_host_only(&self, host: &str, budget: &RegexBudget) -> bool {
+    /// An error if `budget`, which all rules tried for a request share, is used up.
+    pub fn matches_host_only(&self, host: &str, budget: &RegexBudget) -> Result<bool, RegexLimit> {
         let h = strip_host_port(host);
         let ev = eval_host_only(&self.expr, h, budget);
-        ev.possible && ev.pos_true && !budget.is_exhausted()
+        match budget.is_exhausted() {
+            true => Err(RegexLimit::TooMuchWork),
+            false => Ok(ev.possible && ev.pos_true),
+        }
     }
 }
 
@@ -1280,7 +1300,7 @@ mod tests {
         assert_eq!(host.extract_domains(), Vec::<String>::new());
         let default_var = parse("HostRegexp(`{sub}.example.com`)");
         assert_eq!(default_var.extract_domains(), vec!["*.example.com"]);
-        assert!(default_var.matches_host_only("x.example.com", &RegexBudget::default()));
+        assert!(host_only(&default_var, "x.example.com"));
 
         let path = parse("Path(`/users/{id:[0-9]+}`)");
         assert!(path.matches(None, &Method::GET, "/users/42", &hdrs, None, ip));
@@ -1364,41 +1384,46 @@ mod tests {
         ));
     }
 
+    fn host_only(rule: &TraefikRule, host: &str) -> bool {
+        rule.matches_host_only(host, &RegexBudget::default())
+            .unwrap()
+    }
+
     #[test]
     fn matches_host_only_rejects_negated_and_unscoped_clauses() {
         let neg = TraefikRule::parse("!(Host(`blocked.example.com`))").unwrap();
-        assert!(!neg.matches_host_only("evil.com", &RegexBudget::default()));
-        assert!(!neg.matches_host_only("blocked.example.com", &RegexBudget::default()));
+        assert!(!host_only(&neg, "evil.com"));
+        assert!(!host_only(&neg, "blocked.example.com"));
 
         let path_only = TraefikRule::parse("PathPrefix(`/health`)").unwrap();
-        assert!(!path_only.matches_host_only("evil.com", &RegexBudget::default()));
+        assert!(!host_only(&path_only, "evil.com"));
 
         let mixed_or =
             TraefikRule::parse("Host(`a.example.com`) || PathPrefix(`/health`)").unwrap();
-        assert!(mixed_or.matches_host_only("a.example.com", &RegexBudget::default()));
-        assert!(!mixed_or.matches_host_only("evil.com", &RegexBudget::default()));
+        assert!(host_only(&mixed_or, "a.example.com"));
+        assert!(!host_only(&mixed_or, "evil.com"));
 
         let scoped_neg = TraefikRule::parse(
             r"!Host(`blocked.example.com`) && HostRegexp(`^[^.]+\.example\.com$`)",
         )
         .unwrap();
-        assert!(scoped_neg.matches_host_only("app.example.com", &RegexBudget::default()));
-        assert!(!scoped_neg.matches_host_only("blocked.example.com", &RegexBudget::default()));
-        assert!(!scoped_neg.matches_host_only("evil.com", &RegexBudget::default()));
+        assert!(host_only(&scoped_neg, "app.example.com"));
+        assert!(!host_only(&scoped_neg, "blocked.example.com"));
+        assert!(!host_only(&scoped_neg, "evil.com"));
 
         // Negated conjunction with non-host predicate still matches on non-/admin paths
         let conditional_neg = TraefikRule::parse(
             r"HostRegexp(`^[^.]+\.example\.com$`) && !(Host(`a.example.com`) && PathPrefix(`/admin`))",
         )
         .unwrap();
-        assert!(conditional_neg.matches_host_only("a.example.com", &RegexBudget::default()));
-        assert!(conditional_neg.matches_host_only("b.example.com", &RegexBudget::default()));
-        assert!(!conditional_neg.matches_host_only("evil.com", &RegexBudget::default()));
+        assert!(host_only(&conditional_neg, "a.example.com"));
+        assert!(host_only(&conditional_neg, "b.example.com"));
+        assert!(!host_only(&conditional_neg, "evil.com"));
 
         // Double negation preserves positive host matching
         let double_neg = TraefikRule::parse("!!Host(`a.example.com`)").unwrap();
-        assert!(double_neg.matches_host_only("a.example.com", &RegexBudget::default()));
-        assert!(!double_neg.matches_host_only("evil.com", &RegexBudget::default()));
+        assert!(host_only(&double_neg, "a.example.com"));
+        assert!(!host_only(&double_neg, "evil.com"));
     }
 
     #[test]
