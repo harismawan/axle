@@ -1099,32 +1099,28 @@ fn collect_watched_local_files(
             }
         }
     }
-    if let Some(http) = &file_cfg.http {
-        for transport in http.servers_transports.values() {
-            for ca in &transport.root_cas {
-                let trimmed = ca.trim();
-                if !trimmed.is_empty() && !trimmed.contains("-----BEGIN ") {
-                    set.insert(WatchedLocalFile::BoundedContent(
-                        PathBuf::from(trimmed),
-                        crate::tls::MAX_TLS_FILE_BYTES as u64,
-                    ));
-                }
-            }
-            for cert in &transport.certificates {
-                let cf = cert.cert_file.trim();
-                let kf = cert.key_file.trim();
-                if !cf.is_empty() && !cf.contains("-----BEGIN ") {
-                    set.insert(WatchedLocalFile::BoundedContent(
-                        PathBuf::from(cf),
-                        crate::tls::MAX_TLS_FILE_BYTES as u64,
-                    ));
-                }
-                if !kf.is_empty() && !kf.contains("-----BEGIN ") {
-                    set.insert(WatchedLocalFile::BoundedContent(
-                        PathBuf::from(kf),
-                        crate::tls::MAX_TLS_FILE_BYTES as u64,
-                    ));
-                }
+    let http_transports = file_cfg
+        .http
+        .iter()
+        .flat_map(|h| h.servers_transports.values())
+        .map(|t| (&t.root_cas, &t.certificates));
+    let tcp_transports = file_cfg
+        .tcp
+        .iter()
+        .flat_map(|t| t.servers_transports.values())
+        .filter_map(|t| t.tls.as_ref())
+        .map(|tls| (&tls.root_cas, &tls.certificates));
+    for (root_cas, certificates) in http_transports.chain(tcp_transports) {
+        let cert_files = certificates
+            .iter()
+            .flat_map(|c| [&c.cert_file, &c.key_file]);
+        for entry in root_cas.iter().chain(cert_files) {
+            let path = entry.trim();
+            if !path.is_empty() && !path.contains("-----BEGIN ") {
+                set.insert(WatchedLocalFile::BoundedContent(
+                    PathBuf::from(path),
+                    crate::tls::MAX_TLS_FILE_BYTES as u64,
+                ));
             }
         }
     }
@@ -1134,6 +1130,22 @@ fn collect_watched_local_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watches_http_and_tcp_transport_certificates() {
+        let transport = serde_json::json!({
+            "rootCAs": ["/pki/ca.pem", "-----BEGIN CERTIFICATE-----"],
+            "certificates": [{"certFile": "/pki/c.pem", "keyFile": "/pki/k.pem"}],
+        });
+        for cfg in [
+            serde_json::json!({"http": {"serversTransports": {"t": transport}}}),
+            serde_json::json!({"tcp": {"serversTransports": {"t": {"tls": transport}}}}),
+        ] {
+            let cfg: TraefikDynamicConfig = serde_json::from_value(cfg).unwrap();
+            let watched = collect_watched_local_files(&cfg, &TraefikDynamicConfig::default());
+            assert_eq!(watched.len(), 3);
+        }
+    }
 
     #[test]
     fn reads_directory_recursively_in_deterministic_lexical_order() {

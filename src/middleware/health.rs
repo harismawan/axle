@@ -253,6 +253,15 @@ impl HostSlot {
         Self::with_weight(host, static_uri, 1)
     }
 
+    /// Distinguish the `n`th repetition of a host in `hosts` so `hrw` adds up the weights of
+    /// duplicates instead of scoring them identically.
+    pub fn with_duplicate_index(mut self, n: usize) -> Self {
+        if n > 0 {
+            self.hrw_key = splitmix64(self.hrw_key ^ n as u64);
+        }
+        self
+    }
+
     pub fn with_weight(host: String, static_uri: Option<Uri>, weight: u32) -> Self {
         Self {
             hrw_key: hrw_host_key(&host),
@@ -852,8 +861,7 @@ impl HostHealthPool {
                     .map(|(i, s)| (hrw_score(start_cursor, s), i))
                     .collect();
                 ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-                let not_avoided =
-                    |i: usize| !avoid.is_some_and(|a| std::ptr::eq(a, Arc::as_ptr(&list[i])));
+                let not_avoided = |i: usize| !avoid.is_some_and(|a| a.host == list[i].host);
                 let step = attempt as usize - 1;
                 for only_available in [true, false] {
                     let candidates: smallvec::SmallVec<[usize; 16]> = ranked
@@ -930,6 +938,32 @@ impl HostHealthPool {
     }
 }
 
+/// Fixed-rate schedule that skips missed ticks instead of bursting.
+struct ProbeSchedule {
+    next: tokio::time::Instant,
+    every: Duration,
+}
+
+impl ProbeSchedule {
+    fn new(every: Duration) -> Self {
+        Self {
+            next: tokio::time::Instant::now(),
+            every: every.max(Duration::from_millis(1)),
+        }
+    }
+
+    fn take_due(&mut self, now: tokio::time::Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next += self.every;
+        if self.next <= now {
+            self.next = now + self.every;
+        }
+        true
+    }
+}
+
 /// Spawn a background active health-check loop for `pool`.
 /// Returns a `JoinHandle` that MUST be stored in `BackgroundTaskGuard` so it aborts on SIGHUP/drop.
 pub fn spawn_health_check_task(
@@ -940,26 +974,19 @@ pub fn spawn_health_check_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let unhealthy_interval = hc.unhealthy_interval.unwrap_or(hc.interval);
-        let tick = hc
+        // Peers must keep the ejection until this node's next probe can refresh it.
+        let down_for = hc
             .interval
-            .min(unhealthy_interval)
-            .max(Duration::from_millis(1));
-        let mut ticker = tokio::time::interval(tick);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut next_healthy = tokio::time::Instant::now();
-        let mut next_unhealthy = next_healthy;
+            .max(unhealthy_interval)
+            .saturating_mul(hc.healthy_threshold.max(1));
+        let mut healthy_due = ProbeSchedule::new(hc.interval);
+        let mut unhealthy_due = ProbeSchedule::new(unhealthy_interval);
 
         loop {
-            ticker.tick().await;
-            let due = tokio::time::Instant::now() + tick / 2;
-            let probe_healthy = due >= next_healthy;
-            let probe_unhealthy = due >= next_unhealthy;
-            if probe_healthy {
-                next_healthy = due + hc.interval - tick / 2;
-            }
-            if probe_unhealthy {
-                next_unhealthy = due + unhealthy_interval - tick / 2;
-            }
+            tokio::time::sleep_until(healthy_due.next.min(unhealthy_due.next)).await;
+            let now = tokio::time::Instant::now();
+            let probe_healthy = healthy_due.take_due(now);
+            let probe_unhealthy = unhealthy_due.take_due(now);
             let snapshot = pool.hosts.load_full();
             stream::iter(
                 snapshot
@@ -991,8 +1018,7 @@ pub fn spawn_health_check_task(
                     };
                     match slot.record_active_result(ok, &hc) {
                         ActiveTransition::BecameUnhealthy | ActiveTransition::StillUnhealthy => {
-                            let dur = hc.interval.saturating_mul(hc.healthy_threshold.max(1));
-                            pool.emit_host_down(&slot.host, dur);
+                            pool.emit_host_down(&slot.host, down_for);
                         }
                         ActiveTransition::BecameHealthy => {
                             pool.emit_host_up(&slot.host);
@@ -1141,7 +1167,13 @@ async fn probe_grpc_host(
         .uri(&uri)
         .header(http::header::CONTENT_TYPE, "application/grpc")
         .header(http::header::TE, "trailers");
-    if let Some(hn) = &hc.hostname {
+    let configured_host = hc.hostname.as_deref().or_else(|| {
+        hc.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| v.as_str())
+    });
+    if let Some(hn) = configured_host {
         builder = builder.header(HOST, hn.trim());
     } else if let HostOverride::Fixed(hv) = host_override {
         builder = builder.header(HOST, hv.clone());
@@ -2206,6 +2238,52 @@ mod tests {
         let v6: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
         let v4: IpAddr = "10.0.0.1".parse().unwrap();
         assert_eq!(hrw_client_seed(v6), hrw_client_seed(v4));
+    }
+
+    #[test]
+    fn hrw_adds_duplicate_weights_and_retries_another_server() {
+        let slots = vec![
+            Arc::new(HostSlot::new("http://a".into(), None)),
+            Arc::new(HostSlot::new("http://a".into(), None).with_duplicate_index(1)),
+            Arc::new(HostSlot::new("http://b".into(), None)),
+        ];
+        let pool = HostHealthPool::with_strategy(slots, LbStrategy::Hrw, None, None);
+        let mut a = 0;
+        for i in 0..6000u32 {
+            let seed = hrw_client_seed(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i)));
+            let first = pool.select_host(seed, 0).unwrap();
+            a += usize::from(first.host == "http://a");
+            let retry = pool.select_host_avoiding(seed, 1, Some(&first)).unwrap();
+            assert_ne!(retry.host, first.host);
+        }
+        assert!(
+            (3700..=4300).contains(&a),
+            "expected about 2/3 on a, got {a}"
+        );
+    }
+
+    #[test]
+    fn probe_schedule_keeps_independent_intervals() {
+        let start = tokio::time::Instant::now();
+        let mut healthy = ProbeSchedule::new(Duration::from_secs(10));
+        let mut unhealthy = ProbeSchedule::new(Duration::from_secs(7));
+        let (mut healthy_at, mut unhealthy_at) = (Vec::new(), Vec::new());
+        (healthy.next, unhealthy.next) = (start, start);
+        loop {
+            let now = healthy.next.min(unhealthy.next);
+            let at = (now - start).as_secs();
+            if at > 30 {
+                break;
+            }
+            if healthy.take_due(now) {
+                healthy_at.push(at);
+            }
+            if unhealthy.take_due(now) {
+                unhealthy_at.push(at);
+            }
+        }
+        assert_eq!(healthy_at, [0, 10, 20, 30]);
+        assert_eq!(unhealthy_at, [0, 7, 14, 21, 28]);
     }
 
     #[test]

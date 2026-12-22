@@ -139,7 +139,7 @@ enum Kind {
 
 type Labels = Vec<(String, String)>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Point {
     name: String,
     labels: Labels,
@@ -273,30 +273,52 @@ fn dotted_name(prom: &str) -> String {
     }
 }
 
-/// Converts cumulative counters into the per-flush deltas StatsD expects.
+/// Per-flush increments of cumulative counters, tracked per full label set so a series pruned by
+/// a config reload never makes another series' total look new.
 #[derive(Default)]
 struct DeltaTracker {
-    last: HashMap<String, f64>,
+    last: HashMap<(String, Labels), f64>,
 }
 
 impl DeltaTracker {
-    fn advance(&mut self, current: Vec<(String, f64)>) -> Vec<f64> {
-        let mut next = HashMap::with_capacity(current.len());
-        let deltas = current
-            .into_iter()
-            .map(|(key, value)| {
-                let prev = self.last.get(&key).copied().unwrap_or(0.0);
-                next.insert(key, value);
-                // A pruned and re-created series restarts from zero.
-                if value >= prev {
-                    value - prev
-                } else {
-                    value
-                }
+    fn apply(&mut self, snap: &Snapshot) -> Snapshot {
+        let mut next = HashMap::new();
+        let mut delta = |name: String, labels: &Labels, value: f64| {
+            let key = (name, labels.clone());
+            let prev = self.last.get(&key).copied().unwrap_or(0.0);
+            next.insert(key, value);
+            // A pruned and re-created series restarts from zero.
+            if value >= prev {
+                value - prev
+            } else {
+                value
+            }
+        };
+        let points = snap
+            .points
+            .iter()
+            .map(|p| Point {
+                value: match p.kind {
+                    Kind::Counter => delta(p.name.clone(), &p.labels, p.value),
+                    Kind::Gauge => p.value,
+                },
+                ..p.clone()
+            })
+            .collect();
+        let histograms = snap
+            .histograms
+            .iter()
+            .map(|((name, labels), h)| {
+                let h = Histogram {
+                    buckets: Vec::new(),
+                    sum: delta(format!("{name}_sum"), labels, h.sum),
+                    count: delta(format!("{name}_count"), labels, h.count),
+                };
+                ((name.clone(), labels.clone()), h)
             })
             .collect();
         self.last = next;
-        deltas
+        Snapshot { points, histograms }
     }
 }
 
@@ -309,14 +331,9 @@ fn statsd_safe(s: &str) -> String {
         .collect()
 }
 
-/// Render StatsD lines. DogStatsD carries labels as tags; plain StatsD has no tags, so series
+/// Render StatsD lines from a [`DeltaTracker`] snapshot. DogStatsD carries labels as tags; plain StatsD has no tags, so series
 /// are summed across labels.
-fn statsd_lines(
-    snap: &Snapshot,
-    prefix: &str,
-    dogstatsd: bool,
-    deltas: &mut DeltaTracker,
-) -> Vec<String> {
+fn statsd_lines(snap: &Snapshot, prefix: &str, dogstatsd: bool) -> Vec<String> {
     let mut gauges: BTreeMap<(String, String), f64> = BTreeMap::new();
     let mut counters: BTreeMap<(String, String), f64> = BTreeMap::new();
     let tags = |labels: &Labels| {
@@ -353,16 +370,12 @@ fn statsd_lines(
         .into_iter()
         .map(|((name, tags), v)| format!("{prefix}.{name}:{v}|g{tags}"))
         .collect();
-    let keys: Vec<(String, String)> = counters.keys().cloned().collect();
-    let current = counters
-        .into_iter()
-        .map(|((name, tags), v)| (format!("{name}{tags}"), v))
-        .collect();
-    for ((name, tags), delta) in keys.into_iter().zip(deltas.advance(current)) {
-        if delta > 0.0 {
-            lines.push(format!("{prefix}.{name}:{delta}|c{tags}"));
-        }
-    }
+    lines.extend(
+        counters
+            .into_iter()
+            .filter(|(_, v)| *v > 0.0)
+            .map(|((name, tags), v)| format!("{prefix}.{name}:{v}|c{tags}")),
+    );
     lines
 }
 
@@ -381,6 +394,8 @@ fn influx_escape(s: &str) -> String {
     out
 }
 
+/// Render line protocol from a [`DeltaTracker`] snapshot: like Traefik, each push carries the
+/// increments since the previous one, so dashboards can `sum("count")`.
 fn influx_lines(snap: &Snapshot, unix_secs: u64) -> String {
     let mut out = String::new();
     let head = |name: &str, labels: &Labels| {
@@ -495,10 +510,15 @@ async fn send_statsd(address: &str, lines: &[String]) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
-    let target = tokio::net::lookup_host(address)
+    let resolved: Vec<_> = tokio::net::lookup_host(address)
         .await
         .map_err(|e| e.to_string())?
-        .next()
+        .collect();
+    // UDP gives no connect error to fall back on, and agents commonly listen on IPv4 only.
+    let target = *resolved
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or(resolved.first())
         .ok_or("address did not resolve")?;
     let bind = if target.is_ipv4() {
         "0.0.0.0:0"
@@ -577,8 +597,7 @@ pub struct MetricsExporter {
     acme: Arc<crate::acme::manager::AcmeManager>,
     client: UpstreamClient,
     start_nanos: u128,
-    statsd_deltas: DeltaTracker,
-    datadog_deltas: DeltaTracker,
+    deltas: DeltaTracker,
 }
 
 impl MetricsExporter {
@@ -594,12 +613,11 @@ impl MetricsExporter {
             acme,
             client,
             start_nanos: unix_nanos(),
-            statsd_deltas: DeltaTracker::default(),
-            datadog_deltas: DeltaTracker::default(),
+            deltas: DeltaTracker::default(),
         }
     }
 
-    /// Push every `push_interval`, with one final push on shutdown.
+    /// Push every `push_interval`, plus a best-effort push when shutdown starts.
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         let mut ticker = tokio::time::interval(self.cfg.push_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -621,14 +639,15 @@ impl MetricsExporter {
         self.metrics
             .append_traefik_prometheus(&mut text, &self.acme.active_certs_metadata());
         let snap = parse_exposition(&text);
+        let increments = self.deltas.apply(&snap);
         let now = unix_nanos();
 
         let statsd = self.cfg.statsd.as_ref().map(|t| {
-            let lines = statsd_lines(&snap, &t.prefix, false, &mut self.statsd_deltas);
+            let lines = statsd_lines(&increments, &t.prefix, false);
             (t.address.as_str(), lines)
         });
         let datadog = self.cfg.datadog.as_ref().map(|t| {
-            let lines = statsd_lines(&snap, &t.prefix, true, &mut self.datadog_deltas);
+            let lines = statsd_lines(&increments, &t.prefix, true);
             (t.address.as_str(), lines)
         });
         let statsd_push = async {
@@ -651,7 +670,7 @@ impl MetricsExporter {
                     percent_encode(&t.org),
                     percent_encode(&t.bucket)
                 );
-                let body = influx_lines(&snap, (now / 1_000_000_000) as u64);
+                let body = influx_lines(&increments, (now / 1_000_000_000) as u64);
                 let auth = HeaderValue::from_str(&format!("Token {}", t.token));
                 let push = async {
                     let mut auth = auth.map_err(|_| "invalid token".to_string())?;
@@ -726,22 +745,42 @@ traefik_router_request_duration_seconds_count{router=\"a@http\"} 4
     fn statsd_sends_deltas_and_datadog_tags() {
         let snap = parse_exposition(TEXT);
         let mut deltas = DeltaTracker::default();
-        let plain = statsd_lines(&snap, "traefik", false, &mut deltas);
+        let plain = statsd_lines(&deltas.apply(&snap), "traefik", false);
         assert!(
             plain.contains(&"traefik.router.request.total:4|c".to_string()),
             "{plain:?}"
         );
         assert!(plain.contains(&"traefik.open.connections:2|g".to_string()));
         assert!(plain.contains(&"traefik.router.request.duration.count:4|c".to_string()));
-        let again = statsd_lines(&snap, "traefik", false, &mut deltas);
+        let again = statsd_lines(&deltas.apply(&snap), "traefik", false);
         assert_eq!(again, vec!["traefik.open.connections:2|g".to_string()]);
 
-        let dog = statsd_lines(&snap, "p", true, &mut DeltaTracker::default());
+        let dog = statsd_lines(&snap, "p", true);
         assert!(dog.contains(&"p.router.request.total:3|c|#code:200,router:a@http".to_string()));
         assert!(
             dog.iter().any(|l| l.contains("router:we_ird_ \"r\"")),
             "{dog:?}"
         );
+    }
+
+    #[test]
+    fn pruned_series_never_resend_old_totals() {
+        let text = |series: &str| {
+            parse_exposition(&format!(
+                "# TYPE traefik_router_requests_total counter\n{series}"
+            ))
+        };
+        let mut deltas = DeltaTracker::default();
+        deltas.apply(&text(
+            "traefik_router_requests_total{router=\"a\"} 600\n\
+             traefik_router_requests_total{router=\"b\"} 400\n",
+        ));
+        let after = deltas.apply(&text("traefik_router_requests_total{router=\"b\"} 405\n"));
+        assert_eq!(
+            statsd_lines(&after, "t", false),
+            vec!["t.router.request.total:5|c".to_string()]
+        );
+        assert!(influx_lines(&after, 1).contains("count=5 1"));
     }
 
     #[test]

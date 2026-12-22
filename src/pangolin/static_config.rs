@@ -76,7 +76,14 @@ impl<'a> Section<'a> {
     fn bool(&self, key: &str) -> Option<bool> {
         match self.get(key)? {
             Value::Bool(b) => Some(*b),
-            Value::String(s) => s.trim().parse().ok(),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" => Some(true),
+                "false" | "no" | "off" => Some(false),
+                _ => {
+                    self.warn(key, "expected true or false; ignored");
+                    None
+                }
+            },
             _ => None,
         }
     }
@@ -85,16 +92,20 @@ impl<'a> Section<'a> {
     /// "disabled" or "unlimited" in Traefik and is reported instead of being translated.
     fn duration(&self, key: &str) -> Option<String> {
         let raw = self.string(key)?;
-        let normalized = if raw.bytes().all(|b| b.is_ascii_digit()) {
-            format!("{raw}s")
-        } else {
-            raw
+        let Ok(parsed) = crate::middleware::traefik_http::parse_traefik_duration(&raw, true) else {
+            self.warn(key, "invalid duration; default kept");
+            return None;
         };
-        if crate::config::duration::parse_duration(&normalized).is_ok_and(|d| d.is_zero()) {
+        if parsed.is_zero() {
             self.warn(key, "a zero duration has no Axle equivalent; default kept");
             return None;
         }
-        Some(normalized)
+        // Go forms such as `1.5s` are valid here but not in Axle's flag syntax.
+        Some(if crate::config::duration::parse_duration(&raw).is_ok() {
+            raw
+        } else {
+            format!("{}ms", parsed.as_millis().max(1))
+        })
     }
 
     fn strings(&self, key: &str) -> Vec<String> {
@@ -216,7 +227,10 @@ impl Args {
 
 /// Translate a Traefik static YAML document into `axle pangolin` flags.
 pub fn import_traefik_static_config(yaml: &str) -> Result<StaticImport, String> {
-    let doc: Value = serde_saphyr::from_str(yaml)
+    // The file may hold tokens, so parse errors must not quote source lines.
+    let mut options = serde_saphyr::Options::default();
+    options.with_snippet = false;
+    let doc: Value = serde_saphyr::from_str_with_options(yaml, options)
         .map_err(|e| format!("invalid Traefik static configuration: {e}"))?;
     if !doc.is_object() {
         return Err("invalid Traefik static configuration: expected a YAML mapping".into());
@@ -310,6 +324,11 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
             })
         });
 
+    let metrics_ep = root
+        .section("metrics")
+        .section("prometheus")
+        .string("entryPoint");
+    let mut encoded_slash: Vec<bool> = Vec::new();
     let mut trusted: Vec<(String, BTreeSet<String>)> = Vec::new();
     let mut proxy_protocol: Vec<(String, BTreeSet<String>)> = Vec::new();
     let mut idle: Vec<String> = Vec::new();
@@ -323,10 +342,11 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
         if !is_http && !is_https {
             if ep.udp {
                 args.value("--udp-entrypoint", format!("{}={}", ep.name, ep.port));
+            } else if metrics_ep.as_deref() == Some(ep.name.as_str()) {
+                args.value("--admin-listen", &ep.listen);
             } else if !ep.name.eq_ignore_ascii_case("traefik") {
                 args.value("--tcp-entrypoint", format!("{}={}", ep.name, ep.port));
             }
-            s.ignore(&["udp"]);
             s.finish();
             continue;
         }
@@ -349,13 +369,23 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
         }
         redirect.finish();
         let tls = http_opts.section("tls");
-        tls.ignore(&["certResolver"]);
-        if tls.map.is_some_and(|m| !m.is_empty()) {
-            http_opts.warn(
-                "tls",
-                "entry point TLS defaults are not inherited; set tls.certResolver on each router (Pangolin does)",
+        tls.ignore(&["domains"]);
+        if tls.has("certResolver") {
+            tls.warn(
+                "certResolver",
+                "not inherited by routers; set tls.certResolver on each router (Pangolin does)",
             );
         }
+        if tls.has("options") {
+            tls.warn(
+                "options",
+                "NOT ENFORCED for the entry point, including any client certificate requirement; set tls.options on each router or define tls.options.default",
+            );
+        }
+        tls.finish();
+        let encoded = http_opts.section("encodedCharacters");
+        encoded_slash.push(encoded.bool("allowEncodedSlash") == Some(true));
+        encoded.finish();
         http_opts.finish();
 
         let fwd = s.section("forwardedHeaders");
@@ -400,6 +430,16 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
         }
         http3.finish();
         s.finish();
+    }
+
+    if encoded_slash.contains(&true) {
+        if encoded_slash.contains(&false) {
+            section.warn(
+                "*.http.encodedCharacters.allowEncodedSlash",
+                "entry points differ; Axle allows encoded slashes on every listener",
+            );
+        }
+        args.flag("--allow-encoded-slash");
     }
 
     let union = |lists: &[(String, BTreeSet<String>)]| -> String {
@@ -543,7 +583,10 @@ fn import_cert_resolvers(root: &Section<'_>, args: &mut Args) {
                 .filter(|d| !d.as_os_str().is_empty())
                 .map_or_else(|| ".".to_string(), |d| d.to_string_lossy().into_owned());
             set_global(&acme, "--acme-storage", "storage", Some(dir));
-            set_global(&acme, "--import-traefik-acme", "storage", Some(storage));
+            // `<acme-storage>/acme.json` is already the default import source.
+            if !storage.ends_with("/acme.json") && storage != "acme.json" {
+                set_global(&acme, "--import-traefik-acme", "storage", Some(storage));
+            }
         }
         let eab = acme.section("eab");
         set_global(&eab, "--acme-eab-kid", "kid", eab.string("kid"));
@@ -574,7 +617,6 @@ fn import_cert_resolvers(root: &Section<'_>, args: &mut Args) {
                 "delayBeforeCheck",
                 delay,
             );
-            dns.ignore(&["resolvers"]);
             propagation.finish();
             dns.finish();
             args.value("--acme-resolver", format!("{name}=dns01"));
@@ -710,7 +752,14 @@ fn import_metrics(root: &Section<'_>, args: &mut Args) {
     if metrics.has("prometheus") {
         let prom = metrics.section("prometheus");
         prom.ignore(&LABEL_OPTIONS);
-        prom.ignore(&["entryPoint", "manualRouting"]);
+        if let Some(ep) = prom.string("entryPoint") {
+            if ["web", "websecure", "traefik"].contains(&ep.to_ascii_lowercase().as_str()) {
+                prom.warn(
+                    "entryPoint",
+                    "/metrics is served on --admin-listen and --traefik-api-listen only",
+                );
+            }
+        }
         args.flag("--traefik-metrics");
         prom.finish();
     }
@@ -868,10 +917,13 @@ entryPoints:
     http:
       tls: {certResolver: "letsencrypt"}
       middlewares: ["crowdsec@file"]
+      encodedCharacters: {allowEncodedSlash: true}
     http3: {advertisedPort: 443}
     forwardedHeaders: {trustedIPs: ["10.0.0.0/8"]}
   tcp-5432: {address: ":5432/tcp"}
   wg: {address: ":51820/udp"}
+  metrics: {address: ":8082"}
+metrics: {prometheus: {entryPoint: metrics}}
 serversTransport:
   insecureSkipVerify: true
 ping:
@@ -899,14 +951,15 @@ ping:
             "--acme-resolver=letsencrypt=http01",
             "--acme-email=admin@example.com",
             "--acme-storage=/letsencrypt",
-            "--import-traefik-acme=/letsencrypt/acme.json",
+            "--allow-encoded-slash",
+            "--admin-listen=0.0.0.0:8082",
             "--http-listen=0.0.0.0:80",
             "--listen=0.0.0.0:443",
             "--https-redirect",
             "--https-redirect-temporary",
             "--websecure-middlewares=crowdsec@file",
             "--http3",
-            "--idle-timeout=180s",
+            "--idle-timeout=180000ms",
             "--trusted-proxies=10.0.0.0/8",
             "--tcp-entrypoint=tcp-5432=5432",
             "--udp-entrypoint=wg=51820",
@@ -919,6 +972,11 @@ ping:
                 import.args
             );
         }
+        assert!(!import
+            .args
+            .iter()
+            .any(|a| a.starts_with("--import-traefik-acme")));
+        assert!(!import.args.iter().any(|a| a.contains("metrics=8082")));
         let warned = |s: &str| import.warnings.iter().any(|w| w.contains(s));
         assert!(warned("api.dashboard"));
         assert!(warned("experimental.plugins.other"));
@@ -949,7 +1007,7 @@ core: {defaultRuleSyntax: v2}
             "--acme-resolver=dns=dns01",
             "--acme-resolver=tls=tlsalpn01",
             "--acme-dns-provider=cloudflare",
-            "--acme-dns-propagation-delay=5s",
+            "--acme-dns-propagation-delay=5000ms",
             "--acme-email=a@example.com",
             "--traefik-metrics",
             "--metrics-statsd-address=localhost:8125",
@@ -973,6 +1031,54 @@ core: {defaultRuleSyntax: v2}
         assert!(all.contains("providers.docker"), "{all}");
         assert!(all.contains("email: differs"), "{all}");
         assert!(!all.contains("hunter2"));
+    }
+
+    #[test]
+    fn parse_errors_never_quote_the_document() {
+        let bad = "metrics:\n  influxDB2:\n    token: hunter2\n    token: hunter2\n   org: [";
+        let err = import_traefik_static_config(bad).err().unwrap();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn normalizes_go_durations_and_warns_about_unenforced_settings() {
+        let import = import_traefik_static_config(
+            r#"
+entryPoints:
+  web: {address: ":80", http: {encodedCharacters: {allowEncodedSlash: false}}}
+  websecure:
+    address: ":443"
+    http: {tls: {options: mtls@file}, encodedCharacters: {allowEncodedSlash: yes}}
+    transport: {respondingTimeouts: {idleTimeout: 1.5s, writeTimeout: 0}}
+  wg: {address: ":51820/udp", udp: {timeout: 10s}}
+certificatesResolvers: {r: {acme: {storage: /le/certs.json, dnsChallenge: {provider: route53, resolvers: ["1.1.1.1:53"]}}}}
+"#,
+        )
+        .unwrap();
+        for expected in [
+            "--idle-timeout=1500ms",
+            "--allow-encoded-slash",
+            "--import-traefik-acme=/le/certs.json",
+        ] {
+            assert!(
+                import.args.iter().any(|a| a == expected),
+                "{expected}: {:?}",
+                import.args
+            );
+        }
+        for path in [
+            "websecure.http.tls.options",
+            "writeTimeout",
+            "wg.udp",
+            "dnsChallenge.resolvers",
+            "encodedCharacters",
+        ] {
+            assert!(
+                import.warnings.iter().any(|w| w.contains(path)),
+                "{path}: {:?}",
+                import.warnings
+            );
+        }
     }
 
     #[test]

@@ -202,7 +202,7 @@ pub struct TraefikHttpLoadBalancer {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikPassiveHealthCheck {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub failure_window: Option<String>,
     #[serde(default)]
     pub max_failed_attempts: Option<u32>,
@@ -233,7 +233,7 @@ pub struct TraefikHealthCheck {
     pub follow_redirects: Option<bool>,
     #[serde(default)]
     pub method: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub unhealthy_interval: Option<String>,
 }
 
@@ -342,6 +342,106 @@ where
     }
 }
 
+/// Match `headers` option names case-insensitively, as Traefik does, so that a differently cased
+/// security option is applied rather than reported as unknown.
+fn deserialize_headers_middleware<'de, D>(
+    deserializer: D,
+) -> Result<Option<TraefikHeadersMiddleware>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const KEYS: [&str; 28] = [
+        "customRequestHeaders",
+        "customResponseHeaders",
+        "contentTypeNosniff",
+        "frameDeny",
+        "customFrameOptionsValue",
+        "referrerPolicy",
+        "stsSeconds",
+        "stsIncludeSubdomains",
+        "stsPreload",
+        "forceSTSHeader",
+        "browserXssFilter",
+        "contentSecurityPolicy",
+        "permissionsPolicy",
+        "accessControlAllowOriginList",
+        "accessControlAllowOriginListRegex",
+        "accessControlAllowMethods",
+        "accessControlAllowHeaders",
+        "accessControlAllowCredentials",
+        "accessControlExposeHeaders",
+        "accessControlMaxAge",
+        "addVaryHeader",
+        "allowedHosts",
+        "hostsProxyHeaders",
+        "sslProxyHeaders",
+        "customBrowserXSSValue",
+        "contentSecurityPolicyReportOnly",
+        "publicKey",
+        "isDevelopment",
+    ];
+
+    struct CanonicalKeys<A>(A);
+
+    impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for CanonicalKeys<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            use serde::de::IntoDeserializer as _;
+            let Some(key) = self.0.next_key::<String>()? else {
+                return Ok(None);
+            };
+            let key = KEYS
+                .iter()
+                .find(|k| k.eq_ignore_ascii_case(&key))
+                .map_or(key, |k| k.to_string());
+            seed.deserialize(key.into_deserializer()).map(Some)
+        }
+
+        fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.next_value_seed(seed)
+        }
+    }
+
+    struct HeadersVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for HeadersVisitor {
+        type Value = Option<TraefikHeadersMiddleware>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a headers middleware mapping")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_map(self)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            use serde::Deserialize as _;
+            TraefikHeadersMiddleware::deserialize(serde::de::value::MapAccessDeserializer::new(
+                CanonicalKeys(map),
+            ))
+            .map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(HeadersVisitor)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikHttpMiddleware {
@@ -351,7 +451,7 @@ pub struct TraefikHttpMiddleware {
     pub redirect_scheme: Option<TraefikRedirectScheme>,
     #[serde(default)]
     pub redirect_regex: Option<TraefikRedirectRegex>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_headers_middleware")]
     pub headers: Option<TraefikHeadersMiddleware>,
     #[serde(default)]
     pub strip_prefix: Option<TraefikStripPrefix>,
@@ -1179,11 +1279,11 @@ pub struct TraefikTcpLoadBalancer {
 pub struct TraefikTcpServersTransport {
     #[serde(default)]
     pub proxy_protocol: Option<TraefikProxyProtocol>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub dial_timeout: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub dial_keep_alive: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub termination_delay: Option<String>,
     #[serde(default)]
     pub tls: Option<TraefikTcpTransportTls>,

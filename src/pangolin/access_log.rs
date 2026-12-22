@@ -8,7 +8,7 @@
 //! `time`) via a bounded channel drained by a dedicated OS thread so disk I/O never stalls
 //! Tokio worker threads.
 
-use super::access_log_options::{AccessLogFormat, AccessLogOptions};
+use super::access_log_options::{AccessLogFormat, AccessLogOptions, FieldMode};
 use arc_swap::ArcSwapOption;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, REFERER, USER_AGENT};
 use http::Version;
@@ -377,30 +377,33 @@ impl PangolinAccessLog {
             time: &end_ts,
         };
 
-        let line = match self.options.format {
-            AccessLogFormat::Common => {
-                let referer = parts
-                    .headers
-                    .get(REFERER)
-                    .and_then(|v| v.to_str().ok())
-                    .map(redact_url_secrets);
-                Some(format_common_line(
-                    &entry,
-                    referer.as_deref(),
-                    request_count,
-                ))
+        let common = self.options.format == AccessLogFormat::Common;
+        if !common && !self.options.customizes_fields() {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                self.enqueue(line);
             }
-            AccessLogFormat::Json if self.options.customizes_fields() => {
-                match serde_json::to_value(&entry) {
-                    Ok(serde_json::Value::Object(mut map)) => {
-                        self.options
-                            .customize(&mut map, &parts.headers, resp_headers);
-                        serde_json::to_string(&map).ok()
-                    }
-                    _ => None,
-                }
+            return;
+        }
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(&entry) else {
+            return;
+        };
+        if common {
+            if let Some(referer) = parts.headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+                let safe = redact_url_secrets(referer);
+                map.insert(
+                    "request_Referer".into(),
+                    truncate_log_field(&safe, 512).into(),
+                );
             }
-            AccessLogFormat::Json => serde_json::to_string(&entry).ok(),
+        }
+        if self.options.customizes_fields() {
+            self.options
+                .customize(&mut map, &parts.headers, resp_headers);
+        }
+        let line = if common {
+            Some(format_common_line(&map, &start_ts, request_count))
+        } else {
+            serde_json::to_string(&map).ok()
         };
         if let Some(line) = line {
             self.enqueue(line);
@@ -468,38 +471,77 @@ impl PangolinAccessLog {
             entry_point_name: ep_str,
         };
 
-        if let Ok(line) = serde_json::to_string(&entry) {
+        let common = self.options.format == AccessLogFormat::Common;
+        if !common && !self.options.customizes_fields() {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                self.enqueue(line);
+            }
+            return;
+        }
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(&entry) else {
+            return;
+        };
+        let hides_client = ["ClientAddr", "ClientHost"]
+            .iter()
+            .any(|f| self.options.field_mode(f) != FieldMode::Keep);
+        if hides_client {
+            // These repeat the client address outside the Traefik field names.
+            map.remove("source_ip");
+            map.remove("source_port");
+            let kind = if protocol == "udp" {
+                "UDP session"
+            } else {
+                "TCP connection"
+            };
+            map.insert("msg".into(), format!("Handling {kind}").into());
+        }
+        let empty = http::HeaderMap::new();
+        self.options.customize(&mut map, &empty, &empty);
+        let line = if common {
+            let request_count = self.request_count.fetch_add(1, Ordering::Relaxed) + 1;
+            map.insert("RequestMethod".into(), protocol.to_ascii_uppercase().into());
+            map.insert("RequestPath".into(), canonical_dst.to_string().into());
+            Some(format_common_line(&map, &ts, request_count))
+        } else {
+            serde_json::to_string(&map).ok()
+        };
+        if let Some(line) = line {
             self.enqueue(line);
         }
     }
 }
 
-/// Render Traefik's extended Common Log Format line, escaping quotes and control bytes so
-/// client-supplied fields cannot forge log entries.
+/// Render Traefik's extended Common Log Format line from (possibly customized) log fields,
+/// escaping quotes and control bytes so client-supplied fields cannot forge log entries.
 fn format_common_line(
-    e: &TraefikAccessLogEntry<'_>,
-    referer: Option<&str>,
+    fields: &serde_json::Map<String, serde_json::Value>,
+    start_utc: &str,
     request_count: u64,
 ) -> String {
-    let quoted = |v: Option<&str>| match v {
-        Some(s) if !s.is_empty() => format!("\"{}\"", s.escape_default()),
-        _ => "\"-\"".to_string(),
+    let field = |name: &str| match fields.get(name) {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.escape_default().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => "-".to_string(),
     };
+    let millis = fields
+        .get("Duration")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(0, |ns| ns / 1_000_000);
     format!(
-        "{} - {} [{}] \"{} {} {}\" {} {} {} {} {} {} \"-\" {}ms",
-        e.client_host,
-        e.client_username,
-        common_log_timestamp(e.start_utc),
-        e.request_method,
-        e.request_path.escape_default(),
-        e.request_protocol,
-        e.downstream_status,
-        e.downstream_content_size,
-        quoted(referer.map(|r| truncate_log_field(r, 512))),
-        quoted(e.request_user_agent),
+        "{} - {} [{}] \"{} {} {}\" {} {} \"{}\" \"{}\" {} \"{}\" \"-\" {}ms",
+        field("ClientHost"),
+        field("ClientUsername"),
+        common_log_timestamp(start_utc),
+        field("RequestMethod"),
+        field("RequestPath"),
+        field("RequestProtocol"),
+        field("DownstreamStatus"),
+        field("DownstreamContentSize"),
+        field("request_Referer"),
+        field("request_User-Agent"),
         request_count,
-        quoted(Some(e.router_name)),
-        e.duration_ns / 1_000_000,
+        field("RouterName"),
+        millis,
     )
 }
 
@@ -993,6 +1035,74 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("hunter2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn common_format_and_l4_lines_honor_field_modes() {
+        let dir = std::env::temp_dir().join(format!("axle_clf_modes_{}", std::process::id()));
+        let (parts, _) = http::Request::builder()
+            .uri("/a")
+            .header("host", "a.example.com")
+            .header("referer", "https://ref.example.com/")
+            .header("user-agent", "curl")
+            .body(())
+            .unwrap()
+            .into_parts();
+        for format in [AccessLogFormat::Common, AccessLogFormat::Json] {
+            let path = dir.join(format!("{format:?}.log"));
+            let log = PangolinAccessLog::spawn_with_options(
+                path.clone(),
+                "web".into(),
+                "websecure".into(),
+                AccessLogOptions {
+                    format,
+                    fields: [
+                        ("ClientHost".to_string(), FieldMode::Redact),
+                        ("ClientAddr".to_string(), FieldMode::Drop),
+                    ]
+                    .into(),
+                    headers_default: Some(FieldMode::Drop),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let peer: SocketAddr = "10.0.0.9:1234".parse().unwrap();
+            log.record(AccessLogRecord {
+                peer_addr: peer,
+                client_ip: peer.ip(),
+                is_tls: false,
+                parts: &parts,
+                status: 200,
+                resp_headers: &http::HeaderMap::new(),
+                duration_ns: 0,
+                router_name: None,
+                retry_attempts: 0,
+            });
+            log.record_l4(
+                "tcp",
+                peer,
+                "10.1.1.1:5432".parse().unwrap(),
+                Some("db"),
+                None,
+                None,
+            );
+            log.flush_and_shutdown();
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text.lines().count(), 2, "{text}");
+            for hidden in ["10.0.0.9", "ref.example.com", "curl"] {
+                assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+            }
+            let json_lines = text.lines().filter(|l| l.starts_with('{')).count();
+            assert_eq!(
+                json_lines,
+                if format == AccessLogFormat::Json {
+                    2
+                } else {
+                    0
+                }
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

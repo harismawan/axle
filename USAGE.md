@@ -769,7 +769,7 @@ Active background HTTP health probing (`HealthCheckConfig`). Each tick probes al
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `path` | `string` | **Yes** | — | Upstream HTTP path probed via `GET`. Must start with `'/'`. |
+| `path` | `string` | **Yes** | — | Upstream HTTP path probed in `http` mode. Must start with `'/'`. |
 | `interval` | `duration` | No | `"10s"` | Interval between probe ticks. Must be `> 0`. |
 | `timeout` | `duration` | No | `"2s"` | Timeout for each individual probe request. Must be `> 0`. |
 | `healthy_threshold` | `u32` | No | `2` | Consecutive successful probes required to transition an unhealthy host back to healthy. Must be `>= 1`. |
@@ -1249,7 +1249,7 @@ Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8
 
 Opt-in Redis/Valkey-backed cluster mode for sharing runtime state across multiple Axle replicas:
 
-- Distributed **rate limiting** (`global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies, in `exact` or `batched` mode).
+- Distributed **rate limiting** (`global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies, in `exact` or `batched` mode; `local` opts a limiter out).
 - Shared L2 **response cache** behind each pod's in-memory L1 cache.
 - Shared L2 **OAuth2 token introspection cache** behind each pod's in-memory L1 cache.
 - Cross-pod **circuit breaker** `OPEN`/`CLOSE` propagation.
@@ -1273,7 +1273,7 @@ cluster:
     pool_size: 8
   rate_limit:
     enabled: true
-    mode: "exact"                        # "exact" (default) | "batched"
+    mode: "exact"                        # "exact" (default) | "batched" | "local"
     max_batch: 16
     settle_interval: "50ms"
   cache:
@@ -1348,7 +1348,7 @@ Validation and reload notes:
 
 ### 14.2 Shared Components & Semantics
 
-#### Rate Limiting (`exact` vs `batched`)
+#### Rate Limiting (`exact`, `batched`, and `local`)
 
 Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash from `(method, path or "__global__", per_second, burst, strategy)`. For `strategy: ip`, IPv4 addresses and IPv4-mapped IPv6 addresses use the IPv4 key, IPv6 addresses use their `/64` prefix, and saturated per-IP tables settle their shared overflow bucket under `:overflow`.
 
@@ -1356,6 +1356,7 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
   - Runs an atomic Lua GCRA script in Redis using Redis `TIME` (microsecond resolution) with `PEXPIRE` on every rate-limited request.
   - Adds one Redis round-trip per rate-limited request.
   - Enforces the exact configured `per_second` and `burst` cluster-wide while Redis is reachable.
+- **`local`**: keeps the limiter per node and never contacts Redis. Use it as a `cluster_mode` override to exempt single limiters, or as the global mode with `cluster_mode: "exact"` on the ones to share.
 - **`batched` (opt-in globally via `cluster.rate_limit.mode: "batched"` or via `rate_limit.cluster_mode: "batched"` on global `rate_limit` or `endpoints[].rate_limit`)**:
   - Decides synchronously against the pod's local GCRA bucket without awaiting Redis on the request path (across `global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies).
   - Counts admitted-but-unreported requests per key along with the relative age since the earliest unreported admission; rejections (`429`) are never counted or sent to Redis.

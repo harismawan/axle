@@ -10,6 +10,9 @@ pub(super) struct ServicePlan {
     pub(super) endpoint_timeout: Option<Duration>,
     pub(super) static_status: Option<u16>,
     pub(super) cyclic: bool,
+    /// Rejected configuration: a parent `weighted` service must not hand this child's share to
+    /// its siblings.
+    pub(super) invalid: bool,
 }
 
 impl ServicePlan {
@@ -21,6 +24,13 @@ impl ServicePlan {
         Self {
             static_status: Some(code),
             ..Default::default()
+        }
+    }
+
+    fn invalid() -> Self {
+        Self {
+            invalid: true,
+            ..Self::status(503)
         }
     }
 
@@ -321,10 +331,15 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
     })
 }
 
-pub(super) fn validate_transport_client_cert_pair(
+/// Read and validate a client certificate/key file pair, returning the raw PEM bytes.
+pub(super) fn read_transport_client_cert_pair(
     cert_path: &str,
     key_path: &str,
-) -> Result<(), String> {
+) -> Result<(Vec<u8>, crate::util::ZeroizingBytes), String> {
+    // Inline PEM would otherwise be echoed as a "path" by file errors.
+    if cert_path.contains("-----BEGIN") || key_path.contains("-----BEGIN") {
+        return Err("serversTransport certFile/keyFile must be file paths, not inline PEM".into());
+    }
     let cert_bytes = crate::tls::read_bounded_tls_file(
         cert_path,
         "serversTransport.certificates.certFile",
@@ -346,7 +361,7 @@ pub(super) fn validate_transport_client_cert_pair(
     .map_err(|e| e.to_string())?;
     PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("failed to parse PEM private key '{key_path}': {e}"))?;
-    Ok(())
+    Ok((cert_bytes, key_bytes))
 }
 
 use crate::util::{gcd_u128, lcm_u128};
@@ -656,7 +671,7 @@ pub(super) fn build_load_balancer_plan(
                     );
                     return ServicePlan::status(503);
                 }
-                if let Err(e) = validate_transport_client_cert_pair(cf, kf) {
+                if let Err(e) = read_transport_client_cert_pair(cf, kf) {
                     warn!(
                         provider = t_scope.tag(),
                         error = %e,
@@ -737,7 +752,7 @@ pub(super) fn build_load_balancer_plan(
                 strategy = %other,
                 "unsupported loadBalancer.strategy (expected wrr, p2c, hrw, or leasttime); failing closed with 503"
             );
-            return ServicePlan::status(503);
+            return ServicePlan::invalid();
         }
     };
     let outlier_detection = match &lb.passive_health_check {
@@ -848,6 +863,7 @@ pub(super) fn build_load_balancer_plan(
         endpoint_timeout,
         static_status: None,
         cyclic: false,
+        invalid: false,
     }
 }
 
@@ -877,7 +893,9 @@ fn build_weighted_plan(
         if child_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
-        // Keep `failover` children's fallbacks reachable once every weighted host is unavailable.
+        if child_plan.invalid {
+            return ServicePlan::invalid();
+        }
         child_fallbacks.extend(child_plan.fallback_backends);
         if let Some(backend) = child_plan.backends.into_iter().next() {
             if !backend.hosts.is_empty() {
@@ -888,6 +906,16 @@ fn build_weighted_plan(
 
     if resolved_children.is_empty() {
         return ServicePlan::status(503);
+    }
+
+    // Children share one host pool, so a fallback attached to a mixed pool would also receive
+    // the siblings' failed requests. It is only equivalent to Traefik with a single child.
+    if resolved_children.len() > 1 && !child_fallbacks.is_empty() {
+        warn!(
+            provider = svc_scope.tag(),
+            "failover fallbacks nested under a weighted service with several children are not used"
+        );
+        child_fallbacks.clear();
     }
 
     // Fail closed if weighted children have incompatible transport/TLS/Host policies so we never
@@ -905,6 +933,19 @@ fn build_weighted_plan(
             "weighted service mixes incompatible child transport/TLS/Host policies; failing closed with 503"
         );
         return ServicePlan::status(503);
+    }
+
+    let pool_policy =
+        |b: &BackendConfig| serde_json::json!([b.lb_strategy, b.health_check, b.outlier_detection]);
+    if resolved_children
+        .iter()
+        .skip(1)
+        .any(|(_, b, _)| pool_policy(b) != pool_policy(first))
+    {
+        warn!(
+            provider = svc_scope.tag(),
+            "weighted children use different strategy/healthCheck/passiveHealthCheck settings; the first child's apply to all"
+        );
     }
 
     // Exact relative weight preservation across children with differing host counts/weights:
@@ -1027,6 +1068,7 @@ fn build_weighted_plan(
         endpoint_timeout,
         static_status: None,
         cyclic: false,
+        invalid: false,
     }
 }
 

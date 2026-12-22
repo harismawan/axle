@@ -13,12 +13,13 @@ use std::net::IpAddr;
 #[derive(Debug, Clone)]
 pub struct TraefikTcpRule {
     raw: String,
+    syntax: RuleSyntax,
     expr: TcpRuleExpr,
 }
 
 impl PartialEq for TraefikTcpRule {
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        self.raw == other.raw && self.syntax == other.syntax
     }
 }
 
@@ -58,6 +59,7 @@ impl TraefikTcpRule {
         })?;
         Ok(Self {
             raw: raw.to_string(),
+            syntax,
             expr,
         })
     }
@@ -260,6 +262,13 @@ mod tests {
         assert!(rule.matches(Some("pg.example.com"), ip));
         assert!(!rule.matches(Some("a.pg.example.com"), ip));
         assert_eq!(rule.extract_domains(), vec!["*.example.com"]);
+
+        let raw = "HostSNIRegexp(`db.example.com`)";
+        assert_ne!(
+            TraefikTcpRule::parse_with_syntax(raw, RuleSyntax::V2).unwrap(),
+            TraefikTcpRule::parse(raw).unwrap(),
+            "a ruleSyntax change must hot-swap the route"
+        );
     }
 
     #[test]

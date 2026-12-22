@@ -537,3 +537,36 @@ impl CompiledForwardAuth {
         ForwardAuthOutcome::Respond(out_resp)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_locations_resolve_against_the_auth_address() {
+        let auth: Uri = "http://user:pw@auth.internal:9000/api/verify"
+            .parse()
+            .unwrap();
+        let resolve = |loc: &'static str| {
+            resolve_location(&auth, &HeaderValue::from_static(loc))
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(
+            resolve("/login?x=http://a").as_deref(),
+            Some("http://auth.internal:9000/login?x=http://a")
+        );
+        assert_eq!(
+            resolve("login").as_deref(),
+            Some("http://auth.internal:9000/api/login")
+        );
+        assert_eq!(
+            resolve("?rd=1").as_deref(),
+            Some("http://auth.internal:9000/api/verify?rd=1")
+        );
+        assert_eq!(
+            resolve("//sso.example.com/a").as_deref(),
+            Some("http://sso.example.com/a")
+        );
+        assert_eq!(resolve("https://sso.example.com/a"), None);
+    }
+}

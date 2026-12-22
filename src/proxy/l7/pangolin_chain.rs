@@ -105,8 +105,7 @@ fn apply_authenticated_user_headers(
 }
 
 /// Execute the ordered Pangolin middleware chain:
-/// `inFlightReq` -> `CrowdSec` -> `GeoBlock` -> `ipAllowList` -> `headers.allowedHosts` ->
-/// mTLS guard + `passTLSClientCert` ->
+/// `inFlightReq` -> `CrowdSec` -> `GeoBlock` -> `ipAllowList` -> mTLS guard + `passTLSClientCert` ->
 /// `basicAuth` -> `digestAuth` -> `forwardAuth` -> `Badger` -> `redirectRegex` -> `noop@internal` -> path ops.
 ///
 /// Called behind `Box::pin(...)` only when `endpoint.pangolin.is_some()` so non-Pangolin routes
@@ -256,19 +255,6 @@ pub(super) async fn execute_pangolin_chain(
                 endpoint.apply_response_headers(resp.headers_mut());
                 return PangolinChainOutcome::Respond(resp);
             }
-        }
-    }
-
-    for sh in &pg.secure_headers {
-        if !sh.host_allowed(validated_host, &parts.headers, is_l7_trusted) {
-            let mut resp = error_json(StatusCode::INTERNAL_SERVER_ERROR, "Bad Host");
-            endpoint.apply_response_headers(resp.headers_mut());
-            return PangolinChainOutcome::Respond(resp);
-        }
-        let ssl_only = sh.ssl_only_headers_for(&parts.headers, is_tls, is_l7_trusted);
-        if !ssl_only.is_empty() {
-            let ov = pangolin_ov.get_or_insert_with(Box::default);
-            ov.resp_headers.extend(ssl_only.iter().cloned());
         }
     }
 
@@ -681,7 +667,7 @@ pub(super) async fn execute_pangolin_chain(
                     Ok(b) => b,
                     Err(resp) => return PangolinChainOutcome::Respond(resp),
                 };
-                let Some(decoded) = grpc_web::decode_text_body(&raw) else {
+                let Some(decoded) = grpc_web::decode_text_body_async(raw).await else {
                     let mut resp =
                         error_json(StatusCode::BAD_REQUEST, "invalid grpc-web-text body");
                     endpoint.apply_response_headers(resp.headers_mut());

@@ -51,7 +51,13 @@ async fn serve_translated(
 
 #[tokio::test]
 async fn test_headers_allowed_hosts_and_ssl_proxy_headers() {
-    let (echo_addr, _stop_echo) = spawn_echo_backend("secure-echo").await;
+    let (echo_addr, _stop_echo) = spawn_http_mock(|_req| async move {
+        Response::builder()
+            .header("strict-transport-security", "max-age=0")
+            .body(Full::new(Bytes::from_static(b"ok")))
+            .unwrap()
+    })
+    .await;
     let yaml = format!(
         r#"
 http:
@@ -63,7 +69,14 @@ http:
         sslProxyHeaders:
           X-Forwarded-Proto: https
         stsSeconds: 600
+    to-https:
+      redirectScheme: {{scheme: https}}
   routers:
+    redirecting:
+      rule: "PathPrefix(`/redirect`)"
+      entryPoints: [web]
+      middlewares: [to-https, secure]
+      service: echo
     app:
       rule: "HostRegexp(`^[a-z]+\\.example\\.com$`)"
       entryPoints: [web]
@@ -85,7 +98,19 @@ http:
         .await
         .unwrap();
     assert_eq!(ok.status(), 200);
-    assert!(ok.headers().get("strict-transport-security").is_none());
+    assert_eq!(ok.headers()["strict-transport-security"], "max-age=0");
+
+    let forged = client
+        .get(format!("http://{addr}/redirect"))
+        .header(HOST, "evil.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        forged.status(),
+        500,
+        "a forged Host must not reach Location"
+    );
 
     let bad = client
         .get(format!("http://{addr}/"))
@@ -121,12 +146,15 @@ http:
         .await
         .unwrap();
     assert_eq!(proxied.status(), 200);
+    let hsts: Vec<_> = proxied
+        .headers()
+        .get_all("strict-transport-security")
+        .iter()
+        .collect();
     assert_eq!(
-        proxied
-            .headers()
-            .get("strict-transport-security")
-            .and_then(|v| v.to_str().ok()),
-        Some("max-age=600")
+        hsts,
+        ["max-age=600"],
+        "the gateway value replaces the upstream's"
     );
 }
 
@@ -347,6 +375,32 @@ http:
     expected.extend_from_slice(&[0x80, 0, 0, 0, 16]);
     expected.extend_from_slice(b"grpc-status: 0\r\n");
 
+    let preflight = |headers: &'static str| {
+        client
+            .request(http::Method::OPTIONS, format!("http://{addr}/pkg.Svc/Echo"))
+            .header(HOST, "g.example.com")
+            .header("origin", "https://app.example.com")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", headers)
+            .send()
+    };
+    let p = preflight("content-type,x-grpc-web,x-tenant-id")
+        .await
+        .unwrap();
+    assert_eq!(p.status(), 204);
+    assert_eq!(
+        p.headers()["access-control-allow-headers"],
+        "content-type,x-grpc-web,x-tenant-id"
+    );
+    assert_eq!(p.headers()["access-control-allow-credentials"], "true");
+    let p = preflight("content-type").await;
+    assert!(
+        p.map_or(true, |r| !r
+            .headers()
+            .contains_key("access-control-allow-origin")),
+        "non gRPC-Web preflights are not answered by the grpcWeb policy"
+    );
+
     let r = client
         .post(format!("http://{addr}/pkg.Svc/Echo"))
         .header(HOST, "g.example.com")
@@ -555,4 +609,48 @@ http:
     assert!(!log.contains("quiet.example.com"), "{log}");
     let _ = stop_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_grpc_health_probe_uses_http2_with_transport_overrides() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = backend.accept().await {
+            let seen = seen_tx.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let _ = seen.send(req.uri().path().to_string());
+                    async move {
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+                    }
+                });
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(TokioIo::new(sock), svc)
+                        .await;
+            });
+        }
+    });
+    let yaml = format!(
+        r#"
+http:
+  routers:
+    g: {{rule: "Host(`g.example.com`)", entryPoints: [web], service: grpc}}
+  services:
+    grpc:
+      loadBalancer:
+        serversTransport: tr
+        servers: [{{url: "http://{backend_addr}"}}]
+        healthCheck: {{mode: grpc, interval: 1s}}
+  serversTransports:
+    tr: {{forwardingTimeouts: {{dialTimeout: 2s}}}}
+"#
+    );
+    let (_addr, _stop) = serve_translated(&yaml, &parity_opts(Vec::new())).await;
+    let path = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+        .await
+        .expect("probe must reach the backend over HTTP/2");
+    assert_eq!(path.as_deref(), Some("/grpc.health.v1.Health/Check"));
 }

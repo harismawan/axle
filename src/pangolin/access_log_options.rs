@@ -1,6 +1,6 @@
 //! Traefik `accessLog` output format, filters, and field selection.
 
-use http::header::{HeaderMap, HeaderName, AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, SET_COOKIE};
+use http::header::{HeaderMap, HeaderName};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -93,6 +93,15 @@ impl AccessLogOptions {
             || !self.headers.is_empty()
     }
 
+    #[inline]
+    pub fn field_mode(&self, name: &str) -> FieldMode {
+        self.fields
+            .get(name)
+            .copied()
+            .or(self.fields_default)
+            .unwrap_or(FieldMode::Keep)
+    }
+
     /// Mode for a header. Credential headers are never written verbatim, even with `keep`.
     fn header_mode(&self, name: &HeaderName) -> FieldMode {
         let mode = self
@@ -101,11 +110,7 @@ impl AccessLogOptions {
             .copied()
             .or(self.headers_default)
             .unwrap_or(FieldMode::Drop);
-        let sensitive = [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE, SET_COOKIE].contains(name)
-            || {
-                let n = name.as_str();
-                n.contains("token") || n.contains("secret") || n.contains("api-key")
-            };
+        let sensitive = super::traefik_api::sanitize::is_sensitive_header_name(name.as_str());
         match mode {
             FieldMode::Keep if sensitive => FieldMode::Redact,
             m => m,
@@ -127,8 +132,7 @@ impl AccessLogOptions {
             if key.starts_with("request_") || key.starts_with("downstream_") {
                 return !customize_headers;
             }
-            let mode = self.fields.get(key).copied().or(self.fields_default);
-            !matches!(mode, Some(FieldMode::Drop))
+            self.field_mode(key) != FieldMode::Drop
         });
         for (key, mode) in &self.fields {
             if *mode == FieldMode::Redact {
@@ -224,6 +228,8 @@ mod tests {
         let mut req = HeaderMap::new();
         req.insert("user-agent", "curl".parse().unwrap());
         req.insert("authorization", "Bearer hunter2".parse().unwrap());
+        req.insert("x-auth-key", "hunter2".parse().unwrap());
+        req.insert("apikey", "hunter2".parse().unwrap());
         req.insert("x-noise", "1".parse().unwrap());
         req.insert(
             "referer",

@@ -220,7 +220,12 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         &ctx.router.middlewares,
     );
 
-    if let Some(redis) = mw_chain.rate_limit_redis.take() {
+    // A router that already failed serves only 500s and must not claim the shared Redis backend.
+    if let Some(redis) = mw_chain
+        .rate_limit_redis
+        .take()
+        .filter(|_| !mw_chain.any_failed)
+    {
         match &acc.rate_limit_redis {
             None => acc.rate_limit_redis = Some(redis),
             Some(existing) if *existing == redis => {}
@@ -438,6 +443,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         rate_limit_use_host: mw_chain.rate_limit_use_host,
         secure_headers: mw_chain.secure_headers,
         grpc_web: mw_chain.grpc_web,
+        grpc_web_cors: mw_chain.grpc_web_cors,
         observability: ctx
             .router
             .observability

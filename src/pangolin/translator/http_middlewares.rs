@@ -34,6 +34,7 @@ pub(super) struct CompiledHttpMiddlewareChain {
     pub(super) secure_headers: Vec<Arc<CompiledSecureHeaders>>,
     pub(super) rate_limit_redis: Option<crate::config::ClusterRedisConfig>,
     pub(super) grpc_web: bool,
+    pub(super) grpc_web_cors: Option<crate::middleware::traefik_http::grpc_web::GrpcWebCors>,
     pub(super) any_failed: bool,
 }
 
@@ -262,7 +263,10 @@ impl CompiledHttpMiddlewareChain {
             self.apply_errors(ctx, mw_ref, mw_scope, err_mw);
         }
         if let Some(gw) = &mw.grpc_web {
-            self.apply_grpc_web(ctx, mw_ref, gw);
+            self.grpc_web = true;
+            self.grpc_web_cors =
+                crate::middleware::traefik_http::grpc_web::GrpcWebCors::new(&gw.allow_origins)
+                    .or(self.grpc_web_cors.take());
         }
         if let Some(ct) = &mw.content_type {
             self.content_type_auto_detect = Some(ct.auto_detect.unwrap_or(false));
@@ -663,6 +667,13 @@ impl CompiledHttpMiddlewareChain {
             }
         }
 
+        // Explicit customResponseHeaders (set or removed) win over the shorthand options.
+        ssl_only.retain(|(name, _)| {
+            !hdrs
+                .custom_response_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(name.as_str()))
+        });
         let allowed_hosts: &[String] = if is_dev { &[] } else { &hdrs.allowed_hosts };
         match CompiledSecureHeaders::compile(SecureHeadersSpec {
             allowed_hosts,
@@ -958,50 +969,6 @@ impl CompiledHttpMiddlewareChain {
                 limit.cluster_mode = Some(crate::config::ClusterRateLimitMode::Exact);
             }
         }
-    }
-
-    fn apply_grpc_web(
-        &mut self,
-        ctx: &RouterMwCompileCtx<'_>,
-        mw_ref: &str,
-        gw: &crate::pangolin::traefik_types::TraefikGrpcWeb,
-    ) {
-        self.grpc_web = true;
-        let origins: Vec<String> = gw
-            .allow_origins
-            .iter()
-            .map(|o| o.trim().to_string())
-            .filter(|o| !o.is_empty())
-            .collect();
-        if origins.is_empty() {
-            return;
-        }
-        if self.cors.is_some() {
-            warn!(
-                router = %ctx.router_name,
-                middleware = %mw_ref,
-                "grpcWeb.allowOrigins ignored: a headers middleware already configures CORS"
-            );
-            return;
-        }
-        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        self.cors = Some(CorsConfig {
-            disabled: false,
-            allow_origins: origins,
-            allow_origin_regexes: Vec::new(),
-            allow_methods: list(&["POST", "OPTIONS"]),
-            allow_headers: list(&[
-                "content-type",
-                "x-grpc-web",
-                "x-user-agent",
-                "grpc-timeout",
-                "authorization",
-            ]),
-            expose_headers: list(&["grpc-status", "grpc-message", "grpc-status-details-bin"]),
-            allow_credentials: false,
-            max_age: Duration::from_secs(600),
-            add_vary_header: true,
-        });
     }
 
     fn apply_compress(
@@ -1383,9 +1350,14 @@ fn compile_rate_limit_redis(
     r: &crate::pangolin::traefik_types::TraefikRateLimitRedis,
 ) -> Result<crate::config::ClusterRedisConfig, String> {
     let endpoint = match r.endpoints.as_slice() {
-        [one] => one.trim(),
-        [] => "127.0.0.1:6379",
+        [one] => one.trim().to_string(),
+        [] => "127.0.0.1:6379".to_string(),
         _ => return Err("multiple redis.endpoints (Redis Cluster) are not supported".into()),
+    };
+    // Go-style `:6379` means the local host.
+    let endpoint = match endpoint.strip_prefix(':') {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => endpoint,
     };
     if endpoint.contains(['@', '/', '#', '?'])
         || endpoint
@@ -1405,9 +1377,14 @@ fn compile_rate_limit_redis(
         Some(tls) if tls.insecure_skip_verify == Some(true) => ("rediss", "#insecure"),
         Some(_) => ("rediss", ""),
     };
+    let url = format!("{scheme}://{endpoint}/{}{fragment}", r.db.unwrap_or(0));
+    // Checked here so a bad endpoint fails this router instead of the whole snapshot.
+    if redis::IntoConnectionInfo::into_connection_info(url.as_str()).is_err() {
+        return Err("redis.endpoints entry must be a valid host:port".into());
+    }
     let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
     let mut cfg = crate::config::ClusterRedisConfig {
-        url: format!("{scheme}://{endpoint}/{}{fragment}", r.db.unwrap_or(0)),
+        url,
         username: non_empty(&r.username),
         password: non_empty(&r.password),
         ..Default::default()

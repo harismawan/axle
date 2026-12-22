@@ -907,3 +907,40 @@ endpoints:
         );
     }
 }
+
+mod cluster_mode_tests {
+    use super::super::*;
+
+    #[test]
+    fn local_cluster_mode_keeps_limiter_per_node() {
+        use crate::config::{
+            ClusterConfig, ClusterRateLimitMode, ClusterRedisConfig, RateLimitConfig,
+        };
+        let handle = ClusterHandle::prepare(
+            &ClusterConfig {
+                enabled: true,
+                redis: ClusterRedisConfig {
+                    url: "redis://127.0.0.1:6379".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Arc::new(Metrics::new()),
+        )
+        .unwrap();
+        let limiter = |mode| {
+            let cfg = RateLimitConfig {
+                per_second: 1.0,
+                cluster_mode: mode,
+                ..Default::default()
+            };
+            let local = Arc::new(RateLimiter::from_config(&cfg));
+            wrap_rate_limit(local, Some(&handle), &[], "GET", Some("/"), &cfg)
+        };
+        assert!(matches!(limiter(None), EffectiveRateLimiter::Cluster(_)));
+        assert!(matches!(
+            limiter(Some(ClusterRateLimitMode::Local)),
+            EffectiveRateLimiter::Local(_)
+        ));
+    }
+}

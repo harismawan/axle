@@ -33,6 +33,8 @@ pub struct CompiledBackend {
     pub client: Option<Arc<ShardedUpstreamClient>>,
     /// Optional HTTP/1.1-only TLS client for WebSocket upgrades to HTTPS upstreams that advertise `h2`.
     pub ws_client: Option<Arc<ShardedUpstreamClient>>,
+    /// HTTP/2-only client for gRPC health probes when `client` could negotiate HTTP/1.1.
+    pub grpc_probe_client: Option<Arc<ShardedUpstreamClient>>,
     pub host_override: HostOverride,
     /// Optional dynamic/health-aware host pool (present when health_check, outlier_detection, or discovery is set).
     /// None on default static-host configs for zero hot-path overhead.
@@ -277,7 +279,7 @@ impl CompiledBackend {
             || cfg.http2_keep_alive_interval.is_some()
             || cfg.http2_keep_alive_timeout.is_some();
 
-        let (client, ws_client) = if effective_tls.is_some()
+        let (client, ws_client, grpc_probe_client) = if effective_tls.is_some()
             || has_transport_override
             || cfg.http1_only
         {
@@ -355,9 +357,41 @@ impl CompiledBackend {
             } else {
                 None
             };
-            (Some(built), ws_built)
+            let probe_built = if mode != UpstreamProtocolMode::Http2Only
+                && cfg
+                    .health_check
+                    .as_ref()
+                    .is_some_and(|hc| hc.mode == crate::config::HealthCheckMode::Grpc)
+            {
+                let probe_key = CustomTlsClientKey::new(
+                    effective_server,
+                    &tls_cfg,
+                    UpstreamProtocolMode::Http2Only,
+                );
+                Some(reuse_or_init_dedup(
+                    probe_key,
+                    carryover.prev.map(|p| &p.custom_tls_clients),
+                    &mut carryover.next.custom_tls_clients,
+                    carryover.resets,
+                    || {
+                        format!(
+                            "endpoint {ep_metrics_key} backend[{backend_idx}] grpc_probe_client"
+                        )
+                    },
+                    || {
+                        Ok(Arc::new(build_custom_sharded_upstream_client_with_mode(
+                            effective_server,
+                            &tls_cfg,
+                            UpstreamProtocolMode::Http2Only,
+                        )?))
+                    },
+                )?)
+            } else {
+                None
+            };
+            (Some(built), ws_built, probe_built)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let host_override = if let Some(hh) = &cfg.host_header {
@@ -394,7 +428,14 @@ impl CompiledBackend {
                         .map(|(i, h)| {
                             let uri = static_uris.as_ref().and_then(|u| u.get(i).cloned());
                             let w = weights.get(i).copied().unwrap_or(1);
-                            Arc::new(HostSlot::with_weight(h.clone(), uri, w))
+                            let nth = if cfg.lb_strategy == LbStrategy::Hrw {
+                                hosts[..i].iter().filter(|prev| *prev == h).count()
+                            } else {
+                                0
+                            };
+                            Arc::new(
+                                HostSlot::with_weight(h.clone(), uri, w).with_duplicate_index(nth),
+                            )
                         })
                         .collect();
                     Arc::new(HostHealthPool::with_strategy(
@@ -491,6 +532,7 @@ impl CompiledBackend {
             http2_only: cfg.http2_only,
             client,
             ws_client,
+            grpc_probe_client,
             host_override,
             health_pool,
             discovery: cfg.discovery.clone(),
@@ -519,7 +561,6 @@ impl CompiledBackend {
             .is_some_and(|cb| cb.is_open_blocking())
     }
 
-    /// Lock-free round-robin / weighted starting cursor.
     /// Starting cursor for host selection: a stable client-IP hash for `hrw`, otherwise the next
     /// round-robin cursor.
     #[inline]
@@ -532,6 +573,7 @@ impl CompiledBackend {
         }
     }
 
+    /// Lock-free round-robin / weighted starting cursor.
     #[inline]
     pub fn next_host_index(&self) -> usize {
         if let Some(pool) = &self.health_pool {

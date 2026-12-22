@@ -7,7 +7,7 @@
 //! never be exposed via `/api/rawdata` or `/api/http/middlewares`.
 
 mod handlers;
-mod sanitize;
+pub(crate) mod sanitize;
 mod types;
 
 pub use handlers::handle_traefik_api;
@@ -1624,6 +1624,7 @@ mod tests {
                 entrypoint: Some("postgres".to_string()),
                 router_name: Some("pg-tcp".to_string()),
                 routes: Vec::new(),
+                weights: None,
             },
         );
 
@@ -1905,6 +1906,7 @@ mod tests {
                 entrypoint: Some("tcp-5432".to_string()),
                 router_name: Some("pg-router".to_string()),
                 routes: Vec::new(),
+                weights: None,
             },
         );
         l4_state.udp_ports.insert(
@@ -1914,6 +1916,7 @@ mod tests {
                 sticky_ip: false,
                 entrypoint: Some("udp-51820".to_string()),
                 router_name: Some("wg-router".to_string()),
+                weights: None,
             },
         );
         let opts = TranslatorOptions {

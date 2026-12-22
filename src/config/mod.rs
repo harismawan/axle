@@ -927,7 +927,7 @@ pub struct ClusterRateLimitConfig {
     /// Enable cluster-wide rate limiting (default: true when cluster is enabled)
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Synchronization mode: "exact" (default) or "batched"
+    /// Synchronization mode: "exact" (default), "batched", or "local" (per node, no Redis)
     #[serde(default)]
     pub mode: ClusterRateLimitMode,
     /// Maximum unreported local admissions per key before triggering an immediate settle (default: 16)
@@ -1143,7 +1143,7 @@ pub struct RateLimitConfig {
     /// when the bucket table is saturated (default: 10, must be >= 1)
     #[serde(default = "default_overflow_multiplier")]
     pub overflow_multiplier: u32,
-    /// Optional cluster rate-limit mode override ("exact" or "batched") on global `rate_limit` or `endpoints[].rate_limit`
+    /// Optional cluster rate-limit mode override ("exact", "batched", or "local") on global `rate_limit` or `endpoints[].rate_limit`
     #[serde(default)]
     pub cluster_mode: Option<ClusterRateLimitMode>,
 }
@@ -1882,7 +1882,7 @@ pub struct BackendTlsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
-    /// Upstream HTTP path probed via GET (must start with '/')
+    /// Upstream HTTP path probed in `http` mode (must start with '/')
     pub path: String,
     /// Interval between probes (default: 10s)
     #[serde(default = "default_hc_interval", with = "duration_serde")]
@@ -2100,7 +2100,7 @@ pub struct BackendConfig {
     /// List of upstream base URLs (plain strings or `{ url, weight }` objects; mutually exclusive with `discovery`)
     #[serde(default)]
     pub hosts: Vec<HostEntry>,
-    /// Load balancing algorithm across hosts: "round_robin" (default) or "least_connections"
+    /// Load balancing algorithm across hosts: "round_robin" (default), "least_connections", or "hrw"
     #[serde(default)]
     pub lb_strategy: LbStrategy,
     /// DNS-based dynamic host discovery (mutually exclusive with `hosts`)

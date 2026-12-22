@@ -396,7 +396,7 @@ impl MetricsFlags {
                 bucket: self.influx_bucket,
             }),
             otlp: self.otlp_endpoint.map(|endpoint| OtlpTarget {
-                endpoint,
+                endpoint: with_default_otlp_path(endpoint),
                 headers: self.otlp_headers,
             }),
         };
@@ -405,6 +405,16 @@ impl MetricsFlags {
             2
         })?;
         Ok(cfg)
+    }
+}
+
+/// OTLP/HTTP exporters post metrics to `/v1/metrics` when the URL has no path.
+fn with_default_otlp_path(endpoint: String) -> String {
+    match endpoint.parse::<http::Uri>() {
+        Ok(u) if u.path() == "/" && u.query().is_none() => {
+            format!("{}/v1/metrics", endpoint.trim_end_matches('/'))
+        }
+        _ => endpoint,
     }
 }
 
@@ -583,9 +593,12 @@ fn expand_traefik_config(args: Vec<OsString>) -> Result<Vec<OsString>, i32> {
     for warning in &import.warnings {
         eprintln!("warning: --traefik-config: {warning}");
     }
+    let no_tls = args.iter().any(|a| a == "--no-tls");
     Ok(import
         .args
         .into_iter()
+        // `--no-tls` has no "off" counterpart for these, so it cancels the imported ones.
+        .filter(|a| !no_tls || !(a.starts_with("--https-redirect") || a.starts_with("--http3")))
         .map(OsString::from)
         .chain(args)
         .collect())

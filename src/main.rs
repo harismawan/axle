@@ -798,7 +798,7 @@ mod tests {
             "--metrics-influxdb2-token=hunter2",
             "--metrics-influxdb2-org=acme",
             "--metrics-influxdb2-bucket=edge",
-            "--metrics-otlp-endpoint=http://otel:4318/v1/metrics",
+            "--metrics-otlp-endpoint=http://otel:4318",
             "--metrics-otlp-header=X-Api-Key=hunter2",
             "--metrics-push-interval=30s",
         ]))
@@ -816,6 +816,10 @@ mod tests {
                 );
                 let m = &p.metrics_export;
                 assert_eq!(m.statsd.as_ref().unwrap().prefix, "traefik");
+                assert_eq!(
+                    m.otlp.as_ref().unwrap().endpoint,
+                    "http://otel:4318/v1/metrics"
+                );
                 assert_eq!(m.push_interval, std::time::Duration::from_secs(30));
                 assert!(!format!("{m:?}").contains("hunter2"));
             }
@@ -876,6 +880,10 @@ log: {level: DEBUG}
             }
             other => panic!("expected Pangolin, got {other:?}"),
         }
+        assert!(
+            parse_cli_from(os(&["pangolin", "--no-tls", &import_flag])).is_ok(),
+            "--no-tls cancels the imported HTTPS redirect"
+        );
         let _ = std::fs::remove_file(&static_cfg);
         for bad in [
             &["pangolin", "--traefik-config=/nonexistent.yml"][..],

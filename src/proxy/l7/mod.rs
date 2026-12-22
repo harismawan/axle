@@ -46,6 +46,8 @@ use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
 use crate::middleware::cache::{CacheLookup, InFlightLeader};
 use crate::middleware::rate_limit::{EffectiveRateLimiter, IdentityBucketKey};
+#[cfg(feature = "pangolin")]
+use crate::middleware::traefik_http::grpc_web::{self, GrpcWebCors};
 use crate::proxy::l7::aggregate::execute_aggregate;
 use crate::proxy::l7::client::UpstreamClient;
 use crate::proxy::l7::passthrough::{
@@ -784,6 +786,35 @@ async fn handle_request_parts(
                     req_method.as_ref(),
                 )
             };
+            #[cfg(feature = "pangolin")]
+            if let Some((ep, policy)) = preflight_ep.and_then(|ep| {
+                if ep.static_status.is_some() {
+                    return None;
+                }
+                let policy = ep.pangolin.as_deref()?.grpc_web_cors.as_ref()?;
+                GrpcWebCors::is_preflight(&parts.headers).then_some((ep, policy))
+            }) {
+                let limited = match &ep.rate_limit {
+                    Some(rl) => {
+                        enforce_pre_auth_rate_limit(
+                            rl,
+                            client_ip,
+                            &parts.headers,
+                            &state.metrics,
+                            None,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                let mut resp = limited.unwrap_or_else(|| {
+                    let mut resp = Response::new(full_body(Bytes::new()));
+                    *resp.status_mut() = StatusCode::NO_CONTENT;
+                    resp
+                });
+                policy.apply(&parts.headers, resp.headers_mut(), true);
+                return Ok(finish_guard.finish_early(resp, Some(ep.as_ref())));
+            }
             let effective_cors = match preflight_ep {
                 Some(ep) if ep.static_status.is_some() => None,
                 Some(ep) => ep.cors.as_ref(),
@@ -1071,6 +1102,21 @@ async fn handle_request_parts(
     };
     if let Some(cors) = effective_cors {
         cors.apply_headers(&parts.headers, resp.headers_mut(), false);
+    }
+
+    #[cfg(feature = "pangolin")]
+    if let Some(pg) = matched_ep.and_then(|ep| ep.pangolin.as_deref()) {
+        for sh in &pg.secure_headers {
+            for (name, value) in sh.ssl_only_headers_for(&parts.headers, is_tls, is_l7_trusted) {
+                resp.headers_mut().remove(name);
+                let _ = resp.headers_mut().try_insert(name.clone(), value.clone());
+            }
+        }
+        if let Some(policy) = &pg.grpc_web_cors {
+            if grpc_web::detect(&parts.method, &parts.headers).is_some() {
+                policy.apply(&parts.headers, resp.headers_mut(), false);
+            }
+        }
     }
 
     finish_guard.finish(resp.status().as_u16(), resp.headers(), matched_ep);
@@ -1829,6 +1875,21 @@ async fn dispatch_request<'a>(
         return (resp, matched_ep);
     }
 
+    // Traefik `headers.allowedHosts` runs before redirects so a forged Host is never reflected
+    // into `Location`.
+    #[cfg(feature = "pangolin")]
+    if let Some(pg) = endpoint.pangolin.as_deref() {
+        let host_ok = pg
+            .secure_headers
+            .iter()
+            .all(|sh| sh.host_allowed(ctx.validated_host, &parts.headers, ctx.is_l7_trusted));
+        if !host_ok {
+            let mut resp = error_json(StatusCode::INTERNAL_SERVER_ERROR, "Bad Host");
+            endpoint.apply_response_headers(resp.headers_mut());
+            return (resp, matched_ep);
+        }
+    }
+
     // 4e. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` / Traefik `redirectScheme`)
     if let Some(redirect) = &endpoint.redirect {
         let incoming_scheme = resolve_effective_scheme(parts, ctx.is_tls, ctx.is_l7_trusted);
@@ -2465,11 +2526,7 @@ async fn dispatch_request<'a>(
             }
             #[cfg(feature = "pangolin")]
             let body = match pangolin_ov.as_deref().and_then(|o| o.grpc_web) {
-                Some(mode) => crate::middleware::traefik_http::grpc_web::wrap_response(
-                    mode,
-                    &mut headers,
-                    body,
-                ),
+                Some(mode) => grpc_web::wrap_response(mode, &mut headers, body),
                 None => body,
             };
             #[cfg(feature = "pangolin")]

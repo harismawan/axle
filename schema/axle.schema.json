@@ -558,7 +558,7 @@
       "additionalProperties": false,
       "required": ["path"],
       "properties": {
-        "path": { "type": "string", "examples": ["/healthz"], "description": "Upstream path probed with GET. Must start with `/`." },
+        "path": { "type": "string", "examples": ["/healthz"], "description": "Upstream path probed in `http` mode. Must start with `/`." },
         "interval": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Interval between probes. Must be greater than 0." },
         "timeout": { "type": "string", "format": "axle-duration", "default": "2s", "description": "Timeout per probe. Must be greater than 0." },
         "healthy_threshold": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 2, "description": "Consecutive successes needed to mark a host healthy again." },

@@ -784,6 +784,30 @@ mod tests {
     }
 
     #[test]
+    fn prefer_gzip_only_breaks_ties() {
+        let comp = CompiledCompression::compile(&CompressionConfig {
+            prefer_gzip: true,
+            ..Default::default()
+        });
+        let negotiate = |ae: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(ACCEPT_ENCODING, HeaderValue::from_static(ae));
+            (
+                comp.negotiate(&h),
+                comp.negotiate_ordered(&h).first().copied(),
+            )
+        };
+        assert_eq!(
+            negotiate("br, gzip"),
+            (Some(Encoding::Gzip), Some(Encoding::Gzip))
+        );
+        assert_eq!(
+            negotiate("br;q=1, gzip;q=0.5"),
+            (Some(Encoding::Brotli), Some(Encoding::Brotli))
+        );
+    }
+
+    #[test]
     fn honors_included_excluded_content_types_and_default_encoding() {
         let comp = CompiledCompression::compile(&CompressionConfig {
             enabled: true,

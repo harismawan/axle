@@ -1197,6 +1197,11 @@ http:
     legacy:
       headers:
         sslRedirect: true
+    casing:
+      headers:
+        stsseconds: 60
+        STSIncludeSubDomains: true
+        customResponseHeaders: {X-Number: 1}
   routers:
     secure-http:
       rule: "Host(`app.example.com`)"
@@ -1213,6 +1218,12 @@ http:
       rule: "Host(`dev.example.com`)"
       entryPoints: [websecure]
       middlewares: [dev]
+      service: svc
+      tls: {}
+    casing:
+      rule: "Host(`casing.example.com`)"
+      entryPoints: [websecure]
+      middlewares: [casing]
       service: svc
       tls: {}
     legacy:
@@ -1282,33 +1293,107 @@ http:
         .set_response_headers
         .contains_key("Strict-Transport-Security"));
 
+    let (casing_ep, _) = find("casing@file");
+    assert_eq!(
+        casing_ep.set_response_headers["Strict-Transport-Security"],
+        "max-age=60; includeSubDomains"
+    );
+    assert_eq!(casing_ep.set_response_headers["X-Number"], "1");
+
     let (legacy_ep, _) = find("legacy@file");
     assert_eq!(legacy_ep.static_status, Some(500));
 }
 
 #[test]
-fn weighted_l4_targets_preserve_child_shares() {
-    let out = super::l4::expand_weighted_l4_targets(&[
-        (3, vec!["a:1".into()]),
-        (1, vec!["b:1".into(), "c:1".into()]),
-        (0, vec!["z:1".into()]),
-    ]);
-    let count = |s: &str| out.iter().filter(|x| x.as_str() == s).count();
-    assert_eq!(
-        (count("a:1"), count("b:1"), count("c:1"), count("z:1")),
-        (6, 1, 1, 0)
-    );
-    assert!(
-        out[..4].iter().any(|s| s != "a:1"),
-        "smooth WRR interleaves targets: {out:?}"
-    );
+fn weighted_l4_children_keep_exact_shares() {
+    let child = |servers: &[String]| super::l4::ResolvedL4Service {
+        servers: servers.to_vec(),
+        weights: None,
+        tls: false,
+        transport: None,
+        sticky: false,
+    };
+    let names = |n: usize| (0..n).map(|i| format!("s{i}:1")).collect::<Vec<_>>();
+    let a = ["a:1".to_string()];
+    let (servers, weights) = super::l4::merge_weighted_l4_children(vec![
+        (3, child(&a)),
+        (1, child(&names(2))),
+        (1, child(&a)),
+    ])
+    .unwrap();
+    assert_eq!(servers, ["a:1", "s0:1", "s1:1"]);
+    assert_eq!(weights, [8, 1, 1], "duplicate servers add up");
 
-    let big = super::l4::expand_weighted_l4_targets(&[
-        (1_000_000, vec!["a:1".into()]),
-        (1, vec!["b:1".into()]),
-    ]);
-    assert!(big.len() <= 1024);
-    assert!(big.iter().any(|s| s == "b:1"));
+    let (_, weights) =
+        super::l4::merge_weighted_l4_children(vec![(99, child(&a)), (1, child(&names(100)))])
+            .unwrap();
+    let total: u64 = weights.iter().map(|&w| u64::from(w)).sum();
+    assert_eq!(u64::from(weights[0]) * 100, total * 99);
+
+    assert!(super::l4::merge_weighted_l4_children(vec![(1, child(&names(2000)))]).is_err());
+}
+
+#[test]
+fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
+    use serde_json::json;
+    let mut services = serde_json::Map::new();
+    services.insert(
+        "s0".into(),
+        json!({"loadBalancer": {"servers": [{"address": "10.0.0.1:1"}]}}),
+    );
+    for level in 1..=6 {
+        let child = json!({"name": format!("s{}", level - 1), "weight": 1});
+        services.insert(
+            format!("s{level}"),
+            json!({"weighted": {"services": vec![child; 10]}}),
+        );
+    }
+    services.insert(
+        "missing-child".into(),
+        json!({"weighted": {"services": [{"name": "s0"}, {"name": "nope"}]}}),
+    );
+    services.insert(
+        "tls-typo".into(),
+        json!({"loadBalancer": {
+            "serversTransport": "typo", "servers": [{"address": "10.0.0.1:1", "tls": true}]
+        }}),
+    );
+    services.insert(
+        "numeric".into(),
+        json!({"loadBalancer": {
+            "serversTransport": "nums", "servers": [{"address": "10.0.0.1:1"}]
+        }}),
+    );
+    let router = |svc: &str, port: u16| {
+        json!({
+            "rule": "HostSNI(`*`)", "service": svc, "entryPoints": [format!("tcp-{port}")]
+        })
+    };
+    let cfg: TraefikDynamicConfig = serde_json::from_value(json!({"tcp": {
+        "routers": {
+            "shallow": router("s2", 41001),
+            "explosive": router("s6", 41002),
+            "missing": router("missing-child", 41003),
+            "typo": router("tls-typo", 41004),
+            "numeric": router("numeric", 41005),
+        },
+        "services": services,
+        "serversTransports": {
+            "nums": {"dialTimeout": 3, "dialKeepAlive": "-1s", "terminationDelay": 1}
+        },
+    }}))
+    .unwrap();
+    let started = std::time::Instant::now();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &cfg, &test_opts());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let ports = &out.l4_state.tcp_ports;
+    assert_eq!(ports[&41001].servers, ["10.0.0.1:1"]);
+    for port in [41002, 41003, 41004] {
+        assert!(!ports.contains_key(&port), "{port} must fail closed");
+    }
+    let transport = ports[&41005].routes[0].transport.as_ref().unwrap();
+    assert_eq!(transport.dial_timeout, Some(Duration::from_secs(3)));
+    assert_eq!(transport.keep_alive, None);
 }
 
 #[test]
@@ -1396,15 +1481,8 @@ udp:
     let l4 = &out.l4_state;
 
     let weighted = &l4.tcp_ports[&40001];
-    assert_eq!(weighted.servers.len(), 3);
-    assert_eq!(
-        weighted
-            .servers
-            .iter()
-            .filter(|s| s.as_str() == "10.0.0.1:5432")
-            .count(),
-        2
-    );
+    assert_eq!(weighted.servers, ["10.0.0.1:5432", "10.0.0.2:5432"]);
+    assert_eq!(weighted.weights.as_ref().unwrap().weights(), [2, 1]);
     assert!(
         !l4.tcp_ports.contains_key(&40002),
         "mixed TLS/plain servers fail closed"
@@ -1447,6 +1525,8 @@ http:
     hrw: {rule: "Host(`h.example.com`)", entryPoints: [web], service: hrw-svc}
     bad: {rule: "Host(`b.example.com`)", entryPoints: [web], service: bad-svc}
     nested: {rule: "Host(`n.example.com`)", entryPoints: [web], service: weighted-over-failover}
+    single: {rule: "Host(`s.example.com`)", entryPoints: [web], service: weighted-single}
+    nested-bad: {rule: "Host(`x.example.com`)", entryPoints: [web], service: weighted-bad}
   services:
     grpc-svc:
       loadBalancer:
@@ -1468,6 +1548,10 @@ http:
     backup:
       loadBalancer:
         servers: [{url: "http://10.0.1.2:80"}]
+    weighted-single:
+      weighted: {services: [{name: fo}]}
+    weighted-bad:
+      weighted: {services: [{name: primary}, {name: bad-svc}]}
     fo:
       failover: {service: primary, fallback: backup, healthCheck: {}}
     weighted-over-failover:
@@ -1505,11 +1589,12 @@ http:
 
     let nested = ep("nested@file");
     assert_eq!(nested.backends[0].hosts.len(), 3);
-    assert_eq!(
-        nested.fallback_backends.len(),
-        1,
-        "failover child fallback is preserved"
+    assert!(
+        nested.fallback_backends.is_empty(),
+        "a sibling's failures must not reach the failover child's fallback"
     );
+    assert_eq!(ep("single@file").fallback_backends.len(), 1);
+    assert_eq!(ep("nested-bad@file").static_status, Some(503));
 }
 
 #[test]
@@ -1528,6 +1613,8 @@ http:
           tls: {insecureSkipVerify: true}
     local: {rateLimit: {average: 10}}
     other-redis: {rateLimit: {average: 10, redis: {endpoints: ["other:6379"]}}}
+    bad-redis-v6: {rateLimit: {average: 10, redis: {endpoints: ["[zz]:6379"]}}}
+    bad-redis-host: {rateLimit: {average: 10, redis: {endpoints: ["host only"]}}}
     cluster-redis: {rateLimit: {average: 10, redis: {endpoints: ["a:1", "b:2"]}}}
     gz-first: {compress: {encodings: [zstd, gzip, br]}}
     br-only: {compress: {encodings: [br]}}
@@ -1535,7 +1622,10 @@ http:
     web: {grpcWeb: {allowOrigins: ["https://app.example.com"]}}
     buf: {buffering: {maxResponseBodyBytes: 1024}}
   routers:
-    a-shared: {rule: "Host(`a.example.com`)", entryPoints: [web], service: svc, middlewares: [shared]}
+    aa-broken: {rule: "Host(`z.example.com`)", entryPoints: [web], service: svc, middlewares: [other-redis, missing]}
+    j-badredis: {rule: "Host(`j.example.com`)", entryPoints: [web], service: svc, middlewares: [bad-redis-v6]}
+    k-badredis: {rule: "Host(`k.example.com`)", entryPoints: [web], service: svc, middlewares: [bad-redis-host]}
+    ab-shared: {rule: "Host(`a.example.com`)", entryPoints: [web], service: svc, middlewares: [shared]}
     b-local: {rule: "Host(`b.example.com`)", entryPoints: [web], service: svc, middlewares: [local]}
     c-other: {rule: "Host(`c.example.com`)", entryPoints: [web], service: svc, middlewares: [other-redis]}
     d-cluster: {rule: "Host(`d.example.com`)", entryPoints: [web], service: svc, middlewares: [cluster-redis]}
@@ -1564,7 +1654,7 @@ http:
     assert!(!cluster.cache.enabled && !cluster.health.enabled);
     use crate::config::ClusterRateLimitMode as Mode;
     let mode = |name: &str| ep(name).rate_limit.as_ref().unwrap().cluster_mode;
-    assert_eq!(mode("a-shared@file"), Some(Mode::Exact));
+    assert_eq!(mode("ab-shared@file"), Some(Mode::Exact));
     assert_eq!(mode("b-local@file"), Some(Mode::Local));
     assert_eq!(ep("c-other@file").static_status, Some(500));
     assert_eq!(ep("d-cluster@file").static_status, Some(500));
@@ -1576,14 +1666,14 @@ http:
     assert_eq!(ep("g-bad@file").static_status, Some(500));
 
     let web = idx("h-web@file");
-    assert!(out.pangolin_extras[web].as_ref().unwrap().grpc_web);
-    assert_eq!(
-        out.gateway_config.endpoints[web]
-            .cors
-            .as_ref()
-            .unwrap()
-            .allow_origins,
-        vec!["https://app.example.com"]
+    let web_extra = out.pangolin_extras[web].as_ref().unwrap();
+    assert!(web_extra.grpc_web && web_extra.grpc_web_cors.is_some());
+    assert!(
+        ep("h-web@file").cors.is_none(),
+        "other traffic keeps its own CORS"
     );
+    for bad in ["aa-broken@file", "j-badredis@file", "k-badredis@file"] {
+        assert_eq!(ep(bad).static_status, Some(500), "{bad}");
+    }
     assert_eq!(ep("i-webbuf@file").static_status, Some(500));
 }

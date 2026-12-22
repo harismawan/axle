@@ -232,7 +232,7 @@ pub(super) fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-pub(super) fn is_sensitive_header_name(name: &str) -> bool {
+pub(crate) fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
