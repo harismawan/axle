@@ -39,12 +39,26 @@
 
 - **Polled document (`@http`):** object keys and strings may be at most 16 KiB, or 512 KiB in CA certificate fields (`rootCAs`, `caFiles`, `crowdsecLapiTLSCertificateAuthority`). A larger one rejects the whole document and the previous configuration stays active.
 - **Service expansion (all routers):** resolving one router's service may use 65,536 units, and all resolutions of a provider together 1,048,576. `@file` and `@http` have separate totals.
-  - A unit is one service, listed child, server, or root CA, or 256 bytes of configuration. Inline root CAs count once when parsed and again when an HTTPS backend stores them.
-  - A router compiled separately for HTTP and HTTPS (different `--web-middlewares` and `--websecure-middlewares`, or a middleware that depends on the scheme, such as `redirectScheme`) resolves its service twice. Each `errors` middleware also resolves its own service every time a router using it is compiled.
+  - A unit is one service, listed child, server, or root CA, or 256 bytes of configuration.
+  - The `rootCAs` of an HTTP `serversTransport` are parsed once and shared. They count once, against a limit of 65,536 units of their own and the total of the provider that defines the transport, not against each router.
+  - An `errors` middleware resolves its own service once for all routers that use it. This counts in the same way, against the provider that defines the middleware.
+  - A router compiled separately for HTTP and HTTPS (different `--web-middlewares` and `--websecure-middlewares`, or a middleware that depends on the scheme, such as `redirectScheme`) resolves its service twice.
   - HTTP routers are resolved first, then TCP, then UDP, each in name order. Routers beyond a limit fail closed with a logged warning.
 - **Durations:** values over 64 characters are invalid.
 - **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed.
 - **Weighted TCP/UDP services:** at most 1024 distinct servers.
+
+Single values that would be copied for every router (all routers):
+
+| Setting | Limit | Above the limit |
+| --- | --- | --- |
+| `tls.options.*.alpnProtocols` | 16 different names of up to 255 bytes | Hosts and routes using the option reject connections |
+| `headers` middleware | 1024 custom header entries per middleware, and 1024 set or removed headers in total per router | Router answers `500` |
+| `rateLimit` `sourceCriterion.requestHeaderName` | 256 bytes | Router answers `500` |
+| `Host` set through `customRequestHeaders` | 260 bytes | Ignored, the client's `Host` is forwarded |
+| `healthCheck.hostname`, `Host` in `healthCheck.headers` | 260 bytes | Ignored |
+| `healthCheck.path` | 2048 bytes | No active health check |
+| `healthCheck.headers` | 8 KiB, counting 32 bytes extra per entry | Further entries are skipped |
 
 ## Not Supported
 
@@ -58,6 +72,16 @@
 
 - **Recommended (scoped):** Configure per-service `serversTransport` (`rootCAs` or `insecureSkipVerify: true`) in your Traefik dynamic config.
 - **Global opt-in:** Pass `--insecure-skip-verify` to `axle pangolin` (`--verify-upstream-tls`, the default, cancels an earlier or imported `--insecure-skip-verify`).
+
+## Large and Shared Configurations
+
+- Middlewares, `tls.options` and `serversTransport` certificates are translated once per configuration reload and shared by every router that references them, so a large `ipAllowList` or CA bundle is not multiplied by the number of routers. Each HTTPS host, and each TCP route on its first connection, still builds its own TLS configuration from the shared options. Service server lists and rules are copied for each router, and for each port of a TCP/UDP router. The [limits above](#configuration-limits) bound the server lists per router, not per port.
+- Rate limits, circuit breakers, `digestAuth` nonces, `forwardAuth`/`errors` connection pools, `errors` round-robin positions and TLS session caches stay separate per router, host or TCP route. `inFlightReq` counts all routers that use the same middleware together. So does TCP `inFlightConn`, except that a reload which changes only some of the TCP ports leaves the unchanged ports with their previous counter.
+- Local files, including those of TCP `serversTransport` entries, are read again on every reload, but not once per router.
+- Client CA files (`clientAuth.caFiles`) are also checked by a task of their own every `--poll-interval`, so a change applies within one interval plus the time to read the files and rebuild the TLS state. This does not depend on the Pangolin server answering, on the configuration being valid, or on a usable server certificate. When a file changes on disk, new handshakes use the new contents, sessions can no longer be resumed, and further requests on open HTTPS connections to the affected hosts get `421 Misdirected Request`. Responses in progress, WebSockets and TCP tunnels that are already open are not closed; restart Axle to end them.
+- While a client CA file is missing or invalid, its hosts and routes reject connections. They accept them again at the next check after the file is back.
+- A TCP or UDP router that lists several entry points resolving to the same port is bound to that port once.
+- Warnings about invalid configuration quote shortened values. Up to 8 different middleware problems are logged per reload for each router and protocol, followed by the number not shown. Problems in `tls.options`, `headers` entries and `healthCheck` settings are logged once, not once per router.
 
 ## Quick Migration From Traefik
 
