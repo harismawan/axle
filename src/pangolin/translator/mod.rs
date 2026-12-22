@@ -93,6 +93,11 @@ fn clip(s: &str, max: usize) -> &str {
     &s[..s.floor_char_boundary(max)]
 }
 
+/// Shared with the API snapshot, which drops errors the translator already reported.
+pub(crate) fn missing_service_error(service: &str) -> String {
+    format!("the service \"{}\" does not exist", clip(service, 128))
+}
+
 /// The first few keys, shortened: see [`clip`].
 fn abbreviate_keys<S: AsRef<str>>(keys: impl IntoIterator<Item = S>) -> Vec<String> {
     let mut keys: Vec<S> = keys.into_iter().collect();

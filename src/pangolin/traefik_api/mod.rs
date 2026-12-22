@@ -315,7 +315,9 @@ impl TraefikApiSnapshot {
                         _ => false,
                     };
                     if !svc_exists {
-                        errs.push(format!("the service \"{}\" does not exist", router.service));
+                        errs.push(crate::pangolin::translator::missing_service_error(
+                            &router.service,
+                        ));
                     }
                     for ep in &router.entry_points {
                         if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(
@@ -392,7 +394,9 @@ impl TraefikApiSnapshot {
                         _ => false,
                     };
                     if !svc_exists {
-                        errs.push(format!("the service \"{}\" does not exist", router.service));
+                        errs.push(crate::pangolin::translator::missing_service_error(
+                            &router.service,
+                        ));
                     }
                     for ep in &router.entry_points {
                         if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(

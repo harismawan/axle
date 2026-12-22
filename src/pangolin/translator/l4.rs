@@ -752,10 +752,7 @@ pub(super) fn translate_l4_state(
                         tcp_router_errors,
                         "tcp",
                         qualified_name,
-                        &format!(
-                            "the service \"{}\" does not exist",
-                            clip(&router.service, 128)
-                        ),
+                        &missing_service_error(&router.service),
                     );
                     continue;
                 };
@@ -1018,10 +1015,7 @@ pub(super) fn translate_l4_state(
                         udp_router_errors,
                         "udp",
                         qualified_name,
-                        &format!(
-                            "the service \"{}\" does not exist",
-                            clip(&router.service, 128)
-                        ),
+                        &missing_service_error(&router.service),
                     );
                     continue;
                 };

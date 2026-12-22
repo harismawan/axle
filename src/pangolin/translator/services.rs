@@ -880,7 +880,7 @@ fn build_load_balancer_plan(
         {
             (false, Some(trimmed.to_string()))
         } else {
-            warn!(host = %explicit_host, "ignoring invalid Host header override");
+            warn!(host = %clip(explicit_host, 128), "ignoring invalid Host header override");
             (true, None)
         }
     } else if clear_host || lb.pass_host_header == Some(false) {

@@ -320,7 +320,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
                     .router_errors
                     .entry(ctx.api_router_key.to_string())
                     .or_default();
-                let msg = format!("the service \"{}\" does not exist", ctx.router.service);
+                let msg = missing_service_error(&ctx.router.service);
                 if !errs.contains(&msg) {
                     errs.push(msg);
                 }

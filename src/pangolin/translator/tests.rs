@@ -1944,7 +1944,7 @@ fn tcp_transport_errors_stay_short_and_overlong_names_are_rejected() {
     let cfg: TraefikDynamicConfig = serde_json::from_value(json!({"tcp": {
         "routers": {
             "a": router("a"), "b": router("b"), "c": router("c"), "d": router("d"),
-            "e": router("e"), "f": router("f"),
+            "e": router("e"), "f": router("f"), "g": router(&"m".repeat(10_000)),
         },
         "services": {"a": svc("top"), "b": svc("tls"), "c": svc(&"n".repeat(600)),
             "d": svc("timeout"), "e": svc("name"),
@@ -1964,8 +1964,10 @@ fn tcp_transport_errors_stay_short_and_overlong_names_are_rejected() {
         ("d@http", "duration is too long"),
         ("e@http", "invalid serversTransport.tls.serverName"),
         ("f@http", "references unknown service"),
+        ("g@http", "does not exist"),
     ] {
         let errs = &out.api_snapshot.tcp_routers[name].error;
+        assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].contains(text), "{errs:?}");
         assert!(errs[0].len() <= 512, "{name}: {}", errs[0].len());
     }
