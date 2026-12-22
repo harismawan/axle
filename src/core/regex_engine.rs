@@ -1279,6 +1279,12 @@ fn parse_template(
     groups: &[Option<String>],
     slots: &mut HashMap<usize, usize>,
 ) -> Result<Vec<TemplatePart>, String> {
+    let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (group, name) in groups.iter().enumerate() {
+        if let Some(name) = name {
+            named.entry(name).or_default().push(group);
+        }
+    }
     let mut parts = Vec::new();
     let mut text = String::new();
     let mut rest = template;
@@ -1302,8 +1308,7 @@ fn parse_template(
             let group = name.parse().ok();
             group.filter(|g| *g < groups.len()).into_iter().collect()
         } else {
-            let has_name = |g: &usize| groups[*g].as_deref() == Some(name);
-            (0..groups.len()).filter(has_name).collect()
+            named.get(name).cloned().unwrap_or_default()
         };
         if used.is_empty() {
             continue;
