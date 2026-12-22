@@ -8,8 +8,9 @@
 //! `time`) via a bounded channel drained by a dedicated OS thread so disk I/O never stalls
 //! Tokio worker threads.
 
+use super::access_log_options::{AccessLogFormat, AccessLogOptions, FieldMode};
 use arc_swap::ArcSwapOption;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, REFERER, USER_AGENT};
 use http::Version;
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
@@ -121,6 +122,8 @@ pub struct PangolinAccessLog {
     dropped: Arc<AtomicU64>,
     http_entrypoint: String,
     https_entrypoint: String,
+    options: AccessLogOptions,
+    request_count: AtomicU64,
 }
 
 /// Borrowed per-request data for `PangolinAccessLog::record`.
@@ -134,6 +137,7 @@ pub struct AccessLogRecord<'a> {
     pub resp_headers: &'a http::HeaderMap,
     pub duration_ns: u64,
     pub router_name: Option<&'a str>,
+    pub retry_attempts: u32,
 }
 
 impl PangolinAccessLog {
@@ -143,12 +147,27 @@ impl PangolinAccessLog {
         http_entrypoint: String,
         https_entrypoint: String,
     ) -> io::Result<Arc<Self>> {
-        Self::spawn_with_rotation(
+        Self::spawn_with_options(
+            path,
+            http_entrypoint,
+            https_entrypoint,
+            AccessLogOptions::default(),
+        )
+    }
+
+    pub fn spawn_with_options(
+        path: PathBuf,
+        http_entrypoint: String,
+        https_entrypoint: String,
+        options: AccessLogOptions,
+    ) -> io::Result<Arc<Self>> {
+        Self::spawn_inner(
             path,
             http_entrypoint,
             https_entrypoint,
             DEFAULT_MAX_FILE_BYTES,
             DEFAULT_MAX_BACKUPS,
+            options,
         )
     }
 
@@ -158,6 +177,24 @@ impl PangolinAccessLog {
         https_entrypoint: String,
         max_bytes: u64,
         max_backups: usize,
+    ) -> io::Result<Arc<Self>> {
+        Self::spawn_inner(
+            path,
+            http_entrypoint,
+            https_entrypoint,
+            max_bytes,
+            max_backups,
+            AccessLogOptions::default(),
+        )
+    }
+
+    fn spawn_inner(
+        path: PathBuf,
+        http_entrypoint: String,
+        https_entrypoint: String,
+        max_bytes: u64,
+        max_backups: usize,
+        options: AccessLogOptions,
     ) -> io::Result<Arc<Self>> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -199,6 +236,8 @@ impl PangolinAccessLog {
             dropped,
             http_entrypoint,
             https_entrypoint,
+            options,
+            request_count: AtomicU64::new(0),
         }))
     }
 
@@ -230,7 +269,12 @@ impl PangolinAccessLog {
             resp_headers,
             duration_ns,
             router_name,
+            retry_attempts,
         } = rec;
+        let request_count = self.request_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if !self.options.keeps(status, duration_ns, retry_attempts) {
+            return;
+        }
         let host = parts
             .headers
             .get(http::header::HOST)
@@ -310,7 +354,7 @@ impl PangolinAccessLog {
             request_port: "-",
             request_protocol: proto,
             request_scheme: if is_tls { "https" } else { "http" },
-            retry_attempts: 0,
+            retry_attempts,
             router_name: router_name.unwrap_or(""),
             start_local: &start_ts,
             start_utc: &start_ts,
@@ -333,16 +377,48 @@ impl PangolinAccessLog {
             time: &end_ts,
         };
 
-        if let Ok(mut line) = serde_json::to_string(&entry) {
-            line.push('\n');
-            let sent = self
-                .tx
-                .load()
-                .as_deref()
-                .is_some_and(|tx| tx.try_send(line).is_ok());
-            if !sent {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+        let common = self.options.format == AccessLogFormat::Common;
+        if !common && !self.options.customizes_fields() {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                self.enqueue(line);
             }
+            return;
+        }
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(&entry) else {
+            return;
+        };
+        if common {
+            if let Some(referer) = parts.headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+                let safe = redact_url_secrets(referer);
+                map.insert(
+                    "request_Referer".into(),
+                    truncate_log_field(&safe, 512).into(),
+                );
+            }
+        }
+        if self.options.customizes_fields() {
+            self.options
+                .customize(&mut map, &parts.headers, resp_headers);
+        }
+        let line = if common {
+            Some(format_common_line(&map, &start_ts, request_count))
+        } else {
+            serde_json::to_string(&map).ok()
+        };
+        if let Some(line) = line {
+            self.enqueue(line);
+        }
+    }
+
+    fn enqueue(&self, mut line: String) {
+        line.push('\n');
+        let sent = self
+            .tx
+            .load()
+            .as_deref()
+            .is_some_and(|tx| tx.try_send(line).is_ok());
+        if !sent {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -395,21 +471,100 @@ impl PangolinAccessLog {
             entry_point_name: ep_str,
         };
 
-        if let Ok(mut line) = serde_json::to_string(&entry) {
-            line.push('\n');
-            let sent = self
-                .tx
-                .load()
-                .as_deref()
-                .is_some_and(|tx| tx.try_send(line).is_ok());
-            if !sent {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+        let common = self.options.format == AccessLogFormat::Common;
+        if !common && !self.options.customizes_fields() {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                self.enqueue(line);
             }
+            return;
+        }
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(&entry) else {
+            return;
+        };
+        let hides_client = ["ClientAddr", "ClientHost"]
+            .iter()
+            .any(|f| self.options.field_mode(f) != FieldMode::Keep);
+        if hides_client {
+            // These repeat the client address outside the Traefik field names.
+            map.remove("source_ip");
+            map.remove("source_port");
+            let kind = if protocol == "udp" {
+                "UDP session"
+            } else {
+                "TCP connection"
+            };
+            map.insert("msg".into(), format!("Handling {kind}").into());
+        }
+        let empty = http::HeaderMap::new();
+        self.options.customize(&mut map, &empty, &empty);
+        let line = if common {
+            let request_count = self.request_count.fetch_add(1, Ordering::Relaxed) + 1;
+            map.insert("RequestMethod".into(), protocol.to_ascii_uppercase().into());
+            map.insert("RequestPath".into(), canonical_dst.to_string().into());
+            Some(format_common_line(&map, &ts, request_count))
+        } else {
+            serde_json::to_string(&map).ok()
+        };
+        if let Some(line) = line {
+            self.enqueue(line);
         }
     }
 }
 
-fn truncate_log_field(s: &str, max_bytes: usize) -> &str {
+/// Render Traefik's extended Common Log Format line from (possibly customized) log fields,
+/// escaping quotes and control bytes so client-supplied fields cannot forge log entries.
+fn format_common_line(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    start_utc: &str,
+    request_count: u64,
+) -> String {
+    let field = |name: &str| match fields.get(name) {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.escape_default().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => "-".to_string(),
+    };
+    let millis = fields
+        .get("Duration")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(0, |ns| ns / 1_000_000);
+    format!(
+        "{} - {} [{}] \"{} {} {}\" {} {} \"{}\" \"{}\" {} \"{}\" \"-\" {}ms",
+        field("ClientHost"),
+        field("ClientUsername"),
+        common_log_timestamp(start_utc),
+        field("RequestMethod"),
+        field("RequestPath"),
+        field("RequestProtocol"),
+        field("DownstreamStatus"),
+        field("DownstreamContentSize"),
+        field("request_Referer"),
+        field("request_User-Agent"),
+        request_count,
+        field("RouterName"),
+        millis,
+    )
+}
+
+/// `2026-01-02T03:04:05.6Z` -> `02/Jan/2026:03:04:05 +0000`.
+fn common_log_timestamp(rfc3339_utc: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let field = |r: std::ops::Range<usize>| rfc3339_utc.get(r).unwrap_or("00");
+    let month = field(5..7)
+        .parse::<usize>()
+        .ok()
+        .and_then(|m| MONTHS.get(m.wrapping_sub(1)))
+        .unwrap_or(&"Jan");
+    format!(
+        "{}/{month}/{}:{} +0000",
+        field(8..10),
+        field(0..4),
+        field(11..19)
+    )
+}
+
+pub(super) fn truncate_log_field(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -828,6 +983,130 @@ mod tests {
     use super::*;
 
     #[test]
+    fn common_format_escapes_client_controlled_fields() {
+        assert_eq!(
+            common_log_timestamp("2026-01-02T03:04:05.123456789Z"),
+            "02/Jan/2026:03:04:05 +0000"
+        );
+        let dir = std::env::temp_dir().join(format!("axle_clf_{}", std::process::id()));
+        let path = dir.join("access.log");
+        let log = PangolinAccessLog::spawn_with_options(
+            path.clone(),
+            "web".into(),
+            "websecure".into(),
+            AccessLogOptions {
+                format: AccessLogFormat::Common,
+                status_ranges: vec![(400, 499)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (parts, _) = http::Request::builder()
+            .uri("/a?token=hunter2")
+            .header("host", "a.example.com")
+            .header("user-agent", "evil\" 200 \"x")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let resp_headers = http::HeaderMap::new();
+        for status in [200, 404] {
+            log.record(AccessLogRecord {
+                peer_addr: "10.0.0.9:1234".parse().unwrap(),
+                client_ip: "10.0.0.9".parse().unwrap(),
+                is_tls: false,
+                parts: &parts,
+                status,
+                resp_headers: &resp_headers,
+                duration_ns: 7_000_000,
+                router_name: Some("r@http"),
+                retry_attempts: 0,
+            });
+        }
+        log.flush_and_shutdown();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "status filter drops the 200: {text}"
+        );
+        assert!(text.starts_with("10.0.0.9 - - ["));
+        assert!(
+            text.contains(" 404 0 \"-\" \"evil\\\" 200 \\\"x\" 2 \"r@http\" \"-\" 7ms"),
+            "{text}"
+        );
+        assert!(!text.contains("hunter2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn common_format_and_l4_lines_honor_field_modes() {
+        let dir = std::env::temp_dir().join(format!("axle_clf_modes_{}", std::process::id()));
+        let (parts, _) = http::Request::builder()
+            .uri("/a")
+            .header("host", "a.example.com")
+            .header("referer", "https://ref.example.com/")
+            .header("user-agent", "curl")
+            .body(())
+            .unwrap()
+            .into_parts();
+        for format in [AccessLogFormat::Common, AccessLogFormat::Json] {
+            let path = dir.join(format!("{format:?}.log"));
+            let log = PangolinAccessLog::spawn_with_options(
+                path.clone(),
+                "web".into(),
+                "websecure".into(),
+                AccessLogOptions {
+                    format,
+                    fields: [
+                        ("ClientHost".to_string(), FieldMode::Redact),
+                        ("ClientAddr".to_string(), FieldMode::Drop),
+                    ]
+                    .into(),
+                    headers_default: Some(FieldMode::Drop),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let peer: SocketAddr = "10.0.0.9:1234".parse().unwrap();
+            log.record(AccessLogRecord {
+                peer_addr: peer,
+                client_ip: peer.ip(),
+                is_tls: false,
+                parts: &parts,
+                status: 200,
+                resp_headers: &http::HeaderMap::new(),
+                duration_ns: 0,
+                router_name: None,
+                retry_attempts: 0,
+            });
+            log.record_l4(
+                "tcp",
+                peer,
+                "10.1.1.1:5432".parse().unwrap(),
+                Some("db"),
+                None,
+                None,
+            );
+            log.flush_and_shutdown();
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text.lines().count(), 2, "{text}");
+            for hidden in ["10.0.0.9", "ref.example.com", "curl"] {
+                assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+            }
+            let json_lines = text.lines().filter(|l| l.starts_with('{')).count();
+            assert_eq!(
+                json_lines,
+                if format == AccessLogFormat::Json {
+                    2
+                } else {
+                    0
+                }
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rfc3339_utc_format_is_valid() {
         let ts = format_rfc3339_utc_nanos(SystemTime::now());
         assert_eq!(ts.len(), 30);
@@ -870,6 +1149,7 @@ mod tests {
             resp_headers: &resp_headers,
             duration_ns: 1_000,
             router_name: Some("v6-router@http"),
+            retry_attempts: 0,
         });
         logger.flush_and_shutdown();
         assert_eq!(logger.dropped_counter().load(Ordering::Relaxed), 0);

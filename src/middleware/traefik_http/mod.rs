@@ -5,8 +5,10 @@
 //! - `basicAuth` (`{SHA}`, `{SHA256}`, `$apr1$`, `$2a$`/`$2b$`/`$2y$` bcrypt)
 //! - `digestAuth` (RFC 2617/7616 MD5 & SHA-256 with HMAC-signed stateless nonces)
 //! - `forwardAuth`
+//! - `grpcWeb` (gRPC-Web to gRPC translation)
 //! - `inFlightReq` (RAII Drop guard concurrency limiter)
 //! - `errors` (custom error pages from backend services)
+//! - `headers` request-time checks (`allowedHosts`, `sslProxyHeaders`-gated HSTS/HPKP)
 //! - Shared IP strategy, bounded regular-file reader, `passTLSClientCert` options, and RFC 1321 MD5.
 
 pub mod basic_auth;
@@ -14,8 +16,10 @@ pub mod bcrypt;
 pub mod digest_auth;
 pub mod errors;
 pub mod forward_auth;
+pub mod grpc_web;
 pub mod in_flight;
 pub mod ip_allow_list;
+pub mod secure_headers;
 
 use crate::pangolin::traefik_types::{
     TraefikDistinguishedName, TraefikIpStrategy, TraefikPassTlsClientCert,
@@ -96,6 +100,9 @@ pub(crate) fn parse_traefik_duration(raw: &str, allow_zero: bool) -> Result<Dura
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty duration".to_string());
+    }
+    if trimmed.len() > 64 {
+        return Err("duration is too long".to_string());
     }
     let dur = match crate::config::duration::parse_duration(trimmed) {
         Ok(d) => d,

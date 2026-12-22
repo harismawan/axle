@@ -1,4 +1,5 @@
 use crate::proxy::l4::proxy_protocol::{encode_proxy_header, ProxyProtocolOutVersion};
+use crate::proxy::l4::L4Weights;
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
 use parking_lot::Mutex;
@@ -75,6 +76,27 @@ impl TcpPassiveHealth {
         }
     }
 
+    /// Replace an ejected weighted pick with one drawn by weight from the remaining servers, so
+    /// the ejected share is not dumped on its neighbor in the list.
+    fn repick_weighted(
+        &self,
+        servers: &[String],
+        weights: &L4Weights,
+        picked: usize,
+        cursor: usize,
+        now: Instant,
+    ) -> usize {
+        if !self.any_ejected.load(Ordering::Acquire) {
+            return picked;
+        }
+        let guard = self.ejected_until.lock();
+        let usable = |i: usize| guard.get(&servers[i]).is_none_or(|until| *until <= now);
+        if usable(picked) {
+            return picked;
+        }
+        weights.pick_usable(cursor, usable).unwrap_or(picked)
+    }
+
     /// Build an ordered candidate list (up to `TCP_FAILOVER_MAX_ATTEMPTS`) starting from
     /// `start_idx`, preferring healthy (non-ejected) servers first and falling back to ejected
     /// servers if all are in cooldown so recovery probing always happens. Acquires the mutex at
@@ -91,10 +113,24 @@ impl TcpPassiveHealth {
         if max_attempts == 0 {
             return candidates;
         }
-        if !self.any_ejected.load(Ordering::Acquire) {
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
+        // Servers may be listed repeatedly; an attempt must not be spent on the same address twice.
+        let push_distinct = |out: &mut smallvec::SmallVec<[usize; TCP_FAILOVER_MAX_ATTEMPTS]>,
+                             idx: usize| {
+            if out.len() < max_attempts && !out.iter().any(|&c| servers[c] == servers[idx]) {
+                out.push(idx);
             }
+            out.len() < max_attempts
+        };
+        let from_start = || (0..servers.len()).map(|offset| (start_idx + offset) % servers.len());
+        let fill_all = |out: &mut smallvec::SmallVec<[usize; TCP_FAILOVER_MAX_ATTEMPTS]>| {
+            for idx in from_start() {
+                if !push_distinct(out, idx) {
+                    break;
+                }
+            }
+        };
+        if !self.any_ejected.load(Ordering::Acquire) {
+            fill_all(&mut candidates);
             return candidates;
         }
         let mut guard = self.ejected_until.lock();
@@ -102,24 +138,16 @@ impl TcpPassiveHealth {
         if guard.is_empty() {
             self.any_ejected.store(false, Ordering::Release);
             drop(guard);
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
-            }
+            fill_all(&mut candidates);
             return candidates;
         }
-        for offset in 0..servers.len() {
-            let idx = (start_idx + offset) % servers.len();
-            if !guard.contains_key(servers[idx].as_str()) {
-                candidates.push(idx);
-                if candidates.len() >= max_attempts {
-                    return candidates;
-                }
+        for idx in from_start() {
+            if !guard.contains_key(servers[idx].as_str()) && !push_distinct(&mut candidates, idx) {
+                return candidates;
             }
         }
         if candidates.is_empty() {
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
-            }
+            fill_all(&mut candidates);
         }
         candidates
     }
@@ -322,6 +350,132 @@ pub fn enforce_tcp_middlewares(
     Some(guards)
 }
 
+/// Outbound dial / TLS settings compiled from a Traefik TCP `serversTransport`.
+#[cfg(feature = "pangolin")]
+#[derive(Clone)]
+pub struct TcpUpstreamTransport {
+    pub dial_timeout: Option<Duration>,
+    pub keep_alive: Option<Duration>,
+    /// `Some(d)`: once one direction reaches EOF, give the other direction `d` before closing.
+    pub termination_delay: Option<Duration>,
+    pub tls: Option<TcpUpstreamTls>,
+    /// Stable digest of every input (including loaded PEM bytes) used for reload equality.
+    pub fingerprint: String,
+}
+
+#[cfg(feature = "pangolin")]
+#[derive(Clone)]
+pub struct TcpUpstreamTls {
+    pub connector: tokio_rustls::TlsConnector,
+    pub server_name: Option<rustls::pki_types::ServerName<'static>>,
+}
+
+#[cfg(feature = "pangolin")]
+impl std::fmt::Debug for TcpUpstreamTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpUpstreamTransport")
+            .field("dial_timeout", &self.dial_timeout)
+            .field("keep_alive", &self.keep_alive)
+            .field("termination_delay", &self.termination_delay)
+            .field("tls", &self.tls.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl PartialEq for TcpUpstreamTransport {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl Eq for TcpUpstreamTransport {}
+
+/// Upstream TCP connection, optionally wrapped in client TLS (`servers[].tls: true`).
+#[cfg(feature = "pangolin")]
+enum TcpUpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+#[cfg(feature = "pangolin")]
+impl AsyncRead for TcpUpstreamStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl AsyncWrite for TcpUpstreamStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::Tls(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Derive the TLS `ServerName` for an upstream `host:port` / `[v6]:port` address.
+#[cfg(feature = "pangolin")]
+fn server_name_for_addr(addr: &str) -> Option<rustls::pki_types::ServerName<'static>> {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once(']')?.0
+    } else {
+        addr.rsplit_once(':').map_or(addr, |(h, _)| h)
+    };
+    rustls::pki_types::ServerName::try_from(host.to_string()).ok()
+}
+
 /// Single compiled Traefik TCP router entry on a multi-router TCP listener or `websecure` passthrough.
 #[cfg(feature = "pangolin")]
 #[derive(Clone)]
@@ -337,6 +491,8 @@ pub struct TcpRoute {
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
     pub tls_options: Option<crate::tls::TlsServerOptions>,
     pub middlewares: Vec<CompiledTcpMiddleware>,
+    pub transport: Option<Arc<TcpUpstreamTransport>>,
+    pub weights: Option<Arc<L4Weights>>,
     rr: Arc<AtomicUsize>,
     health: Arc<TcpPassiveHealth>,
     tls_acceptor_cache: Arc<Mutex<Option<(u64, tokio_rustls::TlsAcceptor)>>>,
@@ -356,6 +512,8 @@ impl std::fmt::Debug for TcpRoute {
             .field("tls_mode", &self.tls_mode)
             .field("tls_auth", &self.tls_auth)
             .field("middlewares", &self.middlewares)
+            .field("transport", &self.transport)
+            .field("weights", &self.weights)
             .finish()
     }
 }
@@ -372,6 +530,8 @@ pub struct TcpRouteSpec {
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
     pub middlewares: Vec<CompiledTcpMiddleware>,
+    pub transport: Option<Arc<TcpUpstreamTransport>>,
+    pub weights: Option<Arc<L4Weights>>,
 }
 
 #[cfg(feature = "pangolin")]
@@ -389,6 +549,8 @@ impl TcpRoute {
             tls_auth: spec.tls_auth,
             tls_options: None,
             middlewares: spec.middlewares,
+            transport: spec.transport,
+            weights: spec.weights,
             rr: Arc::new(AtomicUsize::new(0)),
             health: Arc::new(TcpPassiveHealth::default()),
             tls_acceptor_cache: Arc::new(Mutex::new(None)),
@@ -400,8 +562,17 @@ impl TcpRoute {
         self
     }
 
+    fn targets(&self) -> TcpTargets<'_> {
+        TcpTargets {
+            servers: &self.servers,
+            weights: self.weights.as_deref(),
+            sticky_ip: self.sticky_ip,
+        }
+    }
+
     pub fn select_server(&self, peer: SocketAddr) -> Option<&str> {
-        select_tcp_server(&self.servers, self.sticky_ip, peer, &self.rr)
+        let idx = self.targets().starting_index(peer, &self.rr)?;
+        Some(self.servers[idx].as_str())
     }
 
     async fn connect_upstream_failover<'a>(
@@ -410,14 +581,22 @@ impl TcpRoute {
         conn_shutdown: &mut watch::Receiver<bool>,
     ) -> Option<(TcpStream, &'a str)> {
         connect_upstream_tcp_failover(
-            &self.servers,
-            self.sticky_ip,
+            self.targets(),
             peer,
             &self.rr,
             &self.health,
+            TcpDialOptions {
+                timeout: self.transport.as_ref().and_then(|t| t.dial_timeout),
+                keep_alive: self.transport.as_ref().and_then(|t| t.keep_alive),
+            },
             conn_shutdown,
         )
         .await
+    }
+
+    #[inline]
+    fn termination_delay(&self) -> Option<Duration> {
+        self.transport.as_ref().and_then(|t| t.termination_delay)
     }
 }
 
@@ -435,46 +614,47 @@ impl PartialEq for TcpRoute {
             && self.tls_auth == other.tls_auth
             && self.tls_options == other.tls_options
             && self.middlewares == other.middlewares
+            && self.transport == other.transport
+            && self.weights == other.weights
     }
 }
 
 #[cfg(feature = "pangolin")]
 impl Eq for TcpRoute {}
 
-#[inline]
-fn starting_tcp_server_index(
-    servers_len: usize,
+/// Borrowed upstream selection inputs shared by single- and multi-router listeners.
+#[derive(Clone, Copy)]
+struct TcpTargets<'a> {
+    servers: &'a [String],
+    weights: Option<&'a L4Weights>,
     sticky_ip: bool,
-    peer: SocketAddr,
-    rr: &AtomicUsize,
-) -> usize {
-    if sticky_ip && servers_len > 1 {
-        let mut h = DefaultHasher::new();
-        peer.ip().to_canonical().hash(&mut h);
-        (h.finish() as usize) % servers_len
-    } else {
-        rr.fetch_add(1, Ordering::Relaxed) % servers_len
-    }
 }
 
-#[cfg(feature = "pangolin")]
-#[inline]
-fn select_tcp_server<'a>(
-    servers: &'a [String],
-    sticky_ip: bool,
-    peer: SocketAddr,
-    rr: &AtomicUsize,
-) -> Option<&'a str> {
-    if servers.is_empty() {
-        return None;
+impl TcpTargets<'_> {
+    #[inline]
+    fn starting_index(&self, peer: SocketAddr, rr: &AtomicUsize) -> Option<usize> {
+        let len = self.servers.len();
+        if len == 0 {
+            return None;
+        }
+        Some(if self.sticky_ip && len > 1 {
+            let mut h = DefaultHasher::new();
+            peer.ip().to_canonical().hash(&mut h);
+            (h.finish() as usize) % len
+        } else {
+            let cursor = rr.fetch_add(1, Ordering::Relaxed);
+            match self.weights {
+                Some(w) => w.pick(cursor, len),
+                None => cursor % len,
+            }
+        })
     }
-    let idx = starting_tcp_server_index(servers.len(), sticky_ip, peer, rr);
-    Some(servers[idx].as_str())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TcpTargetSet {
     pub servers: Vec<String>,
+    pub weights: Option<Arc<L4Weights>>,
     pub proxy_protocol: Option<ProxyProtocolOutVersion>,
     pub sticky_ip: bool,
     pub router_name: Option<String>,
@@ -563,34 +743,72 @@ async fn connect_upstream_tcp_once(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TcpDialOptions {
+    timeout: Option<Duration>,
+    keep_alive: Option<Duration>,
+}
+
+/// Hard ceiling on the aggregate connect budget when a long `dialTimeout` is configured.
+const TCP_FAILOVER_MAX_BUDGET: Duration = Duration::from_secs(60);
+
+/// `(aggregate connect budget, cap for every attempt but the last)`. A custom `dialTimeout` may
+/// exceed the default aggregate budget, but always leaves half of it for the next candidate.
+fn failover_budget(dial_timeout: Option<Duration>, candidates: usize) -> (Duration, Duration) {
+    match dial_timeout {
+        None => (TCP_FAILOVER_TOTAL_TIMEOUT, TCP_CONNECT_TIMEOUT),
+        Some(d) if candidates <= 1 => (d, d),
+        Some(d) => {
+            let budget = d
+                .saturating_mul(2)
+                .min(TCP_FAILOVER_MAX_BUDGET)
+                .max(TCP_FAILOVER_TOTAL_TIMEOUT);
+            (budget, budget / 2)
+        }
+    }
+}
+
 /// Connect to an L4 TCP upstream with multi-server failover (up to `TCP_FAILOVER_MAX_ATTEMPTS`),
 /// aggregate connect timeout (`TCP_FAILOVER_TOTAL_TIMEOUT`), and passive connect-failure cooldown.
 async fn connect_upstream_tcp_failover<'a>(
-    servers: &'a [String],
-    sticky_ip: bool,
+    targets: TcpTargets<'a>,
     peer: SocketAddr,
     rr: &AtomicUsize,
     health: &TcpPassiveHealth,
+    dial: TcpDialOptions,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) -> Option<(TcpStream, &'a str)> {
-    if servers.is_empty() {
-        return None;
-    }
-    let start_idx = starting_tcp_server_index(servers.len(), sticky_ip, peer, rr);
+    let per_attempt_timeout = dial.timeout.unwrap_or(TCP_CONNECT_TIMEOUT);
+    let keep_alive = dial.keep_alive;
     let started = Instant::now();
-    let total_deadline = started + TCP_FAILOVER_TOTAL_TIMEOUT;
+    let servers = targets.servers;
+    let mut start_idx = targets.starting_index(peer, rr)?;
+    if let Some(weights) = targets.weights {
+        let cursor = rr.load(Ordering::Relaxed);
+        start_idx = health.repick_weighted(servers, weights, start_idx, cursor, started);
+    }
     let candidates = health.ordered_candidates(servers, start_idx, started);
+    let (total_budget, first_attempts_cap) = failover_budget(dial.timeout, candidates.len());
+    let total_deadline = started + total_budget;
+    let last = candidates.len().saturating_sub(1);
 
-    for idx in candidates {
+    for (pos, idx) in candidates.into_iter().enumerate() {
         let now = Instant::now();
         let remaining = total_deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             break;
         }
-        let attempt_timeout = remaining.min(TCP_CONNECT_TIMEOUT);
+        let mut attempt_timeout = remaining.min(per_attempt_timeout);
+        if pos < last {
+            attempt_timeout = attempt_timeout.min(first_attempts_cap);
+        }
         let target_addr = servers[idx].as_str();
         match connect_upstream_tcp_once(target_addr, attempt_timeout, conn_shutdown).await {
             TcpConnectOutcome::Connected(stream) => {
+                if let Some(ka) = keep_alive.filter(|d| !d.is_zero()) {
+                    let _ = socket2::SockRef::from(&stream)
+                        .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(ka));
+                }
                 health.mark_healthy(target_addr, Instant::now());
                 return Some((stream, target_addr));
             }
@@ -603,8 +821,8 @@ async fn connect_upstream_tcp_failover<'a>(
     None
 }
 
-async fn write_bounded(
-    outbound: &mut TcpStream,
+async fn write_bounded<W: AsyncWrite + Unpin>(
+    outbound: &mut W,
     data: &[u8],
     target_addr: &str,
     label: &'static str,
@@ -633,12 +851,52 @@ async fn write_bounded(
     }
 }
 
+/// Bidirectional copy that half-closes the peer when one direction reaches EOF, then allows the
+/// remaining direction at most `delay` before closing (Traefik `serversTransport.terminationDelay`).
+/// Uses `copy` rather than `copy_buf` because only the former flushes while the reader is idle,
+/// which TLS upstreams need to push out buffered records.
+async fn copy_bidirectional_with_termination_delay<A, B>(
+    a: A,
+    b: B,
+    delay: Duration,
+) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_rd, mut a_wr) = tokio::io::split(a);
+    let (mut b_rd, mut b_wr) = tokio::io::split(b);
+    let a_to_b = async {
+        let res = tokio::io::copy(&mut a_rd, &mut b_wr).await;
+        let _ = b_wr.shutdown().await;
+        res.map(|_| ())
+    };
+    let b_to_a = async {
+        let res = tokio::io::copy(&mut b_rd, &mut a_wr).await;
+        let _ = a_wr.shutdown().await;
+        res.map(|_| ())
+    };
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+    tokio::select! {
+        res = &mut a_to_b => {
+            let _ = tokio::time::timeout(delay, &mut b_to_a).await;
+            res
+        }
+        res = &mut b_to_a => {
+            let _ = tokio::time::timeout(delay, &mut a_to_b).await;
+            res
+        }
+    }
+}
+
 async fn pump_bidirectional<I, O>(
     inbound: I,
     outbound: O,
     peer_addr: SocketAddr,
     target_addr: &str,
     resolve_drain_timeout: impl FnOnce() -> Duration,
+    termination_delay: Option<Duration>,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin,
@@ -664,12 +922,21 @@ async fn pump_bidirectional<I, O>(
             }
         }
     };
-    let copy_fut = tokio::io::copy_bidirectional_with_sizes(
-        &mut in_io,
-        &mut out_io,
-        TCP_COPY_BUF_BYTES,
-        TCP_COPY_BUF_BYTES,
-    );
+    let copy_fut = async {
+        match termination_delay {
+            Some(delay) => {
+                copy_bidirectional_with_termination_delay(&mut in_io, &mut out_io, delay).await
+            }
+            None => tokio::io::copy_bidirectional_with_sizes(
+                &mut in_io,
+                &mut out_io,
+                TCP_COPY_BUF_BYTES,
+                TCP_COPY_BUF_BYTES,
+            )
+            .await
+            .map(|_| ()),
+        }
+    };
     tokio::pin!(idle_fut);
     tokio::pin!(copy_fut);
 
@@ -931,6 +1198,7 @@ pub async fn serve_matched_passthrough_stream<S>(
         peer_addr,
         target_addr,
         resolve_drain_timeout,
+        route.termination_delay(),
         &mut conn_shutdown,
     )
     .await;
@@ -1046,6 +1314,7 @@ async fn serve_multi_router_tcp_conn(
             peer_addr,
             target_addr,
             || runtime.tcp_drain_timeout(),
+            route.termination_delay(),
             &mut conn_shutdown,
         )
         .await;
@@ -1085,6 +1354,7 @@ async fn serve_multi_router_tcp_conn(
             peer_addr,
             target_addr,
             || runtime.tcp_drain_timeout(),
+            route.termination_delay(),
             &mut conn_shutdown,
         )
         .await;
@@ -1099,7 +1369,7 @@ async fn connect_and_prepare_upstream<'a>(
     sni: Option<&str>,
     runtime: &L4RuntimeContext,
     conn_shutdown: &mut watch::Receiver<bool>,
-) -> Option<(TcpStream, &'a str)> {
+) -> Option<(TcpUpstreamStream, &'a str)> {
     let (mut outbound, target_addr) = route
         .connect_upstream_failover(peer_addr, conn_shutdown)
         .await?;
@@ -1128,7 +1398,39 @@ async fn connect_and_prepare_upstream<'a>(
             return None;
         }
     }
-    Some((outbound, target_addr))
+    let Some(tls) = route.transport.as_ref().and_then(|t| t.tls.as_ref()) else {
+        return Some((TcpUpstreamStream::Plain(outbound), target_addr));
+    };
+    let Some(server_name) = tls
+        .server_name
+        .clone()
+        .or_else(|| server_name_for_addr(target_addr))
+    else {
+        warn!(
+            router = %route.router_name,
+            target = target_addr,
+            "cannot derive TLS server name for L4 TCP upstream; set serversTransport.tls.serverName"
+        );
+        return None;
+    };
+    let handshake = tokio::select! {
+        _ = conn_shutdown.changed() => return None,
+        res = tokio::time::timeout(
+            TCP_TLS_HANDSHAKE_TIMEOUT,
+            tls.connector.connect(server_name, outbound),
+        ) => res,
+    };
+    match handshake {
+        Ok(Ok(stream)) => Some((TcpUpstreamStream::Tls(Box::new(stream)), target_addr)),
+        Ok(Err(e)) => {
+            debug!(router = %route.router_name, target = target_addr, error = %e, "L4 TCP upstream TLS handshake failed");
+            None
+        }
+        Err(_) => {
+            debug!(router = %route.router_name, target = target_addr, "L4 TCP upstream TLS handshake timed out");
+            None
+        }
+    }
 }
 
 /// Serve an already-bound `TcpListener` (either single-listener fallback or a per-core
@@ -1196,11 +1498,15 @@ pub async fn serve_tcp_proxy_listener(
                     // Zero-overhead fast path for standalone YAML `l4:` and simple single-router
                     // unconditional `HostSNI(*)` plain TCP listeners (no SNI peek, no extra buffers).
                     let Some((mut outbound, target_addr)) = connect_upstream_tcp_failover(
-                        &snap.servers,
-                        snap.sticky_ip,
+                        TcpTargets {
+                            servers: &snap.servers,
+                            weights: snap.weights.as_deref(),
+                            sticky_ip: snap.sticky_ip,
+                        },
                         peer_addr,
                         &rr,
                         &health,
+                        TcpDialOptions::default(),
                         &mut conn_shutdown,
                     )
                     .await
@@ -1252,6 +1558,7 @@ pub async fn serve_tcp_proxy_listener(
                         peer_addr,
                         target_addr,
                         || runtime_conn.tcp_drain_timeout(),
+                        None,
                         &mut conn_shutdown,
                     )
                     .await;
@@ -1284,6 +1591,118 @@ pub async fn serve_tcp_proxy_listener(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn candidates_are_distinct_addresses() {
+        let servers: Vec<String> = ["a", "a", "a", "a", "b"].map(String::from).to_vec();
+        let health = TcpPassiveHealth::default();
+        let now = Instant::now();
+        assert_eq!(
+            health.ordered_candidates(&servers, 0, now).as_slice(),
+            [0, 4]
+        );
+        health.mark_failed("b", now);
+        assert_eq!(health.ordered_candidates(&servers, 4, now).as_slice(), [0]);
+    }
+
+    #[test]
+    fn ejected_weighted_server_share_follows_the_weights() {
+        let servers = ["a", "b", "c", "d"].map(String::from);
+        let weights = L4Weights::new(vec![100_000, 1, 1, 2]);
+        let health = TcpPassiveHealth::default();
+        let now = Instant::now();
+        assert_eq!(health.repick_weighted(&servers, &weights, 0, 0, now), 0);
+
+        health.mark_failed("a", now);
+        let mut hits = [0u32; 4];
+        for cursor in 0..8000 {
+            hits[health.repick_weighted(&servers, &weights, 0, cursor, now)] += 1;
+        }
+        assert_eq!(hits[0], 0);
+        for (hit, expected) in hits[1..].iter().zip([2000u32, 2000, 4000]) {
+            assert!(hit.abs_diff(expected) < 250, "{hits:?}");
+        }
+        assert_eq!(health.repick_weighted(&servers, &weights, 2, 0, now), 2);
+
+        for s in ["b", "c", "d"] {
+            health.mark_failed(s, now);
+        }
+        assert_eq!(health.repick_weighted(&servers, &weights, 0, 0, now), 0);
+    }
+
+    #[tokio::test]
+    async fn connects_spread_an_ejected_share_by_weight() {
+        let heavy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let light = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let servers = [
+            "127.0.0.1:1".to_string(),
+            light.local_addr().unwrap().to_string(),
+            heavy.local_addr().unwrap().to_string(),
+        ];
+        for listener in [heavy, light] {
+            tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        }
+        let weights = L4Weights::new(vec![1000, 1, 4]);
+        let health = TcpPassiveHealth::default();
+        health.mark_failed_for(&servers[0], Instant::now(), Duration::from_secs(60));
+        let rr = AtomicUsize::new(0);
+        let (_tx, mut shutdown) = watch::channel(false);
+        let mut heavy_hits = 0;
+        for _ in 0..200 {
+            let targets = TcpTargets {
+                servers: &servers,
+                weights: Some(&weights),
+                sticky_ip: false,
+            };
+            let (_, addr) = connect_upstream_tcp_failover(
+                targets,
+                "10.0.0.1:1".parse().unwrap(),
+                &rr,
+                &health,
+                TcpDialOptions::default(),
+                &mut shutdown,
+            )
+            .await
+            .unwrap();
+            heavy_hits += u32::from(addr == servers[2]);
+        }
+        assert!(
+            (130..=185).contains(&heavy_hits),
+            "expected about 160, got {heavy_hits}"
+        );
+    }
+
+    #[test]
+    fn long_dial_timeout_leaves_budget_for_failover() {
+        let s = Duration::from_secs;
+        assert_eq!(failover_budget(None, 3), (s(15), s(10)));
+        assert_eq!(failover_budget(Some(s(90)), 1), (s(90), s(90)));
+        assert_eq!(failover_budget(Some(s(30)), 2), (s(60), s(30)));
+        assert_eq!(failover_budget(Some(s(90)), 2), (s(60), s(30)));
+        assert_eq!(failover_budget(Some(s(1)), 2).0, s(15));
+    }
+
+    #[tokio::test]
+    async fn termination_delay_closes_half_open_tunnel() {
+        let (client, mut client_peer) = tokio::io::duplex(1024);
+        let (upstream, mut upstream_peer) = tokio::io::duplex(1024);
+        let pump = tokio::spawn(super::copy_bidirectional_with_termination_delay(
+            client,
+            upstream,
+            Duration::from_millis(50),
+        ));
+        client_peer.write_all(b"bye").await.unwrap();
+        client_peer.shutdown().await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = upstream_peer.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"bye");
+        let res = tokio::time::timeout(Duration::from_secs(2), pump).await;
+        assert!(
+            res.is_ok(),
+            "tunnel must close within terminationDelay after half-close"
+        );
+        drop(upstream_peer);
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

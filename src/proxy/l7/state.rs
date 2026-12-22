@@ -375,9 +375,17 @@ impl GatewayState {
                             ));
                         }
                         if let Some(hc) = &pool.health_check {
-                            let probe_client = match &backend.client {
+                            let custom_client = backend
+                                .grpc_probe_client
+                                .as_ref()
+                                .or(backend.client.as_ref());
+                            let probe_client = match custom_client {
                                 Some(c) => c.first().clone(),
-                                None if backend.http2_only => h2_client.first().clone(),
+                                None if backend.http2_only
+                                    || hc.mode == crate::config::HealthCheckMode::Grpc =>
+                                {
+                                    h2_client.first().clone()
+                                }
                                 None => client.clone(),
                             };
                             pool_guard.push(spawn_health_check_task(

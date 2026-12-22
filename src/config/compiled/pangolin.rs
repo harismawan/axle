@@ -149,6 +149,14 @@ impl CompiledRedirectRegex {
     }
 }
 
+/// Router-level `observability` opt-outs (everything is on by default, as in Traefik).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterObservability {
+    pub access_logs_off: bool,
+    pub metrics_off: bool,
+    pub tracing_off: bool,
+}
+
 /// Optional Pangolin/Traefik per-endpoint extensions (boxed so non-Pangolin endpoints pay only 8 bytes).
 #[derive(Clone, Default)]
 pub struct CompiledPangolinEndpoint {
@@ -176,6 +184,11 @@ pub struct CompiledPangolinEndpoint {
     pub content_type_auto_detect: Option<bool>,
     pub rate_limit_ip_strategy: Option<crate::middleware::traefik_http::CompiledIpStrategy>,
     pub rate_limit_use_host: bool,
+    pub grpc_web: bool,
+    pub grpc_web_cors: Option<crate::middleware::traefik_http::grpc_web::GrpcWebCors>,
+    pub observability: RouterObservability,
+    pub secure_headers:
+        Vec<Arc<crate::middleware::traefik_http::secure_headers::CompiledSecureHeaders>>,
 }
 
 pub(super) fn normalize_rewritten_path(raw: &str, allow_encoded_slash: bool) -> String {

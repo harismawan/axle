@@ -46,6 +46,8 @@ use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
 use crate::middleware::cache::{CacheLookup, InFlightLeader};
 use crate::middleware::rate_limit::{EffectiveRateLimiter, IdentityBucketKey};
+#[cfg(feature = "pangolin")]
+use crate::middleware::traefik_http::grpc_web::{self, GrpcWebCors};
 use crate::proxy::l7::aggregate::execute_aggregate;
 use crate::proxy::l7::client::UpstreamClient;
 use crate::proxy::l7::passthrough::{
@@ -69,7 +71,7 @@ use hyper::upgrade::OnUpgrade;
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, Instrument};
@@ -214,6 +216,9 @@ pub(super) struct RequestDispatchCtx<'a> {
     pub req_id_header: &'a HeaderName,
     pub request_id_val: &'a HeaderValue,
     pub req_start: Option<Instant>,
+    /// Records upstream retries for the Traefik access log (`None` when that log is off).
+    pub retry_counter: Option<&'a AtomicU32>,
+    pub tracing_enabled: bool,
 }
 
 /// RAII guard ensuring client-aborted requests (when hyper drops the service future before a
@@ -230,6 +235,8 @@ struct RequestFinishGuard<'a> {
     is_tls: bool,
     parts: &'a http::request::Parts,
     request_id: &'a HeaderValue,
+    #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
+    retry_counter: Option<&'a AtomicU32>,
     finished: bool,
 }
 
@@ -253,6 +260,7 @@ impl<'a> RequestFinishGuard<'a> {
             is_tls,
             parts,
             request_id,
+            retry_counter: None,
             finished: false,
         }
     }
@@ -533,6 +541,8 @@ async fn handle_request_parts(
         None
     };
 
+    let retry_count = AtomicU32::new(0);
+    let retry_counter = has_pangolin_log.then_some(&retry_count);
     let mut finish_guard = RequestFinishGuard::new(
         state,
         start,
@@ -542,6 +552,7 @@ async fn handle_request_parts(
         &parts,
         &request_id_val,
     );
+    finish_guard.retry_counter = retry_counter;
 
     #[cfg(feature = "pangolin")]
     let allow_encoded_slash = state.config.allow_encoded_slash;
@@ -775,6 +786,38 @@ async fn handle_request_parts(
                     req_method.as_ref(),
                 )
             };
+            #[cfg(feature = "pangolin")]
+            if let Some((ep, policy)) = preflight_ep.and_then(|ep| {
+                if ep.static_status.is_some() {
+                    return None;
+                }
+                let policy = ep.pangolin.as_deref()?.grpc_web_cors.as_ref()?;
+                // An origin only the `headers` middleware allows is left to that policy.
+                (GrpcWebCors::is_preflight(&parts.headers)
+                    && (ep.cors.is_none() || policy.allows(&parts.headers)))
+                .then_some((ep, policy))
+            }) {
+                let limited = match &ep.rate_limit {
+                    Some(rl) => {
+                        enforce_pre_auth_rate_limit(
+                            rl,
+                            client_ip,
+                            &parts.headers,
+                            &state.metrics,
+                            None,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                let mut resp = limited.unwrap_or_else(|| {
+                    let mut resp = Response::new(full_body(Bytes::new()));
+                    *resp.status_mut() = StatusCode::NO_CONTENT;
+                    resp
+                });
+                policy.apply(&parts.headers, resp.headers_mut(), true);
+                return Ok(finish_guard.finish_early(resp, Some(ep.as_ref())));
+            }
             let effective_cors = match preflight_ep {
                 Some(ep) if ep.static_status.is_some() => None,
                 Some(ep) => ep.cors.as_ref(),
@@ -824,6 +867,8 @@ async fn handle_request_parts(
         req_id_header,
         request_id_val: &request_id_val,
         req_start: start,
+        retry_counter,
+        tracing_enabled: state.config.tracing_enabled,
     };
 
     let (mut resp, matched_ep) = if state.config.tracing_enabled {
@@ -872,85 +917,110 @@ async fn handle_request_parts(
                 parts.uri.query(),
             )
         };
-        let parent_cx = crate::telemetry::extract_parent_context(
-            &parts.headers,
-            state.config.trust_incoming_trace,
-        );
-        let rid_raw = request_id_val.to_str().unwrap_or("-");
-        let rid = if rid_raw.len() <= 128 && rid_raw.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-            rid_raw
-        } else {
-            "-"
-        };
-        let client_ip_str = client_ip.to_string();
-        let server_addr_owned: Option<String> = validated_host.and_then(|raw| {
-            crate::router::with_normalized_host(raw, |h| Some(h.to_string()))
-                .or_else(|| Some(raw.to_string()))
-        });
-        let server_addr = server_addr_owned.as_deref().unwrap_or("");
-        let route_template = pre_matched
+        #[cfg(feature = "pangolin")]
+        let router_tracing_off = pre_matched
             .as_ref()
-            .map(|m| m.endpoint.path.as_str())
-            .or_else(|| {
-                if state.router.default_backend().is_some()
-                    && state
-                        .router
-                        .allowed_methods_for_request(
-                            is_tls,
-                            req_host,
-                            path,
-                            &parts.headers,
-                            parts.uri.query(),
-                        )
-                        .is_empty()
-                {
-                    Some("DEFAULT")
-                } else {
-                    None
-                }
+            .and_then(|m| m.endpoint.pangolin.as_deref())
+            .is_some_and(|p| p.observability.tracing_off);
+        #[cfg(not(feature = "pangolin"))]
+        let router_tracing_off = false;
+        if router_tracing_off {
+            let untraced_ctx = RequestDispatchCtx {
+                tracing_enabled: false,
+                ..dispatch_ctx
+            };
+            Box::pin(dispatch_request(
+                state,
+                PreMatch::Resolved(pre_matched),
+                &parts,
+                body,
+                &untraced_ctx,
+                client_upgrade,
+                finish_guard.abort_endpoint_slot(),
+            ))
+            .await
+        } else {
+            let parent_cx = crate::telemetry::extract_parent_context(
+                &parts.headers,
+                state.config.trust_incoming_trace,
+            );
+            let rid_raw = request_id_val.to_str().unwrap_or("-");
+            let rid = if rid_raw.len() <= 128 && rid_raw.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                rid_raw
+            } else {
+                "-"
+            };
+            let client_ip_str = client_ip.to_string();
+            let server_addr_owned: Option<String> = validated_host.and_then(|raw| {
+                crate::router::with_normalized_host(raw, |h| Some(h.to_string()))
+                    .or_else(|| Some(raw.to_string()))
             });
-        let safe_method = otel_normalized_method(&parts.method);
-        let span_name = match route_template {
-            Some(route) => format!("{safe_method} {route}"),
-            None => safe_method.to_string(),
-        };
-        let server_span = match route_template {
-            Some(route) => tracing::info_span!(
-                "http_request",
-                otel.name = span_name.as_str(),
-                otel.kind = "server",
-                http.request.method = safe_method,
-                http.route = route,
-                server.address = server_addr,
-                http.response.status_code = tracing::field::Empty,
-                client.address = %client_ip_str,
-                request.id = rid,
-            ),
-            None => tracing::info_span!(
-                "http_request",
-                otel.name = span_name.as_str(),
-                otel.kind = "server",
-                http.request.method = safe_method,
-                server.address = server_addr,
-                http.response.status_code = tracing::field::Empty,
-                client.address = %client_ip_str,
-                request.id = rid,
-            ),
-        };
-        let _ = server_span.set_parent(parent_cx);
-        let (resp, matched_ep) = dispatch_request(
-            state,
-            PreMatch::Resolved(pre_matched),
-            &parts,
-            body,
-            &dispatch_ctx,
-            client_upgrade,
-            finish_guard.abort_endpoint_slot(),
-        )
-        .instrument(server_span.clone())
-        .await;
-        server_span.record("http.response.status_code", resp.status().as_u16() as i64);
-        (resp, matched_ep)
+            let server_addr = server_addr_owned.as_deref().unwrap_or("");
+            let route_template = pre_matched
+                .as_ref()
+                .map(|m| m.endpoint.path.as_str())
+                .or_else(|| {
+                    if state.router.default_backend().is_some()
+                        && state
+                            .router
+                            .allowed_methods_for_request(
+                                is_tls,
+                                req_host,
+                                path,
+                                &parts.headers,
+                                parts.uri.query(),
+                            )
+                            .is_empty()
+                    {
+                        Some("DEFAULT")
+                    } else {
+                        None
+                    }
+                });
+            let safe_method = otel_normalized_method(&parts.method);
+            let span_name = match route_template {
+                Some(route) => format!("{safe_method} {route}"),
+                None => safe_method.to_string(),
+            };
+            let server_span = match route_template {
+                Some(route) => tracing::info_span!(
+                    "http_request",
+                    otel.name = span_name.as_str(),
+                    otel.kind = "server",
+                    http.request.method = safe_method,
+                    http.route = route,
+                    server.address = server_addr,
+                    http.response.status_code = tracing::field::Empty,
+                    client.address = %client_ip_str,
+                    request.id = rid,
+                ),
+                None => tracing::info_span!(
+                    "http_request",
+                    otel.name = span_name.as_str(),
+                    otel.kind = "server",
+                    http.request.method = safe_method,
+                    server.address = server_addr,
+                    http.response.status_code = tracing::field::Empty,
+                    client.address = %client_ip_str,
+                    request.id = rid,
+                ),
+            };
+            let _ = server_span.set_parent(parent_cx);
+            let (resp, matched_ep) = dispatch_request(
+                state,
+                PreMatch::Resolved(pre_matched),
+                &parts,
+                body,
+                &dispatch_ctx,
+                client_upgrade,
+                finish_guard.abort_endpoint_slot(),
+            )
+            .instrument(server_span.clone())
+            .await;
+            server_span.record("http.response.status_code", resp.status().as_u16() as i64);
+            (resp, matched_ep)
+        }
     } else {
         dispatch_request(
             state,
@@ -1037,6 +1107,24 @@ async fn handle_request_parts(
         cors.apply_headers(&parts.headers, resp.headers_mut(), false);
     }
 
+    #[cfg(feature = "pangolin")]
+    if let Some(pg) = matched_ep.and_then(|ep| ep.pangolin.as_deref()) {
+        for sh in &pg.secure_headers {
+            for (name, value) in sh.ssl_only_headers_for(&parts.headers, is_tls, is_l7_trusted) {
+                resp.headers_mut().remove(name);
+                let _ = resp.headers_mut().try_insert(name.clone(), value.clone());
+            }
+        }
+        if let Some(policy) = &pg.grpc_web_cors {
+            let other_cors = matched_ep.is_some_and(|ep| ep.cors.is_some());
+            if grpc_web::detect(&parts.method, &parts.headers).is_some()
+                && (!other_cors || policy.allows(&parts.headers))
+            {
+                policy.apply(&parts.headers, resp.headers_mut(), false);
+            }
+        }
+    }
+
     finish_guard.finish(resp.status().as_u16(), resp.headers(), matched_ep);
     Ok(resp)
 }
@@ -1072,7 +1160,12 @@ fn finish_request(
             .record_response(status, elapsed_us, endpoint.map(|e| e.metrics.as_ref()));
     }
     #[cfg(feature = "pangolin")]
-    if has_traefik_metrics {
+    let observability = endpoint
+        .and_then(|e| e.pangolin.as_deref())
+        .map(|p| p.observability)
+        .unwrap_or_default();
+    #[cfg(feature = "pangolin")]
+    if has_traefik_metrics && !observability.metrics_off {
         let pg = endpoint.and_then(|e| e.pangolin.as_deref());
         state.metrics.record_traefik_request(
             g.is_tls,
@@ -1098,7 +1191,7 @@ fn finish_request(
         );
     }
     #[cfg(feature = "pangolin")]
-    if let Some(pg_log) = pangolin_log {
+    if let Some(pg_log) = pangolin_log.filter(|_| !observability.access_logs_off) {
         let router_name = endpoint
             .and_then(|e| e.pangolin.as_deref())
             .map(|p| p.router_name.as_str());
@@ -1111,6 +1204,7 @@ fn finish_request(
             resp_headers,
             duration_ns: elapsed_ns,
             router_name,
+            retry_attempts: g.retry_counter.map_or(0, |c| c.load(Ordering::Relaxed)),
         });
     }
     #[cfg(not(feature = "pangolin"))]
@@ -1787,6 +1881,21 @@ async fn dispatch_request<'a>(
         return (resp, matched_ep);
     }
 
+    // Traefik `headers.allowedHosts` runs before redirects so a forged Host is never reflected
+    // into `Location`.
+    #[cfg(feature = "pangolin")]
+    if let Some(pg) = endpoint.pangolin.as_deref() {
+        let host_ok = pg
+            .secure_headers
+            .iter()
+            .all(|sh| sh.host_allowed(ctx.validated_host, &parts.headers, ctx.is_l7_trusted));
+        if !host_ok {
+            let mut resp = error_json(StatusCode::INTERNAL_SERVER_ERROR, "Bad Host");
+            endpoint.apply_response_headers(resp.headers_mut());
+            return (resp, matched_ep);
+        }
+    }
+
     // 4e. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` / Traefik `redirectScheme`)
     if let Some(redirect) = &endpoint.redirect {
         let incoming_scheme = resolve_effective_scheme(parts, ctx.is_tls, ctx.is_l7_trusted);
@@ -2202,7 +2311,9 @@ async fn dispatch_request<'a>(
         filtered_query: filtered_query.as_deref(),
         max_body_bytes: max_body,
         endpoint_deadline,
-        tracing_enabled: state.config.tracing_enabled,
+        tracing_enabled: ctx.tracing_enabled,
+        client_ip: ctx.client_ip,
+        retry_counter: ctx.retry_counter,
     };
 
     // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror(s)
@@ -2419,6 +2530,11 @@ async fn dispatch_request<'a>(
             if let Some(leader) = coalesce_leader.take() {
                 leader.complete_uncacheable();
             }
+            #[cfg(feature = "pangolin")]
+            let body = match pangolin_ov.as_deref().and_then(|o| o.grpc_web) {
+                Some(mode) => grpc_web::wrap_response(mode, &mut headers, body),
+                None => body,
+            };
             #[cfg(feature = "pangolin")]
             if let Some(ov) = &pangolin_ov {
                 for (k, v) in &ov.resp_headers {

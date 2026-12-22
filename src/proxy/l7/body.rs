@@ -66,6 +66,9 @@ pub enum ProxyBody {
     FastStream(Box<FastHttp1Stream>),
     /// Chunked 64 KiB file stream for large static assets (`> 4 MiB`).
     FileStream(Box<static_files::StaticFileStream>),
+    /// Upstream gRPC stream re-framed for a gRPC-Web client.
+    #[cfg(feature = "pangolin")]
+    GrpcWeb(Box<crate::middleware::traefik_http::grpc_web::GrpcWebBody>),
 }
 
 impl Body for ProxyBody {
@@ -94,6 +97,8 @@ impl Body for ProxyBody {
             Self::PrefixedStream(stream) => poll_prefixed_stream(stream, cx),
             Self::FastStream(stream) => Pin::new(&mut **stream).poll_frame(cx),
             Self::FileStream(stream) => Pin::new(&mut **stream).poll_frame(cx),
+            #[cfg(feature = "pangolin")]
+            Self::GrpcWeb(stream) => stream.poll_frame(cx),
         }
     }
 
@@ -110,6 +115,8 @@ impl Body for ProxyBody {
             }
             Self::FastStream(stream) => stream.is_end_stream(),
             Self::FileStream(stream) => stream.is_end_stream(),
+            #[cfg(feature = "pangolin")]
+            Self::GrpcWeb(stream) => stream.is_end_stream(),
         }
     }
 
@@ -122,6 +129,8 @@ impl Body for ProxyBody {
             Self::PrefixedStream(_) => hyper::body::SizeHint::default(),
             Self::FastStream(stream) => stream.size_hint(),
             Self::FileStream(stream) => stream.size_hint(),
+            #[cfg(feature = "pangolin")]
+            Self::GrpcWeb(_) => SizeHint::default(),
         }
     }
 }

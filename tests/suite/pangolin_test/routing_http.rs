@@ -269,6 +269,9 @@ http:
             import_traefik_acme: None,
             ..Default::default()
         },
+        default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -653,6 +656,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let translated = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -868,6 +872,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr_missing = translate_pangolin_configs(&file_cfg, &http_cfg, &opts_missing);
     fn find_ep<'a>(
@@ -969,6 +974,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr_dual = translate_pangolin_configs(&chain_file_cfg, &http_cfg, &opts_dual);
     let http_split = find_ep(&tr_dual, "no-ep@http__http");
@@ -1355,6 +1361,7 @@ tls:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
     assert!(tr.default_tls_options.min_tls13);
@@ -1800,6 +1807,9 @@ async fn test_pangolin_acme_http01_served_over_https_for_cloudflare_full_and_red
             traefik_metrics: false,
             tcp_entrypoints: Default::default(),
             udp_entrypoints: Default::default(),
+            default_rule_syntax: Default::default(),
+            access_log_options: Default::default(),
+            metrics_export: Default::default(),
         },
         ctrl_stop_rx,
     )
@@ -2029,6 +2039,9 @@ http:
         traefik_metrics: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(cfg, stop_rx).unwrap();

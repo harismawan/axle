@@ -31,6 +31,10 @@ pub(super) struct CompiledHttpMiddlewareChain {
     pub(super) max_request_body_bytes: Option<usize>,
     pub(super) max_response_body_bytes: Option<usize>,
     pub(super) content_type_auto_detect: Option<bool>,
+    pub(super) secure_headers: Vec<Arc<CompiledSecureHeaders>>,
+    pub(super) rate_limit_redis: Option<crate::config::ClusterRedisConfig>,
+    pub(super) grpc_web: bool,
+    pub(super) grpc_web_cors: Option<crate::middleware::traefik_http::grpc_web::GrpcWebCors>,
     pub(super) any_failed: bool,
 }
 
@@ -52,6 +56,14 @@ pub(super) fn compile_router_middlewares(
 
     for (mw_ref, mw_owner, is_injected) in &flat_mws {
         chain.apply_single_middleware(ctx, mw_ref, *mw_owner, *is_injected);
+    }
+    if chain.grpc_web && chain.max_response_body_bytes.is_some() {
+        warn!(
+            router = %ctx.router_name,
+            provider = ctx.scope.tag(),
+            "grpcWeb cannot be combined with buffering.maxResponseBodyBytes (gRPC trailers would be lost); failing closed with 500"
+        );
+        chain.any_failed = true;
     }
 
     chain
@@ -153,7 +165,7 @@ impl CompiledHttpMiddlewareChain {
                     router = %ctx.router_name,
                     provider = ctx.scope.tag(),
                     middleware = %mw_ref,
-                    unsupported_keys = ?unknown_mws,
+                    unsupported_keys = ?abbreviate_keys(&unknown_mws),
                     "middleware uses unsupported Traefik middleware type(s); failing closed with 500"
                 );
                 self.any_failed = true;
@@ -166,7 +178,7 @@ impl CompiledHttpMiddlewareChain {
                         router = %ctx.router_name,
                         provider = ctx.scope.tag(),
                         middleware = %mw_ref,
-                        plugin_keys = ?unknown_keys,
+                        plugin_keys = ?abbreviate_keys(&unknown_keys),
                         "middleware uses unrecognized Traefik plugin key(s) (expected 'badger', 'crowdsec', or 'geoblock'); failing closed with 500"
                     );
                     self.any_failed = true;
@@ -249,6 +261,12 @@ impl CompiledHttpMiddlewareChain {
         }
         if let Some(err_mw) = &mw.errors {
             self.apply_errors(ctx, mw_ref, mw_scope, err_mw);
+        }
+        if let Some(gw) = &mw.grpc_web {
+            self.grpc_web = true;
+            self.grpc_web_cors =
+                crate::middleware::traefik_http::grpc_web::GrpcWebCors::new(&gw.allow_origins)
+                    .or(self.grpc_web_cors.take());
         }
         if let Some(ct) = &mw.content_type {
             self.content_type_auto_detect = Some(ct.auto_detect.unwrap_or(false));
@@ -445,6 +463,22 @@ impl CompiledHttpMiddlewareChain {
         mw_ref: &str,
         hdrs: &crate::pangolin::traefik_types::TraefikHeadersMiddleware,
     ) {
+        if !hdrs.extra.is_empty() {
+            let mut unknown: Vec<&str> = hdrs.extra.keys().map(String::as_str).collect();
+            unknown.sort_unstable();
+            warn!(
+                router = %ctx.router_name,
+                provider = ctx.scope.tag(),
+                middleware = %mw_ref,
+                unsupported_keys = ?abbreviate_keys(&unknown),
+                "headers middleware uses unsupported option(s); failing closed with 500"
+            );
+            self.any_failed = true;
+            return;
+        }
+        let is_dev = hdrs.is_development == Some(true);
+        let on_https = ctx.effective_proto == Some(ListenerProtocol::Https);
+        let mut ssl_only: Vec<(http::header::HeaderName, http::HeaderValue)> = Vec::new();
         let mut req_keys: Vec<&String> = hdrs.custom_request_headers.keys().collect();
         req_keys.sort();
         for k in req_keys {
@@ -503,6 +537,11 @@ impl CompiledHttpMiddlewareChain {
                 .retain(|x| !x.eq_ignore_ascii_case(name));
             remove_case_insensitive(&mut self.set_resp_headers, name);
             self.set_resp_headers.insert(name.to_string(), val);
+            if let Ok(header) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+                for earlier in &mut self.secure_headers {
+                    Arc::make_mut(earlier).drop_ssl_only_header(&header);
+                }
+            }
         };
         if hdrs.content_type_nosniff == Some(true) {
             apply_shorthand_resp("X-Content-Type-Options", "nosniff".to_string());
@@ -519,22 +558,49 @@ impl CompiledHttpMiddlewareChain {
                 apply_shorthand_resp("Referrer-Policy", val.trim().to_string());
             }
         }
-        if let Some(secs) = hdrs.sts_seconds {
-            let emit_hsts = ctx.effective_proto == Some(ListenerProtocol::Https)
-                || hdrs.force_sts_header == Some(true);
-            if secs > 0 && emit_hsts {
-                let mut hsts = format!("max-age={secs}");
-                if hdrs.sts_include_subdomains == Some(true) {
-                    hsts.push_str("; includeSubDomains");
-                }
-                if hdrs.sts_preload == Some(true) {
-                    hsts.push_str("; preload");
-                }
+        if let Some(secs) = hdrs.sts_seconds.filter(|&s| s > 0 && !is_dev) {
+            let mut hsts = format!("max-age={secs}");
+            if hdrs.sts_include_subdomains == Some(true) {
+                hsts.push_str("; includeSubDomains");
+            }
+            if hdrs.sts_preload == Some(true) {
+                hsts.push_str("; preload");
+            }
+            if on_https || hdrs.force_sts_header == Some(true) {
                 apply_shorthand_resp("Strict-Transport-Security", hsts);
+            } else if let Ok(hv) = http::HeaderValue::from_str(&hsts) {
+                ssl_only.push((http::header::STRICT_TRANSPORT_SECURITY, hv));
             }
         }
-        if hdrs.browser_xss_filter == Some(true) {
+        if let Some(pk) = hdrs
+            .public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !is_dev)
+        {
+            if on_https {
+                apply_shorthand_resp("Public-Key-Pins", pk.to_string());
+            } else if let Ok(hv) = http::HeaderValue::from_str(pk) {
+                ssl_only.push((http::header::HeaderName::from_static("public-key-pins"), hv));
+            }
+        }
+        if let Some(v) = hdrs
+            .custom_browser_xss_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            apply_shorthand_resp("X-XSS-Protection", v.to_string());
+        } else if hdrs.browser_xss_filter == Some(true) {
             apply_shorthand_resp("X-XSS-Protection", "1; mode=block".to_string());
+        }
+        if let Some(ref val) = hdrs.content_security_policy_report_only {
+            if !val.trim().is_empty() {
+                apply_shorthand_resp(
+                    "Content-Security-Policy-Report-Only",
+                    val.trim().to_string(),
+                );
+            }
         }
         if let Some(ref val) = hdrs.content_security_policy {
             if !val.trim().is_empty() {
@@ -603,6 +669,42 @@ impl CompiledHttpMiddlewareChain {
                     );
                     self.any_failed = true;
                 }
+            }
+        }
+
+        // Explicit customResponseHeaders (set or removed) win over the shorthand options, here and
+        // for middlewares earlier in the chain.
+        for key in hdrs.custom_response_headers.keys() {
+            if let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) {
+                for earlier in &mut self.secure_headers {
+                    Arc::make_mut(earlier).drop_ssl_only_header(&name);
+                }
+            }
+        }
+        ssl_only.retain(|(name, _)| {
+            !hdrs
+                .custom_response_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(name.as_str()))
+        });
+        let allowed_hosts: &[String] = if is_dev { &[] } else { &hdrs.allowed_hosts };
+        match CompiledSecureHeaders::compile(SecureHeadersSpec {
+            allowed_hosts,
+            hosts_proxy_headers: &hdrs.hosts_proxy_headers,
+            ssl_proxy_headers: &hdrs.ssl_proxy_headers,
+            ssl_only_response_headers: ssl_only,
+        }) {
+            Ok(Some(compiled)) => self.secure_headers.push(Arc::new(compiled)),
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    router = %ctx.router_name,
+                    provider = ctx.scope.tag(),
+                    middleware = %mw_ref,
+                    error = %e,
+                    "invalid allowedHosts/hostsProxyHeaders/sslProxyHeaders in headers middleware; failing closed with 500"
+                );
+                self.any_failed = true;
             }
         }
     }
@@ -805,6 +907,31 @@ impl CompiledHttpMiddlewareChain {
             overflow_multiplier: 10,
             cluster_mode: None,
         };
+        if let Some(redis) = &rl.redis {
+            let compiled = match compile_rate_limit_redis(redis) {
+                Ok(c) if self.rate_limit_redis.as_ref().is_none_or(|r| *r == c) => c,
+                Ok(_) => {
+                    warn!(
+                        router = %ctx.router_name,
+                        middleware = %mw_ref,
+                        "chained rateLimit middlewares use different redis settings; failing closed with 500"
+                    );
+                    self.any_failed = true;
+                    return;
+                }
+                Err(e) => {
+                    warn!(
+                        router = %ctx.router_name,
+                        middleware = %mw_ref,
+                        error = %e,
+                        "invalid rateLimit.redis; failing closed with 500"
+                    );
+                    self.any_failed = true;
+                    return;
+                }
+            };
+            self.rate_limit_redis = Some(compiled);
+        }
         let cand_from_file = mw_scope == ProviderScope::File;
         match &mut self.rate_limit {
             None => {
@@ -850,6 +977,11 @@ impl CompiledHttpMiddlewareChain {
                 self.rate_limit_from_file = self.rate_limit_from_file || cand_from_file;
             }
         }
+        if self.rate_limit_redis.is_some() {
+            if let Some(limit) = &mut self.rate_limit {
+                limit.cluster_mode = Some(crate::config::ClusterRateLimitMode::Exact);
+            }
+        }
     }
 
     fn apply_compress(
@@ -876,7 +1008,7 @@ impl CompiledHttpMiddlewareChain {
                 warn!(
                     router = %ctx.router_name,
                     middleware = %mw_ref,
-                    default_encoding = %bad,
+                    default_encoding = %clip(bad, 128),
                     "unsupported compress defaultEncoding; failing closed with 500"
                 );
                 self.any_failed = true;
@@ -884,14 +1016,39 @@ impl CompiledHttpMiddlewareChain {
             }
             None => None,
         };
+        let mut gzip_rank = None;
+        let mut brotli_rank = None;
+        for (rank, raw) in comp.encodings.iter().enumerate() {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "gzip" => gzip_rank = gzip_rank.or(Some(rank)),
+                "br" => brotli_rank = brotli_rank.or(Some(rank)),
+                "zstd" => debug!(
+                    router = %ctx.router_name,
+                    middleware = %mw_ref,
+                    "compress.encodings zstd is not available; using the remaining encodings"
+                ),
+                bad => {
+                    warn!(
+                        router = %ctx.router_name,
+                        middleware = %mw_ref,
+                        encoding = %clip(bad, 128),
+                        "unsupported compress.encodings entry; failing closed with 500"
+                    );
+                    self.any_failed = true;
+                    return;
+                }
+            }
+        }
+        let default_set = comp.encodings.is_empty();
         self.compression = Some(CompressionConfig {
-            enabled: true,
+            enabled: default_set || gzip_rank.is_some() || brotli_rank.is_some(),
             min_bytes: comp.min_response_body_bytes.unwrap_or(1024),
-            gzip: true,
-            brotli: true,
+            gzip: default_set || gzip_rank.is_some(),
+            brotli: default_set || brotli_rank.is_some(),
             excluded_content_types: comp.excluded_content_types.clone(),
             included_content_types: comp.included_content_types.clone(),
             default_encoding,
+            prefer_gzip: matches!((gzip_rank, brotli_rank), (Some(g), Some(b)) if g < b),
         });
     }
 
@@ -1110,8 +1267,8 @@ impl CompiledHttpMiddlewareChain {
         match ctx.reg.resolve_service(&err_mw.service, mw_scope) {
             Some((err_svc, err_svc_scope)) => {
                 let err_plan = build_backend_for_service(
-                    err_svc,
-                    err_svc_scope,
+                    (err_svc, err_svc_scope),
+                    ctx.scope,
                     ctx.reg,
                     ctx.opts,
                     None,
@@ -1136,7 +1293,7 @@ impl CompiledHttpMiddlewareChain {
                     warn!(
                         router = %ctx.router_name,
                         middleware = %mw_ref,
-                        service = %err_mw.service,
+                        service = %clip(&err_mw.service, 128),
                         "errors middleware references service with no valid servers; failing closed with 500"
                     );
                     self.any_failed = true;
@@ -1146,7 +1303,7 @@ impl CompiledHttpMiddlewareChain {
                 warn!(
                     router = %ctx.router_name,
                     middleware = %mw_ref,
-                    service = %err_mw.service,
+                    service = %clip(&err_mw.service, 128),
                     "errors middleware references unknown service; failing closed with 500"
                 );
                 self.any_failed = true;
@@ -1199,6 +1356,61 @@ pub(super) fn precompile_in_flights(
         }
     }
     map
+}
+
+/// Build the shared Redis backend config for `rateLimit.redis` (single endpoint only).
+fn compile_rate_limit_redis(
+    r: &crate::pangolin::traefik_types::TraefikRateLimitRedis,
+) -> Result<crate::config::ClusterRedisConfig, String> {
+    let endpoint = match r.endpoints.as_slice() {
+        [one] => one.trim().to_string(),
+        [] => "127.0.0.1:6379".to_string(),
+        _ => return Err("multiple redis.endpoints (Redis Cluster) are not supported".into()),
+    };
+    // Go-style `:6379` means the local host.
+    let endpoint = match endpoint.strip_prefix(':') {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => endpoint,
+    };
+    if endpoint.contains(['@', '/', '#', '?'])
+        || endpoint
+            .parse::<http::uri::Authority>()
+            .ok()
+            .and_then(|a| a.port_u16())
+            .is_none()
+    {
+        return Err("redis.endpoints entry must be host:port".into());
+    }
+    let (scheme, fragment) = match &r.tls {
+        None => ("redis", ""),
+        Some(tls) if !tls.extra.is_empty() => {
+            return Err(format!(
+                "unsupported redis.tls option(s) {:?}",
+                abbreviate_keys(tls.extra.keys())
+            ));
+        }
+        Some(tls) if tls.insecure_skip_verify == Some(true) => ("rediss", "#insecure"),
+        Some(_) => ("rediss", ""),
+    };
+    let url = format!("{scheme}://{endpoint}/{}{fragment}", r.db.unwrap_or(0));
+    // Checked here so a bad endpoint fails this router instead of the whole snapshot.
+    if redis::IntoConnectionInfo::into_connection_info(url.as_str()).is_err() {
+        return Err("redis.endpoints entry must be a valid host:port".into());
+    }
+    let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+    let mut cfg = crate::config::ClusterRedisConfig {
+        url,
+        username: non_empty(&r.username),
+        password: non_empty(&r.password),
+        ..Default::default()
+    };
+    if let Some(n) = r.pool_size.filter(|&n| n > 0) {
+        cfg.pool_size = n.min(256);
+    }
+    if let Some(t) = r.read_timeout.as_deref() {
+        cfg.timeout = parse_traefik_duration(t, false)?;
+    }
+    Ok(cfg)
 }
 
 fn build_cors_from_traefik_headers(

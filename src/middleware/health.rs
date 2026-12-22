@@ -1,6 +1,8 @@
 use crate::cluster::events::{ClusterEvent, ClusterEventSink, EventBus};
 use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
-use crate::config::{DiscoveryConfig, HealthCheckConfig, LbStrategy, OutlierDetectionConfig};
+use crate::config::{
+    DiscoveryConfig, HealthCheckConfig, HealthCheckMode, LbStrategy, OutlierDetectionConfig,
+};
 use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
 use futures_util::stream::{self, StreamExt};
@@ -198,9 +200,38 @@ impl Drop for HostInFlightGuard {
     }
 }
 
+#[inline]
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministic rendezvous-hash seed for a client IP (stable across processes and replicas so
+/// every Axle node maps the same client to the same host).
+#[inline]
+pub fn hrw_client_seed(client_ip: IpAddr) -> usize {
+    let h = match client_ip.to_canonical() {
+        IpAddr::V4(v4) => splitmix64(u32::from(v4) as u64),
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            splitmix64((bits >> 64) as u64) ^ splitmix64(bits as u64).rotate_left(17)
+        }
+    };
+    h as usize
+}
+
+fn hrw_host_key(host: &str) -> u64 {
+    use sha2::{Digest as _, Sha256};
+    let d = Sha256::digest(host.as_bytes());
+    u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
 /// Per-host health, weight, active in-flight load, and passive outlier state.
 pub struct HostSlot {
     pub host: String,
+    hrw_key: u64,
     pub static_uri: Option<Uri>,
     pub weight: u32,
     in_flight: AtomicUsize,
@@ -222,8 +253,18 @@ impl HostSlot {
         Self::with_weight(host, static_uri, 1)
     }
 
+    /// Distinguish the `n`th repetition of a host in `hosts` so `hrw` adds up the weights of
+    /// duplicates instead of scoring them identically.
+    pub fn with_duplicate_index(mut self, n: usize) -> Self {
+        if n > 0 {
+            self.hrw_key = splitmix64(self.hrw_key ^ n as u64);
+        }
+        self
+    }
+
     pub fn with_weight(host: String, static_uri: Option<Uri>, weight: u32) -> Self {
         Self {
+            hrw_key: hrw_host_key(&host),
             host,
             static_uri,
             weight: weight.max(1),
@@ -448,6 +489,15 @@ pub struct HostHealthPool {
     remote_eject_lock: Mutex<()>,
 }
 
+/// Weighted rendezvous score: `weight / -ln(u)` with `u` uniform in `(0, 1)`; the highest wins,
+/// so each host receives a share proportional to its weight.
+#[inline]
+fn hrw_score(seed: usize, slot: &HostSlot) -> f64 {
+    let h = splitmix64(seed as u64 ^ slot.hrw_key);
+    let u = ((h >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    slot.weight as f64 / -u.ln()
+}
+
 #[inline]
 fn less_weighted_load(a: &HostSlot, b: &HostSlot) -> bool {
     let load_a = (a.in_flight_count() as u64).saturating_mul(b.weight as u64);
@@ -559,14 +609,30 @@ impl HostHealthPool {
     /// (exceeding the maximum percentage of hosts that may remain ejected via remote signals).
     /// Never emits a cluster event.
     pub fn apply_remote_ejection(&self, host: &str, dur: Duration) -> bool {
+        self.apply_remote_unavailability(host, dur, self.remote_ejection_cap())
+    }
+
+    /// Apply a remote `HostDown`: like [`Self::apply_remote_ejection`], but allowed to last until
+    /// the reporting peer's next probe when probes are rarer than the ejection cap.
+    pub fn apply_remote_host_down(&self, host: &str, dur: Duration) -> bool {
+        let probe_gap = self
+            .health_check
+            .as_ref()
+            .map_or(Duration::ZERO, host_down_ttl);
+        self.apply_remote_unavailability(host, dur, self.remote_ejection_cap().max(probe_gap))
+    }
+
+    fn remote_ejection_cap(&self) -> Duration {
+        self.outlier_detection
+            .as_ref()
+            .map(|od| od.base_ejection_time)
+            .unwrap_or(DEFAULT_REMOTE_EJECTION_CAP)
+    }
+
+    fn apply_remote_unavailability(&self, host: &str, dur: Duration, cap: Duration) -> bool {
         if dur.is_zero() {
             return false;
         }
-        let cap = self
-            .outlier_detection
-            .as_ref()
-            .map(|od| od.base_ejection_time)
-            .unwrap_or(DEFAULT_REMOTE_EJECTION_CAP);
         let effective = dur.min(cap);
         if effective.is_zero() {
             return false;
@@ -794,6 +860,38 @@ impl HostHealthPool {
                 }
                 Some(Arc::clone(fallback.or(avoided_fb).unwrap_or(&list[start])))
             }
+            LbStrategy::Hrw => {
+                if attempt == 0 {
+                    let best = |only_available: bool| {
+                        list.iter()
+                            .filter(|s| !only_available || s.is_available(now_ms))
+                            .max_by(|a, b| {
+                                hrw_score(start_cursor, a).total_cmp(&hrw_score(start_cursor, b))
+                            })
+                    };
+                    return best(true).or_else(|| best(false)).map(Arc::clone);
+                }
+                let mut ranked: smallvec::SmallVec<[(f64, usize); 16]> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (hrw_score(start_cursor, s), i))
+                    .collect();
+                ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                let not_avoided = |i: usize| !avoid.is_some_and(|a| a.host == list[i].host);
+                let step = attempt as usize - 1;
+                for only_available in [true, false] {
+                    let candidates: smallvec::SmallVec<[usize; 16]> = ranked
+                        .iter()
+                        .map(|(_, i)| *i)
+                        .filter(|&i| not_avoided(i))
+                        .filter(|&i| !only_available || list[i].is_available(now_ms))
+                        .collect();
+                    if let Some(&i) = candidates.get(step).or(candidates.last()) {
+                        return Some(Arc::clone(&list[i]));
+                    }
+                }
+                Some(Arc::clone(&list[ranked[0].1]))
+            }
         }
     }
 
@@ -856,6 +954,41 @@ impl HostHealthPool {
     }
 }
 
+/// How long peers keep a host out after `HostDown`: until this node's next probe, including its
+/// timeout, can refresh it.
+fn host_down_ttl(hc: &HealthCheckConfig) -> Duration {
+    hc.interval
+        .max(hc.unhealthy_interval.unwrap_or(hc.interval))
+        .saturating_mul(hc.healthy_threshold.max(1))
+        .saturating_add(hc.timeout)
+}
+
+/// Fixed-rate schedule that skips missed ticks instead of bursting.
+struct ProbeSchedule {
+    next: tokio::time::Instant,
+    every: Duration,
+}
+
+impl ProbeSchedule {
+    fn new(every: Duration) -> Self {
+        Self {
+            next: tokio::time::Instant::now(),
+            every: every.max(Duration::from_millis(1)),
+        }
+    }
+
+    fn take_due(&mut self, now: tokio::time::Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next += self.every;
+        if self.next <= now {
+            self.next = now + self.every;
+        }
+        true
+    }
+}
+
 /// Spawn a background active health-check loop for `pool`.
 /// Returns a `JoinHandle` that MUST be stored in `BackgroundTaskGuard` so it aborts on SIGHUP/drop.
 pub fn spawn_health_check_task(
@@ -865,41 +998,59 @@ pub fn spawn_health_check_task(
     host_override: HostOverride,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(hc.interval.max(Duration::from_millis(1)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let unhealthy_interval = hc.unhealthy_interval.unwrap_or(hc.interval);
+        let down_for = host_down_ttl(&hc);
+        let mut healthy_due = ProbeSchedule::new(hc.interval);
+        let mut unhealthy_due = ProbeSchedule::new(unhealthy_interval);
 
         loop {
-            ticker.tick().await;
+            tokio::time::sleep_until(healthy_due.next.min(unhealthy_due.next)).await;
+            let now = tokio::time::Instant::now();
+            let probe_healthy = healthy_due.take_due(now);
+            let probe_unhealthy = unhealthy_due.take_due(now);
             let snapshot = pool.hosts.load_full();
-            stream::iter(snapshot.iter().cloned())
-                .map(|slot| {
-                    let pool = Arc::clone(&pool);
-                    let client = client.clone();
-                    let hc = hc.clone();
-                    let host_override = host_override.clone();
-                    async move {
-                        let ok = match build_probe_url(&slot.host, &hc) {
-                            Some(probe_url) => {
-                                probe_single_host(&client, &probe_url, &hc, &host_override).await
-                            }
-                            None => false,
-                        };
-                        match slot.record_active_result(ok, &hc) {
-                            ActiveTransition::BecameUnhealthy
-                            | ActiveTransition::StillUnhealthy => {
-                                let dur = hc.interval.saturating_mul(hc.healthy_threshold.max(1));
-                                pool.emit_host_down(&slot.host, dur);
-                            }
-                            ActiveTransition::BecameHealthy => {
-                                pool.emit_host_up(&slot.host);
-                            }
-                            ActiveTransition::Unchanged => {}
+            stream::iter(
+                snapshot
+                    .iter()
+                    .filter(|s| {
+                        if s.active_healthy.load(Ordering::Relaxed) {
+                            probe_healthy
+                        } else {
+                            probe_unhealthy
                         }
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .map(|slot| {
+                let pool = Arc::clone(&pool);
+                let client = client.clone();
+                let hc = hc.clone();
+                let host_override = host_override.clone();
+                async move {
+                    let ok = match (hc.mode, build_probe_url(&slot.host, &hc)) {
+                        (_, None) => false,
+                        (HealthCheckMode::Http, Some(probe_url)) => {
+                            probe_single_host(&client, &probe_url, &hc, &host_override).await
+                        }
+                        (HealthCheckMode::Grpc, Some(probe_url)) => {
+                            probe_grpc_host(&client, &probe_url, &hc, &host_override).await
+                        }
+                    };
+                    match slot.record_active_result(ok, &hc) {
+                        ActiveTransition::BecameUnhealthy | ActiveTransition::StillUnhealthy => {
+                            pool.emit_host_down(&slot.host, down_for);
+                        }
+                        ActiveTransition::BecameHealthy => {
+                            pool.emit_host_up(&slot.host);
+                        }
+                        ActiveTransition::Unchanged => {}
                     }
-                })
-                .buffer_unordered(HEALTH_PROBE_CONCURRENCY)
-                .for_each(|()| async {})
-                .await;
+                }
+            })
+            .buffer_unordered(HEALTH_PROBE_CONCURRENCY)
+            .for_each(|()| async {})
+            .await;
         }
     })
 }
@@ -929,10 +1080,10 @@ fn build_probe_url(slot_host: &str, hc: &HealthCheckConfig) -> Option<String> {
     let auth = uri.authority()?;
     let host_part = auth.host();
     let effective_port = hc.port.or_else(|| auth.port_u16());
-    let path = if hc.path.starts_with('/') {
-        hc.path.as_str()
-    } else {
-        return None;
+    let path = match hc.mode {
+        HealthCheckMode::Grpc => GRPC_HEALTH_CHECK_PATH,
+        HealthCheckMode::Http if hc.path.starts_with('/') => hc.path.as_str(),
+        HealthCheckMode::Http => return None,
     };
     let authority = match effective_port {
         Some(p) => format!("{host_part}:{p}"),
@@ -965,6 +1116,162 @@ fn resolve_same_origin_redirect(current_uri: &Uri, location: &str) -> Option<Str
     Some(format!("{cur_scheme}://{cur_auth}{pq}"))
 }
 
+const GRPC_HEALTH_CHECK_PATH: &str = "/grpc.health.v1.Health/Check";
+/// Upper bound on a gRPC health reply body (a `HealthCheckResponse` is a few bytes).
+const MAX_GRPC_HEALTH_REPLY_BYTES: usize = 4 * 1024;
+
+/// Decode a gRPC-framed `grpc.health.v1.HealthCheckResponse` and return `true` for `SERVING`.
+fn grpc_health_reply_is_serving(body: &[u8]) -> bool {
+    if body.len() < 5 || body[0] != 0 {
+        return false;
+    }
+    let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+    let Some(msg) = body.get(5..5 + len) else {
+        return false;
+    };
+    // `ServingStatus status = 1;` is an enum varint; unset means UNKNOWN (0).
+    let mut i = 0usize;
+    let mut status = 0u64;
+    let read_varint = |i: &mut usize| -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = *msg.get(*i)?;
+            *i += 1;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    };
+    while i < msg.len() {
+        let Some(tag) = read_varint(&mut i) else {
+            return false;
+        };
+        match (tag >> 3, tag & 7) {
+            (1, 0) => match read_varint(&mut i) {
+                Some(v) => status = v,
+                None => return false,
+            },
+            (_, 0) => {
+                if read_varint(&mut i).is_none() {
+                    return false;
+                }
+            }
+            (_, 2) => {
+                let Some(n) = read_varint(&mut i) else {
+                    return false;
+                };
+                i = i.saturating_add(n as usize);
+            }
+            (_, 5) => i += 4,
+            (_, 1) => i += 8,
+            _ => return false,
+        }
+    }
+    status == 1
+}
+
+/// Probe a host with the gRPC health checking protocol (unary `Check` for the overall server).
+async fn probe_grpc_host(
+    client: &UpstreamClient,
+    probe_url: &str,
+    hc: &HealthCheckConfig,
+    host_override: &HostOverride,
+) -> bool {
+    let Ok(uri) = probe_url.parse::<Uri>() else {
+        return false;
+    };
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .version(http::Version::HTTP_2)
+        .uri(&uri)
+        .header(http::header::CONTENT_TYPE, "application/grpc")
+        .header(http::header::TE, "trailers");
+    let configured_host = hc.hostname.as_deref().or_else(|| {
+        hc.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| v.as_str())
+    });
+    if let Some(hn) = configured_host {
+        builder = builder.header(HOST, hn.trim());
+    } else if let HostOverride::Fixed(hv) = host_override {
+        builder = builder.header(HOST, hv.clone());
+    }
+    for (k, v) in &hc.headers {
+        let Ok(name) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        if name == HOST
+            || name == http::header::CONTENT_TYPE
+            || crate::util::is_hop_by_hop_or_framing(name.as_str())
+        {
+            continue;
+        }
+        if let Ok(hv) = http::header::HeaderValue::from_str(v) {
+            builder = builder.header(name, hv);
+        }
+    }
+    let Ok(req) = builder.body(UpstreamBody::full(bytes::Bytes::from_static(&[
+        0, 0, 0, 0, 0,
+    ]))) else {
+        return false;
+    };
+    let deadline = tokio::time::Instant::now() + hc.timeout;
+    let resp = match tokio::time::timeout_at(deadline, client.request(req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            debug!(url = probe_url, error = %err, "gRPC health probe request failed");
+            return false;
+        }
+        Err(_) => {
+            debug!(url = probe_url, "gRPC health probe timed out");
+            return false;
+        }
+    };
+    let grpc_status_ok = |headers: &http::HeaderMap| {
+        headers
+            .get("grpc-status")
+            .map(|v| v.as_bytes().trim_ascii() == b"0")
+    };
+    if resp.status() != http::StatusCode::OK || grpc_status_ok(resp.headers()) == Some(false) {
+        debug!(
+            url = probe_url,
+            status = resp.status().as_u16(),
+            "gRPC health probe returned an error status"
+        );
+        return false;
+    }
+    let mut body = resp.into_body();
+    let mut data = Vec::new();
+    let mut trailers_ok = None;
+    loop {
+        match tokio::time::timeout_at(deadline, body.frame()).await {
+            Ok(Some(Ok(frame))) => match frame.into_data() {
+                Ok(chunk) => {
+                    if data.len() + chunk.len() > MAX_GRPC_HEALTH_REPLY_BYTES {
+                        return false;
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        trailers_ok = grpc_status_ok(&trailers);
+                    }
+                }
+            },
+            Ok(None) => break,
+            Ok(Some(Err(_))) | Err(_) => return false,
+        }
+    }
+    let ok = trailers_ok == Some(true) && grpc_health_reply_is_serving(&data);
+    if !ok {
+        debug!(url = probe_url, "gRPC health probe did not report SERVING");
+    }
+    ok
+}
+
 async fn probe_single_host(
     client: &UpstreamClient,
     probe_url: &str,
@@ -980,12 +1287,17 @@ async fn probe_single_host(
         0
     };
     let mut current_url = probe_url.to_string();
+    let method = hc
+        .method
+        .as_deref()
+        .and_then(|m| Method::from_bytes(m.trim().as_bytes()).ok())
+        .unwrap_or(Method::GET);
 
     for hop in 0..=max_hops {
         let Ok(parsed_uri) = current_url.parse::<Uri>() else {
             return false;
         };
-        let mut builder = Request::builder().method(Method::GET).uri(&parsed_uri);
+        let mut builder = Request::builder().method(method.clone()).uri(&parsed_uri);
         let mut custom_host_set = false;
         if let Some(ref hn) = hc.hostname {
             if let Ok(hv) = http::header::HeaderValue::from_str(hn.trim()) {
@@ -1910,6 +2222,194 @@ mod tests {
             .select_host_avoiding(0, 1, Some(w0.as_ref()))
             .unwrap();
         assert_eq!(retried.host, "http://canary");
+    }
+
+    fn hrw_pool(hosts: &[(&str, u32)]) -> HostHealthPool {
+        let slots = hosts
+            .iter()
+            .map(|(h, w)| Arc::new(HostSlot::with_weight((*h).to_string(), None, *w)))
+            .collect();
+        HostHealthPool::with_strategy(slots, LbStrategy::Hrw, None, None)
+    }
+
+    #[test]
+    fn hrw_is_sticky_weighted_and_minimally_disruptive() {
+        let full = hrw_pool(&[("http://a", 1), ("http://b", 1), ("http://c", 2)]);
+        let without_b = hrw_pool(&[("http://a", 1), ("http://c", 2)]);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut moved_other = 0;
+        for i in 0..8000u32 {
+            let seed = hrw_client_seed(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i)));
+            let first = full.select_host(seed, 0).unwrap().host.clone();
+            assert_eq!(full.select_host(seed, 0).unwrap().host, first);
+            let retry = full
+                .select_host_avoiding(seed, 1, Some(&full.select_host(seed, 0).unwrap()))
+                .unwrap();
+            assert_ne!(retry.host, first);
+            let reduced = without_b.select_host(seed, 0).unwrap().host.clone();
+            if first != "http://b" && reduced != first {
+                moved_other += 1;
+            }
+            *counts.entry(first).or_default() += 1;
+        }
+        assert_eq!(moved_other, 0, "only clients of the removed host may move");
+        let share = |h: &str| counts[h] as f64 / 8000.0;
+        assert!((share("http://a") - 0.25).abs() < 0.04, "{counts:?}");
+        assert!((share("http://c") - 0.50).abs() < 0.04, "{counts:?}");
+        let v6: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        assert_eq!(hrw_client_seed(v6), hrw_client_seed(v4));
+    }
+
+    #[test]
+    fn hrw_adds_duplicate_weights_and_retries_another_server() {
+        let slots = vec![
+            Arc::new(HostSlot::new("http://a".into(), None)),
+            Arc::new(HostSlot::new("http://a".into(), None).with_duplicate_index(1)),
+            Arc::new(HostSlot::new("http://b".into(), None)),
+        ];
+        let pool = HostHealthPool::with_strategy(slots, LbStrategy::Hrw, None, None);
+        let mut a = 0;
+        for i in 0..6000u32 {
+            let seed = hrw_client_seed(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i)));
+            let first = pool.select_host(seed, 0).unwrap();
+            a += usize::from(first.host == "http://a");
+            let retry = pool.select_host_avoiding(seed, 1, Some(&first)).unwrap();
+            assert_ne!(retry.host, first.host);
+        }
+        assert!(
+            (3700..=4300).contains(&a),
+            "expected about 2/3 on a, got {a}"
+        );
+    }
+
+    #[test]
+    fn probe_schedule_keeps_independent_intervals() {
+        let start = tokio::time::Instant::now();
+        let mut healthy = ProbeSchedule::new(Duration::from_secs(10));
+        let mut unhealthy = ProbeSchedule::new(Duration::from_secs(7));
+        let (mut healthy_at, mut unhealthy_at) = (Vec::new(), Vec::new());
+        (healthy.next, unhealthy.next) = (start, start);
+        loop {
+            let now = healthy.next.min(unhealthy.next);
+            let at = (now - start).as_secs();
+            if at > 30 {
+                break;
+            }
+            if healthy.take_due(now) {
+                healthy_at.push(at);
+            }
+            if unhealthy.take_due(now) {
+                unhealthy_at.push(at);
+            }
+        }
+        assert_eq!(healthy_at, [0, 10, 20, 30]);
+        assert_eq!(unhealthy_at, [0, 7, 14, 21, 28]);
+    }
+
+    #[test]
+    fn remote_host_down_outlasts_slow_probe_intervals() {
+        let slots = ["a", "b", "c", "d"]
+            .map(|h| Arc::new(HostSlot::new(h.into(), None)))
+            .to_vec();
+        let hc = HealthCheckConfig {
+            path: "/".into(),
+            unhealthy_interval: Some(Duration::from_secs(60)),
+            healthy_threshold: 2,
+            ..Default::default()
+        };
+        let pool = HostHealthPool::new(slots, Some(hc), None);
+        assert!(pool.apply_remote_ejection("a", Duration::from_secs(120)));
+        assert!(pool.apply_remote_host_down("b", Duration::from_secs(600)));
+        let later = pool.now_ms() + 60_000;
+        let hosts = pool.hosts.load();
+        assert!(
+            hosts[0].is_available(later),
+            "HostEject stays capped at 30s"
+        );
+        // 2 * 60s between probes plus the 2s probe timeout.
+        assert!(!hosts[1].is_available(pool.now_ms() + 121_000));
+        assert!(hosts[1].is_available(pool.now_ms() + 122_500));
+        assert!(!hosts[1].is_available(later));
+    }
+
+    #[test]
+    fn grpc_health_reply_decoding() {
+        assert!(grpc_health_reply_is_serving(&[0, 0, 0, 0, 2, 0x08, 0x01]));
+        assert!(!grpc_health_reply_is_serving(&[0, 0, 0, 0, 2, 0x08, 0x02]));
+        assert!(!grpc_health_reply_is_serving(&[0, 0, 0, 0, 0]));
+        assert!(!grpc_health_reply_is_serving(&[1, 0, 0, 0, 2, 0x08, 0x01]));
+        assert!(!grpc_health_reply_is_serving(&[0, 0, 0, 0, 9, 0x08, 0x01]));
+        assert!(!grpc_health_reply_is_serving(&[0, 0, 0, 0, 1, 0x80]));
+    }
+
+    #[tokio::test]
+    async fn grpc_health_probe_requires_serving_and_ok_trailer() {
+        use bytes::Bytes;
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let serving = req.headers().get("x-want").is_none();
+                        let ok = req.uri().path() == GRPC_HEALTH_CHECK_PATH
+                            && req.headers().get(http::header::TE).is_some();
+                        let status: &'static str = if ok { "0" } else { "12" };
+                        let msg: &'static [u8] = if serving {
+                            &[0, 0, 0, 0, 2, 0x08, 0x01]
+                        } else {
+                            &[0, 0, 0, 0, 2, 0x08, 0x02]
+                        };
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", status.parse().unwrap());
+                        let frames = vec![
+                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(msg))),
+                            Ok(Frame::trailers(trailers)),
+                        ];
+                        Ok::<_, Infallible>(
+                            http::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .body(StreamBody::new(futures_util::stream::iter(frames)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let client = crate::proxy::l7::client::build_upstream_client_h2c(
+            &crate::config::ServerConfig::default(),
+        );
+        let mut hc = HealthCheckConfig {
+            path: "/".into(),
+            mode: HealthCheckMode::Grpc,
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let url = build_probe_url(&format!("http://{addr}"), &hc).unwrap();
+        assert!(url.ends_with(GRPC_HEALTH_CHECK_PATH));
+        assert!(probe_grpc_host(&client, &url, &hc, &HostOverride::Default).await);
+        assert!(
+            !probe_grpc_host(
+                &client,
+                &format!("http://{addr}/other.Service/Check"),
+                &hc,
+                &HostOverride::Default
+            )
+            .await,
+            "non-zero grpc-status must be unhealthy"
+        );
+        hc.headers.insert("X-Want".into(), "not-serving".into());
+        assert!(!probe_grpc_host(&client, &url, &hc, &HostOverride::Default).await);
     }
 
     #[tokio::test]

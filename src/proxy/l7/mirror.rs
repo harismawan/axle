@@ -20,7 +20,7 @@ pub(super) fn spawn_mirror_request(
 ) {
     let endpoint = req.endpoint;
     let backend = &mirror.backend;
-    let start_idx = backend.next_host_index();
+    let start_idx = backend.start_index_for_client(req.client_ip);
     let Ok((target_uri, host_slot, host_in_flight)) =
         backend.resolve_uri_with_slot(start_idx, 0, req.path, req.params, req.filtered_query, None)
     else {

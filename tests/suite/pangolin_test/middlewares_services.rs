@@ -244,6 +244,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
 
     let translated = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
@@ -948,6 +949,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let translated = translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
     let state = GatewayState::from_pangolin(
@@ -1461,6 +1463,9 @@ http:
         traefik_metrics: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -1624,6 +1629,9 @@ async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_
             traefik_metrics: false,
             tcp_entrypoints: Default::default(),
             udp_entrypoints: Default::default(),
+            default_rule_syntax: Default::default(),
+            access_log_options: Default::default(),
+            metrics_export: Default::default(),
         };
         assert!(
             spawn_pangolin_reconciler(bad_cfg, rx).is_err(),
@@ -1707,6 +1715,7 @@ async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -1903,6 +1912,7 @@ async fn test_pangolin_h2c_grpc_cleartext_http2_with_trailers() {
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -2208,6 +2218,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -2455,6 +2466,7 @@ async fn test_pangolin_load_balancer_health_check_sticky_attrs_and_preserve_path
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -2763,6 +2775,7 @@ async fn test_pangolin_weighted_mirroring_and_failover_services() {
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(

@@ -11,25 +11,57 @@
 | `fosrl/badger` plugin (`v1.8.0`) | Native Rust Badger middleware (`exchange-session`, `verify-session`, `Set-Cookie` forwarding, `302`/`307`/`308` redirects, `401` Basic + HTML challenge, `Remote-*` identity headers, session cookie/query stripping, Cloudflare vs explicit `trust_ip` real-IP anti-spoofing) |
 | CrowdSec bouncer (`crowdsec-bouncer-traefik-plugin`) | Native CrowdSec middleware (`live` & `stream` LAPI modes, 16-shard cache, Turnstile/hCaptcha/reCAPTCHA challenges, AppSec WAF inspection, custom LAPI/AppSec TLS) + Traefik-compatible JSON Lines `--access-log-file` |
 | GeoBlock plugin | Native zero-copy MaxMind DB v2 (`.mmdb`) GeoBlock middleware |
-| Traefik v3 Rules | Zero-dependency parser & ReDoS-bounded regex engine: `Host`, `HostRegexp`, `Path`, `PathPrefix`, `PathRegexp`, `Headers`, `HeadersRegexp`, `Method`, `Query`, `QueryRegexp`, `ClientIP`, `!`, `&&`, `||`, `priority`, `--allow-encoded-slash` |
-| Traefik v3 HTTP Middlewares | `redirectScheme`, `redirectRegex`, `headers`, `stripPrefix`, `stripPrefixRegex`, `addPrefix`, `replacePath`, `replacePathRegex`, `compress`, `circuitBreaker`, `retry`, `rateLimit`, `ipAllowList`/`ipWhiteList`, `basicAuth` (constant-time + bounded blocking pool), `digestAuth` (RFC 7616 `qop="auth"` + sliding-window replay guard), `forwardAuth` (`trustForwardHeader` gated on `--trusted-proxies`), `buffering`, `inFlightReq`, `errors`, `contentType`, `passTLSClientCert`, `chain`, `noop@internal`, `--web-middlewares`, `--websecure-middlewares` |
-| HTTP Services & Transports | `loadBalancer`, `weighted`, `mirroring`, `failover`, active `healthCheck`, sticky session cookies (`p_sticky`), `h2c`/gRPC, `serversTransport` (`serverName`, `rootCAs`, mTLS `certificates`, `insecureSkipVerify`, `disableHTTP2`, `forwardingTimeouts`), inbound `--proxy-protocol` |
+| Traefik v3 Rules | Zero-dependency parser & ReDoS-bounded regex engine: `Host`, `HostRegexp`, `Path`, `PathPrefix`, `PathRegexp`, `Header`, `HeaderRegexp` (legacy `Headers`/`HeadersRegexp` aliases), `Method`, `Query`, `QueryRegexp`, `ClientIP`, `!`, `&&`, `||`, `priority`, `--allow-encoded-slash`; per-router `ruleSyntax: v2` (gorilla/mux templates like `HostRegexp(`{sub:[a-z]+}.example.com`)`, `HostHeader`, multi-pair `Query`) and `--default-rule-syntax` (`core.defaultRuleSyntax`) for HTTP and TCP routers |
+| Traefik v3 HTTP Middlewares | `redirectScheme`, `redirectRegex`, `headers` (incl. `allowedHosts` + `hostsProxyHeaders` from trusted proxies, `sslProxyHeaders`-gated HSTS/`publicKey`, `customBrowserXSSValue`, `contentSecurityPolicyReportOnly`, `isDevelopment`; unknown/v2-only keys such as `sslRedirect` fail closed), `stripPrefix`, `stripPrefixRegex`, `addPrefix`, `replacePath`, `replacePathRegex`, `compress` (`encodings` order for `gzip`/`br`; `zstd` is skipped), `circuitBreaker`, `retry`, `rateLimit` (incl. `redis` with one shared single-node backend; falls back to per-node limits while Redis is down; commands time out after 50 ms unless `readTimeout` is set), `ipAllowList`/`ipWhiteList`, `basicAuth` (constant-time + bounded blocking pool), `digestAuth` (RFC 7616 `qop="auth"` + sliding-window replay guard), `forwardAuth` (`trustForwardHeader` gated on `--trusted-proxies`, `preserveLocationHeader`, `preserveRequestMethod`), `buffering`, `inFlightReq`, `errors` (incl. `statusRewrites`), `grpcWeb` (`allowOrigins` applies to gRPC-Web calls only and allows credentials for listed origins, not for `*`), `contentType`, `passTLSClientCert`, `chain`, `noop@internal`, `--web-middlewares`, `--websecure-middlewares` |
+| HTTP Services & Transports | `loadBalancer` (`strategy`: `wrr`, `p2c`, `leasttime` (least in-flight), `hrw` client-IP rendezvous hashing), `weighted`, `mirroring`, `failover` (its fallback is not used when nested in a `weighted` service with several children), active `healthCheck` (`http`/`grpc` mode, `method`, `unhealthyInterval`), `passiveHealthCheck` (`maxFailedAttempts` consecutive failures eject for `failureWindow`), sticky session cookies (`p_sticky`), `h2c`/gRPC, `serversTransport` (`serverName`, `rootCAs`, mTLS `certificates`, `insecureSkipVerify`, `disableHTTP2`, `forwardingTimeouts`), inbound `--proxy-protocol` |
 | HTTP/3 (QUIC) | Native `quinn` + `h3` HTTP/3 listener (`--http3`, `--http3-advertised-port`) with automatic `Alt-Svc` advertisement |
 | `certificatesResolvers` (ACME v2) | Pure-Rust RFC 8555 ACME v2 client: HTTP-01, TLS-ALPN-01 (`--acme-challenge`), per-resolver challenges (`--acme-resolver`), EAB (`--acme-eab-kid`/`--acme-eab-hmac`), 7 native DNS-01 providers (`cloudflare`, `digitalocean`, `porkbun`, `hetzner`, `duckdns`, `desec`, `route53`) + `webhook` + `--acme-dns-hook`, `tls.certificates`/`tls.stores`, automatic migration import from & optional export (`--acme-export-traefik-json`) to Traefik `acme.json` |
 | Per-resource mTLS & TLS Options | Per-SNI `LazyConfigAcceptor` client cert verification (`tls.options` inline/file CAs, min version, curves) + `X-Forwarded-Tls-Client-Cert(-Info)` |
-| Raw TCP & UDP Resources | Dynamic L4 TCP/UDP listener manager (hot-binds/unbinds ports without restart): `HostSNI`/`HostSNIRegexp`/`ClientIP`, TLS passthrough & termination (with per-route `tls.options`), TCP `ipAllowList`/`inFlightConn`, outbound HAProxy PROXY protocol v1/v2 (`pp-transport-v1`/`v2`), `--l4-bind-ip`, custom `--tcp-entrypoint`/`--udp-entrypoint` |
-| Traefik API, Health & Metrics | Read-only Traefik v3 REST API (`--traefik-api`, `--traefik-api-listen`, secret-redacted), `--ping-on-web` (`/ping`), Traefik-compatible Prometheus metrics (`--traefik-metrics` + `axle_traefik_metrics_overflow_total`), and OpenTelemetry OTLP tracing (`--tracing-enabled`, `--tracing-endpoint`, `--tracing-protocol`, `--tracing-service-name`, `--tracing-sample-ratio`, `--tracing-trust-incoming`) |
+| Raw TCP & UDP Resources | Dynamic L4 TCP/UDP listener manager (hot-binds/unbinds ports without restart): `HostSNI`/`HostSNIRegexp`/`ClientIP`, TLS passthrough & termination (with per-route `tls.options`), TCP `ipAllowList`/`inFlightConn`, TCP/UDP `weighted` services, TCP `serversTransport` (`dialTimeout`, `dialKeepAlive`, `terminationDelay`, `tls` with `serverName`/`rootCAs`/`certificates`/`insecureSkipVerify` for `servers[].tls: true`), outbound HAProxy PROXY protocol v1/v2 (`pp-transport-v1`/`v2`), `--l4-bind-ip`, custom `--tcp-entrypoint`/`--udp-entrypoint` |
+| Traefik API, Health & Metrics | Read-only Traefik v3 REST API (`--traefik-api`, `--traefik-api-listen`, secret-redacted), `--ping-on-web` (`/ping`), Traefik-compatible Prometheus metrics (`--traefik-metrics` + `axle_traefik_metrics_overflow_total`), push exporters for the same metrics (`--metrics-statsd-*`, `--metrics-datadog-*`, `--metrics-influxdb2-*`, `--metrics-otlp-*` over OTLP/HTTP JSON, `--metrics-push-interval`), access log format/filters/fields (`--access-log-format`, `--access-log-status-codes`, `--access-log-min-duration`, `--access-log-retry-attempts`, `--access-log-field*`, `--access-log-header*`; credential headers are always redacted), per-router `observability` (`accessLogs`, `metrics`, `tracing`), and OpenTelemetry OTLP tracing (`--tracing-enabled`, `--tracing-endpoint`, `--tracing-protocol`, `--tracing-service-name`, `--tracing-sample-ratio`, `--tracing-trust-incoming`) |
+
+## Reusing Traefik's Static Config
+
+`--traefik-config=/etc/traefik/traefik_config.yml` translates Traefik's static file into the equivalent `axle pangolin` flags at startup. It covers `entryPoints` (addresses, middlewares, HTTP to HTTPS redirect, HTTP/3, trusted IPs, PROXY protocol, idle/write timeouts), `providers.http`/`file`, `certificatesResolvers`, `api`, `ping`, `log`, `accessLog`, `metrics`, `tracing`, `serversTransport`, and `core.defaultRuleSyntax`.
+
+- Precedence: explicit flags, then the imported file, then environment variables and defaults. List flags such as `--trusted-proxies` add to the imported values.
+- Settings without an Axle equivalent print a `warning: --traefik-config: ...` line on stderr. Review these once when migrating.
+- `forwardedHeaders.insecure` and `proxyProtocol.insecure` are never imported; name the proxies instead.
+- `api` is imported only with `insecure: true`. A secure Traefik API needs a router to `api@internal`, which Axle does not have; pass `--traefik-api` to serve it on `--admin-listen`.
+- `serversTransport.insecureSkipVerify: true` is imported and disables upstream certificate verification globally, as in Traefik. Add `--verify-upstream-tls` to keep verification on.
+- Imported on/off flags have no "off" form, except that `--verify-upstream-tls` cancels `--insecure-skip-verify` and `--no-tls` drops the imported redirect and HTTP/3. Edit the Traefik file to turn others off.
+- If `accessLog.filePath` is imported (for example `/var/log/traefik/access.log`), mount that directory as a volume: the Compose service uses a read-only root filesystem.
+- Only YAML is supported, and changes need a restart.
+
+`--https-redirect` (also set by the import) only redirects hosts named by a router `Host`/`HostRegexp` rule; other hosts get `404`, so it cannot be used as an open redirect.
+
+## Configuration Limits
+
+- **Polled document (`@http`):** object keys and strings may be at most 16 KiB, or 512 KiB in CA certificate fields (`rootCAs`, `caFiles`, `crowdsecLapiTLSCertificateAuthority`). A larger one rejects the whole document and the previous configuration stays active.
+- **Service expansion (all routers):** resolving one router's service may use 65,536 units, and all resolutions of a provider together 1,048,576. `@file` and `@http` have separate totals.
+  - A unit is one service, listed child, server, or root CA, or 256 bytes of configuration. Inline root CAs count once when parsed and again when an HTTPS backend stores them.
+  - A router compiled separately for HTTP and HTTPS (different `--web-middlewares` and `--websecure-middlewares`, or a middleware that depends on the scheme, such as `redirectScheme`) resolves its service twice. Each `errors` middleware also resolves its own service every time a router using it is compiled.
+  - HTTP routers are resolved first, then TCP, then UDP, each in name order. Routers beyond a limit fail closed with a logged warning.
+- **Durations:** values over 64 characters are invalid.
+- **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed.
+- **Weighted TCP/UDP services:** at most 1024 distinct servers.
+
+## Not Supported
+
+- The Traefik dashboard UI (the read-only REST API is available).
+- Traefik's plugin runtime (Yaegi/WASM). Badger, CrowdSec, and GeoBlock are built in; middlewares using other plugins fail closed.
+- `zstd` compression, Redis Cluster for `rateLimit.redis`, `peerCertURI`/SPIFFE for TCP upstreams, the TCP `ALPN` matcher, and OTLP/gRPC metrics (use OTLP/HTTP).
 
 ## Upstream TLS Verification (Secure by Default)
 
 `axle pangolin` verifies upstream HTTPS certificates by default. If your Pangolin stack proxies to internal HTTPS backends using self-signed certificates:
 
 - **Recommended (scoped):** Configure per-service `serversTransport` (`rootCAs` or `insecureSkipVerify: true`) in your Traefik dynamic config.
-- **Global opt-in:** Pass `--insecure-skip-verify` to `axle pangolin` (the legacy `--verify-upstream-tls` flag remains accepted as a no-op for backward compatibility).
+- **Global opt-in:** Pass `--insecure-skip-verify` to `axle pangolin` (`--verify-upstream-tls`, the default, cancels an earlier or imported `--insecure-skip-verify`).
 
 ## Quick Migration From Traefik
 
-1. In your Pangolin `docker-compose.yml`, replace the `traefik:` service with the `axle:` block from [docker-compose.yml](./docker-compose.yml).
+1. In your Pangolin `docker-compose.yml`, replace the `traefik:` service with the `axle:` block from [docker-compose.yml](./docker-compose.yml). Add `--traefik-config=/etc/traefik/traefik_config.yml` to carry over custom static settings.
 2. By default the compose snippet sets `user: "0:0"` (matching Traefik) so Axle can immediately bind ports `80`/`443` and import Traefik's `0600 root:root` `/letsencrypt/acme.json`. To run Axle as its default non-root distroless user (`65532:65532`), remove `user: "0:0"`, add `sysctls: ["net.ipv4.ip_unprivileged_port_start=0"]` to the `gerbil` service (whose network namespace Axle shares), and run `chown -R 65532:65532 ./config/letsencrypt`.
 3. On first startup, Axle automatically imports valid certificates from `/letsencrypt/acme.json` if present so existing Let's Encrypt certs continue serving immediately.
 4. Run `docker compose up -d axle`.

@@ -243,3 +243,4 @@ mod middlewares_services;
 mod routing_http;
 mod tcp_l4;
 mod tls_acme;
+mod traefik_parity;

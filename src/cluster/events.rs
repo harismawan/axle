@@ -286,10 +286,14 @@ impl EventBus {
                     cb.force_close_if_open();
                 }
             }
-            ClusterEvent::HostEject { id, host, for_ms }
-            | ClusterEvent::HostDown { id, host, for_ms } => {
+            ClusterEvent::HostEject { id, host, for_ms } => {
                 if let Some(pool) = self.pools.lookup(&id) {
                     let _ = pool.apply_remote_ejection(&host, Duration::from_millis(for_ms));
+                }
+            }
+            ClusterEvent::HostDown { id, host, for_ms } => {
+                if let Some(pool) = self.pools.lookup(&id) {
+                    let _ = pool.apply_remote_host_down(&host, Duration::from_millis(for_ms));
                 }
             }
             ClusterEvent::HostUp { id, host } => {

@@ -13,6 +13,8 @@ pub(super) struct HttpRouterTranslateAcc {
     pub(super) mtls_host_map: BTreeMap<String, (Vec<String>, bool)>,
     pub(super) host_tls_map: BTreeMap<String, crate::tls::TlsServerOptions>,
     pub(super) router_errors: HashMap<String, Vec<String>>,
+    /// Single Redis backend shared by every `rateLimit.redis` middleware in this snapshot.
+    pub(super) rate_limit_redis: Option<crate::config::ClusterRedisConfig>,
 }
 
 struct RouterProtoEmitCtx<'a> {
@@ -79,7 +81,9 @@ fn translate_single_http_router(
             .push("empty router rule".to_string());
         return;
     }
-    let rule = match TraefikRule::parse(&router.rule) {
+    let parsed = RuleSyntax::resolve(router.rule_syntax.as_deref(), opts.default_rule_syntax)
+        .and_then(|syntax| TraefikRule::parse_with_syntax(&router.rule, syntax));
+    let rule = match parsed {
         Ok(r) => r,
         Err(e) => {
             warn!(
@@ -155,7 +159,10 @@ fn translate_single_http_router(
         reg.resolve_middleware(m, s).is_some_and(|(mw, _)| {
             mw.redirect_scheme.is_some()
                 || mw.headers.as_ref().is_some_and(|h| {
-                    h.sts_seconds.is_some_and(|secs| secs > 0) && h.force_sts_header != Some(true)
+                    (h.sts_seconds.is_some_and(|secs| secs > 0) && h.force_sts_header != Some(true))
+                        || h.public_key
+                            .as_deref()
+                            .is_some_and(|k| !k.trim().is_empty())
                 })
         })
     };
@@ -213,6 +220,26 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         &ctx.router.middlewares,
     );
 
+    // A router that already failed serves only 500s and must not claim the shared Redis backend.
+    if let Some(redis) = mw_chain
+        .rate_limit_redis
+        .take()
+        .filter(|_| !mw_chain.any_failed)
+    {
+        match &acc.rate_limit_redis {
+            None => acc.rate_limit_redis = Some(redis),
+            Some(existing) if *existing == redis => {}
+            Some(_) => {
+                warn!(
+                    router = %ctx.router_name,
+                    provider = ctx.scope.tag(),
+                    "rateLimit.redis settings differ from another middleware (one Redis backend is supported); failing closed with 500"
+                );
+                mw_chain.any_failed = true;
+            }
+        }
+    }
+
     let host_override = remove_case_insensitive(&mut mw_chain.req_headers, "host");
     let clear_host = mw_chain
         .remove_req_headers
@@ -256,8 +283,8 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         match ctx.reg.resolve_service(&ctx.router.service, ctx.scope) {
             Some((svc, svc_scope)) => {
                 let mut plan = build_backend_for_service(
-                    svc,
-                    svc_scope,
+                    (svc, svc_scope),
+                    ctx.scope,
                     ctx.reg,
                     ctx.opts,
                     host_override.as_deref(),
@@ -275,8 +302,8 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
     } else {
         match ctx.reg.resolve_service(&ctx.router.service, ctx.scope) {
             Some((svc, svc_scope)) => build_backend_for_service(
-                svc,
-                svc_scope,
+                (svc, svc_scope),
+                ctx.scope,
                 ctx.reg,
                 ctx.opts,
                 host_override.as_deref(),
@@ -293,7 +320,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
                     .router_errors
                     .entry(ctx.api_router_key.to_string())
                     .or_default();
-                let msg = format!("the service \"{}\" does not exist", ctx.router.service);
+                let msg = missing_service_error(&ctx.router.service);
                 if !errs.contains(&msg) {
                     errs.push(msg);
                 }
@@ -301,6 +328,22 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
             }
         }
     };
+
+    if service_plan.invalid {
+        warn!(
+            router = %ctx.router_name,
+            provider = ctx.scope.tag(),
+            "router's service configuration was rejected; returning 503"
+        );
+        let errs = acc
+            .router_errors
+            .entry(ctx.api_router_key.to_string())
+            .or_default();
+        let msg = "service configuration rejected (see logs)".to_string();
+        if !errs.contains(&msg) {
+            errs.push(msg);
+        }
+    }
 
     let ServicePlan {
         mut backends,
@@ -414,6 +457,19 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         content_type_auto_detect: mw_chain.content_type_auto_detect,
         rate_limit_ip_strategy: mw_chain.rate_limit_ip_strategy,
         rate_limit_use_host: mw_chain.rate_limit_use_host,
+        secure_headers: mw_chain.secure_headers,
+        grpc_web: mw_chain.grpc_web,
+        grpc_web_cors: mw_chain.grpc_web_cors,
+        observability: ctx
+            .router
+            .observability
+            .as_ref()
+            .map(|o| crate::config::compiled::RouterObservability {
+                access_logs_off: o.access_logs == Some(false),
+                metrics_off: o.metrics == Some(false),
+                tracing_off: o.tracing == Some(false),
+            })
+            .unwrap_or_default(),
     };
 
     acc.endpoints.push(ep);

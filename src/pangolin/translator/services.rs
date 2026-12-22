@@ -1,6 +1,8 @@
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ServicePlan {
     pub(super) backends: Vec<BackendConfig>,
     pub(super) fallback_backends: Vec<BackendConfig>,
@@ -10,6 +12,11 @@ pub(super) struct ServicePlan {
     pub(super) endpoint_timeout: Option<Duration>,
     pub(super) static_status: Option<u16>,
     pub(super) cyclic: bool,
+    /// Rejected configuration: a parent `weighted` service must not hand this child's share to
+    /// its siblings.
+    pub(super) invalid: bool,
+    /// Approximate size of the backend configuration, charged whenever a parent copies it.
+    bytes: usize,
 }
 
 impl ServicePlan {
@@ -21,6 +28,13 @@ impl ServicePlan {
         Self {
             static_status: Some(code),
             ..Default::default()
+        }
+    }
+
+    fn invalid() -> Self {
+        Self {
+            invalid: true,
+            ..Self::status(503)
         }
     }
 
@@ -48,7 +62,7 @@ pub(super) fn parse_traefik_duration_opt(
     match parse_traefik_duration(trimmed, allow_zero) {
         Ok(d) => Some(d),
         Err(err) => {
-            warn!(label, value = %trimmed, error = %err, "ignoring invalid Traefik duration");
+            warn!(label, value = %clip(trimmed, 128), error = %err, "ignoring invalid Traefik duration");
             None
         }
     }
@@ -118,7 +132,7 @@ pub(super) fn compile_sticky_cookie(
             } else if s.eq_ignore_ascii_case("strict") {
                 Some(CookieSameSite::Strict)
             } else {
-                warn!(same_site = %s, "ignoring invalid sticky.cookie.sameSite value");
+                warn!(same_site = %clip(s, 128), "ignoring invalid sticky.cookie.sameSite value");
                 None
             }
         });
@@ -137,7 +151,7 @@ pub(super) fn compile_sticky_cookie(
         Some(bad) => {
             warn!(
                 cookie = %valid_name,
-                path = %bad,
+                path = %clip(bad, 128),
                 "rejecting unsafe sticky.cookie.path; falling back to '/'"
             );
             "/".to_string()
@@ -150,7 +164,7 @@ pub(super) fn compile_sticky_cookie(
         Some(bad) => {
             warn!(
                 cookie = %valid_name,
-                domain = %bad,
+                domain = %clip(bad, 128),
                 "rejecting unsafe sticky.cookie.domain; omitting Domain attribute"
             );
             None
@@ -173,23 +187,29 @@ pub(super) fn compile_sticky_cookie(
 }
 
 pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> {
-    if let Some(mode) = hc.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        if !mode.eq_ignore_ascii_case("http") {
+    let grpc = match hc.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        None => false,
+        Some(mode) if mode.eq_ignore_ascii_case("http") => false,
+        Some(mode) if mode.eq_ignore_ascii_case("grpc") => true,
+        Some(mode) => {
             warn!(
-                mode = %mode,
-                "unsupported Traefik loadBalancer.healthCheck.mode (only 'http' is supported); skipping active health check"
+                mode = %clip(mode, 128),
+                "unsupported Traefik loadBalancer.healthCheck.mode (expected 'http' or 'grpc'); skipping active health check"
             );
             return None;
         }
-    }
-    let path = hc
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())?;
+    };
+    let path = if grpc {
+        "/"
+    } else {
+        hc.path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())?
+    };
     if !path.starts_with('/') || path.contains('#') || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
-        warn!(path = %path, "ignoring invalid Traefik loadBalancer.healthCheck.path");
+        warn!(path = %clip(path, 128), "ignoring invalid Traefik loadBalancer.healthCheck.path");
         return None;
     }
 
@@ -198,6 +218,22 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         .as_deref()
         .and_then(|s| parse_traefik_duration_opt(s, false, "healthCheck.interval"))
         .unwrap_or(Duration::from_secs(30));
+    let unhealthy_interval = hc
+        .unhealthy_interval
+        .as_deref()
+        .and_then(|s| parse_traefik_duration_opt(s, false, "healthCheck.unhealthyInterval"));
+    let method = hc
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .and_then(|m| match http::Method::from_bytes(m.as_bytes()) {
+            Ok(_) => Some(m.to_string()),
+            Err(_) => {
+                warn!(method = %clip(m, 128), "ignoring invalid Traefik healthCheck.method");
+                None
+            }
+        });
     let timeout = hc
         .timeout
         .as_deref()
@@ -215,7 +251,7 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
             } else if s.eq_ignore_ascii_case("https") {
                 Some("https".to_string())
             } else {
-                warn!(scheme = %s, "ignoring invalid Traefik healthCheck.scheme");
+                warn!(scheme = %clip(s, 128), "ignoring invalid Traefik healthCheck.scheme");
                 None
             }
         });
@@ -230,7 +266,7 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
             if h.parse::<http::uri::Authority>().is_ok() && http::HeaderValue::from_str(h).is_ok() {
                 Some(h.to_string())
             } else {
-                warn!(hostname = %h, "ignoring invalid Traefik healthCheck.hostname");
+                warn!(hostname = %clip(h, 128), "ignoring invalid Traefik healthCheck.hostname");
                 None
             }
         });
@@ -241,11 +277,11 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
     for k in header_keys {
         let v = &hc.headers[k];
         let Ok(hn) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
-            warn!(header = %k, "skipping invalid Traefik healthCheck.headers name");
+            warn!(header = %clip(k, 128), "skipping invalid Traefik healthCheck.headers name");
             continue;
         };
         if is_forbidden_pangolin_header(hn.as_str()) {
-            warn!(header = %k, "skipping forbidden hop-by-hop Traefik healthCheck.headers entry");
+            warn!(header = %clip(k, 128), "skipping forbidden hop-by-hop Traefik healthCheck.headers entry");
             continue;
         }
         if hn == http::header::HOST {
@@ -254,14 +290,14 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
                 || trimmed.parse::<http::uri::Authority>().is_err()
                 || http::HeaderValue::from_str(trimmed).is_err()
             {
-                warn!(header = %k, value = %v, "skipping invalid Host entry in Traefik healthCheck.headers");
+                warn!(header = %clip(k, 128), value = %clip(v, 128), "skipping invalid Host entry in Traefik healthCheck.headers");
                 continue;
             }
             headers.insert(hn.as_str().to_string(), trimmed.to_string());
             continue;
         }
         if http::HeaderValue::from_str(v).is_err() {
-            warn!(header = %k, "skipping invalid Traefik healthCheck.headers value");
+            warn!(header = %clip(k, 128), "skipping invalid Traefik healthCheck.headers value");
             continue;
         }
         headers.insert(hn.as_str().to_string(), v.clone());
@@ -289,13 +325,25 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         headers,
         accept_2xx_3xx,
         follow_redirects: hc.follow_redirects.unwrap_or(true),
+        mode: if grpc {
+            crate::config::HealthCheckMode::Grpc
+        } else {
+            crate::config::HealthCheckMode::Http
+        },
+        method,
+        unhealthy_interval,
     })
 }
 
-pub(super) fn validate_transport_client_cert_pair(
+/// Read and validate a client certificate/key file pair, returning the raw PEM bytes.
+pub(super) fn read_transport_client_cert_pair(
     cert_path: &str,
     key_path: &str,
-) -> Result<(), String> {
+) -> Result<(Vec<u8>, crate::util::ZeroizingBytes), String> {
+    // Inline PEM would otherwise be echoed as a "path" by file errors.
+    if cert_path.contains("-----BEGIN") || key_path.contains("-----BEGIN") {
+        return Err("serversTransport certFile/keyFile must be file paths, not inline PEM".into());
+    }
     let cert_bytes = crate::tls::read_bounded_tls_file(
         cert_path,
         "serversTransport.certificates.certFile",
@@ -317,7 +365,7 @@ pub(super) fn validate_transport_client_cert_pair(
     .map_err(|e| e.to_string())?;
     PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("failed to parse PEM private key '{key_path}': {e}"))?;
-    Ok(())
+    Ok((cert_bytes, key_bytes))
 }
 
 use crate::util::{gcd_u128, lcm_u128};
@@ -328,88 +376,173 @@ struct ServiceResolveCtx<'a> {
     opts: &'a TranslatorOptions,
     host_override: Option<&'a str>,
     clear_host: bool,
+    budget: &'a ResolutionBudget<'a>,
+    resolved: &'a RefCell<HashMap<*const TraefikHttpService, Rc<ServicePlan>>>,
+}
+
+impl ServiceResolveCtx<'_> {
+    /// Copy a shared plan, or `None` when the copy would exceed the budget.
+    fn copy_plan(&self, plan: &ServicePlan) -> Option<ServicePlan> {
+        self.budget.charge(1, plan.bytes).then(|| plan.clone())
+    }
+}
+
+/// Length of the serialized backends: unlike a sum over chosen fields, it cannot miss one.
+fn backend_config_bytes(plan: &ServicePlan) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let parts = (
+        &plan.backends,
+        &plan.fallback_backends,
+        &plan.mirror,
+        &plan.extra_mirrors,
+    );
+    match serde_json::to_writer(&mut counter, &parts) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Charge for reading `svc` itself, excluding the services it references. Entry counts come first
+/// so an exhausted budget is noticed before walking long lists.
+fn charge_own_entries(svc: &TraefikHttpService, budget: &ResolutionBudget<'_>) -> bool {
+    let children = svc.weighted.as_ref().map_or(&[][..], |w| &w.services);
+    let mirrors = svc.mirroring.as_ref().map_or(&[][..], |m| &m.mirrors);
+    let servers = svc.load_balancer.as_ref().map_or(&[][..], |lb| &lb.servers);
+    budget.charge(1 + children.len() + mirrors.len() + servers.len(), 0)
+        && budget.charge(
+            0,
+            children.iter().map(|c| c.name.len()).sum::<usize>()
+                + mirrors.iter().map(|m| m.name.len()).sum::<usize>()
+                + servers.iter().map(|s| s.url.len()).sum::<usize>(),
+        )
 }
 
 pub(super) fn build_backend_for_service(
-    svc: &TraefikHttpService,
-    svc_scope: ProviderScope,
+    (svc, svc_scope): (&TraefikHttpService, ProviderScope),
+    router_scope: ProviderScope,
     reg: &ScopedRegistry<'_>,
     opts: &TranslatorOptions,
     host_override: Option<&str>,
     clear_host: bool,
 ) -> ServicePlan {
+    let budget = reg.service_budget(router_scope);
     let ctx = ServiceResolveCtx {
         reg,
         opts,
         host_override,
         clear_host,
+        budget: &budget,
+        resolved: &RefCell::default(),
     };
     let mut visited = Vec::with_capacity(MAX_SERVICE_RESOLUTION_DEPTH + 1);
-    resolve_service_plan(svc, svc_scope, &ctx, 0, &mut visited)
+    let plan = resolve_service_plan(svc, svc_scope, &ctx, 0, &mut visited);
+    Rc::unwrap_or_clone(plan)
 }
 
+/// Resolve a service once per router; repeated references share the result.
 fn resolve_service_plan(
     svc: &TraefikHttpService,
     svc_scope: ProviderScope,
     ctx: &ServiceResolveCtx<'_>,
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
-) -> ServicePlan {
+) -> Rc<ServicePlan> {
     let svc_ptr = svc as *const TraefikHttpService;
+    if let Some(plan) = ctx.resolved.borrow().get(&svc_ptr) {
+        return Rc::clone(plan);
+    }
     if depth > MAX_SERVICE_RESOLUTION_DEPTH || visited.contains(&svc_ptr) {
         warn!(
             depth,
             provider = svc_scope.tag(),
             "cyclic or overly deep Traefik HTTP service reference; failing closed with 503"
         );
-        return ServicePlan::cyclic_error();
+        return Rc::new(ServicePlan::cyclic_error());
     }
 
-    let active_kinds = usize::from(svc.load_balancer.is_some())
-        + usize::from(svc.weighted.is_some())
-        + usize::from(svc.mirroring.is_some())
-        + usize::from(svc.failover.is_some());
-    if active_kinds != 1 {
-        if active_kinds > 1 {
+    let mut plan = if charge_own_entries(svc, ctx.budget) {
+        visited.push(svc_ptr);
+        let plan = build_service_plan(svc, svc_scope, ctx, depth, visited);
+        visited.pop();
+        plan
+    } else {
+        ServicePlan::invalid()
+    };
+    if plan.cyclic {
+        return Rc::new(plan);
+    }
+    plan.bytes = backend_config_bytes(&plan);
+    if svc.load_balancer.is_some() && !ctx.budget.charge_done(plan.bytes) {
+        plan = ServicePlan::invalid();
+    }
+    let plan = Rc::new(plan);
+    ctx.resolved.borrow_mut().insert(svc_ptr, Rc::clone(&plan));
+    plan
+}
+
+fn build_service_plan(
+    svc: &TraefikHttpService,
+    svc_scope: ProviderScope,
+    ctx: &ServiceResolveCtx<'_>,
+    depth: usize,
+    visited: &mut Vec<*const TraefikHttpService>,
+) -> ServicePlan {
+    match (
+        &svc.load_balancer,
+        &svc.weighted,
+        &svc.mirroring,
+        &svc.failover,
+    ) {
+        (Some(lb), None, None, None) => build_load_balancer_plan(lb, svc_scope, ctx),
+        (None, Some(weighted), None, None) => {
+            build_weighted_plan(weighted, svc_scope, ctx, depth, visited)
+        }
+        (None, None, Some(mirroring), None) => {
+            build_mirroring_plan(mirroring, svc_scope, ctx, depth, visited)
+        }
+        (None, None, None, Some(failover)) => {
+            build_failover_plan(failover, svc_scope, ctx, depth, visited)
+        }
+        (None, None, None, None) => {
+            warn!(
+                provider = svc_scope.tag(),
+                "Traefik HTTP service has no supported service type; failing closed with 503"
+            );
+            ServicePlan::invalid()
+        }
+        _ => {
             warn!(
                 provider = svc_scope.tag(),
                 "Traefik HTTP service specifies multiple conflicting service types; failing closed with 503"
             );
+            ServicePlan::invalid()
         }
-        return ServicePlan::status(503);
     }
-
-    visited.push(svc_ptr);
-    let plan = if let Some(lb) = &svc.load_balancer {
-        build_load_balancer_plan(
-            lb,
-            svc_scope,
-            ctx.reg,
-            ctx.opts,
-            ctx.host_override,
-            ctx.clear_host,
-        )
-    } else if let Some(weighted) = &svc.weighted {
-        build_weighted_plan(weighted, svc_scope, ctx, depth, visited)
-    } else if let Some(mirroring) = &svc.mirroring {
-        build_mirroring_plan(mirroring, svc_scope, ctx, depth, visited)
-    } else if let Some(failover) = &svc.failover {
-        build_failover_plan(failover, svc_scope, ctx, depth, visited)
-    } else {
-        ServicePlan::status(503)
-    };
-    visited.pop();
-    plan
 }
 
-pub(super) fn build_load_balancer_plan(
+fn build_load_balancer_plan(
     lb: &TraefikHttpLoadBalancer,
     svc_scope: ProviderScope,
-    reg: &ScopedRegistry<'_>,
-    opts: &TranslatorOptions,
-    host_override: Option<&str>,
-    clear_host: bool,
+    ctx: &ServiceResolveCtx<'_>,
 ) -> ServicePlan {
+    let &ServiceResolveCtx {
+        reg,
+        opts,
+        host_override,
+        clear_host,
+        budget,
+        ..
+    } = ctx;
     let mut plain_host_urls = Vec::new();
     let mut saw_h2c = false;
     let mut saw_http = false;
@@ -489,7 +622,7 @@ pub(super) fn build_load_balancer_plan(
             provider = svc_scope.tag(),
             "loadBalancer mixes h2c:// with http:// or https:// servers; failing closed with 503"
         );
-        return ServicePlan::status(503);
+        return ServicePlan::invalid();
     }
 
     if let Some(rf) = &lb.response_forwarding {
@@ -518,11 +651,11 @@ pub(super) fn build_load_balancer_plan(
                     None
                 } else {
                     warn!(
-                        transport = %raw_ref,
+                        transport = %clip(raw_ref, 128),
                         provider = svc_scope.tag(),
                         "service references unknown HTTP serversTransport; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
             }
         },
@@ -555,6 +688,10 @@ pub(super) fn build_load_balancer_plan(
                 if sn.is_empty() {
                     return false;
                 }
+                if sn.len() > 253 {
+                    warn!("ignoring overlong Pangolin serversTransport serverName");
+                    return false;
+                }
                 if rustls::pki_types::ServerName::try_from((*sn).to_string()).is_ok() {
                     true
                 } else {
@@ -564,6 +701,11 @@ pub(super) fn build_load_balancer_plan(
             })
             .map(String::from);
 
+        // Parsing repeats for every router and may leave nothing in the plan to charge for.
+        let ca_bytes = t.root_cas.iter().map(String::len).sum();
+        if !budget.charge(t.root_cas.len(), ca_bytes) {
+            return ServicePlan::invalid();
+        }
         for raw_ca in &t.root_cas {
             let entry = raw_ca.trim();
             if entry.is_empty() {
@@ -571,7 +713,7 @@ pub(super) fn build_load_balancer_plan(
                     provider = t_scope.tag(),
                     "empty entry in serversTransport.rootCAs; failing closed with 503"
                 );
-                return ServicePlan::status(503);
+                return ServicePlan::invalid();
             }
             if entry.contains("-----BEGIN ") {
                 if let Err(e) = crate::tls::load_root_cert_store_from_bytes(
@@ -584,7 +726,7 @@ pub(super) fn build_load_balancer_plan(
                         error = %e,
                         "invalid inline PEM in serversTransport.rootCAs; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 ca_pems.push(entry.to_string());
             } else {
@@ -593,7 +735,7 @@ pub(super) fn build_load_balancer_plan(
                         provider = t_scope.tag(),
                         "remote @http serversTransport.rootCAs may only contain inline PEM certificates, not local file paths; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 if let Err(e) = crate::tls::load_root_cert_store(entry, "serversTransport.rootCAs")
                 {
@@ -603,7 +745,7 @@ pub(super) fn build_load_balancer_plan(
                         error = %e,
                         "failed to load @file serversTransport.rootCAs file; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 ca_files.push(entry.to_string());
             }
@@ -615,7 +757,7 @@ pub(super) fn build_load_balancer_plan(
                     provider = t_scope.tag(),
                     "remote @http serversTransport.certificates is disallowed (local filesystem paths); failing closed with 503"
                 );
-                return ServicePlan::status(503);
+                return ServicePlan::invalid();
             }
             for cert in &t.certificates {
                 let cf = cert.cert_file.trim();
@@ -625,15 +767,15 @@ pub(super) fn build_load_balancer_plan(
                         provider = t_scope.tag(),
                         "serversTransport.certificates entry missing certFile or keyFile; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
-                if let Err(e) = validate_transport_client_cert_pair(cf, kf) {
+                if let Err(e) = read_transport_client_cert_pair(cf, kf) {
                     warn!(
                         provider = t_scope.tag(),
                         error = %e,
                         "invalid @file serversTransport.certificates pair; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 if client_cert_file.is_none() {
                     client_cert_file = Some(cf.to_string());
@@ -653,7 +795,7 @@ pub(super) fn build_load_balancer_plan(
                     provider = svc_scope.tag(),
                     "serversTransport.disableHTTP2=true conflicts with h2c:// backend; failing closed with 503"
                 );
-                return ServicePlan::status(503);
+                return ServicePlan::invalid();
             }
             http1_only = true;
         }
@@ -692,9 +834,42 @@ pub(super) fn build_load_balancer_plan(
         }
     }
 
-    let lb_strategy = match lb.strategy.as_deref() {
-        Some("p2c") | Some("leasttime") | Some("leastconn") => LbStrategy::LeastConnections,
-        _ => LbStrategy::RoundRobin,
+    let lb_strategy = match lb.strategy.as_deref().map(str::trim).unwrap_or("") {
+        "" => LbStrategy::RoundRobin,
+        s if s.eq_ignore_ascii_case("wrr") => LbStrategy::RoundRobin,
+        s if ["p2c", "leasttime", "leastconn"]
+            .iter()
+            .any(|k| s.eq_ignore_ascii_case(k)) =>
+        {
+            LbStrategy::LeastConnections
+        }
+        s if s.eq_ignore_ascii_case("hrw") => LbStrategy::Hrw,
+        other => {
+            warn!(
+                provider = svc_scope.tag(),
+                strategy = %clip(other, 128),
+                "unsupported loadBalancer.strategy (expected wrr, p2c, hrw, or leasttime); failing closed with 503"
+            );
+            return ServicePlan::invalid();
+        }
+    };
+    let outlier_detection = match &lb.passive_health_check {
+        None => None,
+        Some(phc) => {
+            let window = phc
+                .failure_window
+                .as_deref()
+                .and_then(|s| {
+                    parse_traefik_duration_opt(s, false, "passiveHealthCheck.failureWindow")
+                })
+                .unwrap_or(Duration::from_secs(10));
+            Some(crate::config::OutlierDetectionConfig {
+                consecutive_failures: phc.max_failed_attempts.unwrap_or(1).max(1),
+                base_ejection_time: window,
+                max_ejection_time: window,
+                ejection_decay: None,
+            })
+        }
     };
 
     let (preserve_host, host_header) = if let Some(explicit_host) = host_override {
@@ -705,7 +880,7 @@ pub(super) fn build_load_balancer_plan(
         {
             (false, Some(trimmed.to_string()))
         } else {
-            warn!(host = %explicit_host, "ignoring invalid Host header override");
+            warn!(host = %clip(explicit_host, 128), "ignoring invalid Host header override");
             (true, None)
         }
     } else if clear_host || lb.pass_host_header == Some(false) {
@@ -773,6 +948,7 @@ pub(super) fn build_load_balancer_plan(
         http2_keep_alive_timeout,
         tls: tls_cfg,
         health_check,
+        outlier_detection,
         ..Default::default()
     };
 
@@ -785,6 +961,8 @@ pub(super) fn build_load_balancer_plan(
         endpoint_timeout,
         static_status: None,
         cyclic: false,
+        invalid: false,
+        bytes: 0,
     }
 }
 
@@ -795,39 +973,72 @@ fn build_weighted_plan(
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
 ) -> ServicePlan {
-    let mut resolved_children: Vec<(u32, BackendConfig, Option<Duration>)> = Vec::new();
+    let mut resolved_children: Vec<(u32, Rc<ServicePlan>)> = Vec::new();
+    let mut has_fallbacks = false;
+    let mut unknown: Vec<&str> = Vec::new();
     for entry in &weighted.services {
         let child_weight = entry.weight.unwrap_or(1);
         if child_weight == 0 {
             continue;
         }
         let Some((child_svc, child_scope)) = ctx.reg.resolve_service(&entry.name, svc_scope) else {
-            warn!(
-                child = %entry.name,
-                provider = svc_scope.tag(),
-                "weighted service references unknown child service; skipping child"
-            );
+            unknown.push(&entry.name);
             continue;
         };
         let child_plan = resolve_service_plan(child_svc, child_scope, ctx, depth + 1, visited);
         if child_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
-        if let Some(backend) = child_plan.backends.into_iter().next() {
-            if !backend.hosts.is_empty() {
-                resolved_children.push((child_weight, backend, child_plan.endpoint_timeout));
-            }
+        if child_plan.invalid {
+            return ServicePlan::invalid();
         }
+        has_fallbacks |= !child_plan.fallback_backends.is_empty();
+        let Some(backend) = child_plan.backends.first().filter(|b| !b.hosts.is_empty()) else {
+            continue;
+        };
+        // Every reference contributes its own copy of the child's host list.
+        let host_bytes = backend.hosts.iter().map(|h| h.url().len()).sum();
+        if !ctx.budget.charge(backend.hosts.len(), host_bytes) {
+            return ServicePlan::invalid();
+        }
+        resolved_children.push((child_weight, child_plan));
+    }
+
+    if let Some(first) = unknown.first() {
+        warn!(
+            child = %clip(first, 128),
+            count = unknown.len(),
+            provider = svc_scope.tag(),
+            "weighted service references unknown child services; skipping them"
+        );
     }
 
     if resolved_children.is_empty() {
         return ServicePlan::status(503);
     }
 
+    // Children share one host pool, so a fallback attached to a mixed pool would also receive
+    // the siblings' failed requests. It is only equivalent to Traefik with a single child.
+    let keep_fallbacks = has_fallbacks && resolved_children.len() == 1;
+    if has_fallbacks && !keep_fallbacks {
+        warn!(
+            provider = svc_scope.tag(),
+            "failover fallbacks nested under a weighted service with several children are not used"
+        );
+    }
+
     // Fail closed if weighted children have incompatible transport/TLS/Host policies so we never
     // silently downgrade TLS verification, drop custom rootCAs/mTLS, or mix protocol modes.
-    let first = &resolved_children[0].1;
-    if resolved_children.iter().skip(1).any(|(_, b, _)| {
+    let first_plan = Rc::clone(&resolved_children[0].1);
+    let first = &first_plan.backends[0];
+    // Repeated references share one plan, so compare each distinct plan once.
+    let mut seen = std::collections::HashSet::from([Rc::as_ptr(&first_plan)]);
+    let others: Vec<&BackendConfig> = resolved_children
+        .iter()
+        .filter(|(_, plan)| seen.insert(Rc::as_ptr(plan)))
+        .map(|(_, plan)| &plan.backends[0])
+        .collect();
+    if others.iter().any(|b| {
         b.http2_only != first.http2_only
             || b.http1_only != first.http1_only
             || b.tls != first.tls
@@ -838,7 +1049,17 @@ fn build_weighted_plan(
             provider = svc_scope.tag(),
             "weighted service mixes incompatible child transport/TLS/Host policies; failing closed with 503"
         );
-        return ServicePlan::status(503);
+        return ServicePlan::invalid();
+    }
+
+    let pool_policy =
+        |b: &BackendConfig| serde_json::json!([b.lb_strategy, b.health_check, b.outlier_detection]);
+    let first_policy = pool_policy(first);
+    if others.iter().any(|b| pool_policy(b) != first_policy) {
+        warn!(
+            provider = svc_scope.tag(),
+            "weighted children use different strategy/healthCheck/passiveHealthCheck settings; the first child's apply to all"
+        );
     }
 
     // Exact relative weight preservation across children with differing host counts/weights:
@@ -849,8 +1070,9 @@ fn build_weighted_plan(
     // exact w_{i,j} / S_i share. Finally divide all raw weights by their overall GCD.
     let child_sums: Vec<u128> = resolved_children
         .iter()
-        .map(|(_, b, _)| {
-            b.hosts
+        .map(|(_, plan)| {
+            plan.backends[0]
+                .hosts
                 .iter()
                 .map(|h| h.weight().max(1) as u128)
                 .sum::<u128>()
@@ -872,11 +1094,11 @@ fn build_weighted_plan(
     let exact_entries: Option<Vec<(String, u128)>> = if !lcm_overflowed {
         let mut entries = Vec::new();
         let mut overflowed = false;
-        'exact: for ((child_weight, backend, _), child_sum) in
+        'exact: for ((child_weight, plan), child_sum) in
             resolved_children.iter().zip(child_sums.iter().copied())
         {
             let factor = common_lcm / child_sum;
-            for h in &backend.hosts {
+            for h in &plan.backends[0].hosts {
                 let hw = h.weight().max(1) as u128;
                 match (*child_weight as u128)
                     .checked_mul(hw)
@@ -900,10 +1122,10 @@ fn build_weighted_plan(
         None => {
             // Uniform scaled fallback so no child is asymmetrically clamped on u128 overflow.
             let mut entries = Vec::new();
-            for ((child_weight, backend, _), child_sum) in
+            for ((child_weight, plan), child_sum) in
                 resolved_children.iter().zip(child_sums.iter().copied())
             {
-                for h in &backend.hosts {
+                for h in &plan.backends[0].hosts {
                     let hw = h.weight().max(1) as u128;
                     let raw = ((*child_weight as u128)
                         .saturating_mul(hw)
@@ -943,8 +1165,14 @@ fn build_weighted_plan(
         });
     }
 
-    let endpoint_timeout = resolved_children.iter().filter_map(|(_, _, t)| *t).max();
-    let mut combined_backend = resolved_children.remove(0).1;
+    let endpoint_timeout = resolved_children
+        .iter()
+        .filter_map(|(_, plan)| plan.endpoint_timeout)
+        .max();
+    let Some(mut copied) = ctx.copy_plan(&first_plan) else {
+        return ServicePlan::invalid();
+    };
+    let mut combined_backend = copied.backends.swap_remove(0);
     combined_backend.hosts = combined_hosts;
 
     let sticky_cookie = weighted
@@ -954,13 +1182,19 @@ fn build_weighted_plan(
 
     ServicePlan {
         backends: vec![combined_backend],
-        fallback_backends: Vec::new(),
+        fallback_backends: if keep_fallbacks {
+            copied.fallback_backends
+        } else {
+            Vec::new()
+        },
         mirror: None,
         extra_mirrors: Vec::new(),
         sticky_cookie,
         endpoint_timeout,
         static_status: None,
         cyclic: false,
+        invalid: false,
+        bytes: 0,
     }
 }
 
@@ -974,20 +1208,26 @@ fn build_mirroring_plan(
     let Some((primary_svc, primary_scope)) = ctx.reg.resolve_service(&mirroring.service, svc_scope)
     else {
         warn!(
-            service = %mirroring.service,
+            service = %clip(&mirroring.service, 128),
             provider = svc_scope.tag(),
             "mirroring service references unknown primary service; returning 503"
         );
         return ServicePlan::status(503);
     };
-    let mut plan = resolve_service_plan(primary_svc, primary_scope, ctx, depth + 1, visited);
-    if plan.cyclic || plan.backends.is_empty() {
-        return if plan.cyclic {
-            ServicePlan::cyclic_error()
+    let plan = resolve_service_plan(primary_svc, primary_scope, ctx, depth + 1, visited);
+    if plan.cyclic {
+        return ServicePlan::cyclic_error();
+    }
+    if plan.backends.is_empty() {
+        return if plan.invalid {
+            ServicePlan::invalid()
         } else {
             ServicePlan::status(503)
         };
     }
+    let Some(mut plan) = ctx.copy_plan(&plan) else {
+        return ServicePlan::invalid();
+    };
 
     const MAX_MIRROR_CAP: usize = 1024 * 1024;
     let max_body_size = match mirroring.max_body_size {
@@ -1006,23 +1246,31 @@ fn build_mirroring_plan(
         }
     };
 
+    let mut unknown: Vec<&str> = Vec::new();
     for m in &mirroring.mirrors {
         if m.percent == 0 {
             continue;
         }
         let Some((mirror_svc, mirror_scope)) = ctx.reg.resolve_service(&m.name, svc_scope) else {
-            warn!(
-                mirror = %m.name,
-                provider = svc_scope.tag(),
-                "mirroring service references unknown mirror service; skipping mirror"
-            );
+            unknown.push(&m.name);
             continue;
         };
         let mirror_plan = resolve_service_plan(mirror_svc, mirror_scope, ctx, depth + 1, visited);
         if mirror_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
-        if let Some(mirror_backend) = mirror_plan.backends.into_iter().next() {
+        if ctx.budget.is_exhausted() {
+            return ServicePlan::invalid();
+        }
+        // A broken mirror must not take the primary down; its own resolution logged the reason.
+        if mirror_plan.invalid {
+            continue;
+        }
+        if !mirror_plan.backends.is_empty() {
+            let Some(mut copied) = ctx.copy_plan(&mirror_plan) else {
+                return ServicePlan::invalid();
+            };
+            let mirror_backend = copied.backends.swap_remove(0);
             let cfg = MirrorConfig {
                 backend: mirror_backend,
                 percentage: (m.percent.min(100)) as f64,
@@ -1034,6 +1282,15 @@ fn build_mirroring_plan(
                 plan.extra_mirrors.push(cfg);
             }
         }
+    }
+
+    if let Some(first) = unknown.first() {
+        warn!(
+            mirror = %clip(first, 128),
+            count = unknown.len(),
+            provider = svc_scope.tag(),
+            "mirroring service references unknown mirror services; skipping them"
+        );
     }
 
     plan
@@ -1062,6 +1319,18 @@ fn build_failover_plan(
         return ServicePlan::cyclic_error();
     }
 
+    let rejected = [&primary_plan, &fallback_plan]
+        .into_iter()
+        .flatten()
+        .any(|p| p.invalid);
+    let copy = |plan: Option<Rc<ServicePlan>>| match plan {
+        Some(p) => ctx.copy_plan(&p).map(Some),
+        None => Some(None),
+    };
+    let (Some(primary_plan), Some(fallback_plan)) = (copy(primary_plan), copy(fallback_plan))
+    else {
+        return ServicePlan::invalid();
+    };
     match (primary_plan, fallback_plan) {
         (Some(mut primary), Some(fallback)) if !primary.backends.is_empty() => {
             primary.fallback_backends.extend(fallback.backends);
@@ -1079,12 +1348,16 @@ fn build_failover_plan(
         (Some(primary), _) if !primary.backends.is_empty() => primary,
         _ => {
             warn!(
-                primary = %failover.service,
-                fallback = %failover.fallback,
+                primary = %clip(&failover.service, 128),
+                fallback = %clip(&failover.fallback, 128),
                 provider = svc_scope.tag(),
                 "failover service has neither resolvable primary nor fallback service; returning 503"
             );
-            ServicePlan::status(503)
+            if rejected {
+                ServicePlan::invalid()
+            } else {
+                ServicePlan::status(503)
+            }
         }
     }
 }

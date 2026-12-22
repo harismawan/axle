@@ -271,7 +271,7 @@ pub async fn execute_passthrough_backend(
     #[cfg(not(feature = "pangolin"))]
     let content_type_auto_detect = false;
 
-    let start_host_idx = backend.next_host_index();
+    let start_host_idx = backend.start_index_for_client(req.client_ip);
     // Retries are only possible when the request body is not streamed (e.g., empty body or GET/HEAD)
     let max_attempts = if !is_ws && !is_streamed && backend.can_retry_method(method) {
         backend.retries + 1
@@ -299,6 +299,9 @@ pub async fn execute_passthrough_backend(
     }
 
     for attempt in 0..max_attempts {
+        if let (1.., Some(counter)) = (attempt, req.retry_counter) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(attempt_deadline) = upstream::compute_attempt_deadline(
             need_inner_timeout,
             backend.timeout,

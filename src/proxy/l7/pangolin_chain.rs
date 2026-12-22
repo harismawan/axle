@@ -4,6 +4,7 @@ use super::{
 };
 use crate::config::compiled::{CompiledEndpoint, CompiledPangolinEndpoint};
 use crate::middleware::auth::ClientCertIdentity;
+use crate::middleware::traefik_http::grpc_web;
 use crate::middleware::traefik_http::in_flight::InFlightGuard;
 use bytes::Bytes;
 use http::header::{
@@ -15,11 +16,13 @@ use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+#[derive(Default)]
 pub(super) struct PangolinOverrides {
     pub(super) headers: Option<HeaderMap>,
     pub(super) query: Option<Option<String>>,
     pub(super) path: Option<String>,
     pub(super) resp_headers: Vec<(HeaderName, HeaderValue)>,
+    pub(super) grpc_web: Option<grpc_web::GrpcWebMode>,
 }
 
 impl PangolinOverrides {
@@ -34,14 +37,7 @@ impl PangolinOverrides {
     }
 
     fn ensure_headers<'a>(ov: &'a mut Option<Box<Self>>, orig: &HeaderMap) -> &'a mut HeaderMap {
-        let b = ov.get_or_insert_with(|| {
-            Box::new(Self {
-                headers: None,
-                query: None,
-                path: None,
-                resp_headers: Vec::new(),
-            })
-        });
+        let b = ov.get_or_insert_with(Box::default);
         b.headers.get_or_insert_with(|| orig.clone())
     }
 }
@@ -474,14 +470,7 @@ pub(super) async fn execute_pangolin_chain(
                 crate::middleware::traefik_http::forward_auth::ForwardAuthOutcome::Allow(
                     mut mut_data,
                 ) => {
-                    let ov = pangolin_ov.get_or_insert_with(|| {
-                        Box::new(PangolinOverrides {
-                            headers: None,
-                            query: None,
-                            path: None,
-                            resp_headers: Vec::new(),
-                        })
-                    });
+                    let ov = pangolin_ov.get_or_insert_with(Box::default);
                     let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
                     for rm in &mut_data.remove_request_headers {
                         hdrs.remove(rm);
@@ -582,14 +571,7 @@ pub(super) async fn execute_pangolin_chain(
                     || mut_data.rewritten_query.is_some()
                     || !mut_data.append_response_headers.is_empty()
                 {
-                    let ov = pangolin_ov.get_or_insert_with(|| {
-                        Box::new(PangolinOverrides {
-                            headers: None,
-                            query: None,
-                            path: None,
-                            resp_headers: Vec::new(),
-                        })
-                    });
+                    let ov = pangolin_ov.get_or_insert_with(Box::default);
                     if needs_hdr_override {
                         let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
                         for rm in &mut_data.remove_request_headers {
@@ -669,19 +651,42 @@ pub(super) async fn execute_pangolin_chain(
         return PangolinChainOutcome::Respond(resp);
     }
 
+    if pg.grpc_web {
+        let detected = grpc_web::detect(
+            &parts.method,
+            PangolinOverrides::current_headers(&pangolin_ov, &parts.headers),
+        );
+        if let Some((mode, upstream_ct)) = detected {
+            if mode == grpc_web::GrpcWebMode::Text && !incoming_body.is_end_stream() {
+                let deadline =
+                    ensure_endpoint_deadline(endpoint_deadline, req_start, endpoint.timeout);
+                let cap = endpoint
+                    .max_body_bytes
+                    .min(grpc_web::MAX_TEXT_REQUEST_BYTES);
+                let raw = match read_incoming_body_bounded(incoming_body, cap, deadline).await {
+                    Ok(b) => b,
+                    Err(resp) => return PangolinChainOutcome::Respond(resp),
+                };
+                let Some(decoded) = grpc_web::decode_text_body_async(raw).await else {
+                    let mut resp =
+                        error_json(StatusCode::BAD_REQUEST, "invalid grpc-web-text body");
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return PangolinChainOutcome::Respond(resp);
+                };
+                incoming_body = IncomingReqBody::Buffered(decoded);
+            }
+            grpc_web::rewrite_request_headers(
+                PangolinOverrides::ensure_headers(&mut pangolin_ov, &parts.headers),
+                upstream_ct,
+            );
+            pangolin_ov.get_or_insert_with(Box::default).grpc_web = Some(mode);
+        }
+    }
+
     // Apply ordered Traefik path rewrite operations (`stripPrefix`, `addPrefix`, `replacePathRegex`).
     if let Some(rewritten) = pg.apply_path_ops_with_options(path, state.config.allow_encoded_slash)
     {
-        pangolin_ov
-            .get_or_insert_with(|| {
-                Box::new(PangolinOverrides {
-                    headers: None,
-                    query: None,
-                    path: None,
-                    resp_headers: Vec::new(),
-                })
-            })
-            .path = Some(rewritten);
+        pangolin_ov.get_or_insert_with(Box::default).path = Some(rewritten);
     }
 
     PangolinChainOutcome::Continue {

@@ -1,5 +1,10 @@
 use super::common::{
-    extend_csv, parse_positive_duration, parse_socket_addr_cli, split_os_flag, CommonServerFlags,
+    extend_csv, parse_nonzero_port, parse_positive_duration, parse_socket_addr_cli, split_os_flag,
+    CommonServerFlags,
+};
+use axle::pangolin::access_log_options::{AccessLogFormat, AccessLogOptions, FieldMode};
+use axle::pangolin::metrics_export::{
+    InfluxDb2Target, MetricsExportConfig, OtlpTarget, StatsdTarget,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -10,6 +15,7 @@ Run Axle as a full drop-in Traefik replacement in a Pangolin DMZ
 Usage: axle pangolin [OPTIONS]
 
 Options:
+  --traefik-config <PATH>               Import Traefik's static traefik_config.yml (read at startup; other flags override it)
   --endpoint <URL>                      Pangolin traefik-config HTTP endpoint [default: $PANGOLIN_ENDPOINT or http://pangolin:3001/api/v1/traefik-config]
   --poll-interval <DURATION>            Config polling interval [default: 5s]
   --config-token <TOKEN>                Optional Bearer token for traefik-config [default: $TRAEFIK_CONFIG_TOKEN]
@@ -21,6 +27,9 @@ Options:
   --listen <IP:PORT>                    Primary HTTPS listener [default: 0.0.0.0:443]
   --http-listen <IP:PORT>               Plain-HTTP listener (redirects + ACME HTTP-01) [default: 0.0.0.0:80]
   --no-tls                              Run HTTP-only on --listen (disables TLS & ACME)
+  --https-redirect                      Redirect plain HTTP to HTTPS (ACME challenges and /ping stay reachable)
+  --https-redirect-port <PORT>          HTTPS port in redirect Location [default: omitted (443)]
+  --https-redirect-temporary            Use 307 instead of 308 for --https-redirect
   --http3                               Enable HTTP/3 (QUIC) on --listen UDP port and advertise Alt-Svc
   --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
   --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics, /ping
@@ -35,8 +44,28 @@ Options:
   --https-entrypoint <NAME>             Traefik HTTPS entryPoint name [default: websecure]
   --web-middlewares <NAME,...>          Middlewares prepended to every HTTP entryPoint router
   --websecure-middlewares <NAME,...>    Middlewares prepended to every HTTPS entryPoint router (e.g. crowdsec@file)
+  --default-rule-syntax <v2|v3>         Rule syntax for routers without ruleSyntax (matches Traefik core.defaultRuleSyntax) [default: v3]
   --allow-encoded-slash                 Allow %2F/%2f in request paths (matches Traefik allowEncodedSlash; still blocks .. traversal)
   --access-log-file <PATH>              Write Traefik-format JSON Lines access logs for CrowdSec log parser
+  --access-log-format <json|common>     Access log format [default: json]
+  --access-log-status-codes <RANGE,...> Only log these statuses (e.g. 404,500-599); filters combine with OR
+  --access-log-min-duration <DURATION>  Only log requests slower than this
+  --access-log-retry-attempts           Only log requests that were retried upstream
+  --access-log-fields-default <MODE>    Default JSON field mode (keep|drop) [default: keep]
+  --access-log-field <NAME=MODE>        Per-field mode keep|drop|redact (repeatable, e.g. ClientHost=redact)
+  --access-log-headers-default <MODE>   Default header mode (keep|drop|redact); credential headers are always redacted
+  --access-log-header <NAME=MODE>       Per-header mode keep|drop|redact (repeatable, e.g. X-Real-Ip=keep)
+  --metrics-statsd-address <HOST:PORT>  Push Traefik metrics to StatsD (UDP)
+  --metrics-statsd-prefix <PREFIX>      StatsD metric prefix [default: traefik]
+  --metrics-datadog-address <HOST:PORT> Push Traefik metrics to a Datadog agent (DogStatsD, UDP)
+  --metrics-datadog-prefix <PREFIX>     Datadog metric prefix [default: traefik]
+  --metrics-influxdb2-address <URL>     Push Traefik metrics to InfluxDB v2
+  --metrics-influxdb2-token <TOKEN>     InfluxDB v2 API token [default: $INFLUXDB2_TOKEN]
+  --metrics-influxdb2-org <ORG>         InfluxDB v2 organization
+  --metrics-influxdb2-bucket <BUCKET>   InfluxDB v2 bucket
+  --metrics-otlp-endpoint <URL>         Push Traefik metrics over OTLP/HTTP JSON (e.g. http://otel:4318/v1/metrics)
+  --metrics-otlp-header <NAME=VALUE>    Extra OTLP metrics request header (repeatable)
+  --metrics-push-interval <DURATION>    Push interval for all metric exporters [default: 10s]
   --acme-email <EMAIL>                  Let's Encrypt registration email [default: $ACME_EMAIL]
   --acme-storage <DIR>                  Directory for ACME account & certificates [default: $ACME_STORAGE or /letsencrypt]
   --acme-directory <URL>                ACME v2 directory URL [default: Let's Encrypt production]
@@ -92,6 +121,7 @@ pub(crate) struct PangolinCliArgs {
     pub listen: String,
     pub http_listen: Option<String>,
     pub no_tls: bool,
+    pub https_redirect: Option<axle::config::HttpsRedirectConfig>,
     pub http3: bool,
     pub http3_advertised_port: Option<u16>,
     pub admin_listen: Option<String>,
@@ -107,7 +137,10 @@ pub(crate) struct PangolinCliArgs {
     pub web_middlewares: Vec<String>,
     pub websecure_middlewares: Vec<String>,
     pub allow_encoded_slash: bool,
+    pub default_rule_syntax: axle::pangolin::rule::RuleSyntax,
     pub access_log_file: Option<PathBuf>,
+    pub access_log_options: axle::pangolin::access_log_options::AccessLogOptions,
+    pub metrics_export: axle::pangolin::metrics_export::MetricsExportConfig,
     pub acme_email: String,
     pub acme_storage: PathBuf,
     pub acme_directory: String,
@@ -224,6 +257,165 @@ fn parse_l4_entrypoint_mapping(
         return Err(2);
     }
     Ok(())
+}
+
+fn try_parse_access_log_flag(
+    opts: &mut AccessLogOptions,
+    flag: &str,
+    next_val: &mut impl FnMut(&str) -> Result<String, i32>,
+) -> Result<bool, i32> {
+    let invalid = |e: String| {
+        eprintln!("error: {flag}: {e}");
+        2
+    };
+    let name_mode = |raw: &str| -> Result<(String, FieldMode), i32> {
+        let (name, mode) = raw
+            .split_once('=')
+            .filter(|(n, _)| !n.trim().is_empty())
+            .ok_or_else(|| invalid(format!("invalid value '{raw}' (expected NAME=MODE)")))?;
+        Ok((
+            name.trim().to_string(),
+            FieldMode::parse(mode).map_err(invalid)?,
+        ))
+    };
+    match flag {
+        "--access-log-format" => {
+            opts.format = AccessLogFormat::parse(&next_val(flag)?).map_err(invalid)?;
+        }
+        "--access-log-status-codes" => {
+            for part in next_val(flag)?.split(',').filter(|p| !p.trim().is_empty()) {
+                opts.status_ranges
+                    .push(AccessLogOptions::parse_status_range(part).map_err(invalid)?);
+            }
+        }
+        "--access-log-min-duration" => {
+            opts.min_duration = Some(parse_positive_duration(flag, &next_val(flag)?)?);
+        }
+        "--access-log-fields-default" => {
+            opts.fields_default = Some(match FieldMode::parse(&next_val(flag)?) {
+                Ok(FieldMode::Redact) => {
+                    return Err(invalid("expected keep or drop".to_string()));
+                }
+                Ok(mode) => mode,
+                Err(e) => return Err(invalid(e)),
+            });
+        }
+        "--access-log-field" => {
+            let (name, mode) = name_mode(&next_val(flag)?)?;
+            opts.fields.insert(name, mode);
+        }
+        "--access-log-headers-default" => {
+            opts.headers_default = Some(FieldMode::parse(&next_val(flag)?).map_err(invalid)?);
+        }
+        "--access-log-header" => {
+            let (name, mode) = name_mode(&next_val(flag)?)?;
+            let name = http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| invalid(format!("invalid header name '{name}'")))?;
+            opts.headers.insert(name, mode);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[derive(Default)]
+struct MetricsFlags {
+    statsd_address: Option<String>,
+    statsd_prefix: Option<String>,
+    datadog_address: Option<String>,
+    datadog_prefix: Option<String>,
+    influx_address: Option<String>,
+    influx_token: Option<String>,
+    influx_org: String,
+    influx_bucket: String,
+    otlp_endpoint: Option<String>,
+    otlp_headers: Vec<(http::HeaderName, http::HeaderValue)>,
+    push_interval: Option<std::time::Duration>,
+}
+
+impl MetricsFlags {
+    fn try_parse_kv(
+        &mut self,
+        flag: &str,
+        next_val: &mut impl FnMut(&str) -> Result<String, i32>,
+    ) -> Result<bool, i32> {
+        match flag {
+            "--metrics-statsd-address" => self.statsd_address = Some(next_val(flag)?),
+            "--metrics-statsd-prefix" => self.statsd_prefix = Some(next_val(flag)?),
+            "--metrics-datadog-address" => self.datadog_address = Some(next_val(flag)?),
+            "--metrics-datadog-prefix" => self.datadog_prefix = Some(next_val(flag)?),
+            "--metrics-influxdb2-address" => self.influx_address = Some(next_val(flag)?),
+            "--metrics-influxdb2-token" => self.influx_token = Some(next_val(flag)?),
+            "--metrics-influxdb2-org" => self.influx_org = next_val(flag)?,
+            "--metrics-influxdb2-bucket" => self.influx_bucket = next_val(flag)?,
+            "--metrics-otlp-endpoint" => self.otlp_endpoint = Some(next_val(flag)?),
+            "--metrics-otlp-header" => {
+                let raw = next_val(flag)?;
+                let parsed = raw.split_once('=').and_then(|(n, v)| {
+                    let name = http::HeaderName::from_bytes(n.trim().as_bytes()).ok()?;
+                    let mut value = http::HeaderValue::from_str(v.trim()).ok()?;
+                    value.set_sensitive(true);
+                    Some((name, value))
+                });
+                let Some(header) = parsed else {
+                    // The value may be a credential, so it is not echoed.
+                    eprintln!("error: invalid {flag} (expected NAME=VALUE)");
+                    return Err(2);
+                };
+                self.otlp_headers.push(header);
+            }
+            "--metrics-push-interval" => {
+                self.push_interval = Some(parse_positive_duration(flag, &next_val(flag)?)?);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<MetricsExportConfig, i32> {
+        let statsd_target = |address: Option<String>, prefix: Option<String>| {
+            address.map(|address| StatsdTarget {
+                address,
+                prefix: prefix.unwrap_or_else(|| "traefik".to_string()),
+            })
+        };
+        let influx_token = self
+            .influx_token
+            .or_else(|| non_empty_env("INFLUXDB2_TOKEN"))
+            .unwrap_or_default();
+        let cfg = MetricsExportConfig {
+            push_interval: self
+                .push_interval
+                .unwrap_or(axle::pangolin::metrics_export::DEFAULT_PUSH_INTERVAL),
+            statsd: statsd_target(self.statsd_address, self.statsd_prefix),
+            datadog: statsd_target(self.datadog_address, self.datadog_prefix),
+            influxdb2: self.influx_address.map(|address| InfluxDb2Target {
+                address,
+                token: influx_token,
+                org: self.influx_org,
+                bucket: self.influx_bucket,
+            }),
+            otlp: self.otlp_endpoint.map(|endpoint| OtlpTarget {
+                endpoint: with_default_otlp_path(endpoint),
+                headers: self.otlp_headers,
+            }),
+        };
+        cfg.validate().map_err(|e| {
+            eprintln!("error: {e}");
+            2
+        })?;
+        Ok(cfg)
+    }
+}
+
+/// OTLP/HTTP exporters post metrics to `/v1/metrics` when the URL has no path.
+fn with_default_otlp_path(endpoint: String) -> String {
+    match endpoint.parse::<http::Uri>() {
+        Ok(u) if u.path() == "/" && u.query().is_none() => {
+            format!("{}/v1/metrics", endpoint.trim_end_matches('/'))
+        }
+        _ => endpoint,
+    }
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -375,9 +567,47 @@ fn resolve_dns_provider(
     }
 }
 
+const MAX_TRAEFIK_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Expand `--traefik-config` into flags placed before the explicit ones, so the latter win.
+fn expand_traefik_config(args: Vec<OsString>) -> Result<Vec<OsString>, i32> {
+    let mut path: Option<OsString> = None;
+    for (i, arg) in args.iter().enumerate() {
+        let (flag, inline) = split_os_flag(arg);
+        if flag == "--traefik-config" {
+            path = inline.or_else(|| args.get(i + 1).cloned());
+        }
+    }
+    let Some(path) = path.map(PathBuf::from) else {
+        return Ok(args);
+    };
+    let fail = |e: String| {
+        eprintln!("error: --traefik-config '{}': {e}", path.display());
+        2
+    };
+    let bytes =
+        axle::pangolin::static_config::read_static_config_file(&path, MAX_TRAEFIK_CONFIG_BYTES)
+            .map_err(fail)?;
+    let import =
+        axle::pangolin::static_config::import_traefik_static_config(&bytes).map_err(fail)?;
+    for warning in &import.warnings {
+        eprintln!("warning: --traefik-config: {warning}");
+    }
+    let no_tls = args.iter().any(|a| a == "--no-tls");
+    Ok(import
+        .args
+        .into_iter()
+        // `--no-tls` has no "off" counterpart for these, so it cancels the imported ones.
+        .filter(|a| !no_tls || !(a.starts_with("--https-redirect") || a.starts_with("--http3")))
+        .map(OsString::from)
+        .chain(args)
+        .collect())
+}
+
 pub(super) fn parse_pangolin_flags(
-    mut args: impl Iterator<Item = OsString>,
+    args: impl Iterator<Item = OsString>,
 ) -> Result<PangolinCliArgs, i32> {
+    let mut args = expand_traefik_config(args.collect())?.into_iter();
     let mut common = CommonServerFlags::new("0.0.0.0:443");
     let mut endpoint = std::env::var("PANGOLIN_ENDPOINT")
         .ok()
@@ -397,6 +627,9 @@ pub(super) fn parse_pangolin_flags(
     let mut dashboard_api_url = "http://pangolin:3000".to_string();
     let mut http_listen: Option<String> = Some("0.0.0.0:80".to_string());
     let mut no_tls = false;
+    let mut https_redirect = false;
+    let mut https_redirect_port = None;
+    let mut https_redirect_temporary = false;
     let mut http3 = false;
     let mut ping_on_web = false;
     let mut traefik_api = false;
@@ -407,7 +640,10 @@ pub(super) fn parse_pangolin_flags(
     let mut web_middlewares = Vec::new();
     let mut websecure_middlewares = Vec::new();
     let mut allow_encoded_slash = false;
+    let mut default_rule_syntax = axle::pangolin::rule::RuleSyntax::V3;
     let mut access_log_file = None;
+    let mut access_log_options = AccessLogOptions::default();
+    let mut metrics = MetricsFlags::default();
     let mut acme_email = std::env::var("ACME_EMAIL").unwrap_or_default();
     let mut acme_storage = PathBuf::from(
         std::env::var("ACME_STORAGE")
@@ -463,6 +699,14 @@ pub(super) fn parse_pangolin_flags(
             no_tls = true;
             continue;
         }
+        if arg == "--https-redirect" {
+            https_redirect = true;
+            continue;
+        }
+        if arg == "--https-redirect-temporary" {
+            https_redirect_temporary = true;
+            continue;
+        }
         if arg == "--http3" {
             http3 = true;
             continue;
@@ -503,6 +747,10 @@ pub(super) fn parse_pangolin_flags(
             traefik_api = true;
             continue;
         }
+        if arg == "--access-log-retry-attempts" {
+            access_log_options.only_retries = true;
+            continue;
+        }
         if arg == "--traefik-metrics" {
             traefik_metrics = true;
             continue;
@@ -526,11 +774,21 @@ pub(super) fn parse_pangolin_flags(
             next_os_val(name).map(|v| v.to_string_lossy().into_owned())
         };
 
-        if common.try_parse_kv(flag, &mut next_val)? {
+        if common.try_parse_kv(flag, &mut next_val)?
+            || try_parse_access_log_flag(&mut access_log_options, flag, &mut next_val)?
+            || metrics.try_parse_kv(flag, &mut next_val)?
+        {
             continue;
         }
 
         match flag {
+            "--traefik-config" => {
+                next_os_val("--traefik-config")?;
+            }
+            "--https-redirect-port" => {
+                let v = next_val("--https-redirect-port")?;
+                https_redirect_port = Some(parse_nonzero_port("--https-redirect-port", &v)?);
+            }
             "--endpoint" => endpoint = next_val("--endpoint")?,
             "--poll-interval" => {
                 let v = next_val("--poll-interval")?;
@@ -564,6 +822,13 @@ pub(super) fn parse_pangolin_flags(
             "--websecure-middlewares" => {
                 let v = next_val("--websecure-middlewares")?;
                 extend_csv(&mut websecure_middlewares, &v);
+            }
+            "--default-rule-syntax" => {
+                let v = next_val("--default-rule-syntax")?;
+                default_rule_syntax = axle::pangolin::rule::RuleSyntax::parse(&v).map_err(|e| {
+                    eprintln!("error: invalid --default-rule-syntax: {e}");
+                    2
+                })?;
             }
             "--access-log-file" => {
                 access_log_file = Some(PathBuf::from(next_os_val("--access-log-file")?));
@@ -673,6 +938,23 @@ pub(super) fn parse_pangolin_flags(
         acme_disable = true;
         http_listen = None;
     }
+
+    if (https_redirect_port.is_some() || https_redirect_temporary) && !https_redirect {
+        eprintln!(
+            "error: --https-redirect-port and --https-redirect-temporary require --https-redirect"
+        );
+        return Err(2);
+    }
+    if https_redirect && http_listen.is_none() {
+        eprintln!("error: --https-redirect requires TLS and a plain-HTTP --http-listen");
+        return Err(2);
+    }
+    let https_redirect = https_redirect.then(|| axle::config::HttpsRedirectConfig {
+        enabled: true,
+        status_code: if https_redirect_temporary { 307 } else { 308 },
+        port: https_redirect_port,
+        exclude_paths: vec!["/.well-known/acme-challenge/".to_string()],
+    });
 
     let (parsed_listen, parsed_http_listen, parsed_admin_listen) =
         common.validate_common(http_listen.as_deref())?;
@@ -786,6 +1068,7 @@ pub(super) fn parse_pangolin_flags(
         listen: common.listen,
         http_listen,
         no_tls,
+        https_redirect,
         http3,
         http3_advertised_port: common.http3_advertised_port,
         admin_listen: common.admin_listen,
@@ -801,7 +1084,10 @@ pub(super) fn parse_pangolin_flags(
         web_middlewares,
         websecure_middlewares,
         allow_encoded_slash,
+        default_rule_syntax,
         access_log_file,
+        access_log_options,
+        metrics_export: metrics.finish()?,
         acme_email,
         acme_storage,
         acme_directory,

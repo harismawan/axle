@@ -43,11 +43,12 @@ use crate::middleware::traefik_http::errors::CompiledErrors;
 use crate::middleware::traefik_http::forward_auth::CompiledForwardAuth;
 use crate::middleware::traefik_http::in_flight::CompiledInFlightReq;
 use crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList;
+use crate::middleware::traefik_http::secure_headers::{CompiledSecureHeaders, SecureHeadersSpec};
 use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };
 use crate::pangolin::regex::SimpleRegex;
-use crate::pangolin::rule::TraefikRule;
+use crate::pangolin::rule::{RuleSyntax, TraefikRule};
 use crate::pangolin::tcp_rule::TraefikTcpRule;
 use crate::pangolin::traefik_types::{
     strip_provider_suffix, TraefikCircuitBreaker, TraefikDynamicConfig, TraefikHealthCheck,
@@ -87,6 +88,26 @@ impl ProviderScope {
     }
 }
 
+/// Shorten a configured value for a log line or error that is repeated for every router.
+fn clip(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
+}
+
+/// Shared with the API snapshot, which drops errors the translator already reported.
+pub(crate) fn missing_service_error(service: &str) -> String {
+    format!("the service \"{}\" does not exist", clip(service, 128))
+}
+
+/// The first few keys, shortened: see [`clip`].
+fn abbreviate_keys<S: AsRef<str>>(keys: impl IntoIterator<Item = S>) -> Vec<String> {
+    let mut keys: Vec<S> = keys.into_iter().collect();
+    keys.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    keys.iter()
+        .take(16)
+        .map(|k| clip(k.as_ref(), 64).to_string())
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct TranslatorOptions {
     pub server: ServerConfig,
@@ -103,6 +124,8 @@ pub struct TranslatorOptions {
     pub tcp_entrypoints: BTreeMap<String, u16>,
     /// Custom UDP entrypoint name -> port mappings (e.g. `wg=51820`).
     pub udp_entrypoints: BTreeMap<String, u16>,
+    /// Static `core.defaultRuleSyntax` applied to routers without an explicit `ruleSyntax`.
+    pub default_rule_syntax: RuleSyntax,
 }
 
 /// Reusable CrowdSec instances keyed by `(provider_tag, middleware_name)` so unrelated
@@ -186,6 +209,8 @@ pub fn synthesize_dashboard_config(
             ],
             priority: None,
             tls: None,
+            rule_syntax: None,
+            observability: None,
         },
     );
     routers.insert(
@@ -201,6 +226,8 @@ pub fn synthesize_dashboard_config(
                 options: None,
                 domains: Vec::new(),
             }),
+            rule_syntax: None,
+            observability: None,
         },
     );
     routers.insert(
@@ -216,6 +243,8 @@ pub fn synthesize_dashboard_config(
                 options: None,
                 domains: Vec::new(),
             }),
+            rule_syntax: None,
+            observability: None,
         },
     );
 
@@ -254,12 +283,14 @@ pub fn synthesize_dashboard_config(
         "pp-transport-v1".to_string(),
         TraefikTcpServersTransport {
             proxy_protocol: Some(TraefikProxyProtocol { version: 1 }),
+            ..Default::default()
         },
     );
     tcp_transports.insert(
         "pp-transport-v2".to_string(),
         TraefikTcpServersTransport {
             proxy_protocol: Some(TraefikProxyProtocol { version: 2 }),
+            ..Default::default()
         },
     );
 
@@ -376,6 +407,34 @@ pub fn translate_pangolin_configs_with_caches(
         .map(|(host, options)| crate::tls::PerHostTlsEntry { host, options })
         .collect();
 
+    // Only limiters that opted into `rateLimit.redis` may use the shared Redis backend.
+    let cluster = acc.rate_limit_redis.take().map(|redis| {
+        for rl in acc
+            .endpoints
+            .iter_mut()
+            .filter_map(|e| e.rate_limit.as_mut())
+        {
+            rl.cluster_mode
+                .get_or_insert(crate::config::ClusterRateLimitMode::Local);
+        }
+        let off = crate::config::ClusterToggle { enabled: false };
+        crate::config::ClusterConfig {
+            enabled: true,
+            redis,
+            rate_limit: Default::default(),
+            cache: crate::config::ClusterCacheConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            introspection: off.clone(),
+            circuit_breaker: off,
+            health: crate::config::ClusterHealthConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        }
+    });
+
     let gateway_config = GatewayConfig {
         version: 1,
         name: "axle-pangolin".to_string(),
@@ -383,7 +442,7 @@ pub fn translate_pangolin_configs_with_caches(
         logging: Default::default(),
         metrics: Default::default(),
         tracing: Default::default(),
-        cluster: None,
+        cluster,
         cors: None,
         rate_limit: None,
         auth: None,

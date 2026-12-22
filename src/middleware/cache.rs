@@ -934,6 +934,7 @@ mod tests {
             excluded_content_types: Vec::new(),
             included_content_types: Vec::new(),
             default_encoding: None,
+            prefer_gzip: false,
         };
         let payload = Bytes::from("compressible-text-0123456789-".repeat(13));
         assert!(payload.len() <= cache.max_entry_bytes());
@@ -1044,6 +1045,7 @@ mod tests {
             excluded_content_types: Vec::new(),
             included_content_types: Vec::new(),
             default_encoding: None,
+            prefer_gzip: false,
         };
         let payload = Bytes::from("swr-budget-payload-0123456789-".repeat(8));
 

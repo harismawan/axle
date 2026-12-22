@@ -136,7 +136,8 @@
         "brotli": { "type": "boolean", "default": true, "description": "Enable `br` encoding, preferred over gzip when the client accepts both." },
         "excluded_content_types": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["text/*"]], "description": "Media types (exact or trailing-`*` wildcards) never compressed." },
         "included_content_types": { "type": "array", "items": { "type": "string" }, "default": [], "description": "When non-empty, only these media types are compressed." },
-        "default_encoding": { "type": ["string", "null"], "default": null, "examples": ["gzip", "br", "brotli", "identity", "none"], "description": "Encoding used when the request has no `Accept-Encoding`." }
+        "default_encoding": { "type": ["string", "null"], "default": null, "examples": ["gzip", "br", "brotli", "identity", "none"], "description": "Encoding used when the request has no `Accept-Encoding`." },
+        "prefer_gzip": { "type": "boolean", "default": false, "description": "Choose gzip over Brotli when the client weights both equally." }
       }
     },
     "LoggingConfig": {
@@ -203,7 +204,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean", "default": true, "description": "Share rate limits across replicas." },
-        "mode": { "type": "string", "enum": ["exact", "batched"], "default": "exact", "description": "`exact` checks Redis on every request; `batched` admits locally and settles asynchronously." },
+        "mode": { "type": "string", "enum": ["exact", "batched", "local"], "default": "exact", "description": "`exact` checks Redis on every request; `batched` admits locally and settles asynchronously; `local` keeps limiters per node." },
         "max_batch": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 16, "description": "Unreported local admissions per key that trigger an immediate settle in `batched` mode." },
         "settle_interval": { "type": "string", "format": "axle-duration", "default": "50ms", "description": "Background flush interval in `batched` mode. Must be greater than 0." }
       }
@@ -262,7 +263,7 @@
         "header": { "type": ["string", "null"], "default": null, "examples": ["X-Tenant-Id"], "description": "Header to partition by. Required when `strategy` is `header`." },
         "claim": { "type": ["string", "null"], "default": null, "examples": ["sub", "tenant.id"], "description": "Dot-separated token claim to partition by. Required when `strategy` is `jwt_claim`." },
         "overflow_multiplier": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 10, "description": "Scales the shared overflow bucket used when the bucket table is full." },
-        "cluster_mode": { "type": ["string", "null"], "enum": ["exact", "batched", null], "default": null, "description": "Overrides `cluster.rate_limit.mode` for this limiter." }
+        "cluster_mode": { "type": ["string", "null"], "enum": ["exact", "batched", "local", null], "default": null, "description": "Overrides `cluster.rate_limit.mode` for this limiter." }
       }
     },
     "AuthConfig": {
@@ -453,7 +454,7 @@
       "additionalProperties": false,
       "properties": {
         "hosts": { "type": "array", "items": { "$ref": "#/$defs/HostEntry" }, "default": [], "description": "Upstream base URLs, as plain strings or `{ url, weight }` objects. Mutually exclusive with `discovery`." },
-        "lb_strategy": { "type": "string", "enum": ["round_robin", "least_connections"], "default": "round_robin", "description": "Load balancing algorithm across hosts." },
+        "lb_strategy": { "type": "string", "enum": ["round_robin", "least_connections", "hrw"], "default": "round_robin", "description": "Load balancing algorithm across hosts. `hrw` pins each client IP to a host with weighted rendezvous hashing." },
         "discovery": { "anyOf": [{ "$ref": "#/$defs/DiscoveryConfig" }, { "type": "null" }], "default": null, "description": "DNS-based host discovery. Mutually exclusive with `hosts`." },
         "url_pattern": { "type": ["string", "null"], "default": null, "examples": ["/users/{id}"], "description": "Upstream path and query template with `{param}` substitution. Unset forwards the request path as is." },
         "strip_prefix": { "type": ["string", "null"], "default": null, "examples": ["/api/v1"], "description": "Leading path prefix removed from the upstream path." },
@@ -557,7 +558,7 @@
       "additionalProperties": false,
       "required": ["path"],
       "properties": {
-        "path": { "type": "string", "examples": ["/healthz"], "description": "Upstream path probed with GET. Must start with `/`." },
+        "path": { "type": "string", "examples": ["/healthz"], "description": "Upstream path probed in `http` mode. Must start with `/`." },
         "interval": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Interval between probes. Must be greater than 0." },
         "timeout": { "type": "string", "format": "axle-duration", "default": "2s", "description": "Timeout per probe. Must be greater than 0." },
         "healthy_threshold": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 2, "description": "Consecutive successes needed to mark a host healthy again." },
@@ -568,7 +569,10 @@
         "scheme": { "type": ["string", "null"], "default": null, "examples": ["http", "https"], "description": "Scheme override for probes. Defaults to the host's scheme." },
         "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null, "description": "Port override for probes. Defaults to the host's port." },
         "hostname": { "type": ["string", "null"], "default": null, "description": "`Host` header override for probes." },
-        "headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Extra headers sent on probe requests." }
+        "headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Extra headers sent on probe requests." },
+        "mode": { "type": "string", "enum": ["http", "grpc"], "default": "http", "description": "Probe protocol. `grpc` calls `grpc.health.v1.Health/Check` over HTTP/2 and ignores `path`, `method`, and status settings." },
+        "method": { "type": ["string", "null"], "default": null, "examples": ["GET", "HEAD"], "description": "HTTP method for `http` mode probes. Defaults to `GET`." },
+        "unhealthy_interval": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Interval between probes of unhealthy hosts. Defaults to `interval`. Must be greater than 0." }
       }
     },
     "OutlierDetectionConfig": {

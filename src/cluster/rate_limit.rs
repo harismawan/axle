@@ -219,7 +219,7 @@ impl ClusterRateLimiter {
     pub fn try_check_sync(&self, client_ip: IpAddr) -> Option<bool> {
         match self.mode {
             ClusterRateLimitMode::Batched => Some(self.check_batched(client_ip)),
-            ClusterRateLimitMode::Exact => None,
+            ClusterRateLimitMode::Exact | ClusterRateLimitMode::Local => None,
         }
     }
 
@@ -240,7 +240,7 @@ impl ClusterRateLimiter {
                 }
                 Some(decision)
             }
-            ClusterRateLimitMode::Exact => None,
+            ClusterRateLimitMode::Exact | ClusterRateLimitMode::Local => None,
         }
     }
 
@@ -257,7 +257,7 @@ impl ClusterRateLimiter {
                 }
                 Some(decision)
             }
-            ClusterRateLimitMode::Exact => None,
+            ClusterRateLimitMode::Exact | ClusterRateLimitMode::Local => None,
         }
     }
 

@@ -73,6 +73,9 @@ pub struct PangolinControllerConfig {
     pub tracing: TracingConfig,
     pub tls_enabled: bool,
     pub acme: AcmeManagerConfig,
+    pub default_rule_syntax: crate::pangolin::rule::RuleSyntax,
+    pub access_log_options: crate::pangolin::access_log_options::AccessLogOptions,
+    pub metrics_export: crate::pangolin::metrics_export::MetricsExportConfig,
 }
 
 impl std::fmt::Debug for PangolinControllerConfig {
@@ -266,10 +269,11 @@ pub fn spawn_pangolin_reconciler(
 
     let pangolin_access_log = match &cfg.access_log_file {
         Some(path) => {
-            let log = crate::pangolin::access_log::PangolinAccessLog::spawn(
+            let log = crate::pangolin::access_log::PangolinAccessLog::spawn_with_options(
                 path.clone(),
                 cfg.http_entrypoint.clone(),
                 cfg.https_entrypoint.clone(),
+                cfg.access_log_options.clone(),
             )?;
             info!(path = %path.display(), "enabled Traefik-format JSON access log writer");
             Some(log)
@@ -290,6 +294,7 @@ pub fn spawn_pangolin_reconciler(
         allow_raw_resources: cfg.allow_raw_resources,
         tcp_entrypoints: cfg.tcp_entrypoints.clone(),
         udp_entrypoints: cfg.udp_entrypoints.clone(),
+        default_rule_syntax: cfg.default_rule_syntax,
     };
 
     let per_host_tls_holder = Arc::new(ArcSwap::from_pointee(None));
@@ -376,7 +381,7 @@ pub fn spawn_pangolin_reconciler(
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     initial_state.config.startup_tls_enabled = tls_mode;
     initial_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
-    if cfg.traefik_metrics {
+    if cfg.traefik_metrics || cfg.metrics_export.is_enabled() {
         initial_state
             .metrics
             .enable_traefik_metrics(cfg.http_entrypoint.clone(), cfg.https_entrypoint.clone());
@@ -431,6 +436,16 @@ pub fn spawn_pangolin_reconciler(
     tokio::spawn(async move {
         acme_worker.run_loop(acme_http, acme_shutdown).await;
     });
+
+    if cfg.metrics_export.is_enabled() {
+        let exporter = crate::pangolin::metrics_export::MetricsExporter::new(
+            cfg.metrics_export.clone(),
+            Arc::clone(&state_holder.load().metrics),
+            Arc::clone(&acme_manager),
+            poll_client.clone(),
+        );
+        tokio::spawn(exporter.run(shutdown.clone()));
+    }
 
     // Spawn Pangolin polling & reconciliation worker
     let worker_state = Arc::clone(&state_holder);
@@ -594,7 +609,12 @@ pub fn spawn_pangolin_reconciler(
             let http_cfg: TraefikDynamicConfig = if polled_bytes.is_empty() {
                 TraefikDynamicConfig::default()
             } else {
-                match serde_json::from_slice(&polled_bytes) {
+                let parsed = tokio::task::spawn_blocking(move || {
+                    crate::pangolin::remote_config::parse_remote_config(&polled_bytes)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                match parsed {
                     Ok(c) => c,
                     Err(e) => {
                         worker_state
@@ -1084,32 +1104,28 @@ fn collect_watched_local_files(
             }
         }
     }
-    if let Some(http) = &file_cfg.http {
-        for transport in http.servers_transports.values() {
-            for ca in &transport.root_cas {
-                let trimmed = ca.trim();
-                if !trimmed.is_empty() && !trimmed.contains("-----BEGIN ") {
-                    set.insert(WatchedLocalFile::BoundedContent(
-                        PathBuf::from(trimmed),
-                        crate::tls::MAX_TLS_FILE_BYTES as u64,
-                    ));
-                }
-            }
-            for cert in &transport.certificates {
-                let cf = cert.cert_file.trim();
-                let kf = cert.key_file.trim();
-                if !cf.is_empty() && !cf.contains("-----BEGIN ") {
-                    set.insert(WatchedLocalFile::BoundedContent(
-                        PathBuf::from(cf),
-                        crate::tls::MAX_TLS_FILE_BYTES as u64,
-                    ));
-                }
-                if !kf.is_empty() && !kf.contains("-----BEGIN ") {
-                    set.insert(WatchedLocalFile::BoundedContent(
-                        PathBuf::from(kf),
-                        crate::tls::MAX_TLS_FILE_BYTES as u64,
-                    ));
-                }
+    let http_transports = file_cfg
+        .http
+        .iter()
+        .flat_map(|h| h.servers_transports.values())
+        .map(|t| (&t.root_cas, &t.certificates));
+    let tcp_transports = file_cfg
+        .tcp
+        .iter()
+        .flat_map(|t| t.servers_transports.values())
+        .filter_map(|t| t.tls.as_ref())
+        .map(|tls| (&tls.root_cas, &tls.certificates));
+    for (root_cas, certificates) in http_transports.chain(tcp_transports) {
+        let cert_files = certificates
+            .iter()
+            .flat_map(|c| [&c.cert_file, &c.key_file]);
+        for entry in root_cas.iter().chain(cert_files) {
+            let path = entry.trim();
+            if !path.is_empty() && !path.contains("-----BEGIN ") {
+                set.insert(WatchedLocalFile::BoundedContent(
+                    PathBuf::from(path),
+                    crate::tls::MAX_TLS_FILE_BYTES as u64,
+                ));
             }
         }
     }
@@ -1119,6 +1135,22 @@ fn collect_watched_local_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watches_http_and_tcp_transport_certificates() {
+        let transport = serde_json::json!({
+            "rootCAs": ["/pki/ca.pem", "-----BEGIN CERTIFICATE-----"],
+            "certificates": [{"certFile": "/pki/c.pem", "keyFile": "/pki/k.pem"}],
+        });
+        for cfg in [
+            serde_json::json!({"http": {"serversTransports": {"t": transport}}}),
+            serde_json::json!({"tcp": {"serversTransports": {"t": {"tls": transport}}}}),
+        ] {
+            let cfg: TraefikDynamicConfig = serde_json::from_value(cfg).unwrap();
+            let watched = collect_watched_local_files(&cfg, &TraefikDynamicConfig::default());
+            assert_eq!(watched.len(), 3);
+        }
+    }
 
     #[test]
     fn reads_directory_recursively_in_deterministic_lexical_order() {

@@ -57,6 +57,9 @@ pub(super) struct HealthCheckFingerprint {
     headers: Vec<(String, String)>,
     accept_2xx_3xx: bool,
     follow_redirects: bool,
+    mode: crate::config::HealthCheckMode,
+    method: Option<String>,
+    unhealthy_interval: Option<Duration>,
 }
 
 impl HealthCheckFingerprint {
@@ -80,6 +83,9 @@ impl HealthCheckFingerprint {
             headers,
             accept_2xx_3xx: cfg.accept_2xx_3xx,
             follow_redirects: cfg.follow_redirects,
+            mode: cfg.mode,
+            method: cfg.method.clone(),
+            unhealthy_interval: cfg.unhealthy_interval,
         }
     }
 }

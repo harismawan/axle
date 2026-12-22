@@ -330,6 +330,9 @@ pub struct CompressionConfig {
     pub included_content_types: Vec<String>,
     #[serde(default)]
     pub default_encoding: Option<String>,
+    /// Choose gzip over Brotli when the client weights both equally
+    #[serde(default)]
+    pub prefer_gzip: bool,
 }
 
 impl Default for CompressionConfig {
@@ -342,6 +345,7 @@ impl Default for CompressionConfig {
             excluded_content_types: Vec::new(),
             included_content_types: Vec::new(),
             default_encoding: None,
+            prefer_gzip: false,
         }
     }
 }
@@ -912,6 +916,8 @@ pub enum ClusterRateLimitMode {
     Exact,
     /// Admit locally and settle accumulated counts asynchronously
     Batched,
+    /// Keep the limiter per node (no Redis) even when cluster rate limiting is enabled
+    Local,
 }
 
 /// Cluster-wide rate-limiting configuration
@@ -921,7 +927,7 @@ pub struct ClusterRateLimitConfig {
     /// Enable cluster-wide rate limiting (default: true when cluster is enabled)
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Synchronization mode: "exact" (default) or "batched"
+    /// Synchronization mode: "exact" (default), "batched", or "local" (per node, no Redis)
     #[serde(default)]
     pub mode: ClusterRateLimitMode,
     /// Maximum unreported local admissions per key before triggering an immediate settle (default: 16)
@@ -1137,7 +1143,7 @@ pub struct RateLimitConfig {
     /// when the bucket table is saturated (default: 10, must be >= 1)
     #[serde(default = "default_overflow_multiplier")]
     pub overflow_multiplier: u32,
-    /// Optional cluster rate-limit mode override ("exact" or "batched") on global `rate_limit` or `endpoints[].rate_limit`
+    /// Optional cluster rate-limit mode override ("exact", "batched", or "local") on global `rate_limit` or `endpoints[].rate_limit`
     #[serde(default)]
     pub cluster_mode: Option<ClusterRateLimitMode>,
 }
@@ -1876,7 +1882,7 @@ pub struct BackendTlsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
-    /// Upstream HTTP path probed via GET (must start with '/')
+    /// Upstream HTTP path probed in `http` mode (must start with '/')
     pub path: String,
     /// Interval between probes (default: 10s)
     #[serde(default = "default_hc_interval", with = "duration_serde")]
@@ -1911,6 +1917,24 @@ pub struct HealthCheckConfig {
     /// Follow same-origin HTTP 3xx redirects during active health checks (up to 5 hops)
     #[serde(default)]
     pub follow_redirects: bool,
+    /// Probe protocol: plain HTTP request or the gRPC health protocol (`grpc.health.v1.Health/Check`)
+    #[serde(default)]
+    pub mode: HealthCheckMode,
+    /// HTTP method used for probes in `http` mode (default: GET)
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Interval between probes of hosts currently marked unhealthy (default: `interval`)
+    #[serde(default, with = "duration_serde")]
+    pub unhealthy_interval: Option<Duration>,
+}
+
+/// Active health check probe protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheckMode {
+    #[default]
+    Http,
+    Grpc,
 }
 
 impl Default for HealthCheckConfig {
@@ -1928,6 +1952,9 @@ impl Default for HealthCheckConfig {
             headers: HashMap::new(),
             accept_2xx_3xx: false,
             follow_redirects: false,
+            mode: HealthCheckMode::Http,
+            method: None,
+            unhealthy_interval: None,
         }
     }
 }
@@ -2063,6 +2090,8 @@ pub enum LbStrategy {
     RoundRobin,
     /// Lock-free weighted least-connections (exact scan for <= 8 hosts, P2C for > 8 hosts)
     LeastConnections,
+    /// Weighted rendezvous hashing (highest random weight) keyed on the resolved client IP
+    Hrw,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2071,7 +2100,7 @@ pub struct BackendConfig {
     /// List of upstream base URLs (plain strings or `{ url, weight }` objects; mutually exclusive with `discovery`)
     #[serde(default)]
     pub hosts: Vec<HostEntry>,
-    /// Load balancing algorithm across hosts: "round_robin" (default) or "least_connections"
+    /// Load balancing algorithm across hosts: "round_robin" (default), "least_connections", or "hrw"
     #[serde(default)]
     pub lb_strategy: LbStrategy,
     /// DNS-based dynamic host discovery (mutually exclusive with `hosts`)

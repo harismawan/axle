@@ -330,6 +330,21 @@ pub(super) fn validate_backend(
             false,
             errors,
         );
+        if let Some(ui) = hc.unhealthy_interval {
+            check_duration_bounds(
+                &format!("{b_prefix}.health_check.unhealthy_interval"),
+                ui,
+                false,
+                errors,
+            );
+        }
+        if let Some(m) = &hc.method {
+            if http::Method::from_bytes(m.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{b_prefix}.health_check.method '{m}' is not a valid HTTP method"
+                ));
+            }
+        }
         if hc.healthy_threshold == 0 {
             errors.push(format!(
                 "{b_prefix}.health_check.healthy_threshold must be >= 1"

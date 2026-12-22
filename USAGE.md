@@ -285,6 +285,7 @@ server:
 | `excluded_content_types` | `string[]` | `[]` | Exact media types or trailing-`*` wildcards (e.g. `text/*`, `*/*`) excluded from compression (overrides default eligibility). |
 | `included_content_types` | `string[]` | `[]` | Explicit media-type allowlist (exact or trailing-`*` wildcards); when non-empty, only matching `Content-Type` responses are compressed (`text/event-stream` and `application/grpc` remain excluded). |
 | `default_encoding` | `string` | `null` | Fallback encoding when `Accept-Encoding` is absent (`"gzip"`, `"br"`, `"brotli"`, `"identity"`, or `"none"`). |
+| `prefer_gzip` | `bool` | `false` | Choose gzip over Brotli when the client weights both equally. |
 
 Behavior notes:
 - Applies to buffered responses (`output_encoding: json`, cached responses, and small static assets). Streaming `no-op` responses pass through untouched (except optional Pangolin compression, which spills to streaming above `max_body_bytes`).
@@ -394,7 +395,7 @@ rate_limit:
 | `header` | `string` | `null` | HTTP header name to partition by when `strategy: "header"`. Falls back to client IP when absent/empty. |
 | `claim` | `string` | `null` | Dot-separated JWT/introspection claim path to partition by when `strategy: "jwt_claim"` (e.g. `"sub"`, `"tenant.id"`). Falls back to client IP when absent. |
 | `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared overflow bucket when the `100,000`-entry table is saturated. Must be `>= 1`. |
-| `cluster_mode` | `"exact" \| "batched"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional override for cluster rate-limit synchronization mode on either the global `rate_limit` block or `endpoints[].rate_limit` when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
+| `cluster_mode` | `"exact" \| "batched" \| "local"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional override for cluster rate-limit synchronization mode on either the global `rate_limit` block or `endpoints[].rate_limit` when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
 
 Rate-limited requests receive `429 Too Many Requests` with `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining: 0`, and `RateLimit-Reset` headers and increment `axle_rate_limited_total`.
 
@@ -701,7 +702,7 @@ endpoints:
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `hosts` | `(string \| { url, weight })[]` | Yes, unless `discovery` is set | `[]` | Static upstream base URLs (`http://` or `https://`) as plain strings (weight = `1`) or weighted objects `{ url: "...", weight: 90 }` (`weight >= 1`) for canary traffic splitting. Mutually exclusive with `discovery`. |
-| `lb_strategy` | `"round_robin" \| "least_connections"` | No | `"round_robin"` | `"round_robin"` uses pre-expanded O(1) lock-free smooth weighted round-robin (with proportional redistribution if a host is unhealthy); `"least_connections"` picks the healthy host with lowest weighted active load (`in_flight / weight`, exact scan for `<= 8` hosts, Power-of-Two-Choices for `> 8` hosts). |
+| `lb_strategy` | `"round_robin" \| "least_connections" \| "hrw"` | No | `"round_robin"` | `"round_robin"` uses pre-expanded O(1) lock-free smooth weighted round-robin (with proportional redistribution if a host is unhealthy); `"least_connections"` picks the healthy host with lowest weighted active load (`in_flight / weight`, exact scan for `<= 8` hosts, Power-of-Two-Choices for `> 8` hosts); `"hrw"` pins each resolved client IP to a host via weighted rendezvous hashing, remapping only the clients of a host that becomes unavailable. |
 | `discovery` | `DiscoveryConfig` | Yes, unless `hosts` is set | `null` | Dynamic background DNS A/AAAA host discovery (mutually exclusive with `hosts`). See [Section 10.2](#102-backendsdiscovery). |
 | `url_pattern` | `string` | No | Incoming request path | Optional upstream path/query template (must start with `'/'`). Every `{param}` placeholder must be declared in the endpoint's route `path`. When omitted, the incoming matched request path is forwarded verbatim. |
 | `strip_prefix` | `string` | No | `null` | Optional leading path prefix stripped at a segment boundary from the upstream path (must start with `'/'`, e.g. `"/api/v1"` turns `"/api/v1/users"` into `"/users"`, `"/api/v1"` into `"/"`, and leaves `"/api/v10/users"` untouched). |
@@ -768,7 +769,7 @@ Active background HTTP health probing (`HealthCheckConfig`). Each tick probes al
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `path` | `string` | **Yes** | — | Upstream HTTP path probed via `GET`. Must start with `'/'`. |
+| `path` | `string` | **Yes** | — | Upstream HTTP path probed in `http` mode. Must start with `'/'`. |
 | `interval` | `duration` | No | `"10s"` | Interval between probe ticks. Must be `> 0`. |
 | `timeout` | `duration` | No | `"2s"` | Timeout for each individual probe request. Must be `> 0`. |
 | `healthy_threshold` | `u32` | No | `2` | Consecutive successful probes required to transition an unhealthy host back to healthy. Must be `>= 1`. |
@@ -780,6 +781,9 @@ Active background HTTP health probing (`HealthCheckConfig`). Each tick probes al
 | `port` | `u16` | No | Backend host port | Optional port override (`>= 1`) for health probe requests. |
 | `hostname` | `string` | No | Backend host | Optional `Host` header override sent on health probe requests. |
 | `headers` | `map<string, string>` | No | `{}` | Extra HTTP headers sent on health probe requests. |
+| `mode` | `"http" \| "grpc"` | No | `"http"` | Probe protocol. `"grpc"` calls the standard gRPC health protocol (`grpc.health.v1.Health/Check`, empty service name) over HTTP/2 (`h2c` for `http://` hosts) and requires a `SERVING` reply; `path`, `method`, `expected_status`, `accept_2xx_3xx`, and `follow_redirects` are ignored. |
+| `method` | `string` | No | `GET` | HTTP method used for `http` mode probes. |
+| `unhealthy_interval` | `duration` | No | `interval` | Interval between probes of hosts currently marked unhealthy. Must be `> 0`. |
 
 ### 10.4 `backends[].outlier_detection`
 
@@ -1245,7 +1249,7 @@ Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8
 
 Opt-in Redis/Valkey-backed cluster mode for sharing runtime state across multiple Axle replicas:
 
-- Distributed **rate limiting** (`global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies, in `exact` or `batched` mode).
+- Distributed **rate limiting** (`global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies, in `exact` or `batched` mode; `local` opts a limiter out).
 - Shared L2 **response cache** behind each pod's in-memory L1 cache.
 - Shared L2 **OAuth2 token introspection cache** behind each pod's in-memory L1 cache.
 - Cross-pod **circuit breaker** `OPEN`/`CLOSE` propagation.
@@ -1269,7 +1273,7 @@ cluster:
     pool_size: 8
   rate_limit:
     enabled: true
-    mode: "exact"                        # "exact" (default) | "batched"
+    mode: "exact"                        # "exact" (default) | "batched" | "local"
     max_batch: 16
     settle_interval: "50ms"
   cache:
@@ -1312,7 +1316,7 @@ cluster:
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | No | `true` | Enables distributed rate limiting across replicas when `cluster.enabled: true`. |
-| `mode` | `"exact" \| "batched"` | No | `"exact"` | Cluster synchronization mode (`exact` = atomic Redis Lua GCRA per request; `batched` = local GCRA admission with async pipelined settling). Overridable via `rate_limit.cluster_mode` (on global `rate_limit` or `endpoints[].rate_limit`). |
+| `mode` | `"exact" \| "batched" \| "local"` | No | `"exact"` | Cluster synchronization mode (`exact` = atomic Redis Lua GCRA per request; `batched` = local GCRA admission with async pipelined settling; `local` = per-node limits without Redis). Overridable via `rate_limit.cluster_mode` (on global `rate_limit` or `endpoints[].rate_limit`). |
 | `max_batch` | `u32` | No | `16` | Maximum unreported local admissions per key in `batched` mode before waking the background settle task immediately. Must be `>= 1`. |
 | `settle_interval` | `duration` | No | `"50ms"` | Background flush interval for unreported counts in `batched` mode. Must be `> 0`. |
 
@@ -1344,7 +1348,7 @@ Validation and reload notes:
 
 ### 14.2 Shared Components & Semantics
 
-#### Rate Limiting (`exact` vs `batched`)
+#### Rate Limiting (`exact`, `batched`, and `local`)
 
 Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash from `(method, path or "__global__", per_second, burst, strategy)`. For `strategy: ip`, IPv4 addresses and IPv4-mapped IPv6 addresses use the IPv4 key, IPv6 addresses use their `/64` prefix, and saturated per-IP tables settle their shared overflow bucket under `:overflow`.
 
@@ -1352,6 +1356,7 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
   - Runs an atomic Lua GCRA script in Redis using Redis `TIME` (microsecond resolution) with `PEXPIRE` on every rate-limited request.
   - Adds one Redis round-trip per rate-limited request.
   - Enforces the exact configured `per_second` and `burst` cluster-wide while Redis is reachable.
+- **`local`**: keeps the limiter per node and never contacts Redis. Use it as a `cluster_mode` override to exempt single limiters, or as the global mode with `cluster_mode: "exact"` on the ones to share.
 - **`batched` (opt-in globally via `cluster.rate_limit.mode: "batched"` or via `rate_limit.cluster_mode: "batched"` on global `rate_limit` or `endpoints[].rate_limit`)**:
   - Decides synchronously against the pod's local GCRA bucket without awaiting Redis on the request path (across `global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies).
   - Counts admitted-but-unreported requests per key along with the relative age since the earliest unreported admission; rejections (`429`) are never counted or sent to Redis.
@@ -1389,7 +1394,7 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
 
 - Remote ejections are tracked in a dedicated per-host slot (`remote_ejected_until_ms`) separate from local health/outlier state. A single local request succeeding (`record_passive_success`) clears only local ejection and does not cancel an active remote ejection.
 - **Passive outlier ejection**: publishes `host_eject` with relative `for_ms`. Receivers cap the remote duration at `outlier_detection.base_ejection_time` (or `30s` if outlier detection is not configured); exponential backoff remains local.
-- **Active health checks**: when a pod marks a host unhealthy, it publishes `host_down` with `for_ms = interval * healthy_threshold` and re-publishes at most once per `interval` while the host stays unhealthy. When the host recovers, it publishes `host_up` and receivers clear the remote ejection. Because every remote ejection is time-bounded, a lost `host_up` event cannot leave a host stuck permanently.
+- **Active health checks**: when a pod marks a host unhealthy, it publishes `host_down` with `for_ms = max(interval, unhealthy_interval) * healthy_threshold + timeout` and re-publishes on every failed probe while the host stays unhealthy. Receivers cap it like an outlier ejection, or at the same formula applied to their own config when that is longer, so slow probes do not let a down host return between them. When the host recovers, it publishes `host_up` and receivers clear the remote ejection. Because every remote ejection is time-bounded, a lost `host_up` event cannot leave a host stuck permanently.
 - **Blast-radius cap**: a receiver ignores a remote ejection if applying it would leave more than `cluster.health.max_remote_ejection_percent` (default `50%`) of that backend's hosts unavailable in the receiver's view. Local active/passive decisions are unaffected by this cap.
 - Event delivery is non-blocking and best-effort (bounded 1,024-event outbound queue); missed pub/sub messages only delay convergence.
 

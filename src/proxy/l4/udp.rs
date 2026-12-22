@@ -1,3 +1,4 @@
+use crate::proxy::l4::L4Weights;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
@@ -22,6 +23,7 @@ const UDP_RECV_BATCH: usize = 16;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdpTargetSet {
     pub servers: Vec<String>,
+    pub weights: Option<Arc<L4Weights>>,
     pub sticky_ip: bool,
     pub router_name: Option<String>,
     pub entrypoint: Option<String>,
@@ -37,7 +39,11 @@ impl UdpTargetSet {
             peer.ip().to_canonical().hash(&mut h);
             (h.finish() as usize) % self.servers.len()
         } else {
-            rr.fetch_add(1, Ordering::Relaxed) % self.servers.len()
+            let cursor = rr.fetch_add(1, Ordering::Relaxed);
+            match &self.weights {
+                Some(w) => w.pick(cursor, self.servers.len()),
+                None => cursor % self.servers.len(),
+            }
         };
         Some(self.servers[idx].as_str())
     }
@@ -874,6 +880,7 @@ mod tests {
             sticky_ip: true,
             router_name: None,
             entrypoint: None,
+            weights: None,
         };
         let rr = AtomicUsize::new(0);
         for octet in [1u8, 7, 42, 128, 203] {

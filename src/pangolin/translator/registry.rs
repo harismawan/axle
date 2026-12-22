@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProviderRef<'a> {
@@ -30,6 +31,54 @@ pub(super) enum PluginResolution<T> {
     Failed(String),
 }
 
+/// Work allowed for resolving services, per router and per translation. One
+/// unit is a service, a listed child, a server, or 256 bytes of copied configuration.
+/// Each provider's routers draw on their own total, so remote config cannot starve `@file`.
+const MAX_ROUTER_RESOLUTION_COST: usize = 65_536;
+const MAX_TOTAL_RESOLUTION_COST: usize = 1 << 20;
+
+pub(super) struct ResolutionBudget<'a> {
+    scope: ProviderScope,
+    router: Cell<usize>,
+    refused: Cell<bool>,
+    total: &'a Cell<usize>,
+}
+
+impl ResolutionBudget<'_> {
+    /// Reserve budget before doing the work. Returns `false`, permanently for this router, once
+    /// either limit is exceeded; the refused work costs the provider nothing.
+    pub(super) fn charge(&self, units: usize, bytes: usize) -> bool {
+        self.take(units.saturating_add(bytes / 256), 1)
+    }
+
+    /// Like [`Self::charge`], for work already done: an overrun still counts toward the total.
+    pub(super) fn charge_done(&self, bytes: usize) -> bool {
+        self.take(bytes / 256, bytes / 256)
+    }
+
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.refused.get()
+    }
+
+    fn take(&self, cost: usize, on_overrun: usize) -> bool {
+        let refused = self.refused.get();
+        let within = !refused && cost <= self.router.get() && cost <= self.total.get();
+        if within {
+            self.router.set(self.router.get() - cost);
+        } else if !refused {
+            self.refused.set(true);
+            warn!(
+                provider = self.scope.tag(),
+                provider_total_exhausted = cost > self.total.get(),
+                "router's services expand to too much configuration; failing closed"
+            );
+        }
+        let used = if within { cost } else { on_overrun };
+        self.total.set(self.total.get().saturating_sub(used));
+        within
+    }
+}
+
 pub(super) struct ScopedRegistry<'a> {
     file: &'a TraefikDynamicConfig,
     http: &'a TraefikDynamicConfig,
@@ -42,9 +91,24 @@ pub(super) struct ScopedRegistry<'a> {
     http_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
     file_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
     http_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
+    file_resolution_budget: Cell<usize>,
+    http_resolution_budget: Cell<usize>,
 }
 
 impl<'a> ScopedRegistry<'a> {
+    /// Budget for one router defined by `router_scope`.
+    pub(super) fn service_budget(&self, router_scope: ProviderScope) -> ResolutionBudget<'_> {
+        ResolutionBudget {
+            scope: router_scope,
+            router: Cell::new(MAX_ROUTER_RESOLUTION_COST),
+            refused: Cell::new(false),
+            total: match router_scope {
+                ProviderScope::File => &self.file_resolution_budget,
+                ProviderScope::Http => &self.http_resolution_budget,
+            },
+        }
+    }
+
     pub(super) fn new(
         file: &'a TraefikDynamicConfig,
         http: &'a TraefikDynamicConfig,
@@ -108,6 +172,8 @@ impl<'a> ScopedRegistry<'a> {
             http_in_flights,
             file_geoblocks,
             http_geoblocks,
+            file_resolution_budget: Cell::new(MAX_TOTAL_RESOLUTION_COST),
+            http_resolution_budget: Cell::new(MAX_TOTAL_RESOLUTION_COST),
         }
     }
 
@@ -470,18 +536,21 @@ impl<'a> ScopedRegistry<'a> {
         &self,
         raw_ref: &str,
         owner: ProviderScope,
-    ) -> Option<&'a TraefikTcpServersTransport> {
-        let lookup = |scope: ProviderScope, n: &str| match scope {
-            ProviderScope::File => self
-                .file
-                .tcp
-                .as_ref()
-                .and_then(|t| t.servers_transports.get(n)),
-            ProviderScope::Http => self
-                .http
-                .tcp
-                .as_ref()
-                .and_then(|t| t.servers_transports.get(n)),
+    ) -> Option<(&'a TraefikTcpServersTransport, ProviderScope)> {
+        let lookup = |scope: ProviderScope, n: &str| {
+            match scope {
+                ProviderScope::File => self
+                    .file
+                    .tcp
+                    .as_ref()
+                    .and_then(|t| t.servers_transports.get(n)),
+                ProviderScope::Http => self
+                    .http
+                    .tcp
+                    .as_ref()
+                    .and_then(|t| t.servers_transports.get(n)),
+            }
+            .map(|t| (t, scope))
         };
         let name = match split_provider_ref(raw_ref) {
             ProviderRef::External(_, _) => return None,
@@ -503,31 +572,34 @@ impl<'a> ScopedRegistry<'a> {
         owner: ProviderScope,
         depth: usize,
     ) -> (Vec<(String, ProviderScope)>, bool) {
+        const MAX_FLATTENED_MIDDLEWARES: usize = 1024;
         if depth > 8 {
             return (Vec::new(), true);
         }
-        let mut out = Vec::with_capacity(names.len());
-        let mut broken_chain = false;
+        let mut out = Vec::with_capacity(names.len().min(MAX_FLATTENED_MIDDLEWARES));
         for raw in names {
             if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
                 if let Some(chain) = &mw.chain {
                     let has_sibling = mw.has_any_non_chain_field();
                     if chain.middlewares.is_empty() || !mw.extra.is_empty() || has_sibling {
-                        broken_chain = true;
-                        continue;
+                        return (out, true);
                     }
                     let (sub, sub_broken) =
                         self.flatten_middlewares(&chain.middlewares, mw_scope, depth + 1);
-                    if sub_broken {
-                        broken_chain = true;
-                    }
                     out.extend(sub);
+                    // A broken chain fails the router, so stop instead of expanding further.
+                    if sub_broken || out.len() > MAX_FLATTENED_MIDDLEWARES {
+                        return (out, true);
+                    }
                     continue;
                 }
             }
             out.push((raw.clone(), owner));
+            if out.len() > MAX_FLATTENED_MIDDLEWARES {
+                return (out, true);
+            }
         }
-        (out, broken_chain)
+        (out, false)
     }
 
     pub(super) fn refers_to_same_middleware(

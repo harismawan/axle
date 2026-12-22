@@ -49,7 +49,7 @@ logging:
 #     pool_size: 8
 #   rate_limit:
 #     enabled: true
-#     mode: "exact"          # "exact" (default) | "batched"
+#     mode: "exact"          # "exact" (default) | "batched" | "local"
 #     max_batch: 16
 #     settle_interval: "50ms"
 #   cache:

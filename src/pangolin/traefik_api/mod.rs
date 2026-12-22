@@ -7,7 +7,7 @@
 //! never be exposed via `/api/rawdata` or `/api/http/middlewares`.
 
 mod handlers;
-mod sanitize;
+pub(crate) mod sanitize;
 mod types;
 
 pub use handlers::handle_traefik_api;
@@ -207,9 +207,13 @@ impl TraefikApiSnapshot {
                     }
 
                     let priority = router.priority.unwrap_or_else(|| {
-                        TraefikRule::parse(&router.rule)
-                            .map(|r| r.default_priority())
-                            .unwrap_or(0)
+                        crate::pangolin::rule::RuleSyntax::resolve(
+                            router.rule_syntax.as_deref(),
+                            opts.default_rule_syntax,
+                        )
+                        .and_then(|syntax| TraefikRule::parse_with_syntax(&router.rule, syntax))
+                        .map(|r| r.default_priority())
+                        .unwrap_or(0)
                     });
 
                     let using = if router.entry_points.is_empty() {
@@ -311,7 +315,9 @@ impl TraefikApiSnapshot {
                         _ => false,
                     };
                     if !svc_exists {
-                        errs.push(format!("the service \"{}\" does not exist", router.service));
+                        errs.push(crate::pangolin::translator::missing_service_error(
+                            &router.service,
+                        ));
                     }
                     for ep in &router.entry_points {
                         if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(
@@ -388,7 +394,9 @@ impl TraefikApiSnapshot {
                         _ => false,
                     };
                     if !svc_exists {
-                        errs.push(format!("the service \"{}\" does not exist", router.service));
+                        errs.push(crate::pangolin::translator::missing_service_error(
+                            &router.service,
+                        ));
                     }
                     for ep in &router.entry_points {
                         if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(
@@ -1105,6 +1113,39 @@ fn build_api_http_middleware(
         if let Some(v) = hdrs.add_vary_header {
             hmap.insert("addVaryHeader".to_string(), serde_json::Value::Bool(v));
         }
+        if !hdrs.allowed_hosts.is_empty() {
+            hmap.insert(
+                "allowedHosts".to_string(),
+                serde_json::json!(hdrs.allowed_hosts),
+            );
+        }
+        if !hdrs.hosts_proxy_headers.is_empty() {
+            hmap.insert(
+                "hostsProxyHeaders".to_string(),
+                serde_json::json!(hdrs.hosts_proxy_headers),
+            );
+        }
+        if !hdrs.ssl_proxy_headers.is_empty() {
+            hmap.insert(
+                "sslProxyHeaders".to_string(),
+                sanitize_header_map(&hdrs.ssl_proxy_headers),
+            );
+        }
+        for (key, val) in [
+            ("customBrowserXSSValue", &hdrs.custom_browser_xss_value),
+            (
+                "contentSecurityPolicyReportOnly",
+                &hdrs.content_security_policy_report_only,
+            ),
+            ("publicKey", &hdrs.public_key),
+        ] {
+            if let Some(v) = val {
+                hmap.insert(key.to_string(), serde_json::Value::String(v.clone()));
+            }
+        }
+        if let Some(v) = hdrs.is_development {
+            hmap.insert("isDevelopment".to_string(), serde_json::Value::Bool(v));
+        }
         cfg.insert("headers".to_string(), serde_json::Value::Object(hmap));
         if kind.is_empty() {
             kind = "headers".to_string();
@@ -1227,6 +1268,12 @@ fn build_api_http_middleware(
             serde_json::to_value(ct).unwrap_or(serde_json::Value::Null),
         );
     }
+    if let Some(gw) = &mw.grpc_web {
+        insert_typed(
+            "grpcWeb",
+            serde_json::to_value(gw).unwrap_or(serde_json::Value::Null),
+        );
+    }
     if let Some(ch) = &mw.chain {
         insert_typed(
             "chain",
@@ -1302,13 +1349,28 @@ fn build_api_tcp_service(
             .as_ref()
             .map(|v| sanitize_json_value(Some("sticky"), v)),
     });
+    let weighted = svc.weighted.as_ref().map(|w| {
+        serde_json::json!({
+            "services": w
+                .services
+                .iter()
+                .map(|e| serde_json::json!({ "name": e.name, "weight": e.weight.unwrap_or(1) }))
+                .collect::<Vec<_>>(),
+        })
+    });
     ApiTcpService {
+        kind: if weighted.is_some() {
+            "weighted"
+        } else {
+            "loadbalancer"
+        }
+        .to_string(),
         load_balancer,
+        weighted,
         status: "enabled".to_string(),
         used_by,
         name: qname,
         provider: provider.to_string(),
-        kind: "loadbalancer".to_string(),
         error: Vec::new(),
     }
 }
@@ -1351,13 +1413,28 @@ fn build_api_udp_service(
             .as_ref()
             .map(|v| sanitize_json_value(Some("sticky"), v)),
     });
+    let weighted = svc.weighted.as_ref().map(|w| {
+        serde_json::json!({
+            "services": w
+                .services
+                .iter()
+                .map(|e| serde_json::json!({ "name": e.name, "weight": e.weight.unwrap_or(1) }))
+                .collect::<Vec<_>>(),
+        })
+    });
     ApiUdpService {
+        kind: if weighted.is_some() {
+            "weighted"
+        } else {
+            "loadbalancer"
+        }
+        .to_string(),
         load_balancer,
+        weighted,
         status: "enabled".to_string(),
         used_by,
         name: qname,
         provider: provider.to_string(),
-        kind: "loadbalancer".to_string(),
         error: Vec::new(),
     }
 }
@@ -1538,6 +1615,7 @@ mod tests {
             allow_raw_resources: true,
             tcp_entrypoints,
             udp_entrypoints: Default::default(),
+            default_rule_syntax: Default::default(),
         };
 
         let mut l4_state = L4DesiredState::default();
@@ -1550,6 +1628,7 @@ mod tests {
                 entrypoint: Some("postgres".to_string()),
                 router_name: Some("pg-tcp".to_string()),
                 routes: Vec::new(),
+                weights: None,
             },
         );
 
@@ -1831,6 +1910,7 @@ mod tests {
                 entrypoint: Some("tcp-5432".to_string()),
                 router_name: Some("pg-router".to_string()),
                 routes: Vec::new(),
+                weights: None,
             },
         );
         l4_state.udp_ports.insert(
@@ -1840,6 +1920,7 @@ mod tests {
                 sticky_ip: false,
                 entrypoint: Some("udp-51820".to_string()),
                 router_name: Some("wg-router".to_string()),
+                weights: None,
             },
         );
         let opts = TranslatorOptions {
@@ -1855,6 +1936,7 @@ mod tests {
             allow_raw_resources: true,
             tcp_entrypoints: Default::default(),
             udp_entrypoints: Default::default(),
+            default_rule_syntax: Default::default(),
         };
         let mut snap = TraefikApiSnapshot::build(
             &TraefikDynamicConfig::default(),

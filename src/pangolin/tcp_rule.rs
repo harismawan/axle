@@ -3,8 +3,8 @@
 
 use crate::pangolin::regex::SimpleRegex;
 use crate::pangolin::rule::{
-    compile_ci_host_regexes, compile_client_ip_nets, extract_domains_from_host_regex,
-    parse_bool_rule, BoolRuleAst,
+    compile_ci_host_regexes, compile_client_ip_nets, compile_v2_host_regexes,
+    extract_domains_from_host_regex, parse_bool_rule, BoolRuleAst, RuleSyntax,
 };
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -13,12 +13,13 @@ use std::net::IpAddr;
 #[derive(Debug, Clone)]
 pub struct TraefikTcpRule {
     raw: String,
+    syntax: RuleSyntax,
     expr: TcpRuleExpr,
 }
 
 impl PartialEq for TraefikTcpRule {
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        self.raw == other.raw && self.syntax == other.syntax
     }
 }
 
@@ -49,9 +50,16 @@ impl BoolRuleAst for TcpRuleExpr {
 impl TraefikTcpRule {
     /// Parse and compile a Traefik v3 TCP router rule string.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let expr = parse_bool_rule(raw, "Traefik TCP rule", compile_tcp_matcher)?;
+        Self::parse_with_syntax(raw, RuleSyntax::V3)
+    }
+
+    pub fn parse_with_syntax(raw: &str, syntax: RuleSyntax) -> Result<Self, String> {
+        let expr = parse_bool_rule(raw, "Traefik TCP rule", |name, args| {
+            compile_tcp_matcher(name, args, syntax)
+        })?;
         Ok(Self {
             raw: raw.to_string(),
+            syntax,
             expr,
         })
     }
@@ -150,7 +158,11 @@ fn collect_tcp_domains(expr: &TcpRuleExpr, out: &mut Vec<String>) {
     }
 }
 
-fn compile_tcp_matcher(name: &str, args: Vec<String>) -> Result<TcpRuleExpr, String> {
+fn compile_tcp_matcher(
+    name: &str,
+    args: Vec<String>,
+    syntax: RuleSyntax,
+) -> Result<TcpRuleExpr, String> {
     if args.is_empty() {
         return Err(format!(
             "TCP matcher '{name}' requires at least one argument"
@@ -174,6 +186,9 @@ fn compile_tcp_matcher(name: &str, args: Vec<String>) -> Result<TcpRuleExpr, Str
             }
             Ok(TcpRuleExpr::HostSni { hosts, wildcard })
         }
+        "HostSNIRegexp" if syntax == RuleSyntax::V2 => Ok(TcpRuleExpr::HostSniRegexp(
+            compile_v2_host_regexes(args, "HostSNIRegexp")?,
+        )),
         "HostSNIRegexp" => Ok(TcpRuleExpr::HostSniRegexp(compile_ci_host_regexes(
             args,
             "HostSNIRegexp",
@@ -236,6 +251,24 @@ mod tests {
         assert!(!ip_only.needs_sni());
         assert!(ip_only.matches(None, ip4_mapped));
         assert!(!ip_only.matches(None, ip_other));
+    }
+
+    #[test]
+    fn v2_tcp_host_sni_regexp_template() {
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let rule =
+            TraefikTcpRule::parse_with_syntax("HostSNIRegexp(`{db}.example.com`)", RuleSyntax::V2)
+                .unwrap();
+        assert!(rule.matches(Some("pg.example.com"), ip));
+        assert!(!rule.matches(Some("a.pg.example.com"), ip));
+        assert_eq!(rule.extract_domains(), vec!["*.example.com"]);
+
+        let raw = "HostSNIRegexp(`db.example.com`)";
+        assert_ne!(
+            TraefikTcpRule::parse_with_syntax(raw, RuleSyntax::V2).unwrap(),
+            TraefikTcpRule::parse(raw).unwrap(),
+            "a ruleSyntax change must hot-swap the route"
+        );
     }
 
     #[test]

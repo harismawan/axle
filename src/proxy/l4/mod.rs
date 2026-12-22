@@ -56,6 +56,66 @@ impl L4Limits {
 }
 
 /// Desired snapshot of all L4 raw TCP and UDP listeners reconciled from Pangolin.
+/// Relative weights aligned 1:1 with a target set's `servers` (Traefik L4 `weighted` services).
+#[derive(Debug, Clone)]
+pub struct L4Weights {
+    weights: Vec<u32>,
+    schedule: crate::middleware::health::WeightedSchedule,
+}
+
+impl L4Weights {
+    pub fn new(weights: Vec<u32>) -> Self {
+        Self {
+            schedule: crate::middleware::health::WeightedSchedule::from_weights(&weights),
+            weights,
+        }
+    }
+
+    pub fn weights(&self) -> &[u32] {
+        &self.weights
+    }
+
+    /// Weighted pick among the servers `usable` accepts (`None` when there are none).
+    pub(crate) fn pick_usable(
+        &self,
+        cursor: usize,
+        usable: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let candidates = || {
+            self.weights
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| usable(*i))
+                .map(|(i, &w)| (i, u64::from(w)))
+        };
+        let total: u64 = candidates().map(|(_, w)| w).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut target = crate::middleware::health::splitmix64(cursor as u64) % total;
+        candidates()
+            .find(|&(_, w)| {
+                let hit = target < w;
+                target = target.saturating_sub(w);
+                hit
+            })
+            .map(|(i, _)| i)
+    }
+
+    #[inline]
+    pub(crate) fn pick(&self, cursor: usize, servers_len: usize) -> usize {
+        self.schedule.pick(cursor, servers_len)
+    }
+}
+
+impl PartialEq for L4Weights {
+    fn eq(&self, other: &Self) -> bool {
+        self.weights == other.weights
+    }
+}
+
+impl Eq for L4Weights {}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct L4DesiredState {
     pub tcp_ports: HashMap<u16, TcpTargetSet>,
