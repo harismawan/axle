@@ -362,7 +362,7 @@ cors:
 | --- | --- | --- | --- |
 | `disabled` | `bool` | `false` | Set `true` at the endpoint level to disable global CORS for that endpoint (including `OPTIONS` preflight). |
 | `allow_origins` | `string[]` | `["*"]` | Allowed origins (`["*"]` allows any origin; cannot be combined with `allow_credentials: true`). |
-| `allow_origin_regexes` | `string[]` | `[]` | Regex patterns matched against `Origin` (cannot be combined with `allow_origins: ["*"]` when `allow_credentials: true`). The work for one request is limited to 4 million steps; an `Origin` that needs more, which takes both heavy patterns and a very long value, is not allowed. |
+| `allow_origin_regexes` | `string[]` | `[]` | Regex patterns matched against `Origin` (cannot be combined with `allow_origins: ["*"]` when `allow_credentials: true`). The work for one request is limited; an `Origin` that needs more, which takes both heavy patterns and a very long value, is not allowed. |
 | `allow_methods` | `string[]` | `["GET","POST","PUT","PATCH","DELETE","OPTIONS"]` | `Access-Control-Allow-Methods` returned on `OPTIONS` preflight responses. |
 | `allow_headers` | `string[]` | `["Authorization","Content-Type","X-API-Key"]` | `Access-Control-Allow-Headers` returned on preflight responses. |
 | `expose_headers` | `string[]` | `[]` | `Access-Control-Expose-Headers` returned on normal responses. |

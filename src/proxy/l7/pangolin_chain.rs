@@ -75,7 +75,18 @@ fn too_long_response(
 ) -> PangolinChainOutcome {
     let message = match limit {
         RegexLimit::OutputTooLong => too_long,
-        RegexLimit::TooMuchWork => "request URI too long to rewrite",
+        RegexLimit::TooMuchWork => {
+            static WARN_THROTTLE: crate::util::LogThrottle = crate::util::LogThrottle::new(60);
+            if let Some(suppressed) = WARN_THROTTLE.should_log() {
+                let router = endpoint.pangolin.as_ref().map(|p| p.router_name.as_str());
+                tracing::warn!(
+                    router = router.unwrap_or(""),
+                    suppressed,
+                    "the regexes that rewrite the URI take too much work for a request; rejecting it"
+                );
+            }
+            "rewriting the request URI takes too much work"
+        }
     };
     let mut resp = error_json(StatusCode::URI_TOO_LONG, message);
     endpoint.apply_response_headers(resp.headers_mut());

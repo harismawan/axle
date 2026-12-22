@@ -31,16 +31,20 @@ pub struct TraefikRouteQuery<'a> {
 
 #[cfg(feature = "pangolin")]
 #[cold]
-fn routing_limit(router: &str) -> RoutingLimit {
+fn routing_limit(router: &str, is_headers: bool) -> RoutingLimit {
     static WARN_THROTTLE: crate::util::LogThrottle = crate::util::LogThrottle::new(60);
     if let Some(suppressed) = WARN_THROTTLE.should_log() {
         tracing::warn!(
             router = %router,
+            is_headers,
             suppressed,
             "matching a request against the regexes of the routers takes too much work; rejecting it"
         );
     }
-    RoutingLimit(http::StatusCode::URI_TOO_LONG)
+    RoutingLimit(match is_headers {
+        true => http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        false => http::StatusCode::URI_TOO_LONG,
+    })
 }
 
 /// Immutable operator-configured routing map using a per-instance randomly-seeded 64-bit
@@ -1545,12 +1549,14 @@ impl Router {
             query: q.query,
             client_ip: q.client_ip.to_canonical(),
             budget: &budget,
+            header_steps: Default::default(),
         };
         let try_route = |route_idx: usize| {
             let r = &self.traefik_routes[route_idx];
             let is_match = r.rule.matches_prepared(&input);
             if budget.is_exhausted() {
-                return Err(routing_limit(&r.name));
+                let is_headers = input.header_steps.get() > budget.spent() / 2;
+                return Err(routing_limit(&r.name, is_headers));
             }
             Ok(is_match.then(|| RouteMatch {
                 endpoint: &r.endpoint,
@@ -1643,7 +1649,7 @@ impl Router {
                 match r.rule.matches_host_only(raw_host, &budget) {
                     Ok(true) => return Ok(true),
                     Ok(false) => {}
-                    Err(_) => return Err(routing_limit(&r.name)),
+                    Err(_) => return Err(routing_limit(&r.name, false)),
                 }
             }
             return Ok(false);

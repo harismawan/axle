@@ -58,7 +58,9 @@ Limits on single settings (all routers):
 | `forwardAuth` `authResponseHeaders`, `authRequestHeaders` and `addAuthCookiesToResponse` | 1024 entries in total per router, counting repeated middlewares each time | Router answers `500` |
 | Path after any rewrite | 65,534 bytes | Request is answered with `414` |
 | `redirectRegex` target | 4 times the length of the requested URL, but at least 65,536 bytes | Request is answered with `414` |
-| Matching regexes and `Query` rules | 4 million steps each for finding the route, for `redirectRegex`, and for rewriting the path, over all routers and middlewares involved. That is about 60 regex alternatives followed at every character of a 64 KiB path, or 2,000 at every character of a 2 KiB path; typical regexes follow up to 20 | Request is answered with `414`, TCP connection is closed |
+| Regexes and `Query` rules when finding the route | See [below](#regex-limits) | Request is answered with `414`, or `431` if header values took most of the work; a TCP connection is closed |
+| Regexes that rewrite the path, and `redirectRegex` | See [below](#regex-limits) | Request is answered with `414` |
+| `authResponseHeadersRegex` of `forwardAuth` | See [below](#regex-limits) | Request is answered with `502` |
 | `replacePathRegex` and `redirectRegex` `replacement` | References to 64 different groups. A letter or digit outside ASCII directly after `$1` or `$name` is invalid, write `${1}` or `${name}` | Router answers `500` |
 | `rateLimit` `sourceCriterion.requestHeaderName` | 256 bytes | Router answers `500` |
 | `Host` set through `customRequestHeaders` | 260 bytes | Ignored, the client's `Host` is forwarded |
@@ -68,6 +70,15 @@ Limits on single settings (all routers):
 | `healthCheck.headers` | 8 KiB, counting 32 bytes extra per entry | Further entries are skipped |
 
 Replacements follow Go's `Regexp.Expand`, as in Traefik: `$name` takes all letters, digits and underscores that follow, so `$1abc` means `${1abc}`, which is empty unless a group has that name. Write `${1}abc` instead.
+
+### Regex Limits
+
+Matching takes one step of about 2 ns for each alternative a regex follows at each character. A request that needs more steps than this is rejected, because it is not known which router it belongs to or what its path becomes; no other router is tried. The first time, and then at most once a minute, a warning names the router whose regex reached the limit.
+
+- **Finding the route** may take 40 million steps for all routers tried, about 0.1 s. Steps beyond 10 per byte of input, which simple regexes such as `/admin` (3), `.*\.php` (7) or `(?i)bot|crawler|spider` (9) do not need, are limited to 4 million in total. So 500 routers with such regexes can handle an 8 KiB path or header, while a single regex like `(a{1000}){4}b` fails on a path of a few KiB.
+- **Rewriting the path** with all `replacePathRegex` and `stripPrefixRegex` middlewares of a router, and `redirectRegex`, may take 4 million steps each.
+
+If ordinary requests reach the limit, put `Host(...)` in the rule, so that only routers for that host are tried, anchor the regexes with `^`, or use `PathPrefix`.
 
 ## Not Supported
 
