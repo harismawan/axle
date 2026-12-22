@@ -1966,6 +1966,8 @@ mod tests {
                 fingerprint: fingerprint.into(),
             }))
         };
+        let limit =
+            |amount| CompiledTcpMiddleware::InFlightConn(Arc::new(TcpInFlightLimiter::new(amount)));
         // Built anew each time, so that equal values are not one allocation.
         let route = || {
             TcpRoute::new(TcpRouteSpec {
@@ -1978,7 +1980,7 @@ mod tests {
                 sticky_ip: false,
                 tls_mode: TcpTlsMode::Terminate,
                 tls_auth: auth("a", true),
-                middlewares: [allow("10.0.0.0/8")].into(),
+                middlewares: [allow("10.0.0.0/8"), limit(1)].into(),
                 transport: transport("a"),
                 weights: weights(1),
             })
@@ -2013,10 +2015,18 @@ mod tests {
         });
         with("no tls_options", &|r| r.tls_options = None);
         with("middlewares", &|r| {
-            r.middlewares = [allow("10.0.0.0/9")].into()
+            r.middlewares = [allow("10.0.0.0/9"), limit(1)].into()
+        });
+        with("inFlightConn amount", &|r| {
+            r.middlewares = [allow("10.0.0.0/8"), limit(2)].into()
         });
         with("more middlewares", &|r| {
-            r.middlewares = [allow("10.0.0.0/8"), CompiledTcpMiddleware::RejectAll].into()
+            r.middlewares = [
+                allow("10.0.0.0/8"),
+                limit(1),
+                CompiledTcpMiddleware::RejectAll,
+            ]
+            .into()
         });
         with("transport", &|r| r.transport = transport("b"));
         with("weights", &|r| r.weights = weights(2));

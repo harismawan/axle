@@ -2553,4 +2553,26 @@ mod tests {
         assert!(load_client_ca_verifier(std::slice::from_ref(&entry), true, &files).is_err());
         let _ = std::fs::remove_file(&path);
     }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn host_tls_entry_comparison_notices_every_change() {
+        let entry = |host: &str, min_tls13| PerHostTlsEntry {
+            host: host.into(),
+            options: Arc::new(TlsServerOptions {
+                min_tls13,
+                ..Default::default()
+            }),
+        };
+        let entries = || vec![entry("a.example.com", false), entry("b.example.com", false)];
+        assert!(same_host_tls_entries(&entries(), &entries()));
+        let changed = |change: &dyn Fn(&mut Vec<PerHostTlsEntry>)| {
+            let mut other = entries();
+            change(&mut other);
+            !same_host_tls_entries(&entries(), &other) && !same_host_tls_entries(&other, &entries())
+        };
+        assert!(changed(&|e| e[1].host = "c.example.com".into()), "host");
+        assert!(changed(&|e| e[1] = entry("b.example.com", true)), "options");
+        assert!(changed(&|e| e.truncate(1)), "length");
+    }
 }
