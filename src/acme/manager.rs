@@ -7,8 +7,8 @@ use crate::acme::client::{AcmeChallengeType, AcmeClient, AcmeIssueOptions};
 use crate::acme::crypto::AcmeEabConfig;
 use crate::acme::dns::{Dns01Provider, DEFAULT_DNS_PROPAGATION_DELAY};
 use crate::acme::storage::{
-    export_traefik_acme_json, parse_cert_metadata, san_list_covers_domain, AcmeStorage,
-    StoredAccountMeta, StoredCert,
+    export_traefik_acme_json, parse_cert_metadata, san_list_covers_domain, unix_now, AcmeStorage,
+    StoredAccountMeta, StoredCert, RENEWAL_WINDOW,
 };
 use crate::proxy::l7::client::UpstreamClient;
 use crate::server::TlsAcceptorHolder;
@@ -24,14 +24,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 use tracing::{debug, info, warn};
 
 const RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60); // 1 hour
 /// A certificate that was replaced in the configuration but is still served stands in for its hosts
-/// until it has this long left. That is enough for the hourly check to order an ACME certificate for
-/// them, and no order is made while the operator is still replacing files.
+/// until it has this long left, or a third of its lifetime. That is enough to order an ACME
+/// certificate for them, and no order is made while the operator is still replacing files.
 const HELD_CERT_RESERVE: Duration = Duration::from_secs(24 * 60 * 60);
 const FAILURE_BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(3600);
@@ -817,11 +817,10 @@ impl AcmeManager {
         self.wake_worker(orders_changed, file_certs_changed);
     }
 
-    /// Let the ACME worker look at the orders now, instead of at its next hourly check, if there may
-    /// be something to issue: new orders, or hosts that lost the file certificate they had.
+    /// Let the ACME worker look at the orders again now. It sleeps until the next certificate is due,
+    /// which these changes may have brought forward.
     fn wake_worker(&self, orders_changed: bool, file_certs_changed: bool) {
-        if self.cfg.enabled && (orders_changed || file_certs_changed && self.has_uncovered_order())
-        {
+        if self.cfg.enabled && (orders_changed || file_certs_changed) {
             self.notify.notify_one();
         }
     }
@@ -870,19 +869,13 @@ impl AcmeManager {
             );
             self.rebuild_with(&mut tracked, &files);
         }
-        drop(tracked);
-        self.wake_worker(false, certificate_expired);
     }
 
     /// Whether a certificate that is being served has expired while a valid one is loaded, which may
     /// have been left out in favor of it. Rebuilding drops the expired one, so this is true only once
     /// for each. Without a valid one, expiry alone changes nothing.
     fn live_certificate_expired(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if now < self.live_until.load(Ordering::Acquire) {
+        if unix_now().as_secs() < self.live_until.load(Ordering::Acquire) {
             return false;
         }
         let certs = self.certs.read();
@@ -1138,32 +1131,31 @@ impl AcmeManager {
         per_host
     }
 
-    fn is_order_covered(&self, order: &DesiredCertOrder) -> bool {
+    /// Until when, in Unix seconds, no certificate has to be ordered for the hosts of `order`. `None`
+    /// if one is due now.
+    fn covered_until(&self, order: &DesiredCertOrder) -> Option<u64> {
+        let now = unix_now().as_secs();
         let certs = self.certs.read();
         let file_certs = self.file_certs.read();
-        order.all_domains().iter().all(|needed| {
+        let covered_until = |needed: &String| {
             let covers = |c: &StoredCert| san_list_covers_domain(&c.sans, needed);
-            let mut served = certs
-                .values()
-                .filter(|c| !c.is_expired() && covers(c))
-                .peekable();
+            let is_served = |c: &&StoredCert| c.not_after_unix > now && covers(c);
             // A held certificate is not served for this name if there is any other.
-            let held_is_served = served.peek().is_none();
-            served.any(|c| !c.needs_renewal())
-                || file_certs.served.iter().any(|f| {
-                    let usable = if f.is_held() {
-                        held_is_served && !f.cert.expires_within(HELD_CERT_RESERVE)
-                    } else {
-                        !f.cert.is_expired()
-                    };
-                    usable && covers(&f.cert)
-                })
-        })
-    }
-
-    fn has_uncovered_order(&self) -> bool {
-        let orders = self.desired_orders.read();
-        orders.iter().any(|order| !self.is_order_covered(order))
+            let held_is_served = !certs.values().any(|c| is_served(&c));
+            let renewals = certs
+                .values()
+                .filter(is_served)
+                .map(|c| c.renewal_time(RENEWAL_WINDOW));
+            let files = file_certs.served.iter().filter(|f| covers(&f.cert));
+            let files = files.filter_map(|f| match f.is_held() {
+                true => held_is_served.then(|| f.cert.renewal_time(HELD_CERT_RESERVE)),
+                false => Some(f.cert.not_after_unix),
+            });
+            renewals.chain(files).filter(|until| *until > now).max()
+        };
+        let domains = order.all_domains();
+        let until: Option<Vec<u64>> = domains.iter().map(covered_until).collect();
+        until?.into_iter().min()
     }
 
     /// Run the background ACME issuance and renewal worker until `shutdown` fires.
@@ -1190,30 +1182,22 @@ impl AcmeManager {
         loop {
             let orders: Vec<DesiredCertOrder> =
                 self.desired_orders.read().iter().cloned().collect();
-            let any_uncovered = orders.iter().any(|o| !self.is_order_covered(o));
-            if !any_uncovered {
+            let due: Vec<DesiredCertOrder> = orders
+                .into_iter()
+                .filter(|order| self.covered_until(order).is_none())
+                .collect();
+            if due.is_empty() {
                 init_backoff = None;
                 account_reset_backoff = None;
             }
-            // Prune backoff entries for removed or already-covered orders so `next_backoff_sleep`
-            // never busy-polls every 1s after a failing order is removed or covered by a wildcard/static cert.
-            backoff.retain(|order_key, _| {
-                orders
-                    .iter()
-                    .any(|o| o == order_key && !self.is_order_covered(o))
-            });
-            let pending: Vec<DesiredCertOrder> = orders
+            // Prune backoff entries for removed or already covered orders, so that they do not wake
+            // the worker up again.
+            backoff.retain(|order, _| due.contains(order));
+            let pending: Vec<DesiredCertOrder> = due
                 .into_iter()
-                .filter(|o| {
-                    if self.is_order_covered(o) {
-                        return false;
-                    }
-                    if let Some((retry_at, _)) = backoff.get(o) {
-                        if Instant::now() < *retry_at {
-                            return false;
-                        }
-                    }
-                    true
+                .filter(|order| {
+                    let retry_at = backoff.get(order).map(|(retry_at, _)| *retry_at);
+                    retry_at.is_none_or(|retry_at| Instant::now() >= retry_at)
                 })
                 .collect();
 
@@ -1378,7 +1362,25 @@ impl AcmeManager {
                                                 && c.sans.iter().all(|s| new_sans.contains(s));
                                             !superseded
                                         });
-                                        backoff.remove(&order);
+                                        drop(certs_w);
+                                        let previous = backoff.remove(&order);
+                                        if self.covered_until(&order).is_none() {
+                                            // For example issued for so short a time that it is due
+                                            // for renewal at once. Without this it would be ordered
+                                            // again at every wake-up.
+                                            let next_delay = previous
+                                                .map(|(_, d)| (d * 2).min(FAILURE_BACKOFF_MAX))
+                                                .unwrap_or(FAILURE_BACKOFF_INITIAL);
+                                            warn!(
+                                                domains = ?domains,
+                                                retry_in_secs = next_delay.as_secs(),
+                                                "issued ACME certificate is already due for renewal or does not cover its order; backing off"
+                                            );
+                                            backoff.insert(
+                                                order,
+                                                (Instant::now() + next_delay, next_delay),
+                                            );
+                                        }
                                         self.orders_ok.fetch_add(1, Ordering::Relaxed);
                                         issued_any = true;
                                     }
@@ -1471,27 +1473,29 @@ impl AcmeManager {
                 }
             }
 
-            let next_backoff_sleep = backoff
+            let init_is_failing = had_pending && client.is_none();
+            let mut wake_after: Vec<Duration> = backoff
                 .values()
-                .map(|(t, _)| t.saturating_duration_since(Instant::now()))
-                .chain(
-                    (had_pending && client.is_none())
-                        .then_some(init_backoff)
-                        .flatten()
-                        .map(|(t, _)| t.saturating_duration_since(Instant::now())),
-                )
-                .min();
+                .chain(init_backoff.as_ref().filter(|_| init_is_failing))
+                .map(|(retry_at, _)| retry_at.saturating_duration_since(Instant::now()))
+                .collect();
+            for order in self.desired_orders.read().iter() {
+                match self.covered_until(order) {
+                    Some(until) => {
+                        wake_after.push(Duration::from_secs(until).saturating_sub(unix_now()));
+                    }
+                    None if init_is_failing || backoff.contains_key(order) => {}
+                    // It has become due since the check above.
+                    None => wake_after.push(Duration::ZERO),
+                }
+            }
+            let sleep = wake_after.into_iter().min().unwrap_or(Duration::MAX);
 
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = self.notify.notified() => {}
                 _ = renewal_tick.tick() => {}
-                _ = async {
-                    match next_backoff_sleep {
-                        Some(d) => tokio::time::sleep(d.max(Duration::from_secs(1))).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {}
+                _ = tokio::time::sleep(sleep.max(Duration::from_secs(1))) => {}
             }
         }
     }

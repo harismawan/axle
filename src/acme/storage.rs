@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
-/// Renew certificates when less than 30 days remain before `notAfter`.
+/// Renew certificates when less than 30 days, or a third of their lifetime, remain before `notAfter`.
 pub const RENEWAL_WINDOW: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Maximum `acme.json` size read during merge-preserving write-back (16 MiB).
@@ -55,6 +55,7 @@ pub struct StoredCert {
     pub sans: Vec<String>,
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
+    pub not_before_unix: u64,
     pub not_after_unix: u64,
     /// Optional Traefik `certificatesResolver` name associated with this ACME certificate.
     pub resolver: Option<String>,
@@ -69,6 +70,7 @@ impl std::fmt::Debug for StoredCert {
             .field("sans", &self.sans)
             .field("cert_pem_bytes", &self.cert_pem.len())
             .field("key_pem", &"[REDACTED]")
+            .field("not_before_unix", &self.not_before_unix)
             .field("not_after_unix", &self.not_after_unix)
             .field("resolver", &self.resolver)
             .finish()
@@ -82,25 +84,27 @@ impl Drop for StoredCert {
 }
 
 impl StoredCert {
-    pub fn needs_renewal(&self) -> bool {
-        self.expires_within(RENEWAL_WINDOW)
+    /// When to renew this certificate, in Unix seconds: `at_most` before it expires, but not before
+    /// two thirds of its lifetime are over.
+    pub(crate) fn renewal_time(&self, at_most: Duration) -> u64 {
+        let lifetime = self.not_after_unix.saturating_sub(self.not_before_unix);
+        self.not_after_unix - (lifetime / 3).min(at_most.as_secs())
     }
 
-    pub fn expires_within(&self, window: Duration) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        now >= self.not_after_unix.saturating_sub(window.as_secs())
+    pub fn needs_renewal(&self) -> bool {
+        unix_now().as_secs() >= self.renewal_time(RENEWAL_WINDOW)
     }
 
     pub fn is_expired(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        now >= self.not_after_unix
+        unix_now().as_secs() >= self.not_after_unix
     }
+}
+
+/// The system clock as the time since the Unix epoch.
+pub(crate) fn unix_now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -949,12 +953,9 @@ pub fn parse_cert_metadata(cert_pem: &[u8], key_pem: &[u8]) -> Result<StoredCert
     let cert = x509_cert::Certificate::from_der(leaf_der.as_ref())
         .map_err(|e| format!("failed to decode leaf X.509 DER: {e}"))?;
 
-    let not_after_unix = cert
-        .tbs_certificate()
-        .validity()
-        .not_after
-        .to_unix_duration()
-        .as_secs();
+    let validity = cert.tbs_certificate().validity();
+    let not_before_unix = validity.not_before.to_unix_duration().as_secs();
+    let not_after_unix = validity.not_after.to_unix_duration().as_secs();
 
     let mut sans = Vec::new();
     match cert.tbs_certificate().get_extension::<SubjectAltName>() {
@@ -1012,6 +1013,7 @@ pub fn parse_cert_metadata(cert_pem: &[u8], key_pem: &[u8]) -> Result<StoredCert
         sans,
         cert_pem: cert_pem.to_vec(),
         key_pem: key_pem.to_vec(),
+        not_before_unix,
         not_after_unix,
         resolver: None,
     })
@@ -1126,6 +1128,40 @@ fn write_atomic(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_time_depends_on_the_lifetime() {
+        const DAY: u64 = 24 * 60 * 60;
+        let pair = rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
+        let mut cert = parse_cert_metadata(
+            pair.cert.pem().as_bytes(),
+            pair.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        assert!(cert.not_before_unix < cert.not_after_unix);
+        let start = 20_000 * DAY;
+        for (lifetime, at_most, left) in [
+            (398 * DAY, 30 * DAY, 30 * DAY),
+            (90 * DAY, 30 * DAY, 30 * DAY),
+            (45 * DAY, 30 * DAY, 15 * DAY),
+            (6 * DAY, 30 * DAY, 2 * DAY),
+            (3 * 3600, 30 * DAY, 3600),
+            (6 * DAY, DAY, DAY),
+            (DAY, DAY, 8 * 3600),
+            (0, 30 * DAY, 0),
+        ] {
+            cert.not_before_unix = start;
+            cert.not_after_unix = start + lifetime;
+            assert_eq!(
+                cert.renewal_time(Duration::from_secs(at_most)),
+                start + lifetime - left,
+                "{lifetime}"
+            );
+        }
+        // Not valid at any time.
+        cert.not_after_unix = start - 1;
+        assert_eq!(cert.renewal_time(RENEWAL_WINDOW), start - 1);
+    }
 
     #[test]
     fn imports_traefik_acme_json_leniently_and_persists_certs_with_0600_keys() {
