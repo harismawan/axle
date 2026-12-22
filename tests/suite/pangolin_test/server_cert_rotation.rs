@@ -411,6 +411,7 @@ fn a_valid_certificate_takes_over_when_the_one_served_expires() {
     let only = Certs::new("takes_over_only", None);
     let expired = only.write_pair("short", &pair_expiring_in(A, left));
     only.configure(&["short"]);
+    let last_created = std::time::Instant::now();
 
     let generations: Vec<_> = cases.iter().map(|(_, c, _)| c.generation()).collect();
     for ((source, c, _), generation) in cases.iter().zip(&generations) {
@@ -418,7 +419,7 @@ fn a_valid_certificate_takes_over_when_the_one_served_expires() {
         assert!(started.elapsed() < left, "too slow to test this");
         assert_eq!(c.generation(), *generation, "{source}: not yet");
     }
-    std::thread::sleep(left + Duration::from_secs(1) - started.elapsed());
+    std::thread::sleep(left + Duration::from_secs(1) - last_created.elapsed());
     for ((source, c, valid), generation) in cases.iter().zip(generations) {
         for _ in 0..3 {
             c.manager.refresh_client_cas();

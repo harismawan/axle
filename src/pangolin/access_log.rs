@@ -713,7 +713,8 @@ pub(crate) fn redact_header_value<'a>(name: &HeaderName, value: &'a str) -> Cow<
 }
 
 /// Whether an `@` in `text`, which has no spaces, can belong to credentials, and not to an e-mail
-/// address after the path of a URL as in `+http://host:80/bot;me@host`. In doubt it does. The input
+/// address after the path of a URL as in `+http://host:80/bot;me@host`. Credentials in an invalid
+/// URL can look just like that, for example `http://u:12/3@host`, and are not recognized. The input
 /// comes from clients, so this has to stay linear.
 fn has_url_credentials(text: &str) -> bool {
     let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
@@ -1250,6 +1251,15 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_header_value(&USER_AGENT, value), expected);
+        }
+        for not_recognized in [
+            "Bot http://u:12/3@bot.example",
+            "Bot http://u:1 2@bot.example",
+        ] {
+            assert_eq!(
+                redact_header_value(&USER_AGENT, not_recognized),
+                not_recognized
+            );
         }
         let long = format!("{} http://u:SEC RET@bot.example/", "x".repeat(2048));
         assert_eq!(
