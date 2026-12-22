@@ -73,6 +73,7 @@ pub struct PangolinControllerConfig {
     pub tracing: TracingConfig,
     pub tls_enabled: bool,
     pub acme: AcmeManagerConfig,
+    pub default_rule_syntax: crate::pangolin::rule::RuleSyntax,
 }
 
 impl std::fmt::Debug for PangolinControllerConfig {
@@ -290,6 +291,7 @@ pub fn spawn_pangolin_reconciler(
         allow_raw_resources: cfg.allow_raw_resources,
         tcp_entrypoints: cfg.tcp_entrypoints.clone(),
         udp_entrypoints: cfg.udp_entrypoints.clone(),
+        default_rule_syntax: cfg.default_rule_syntax,
     };
 
     let per_host_tls_holder = Arc::new(ArcSwap::from_pointee(None));

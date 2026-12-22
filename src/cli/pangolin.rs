@@ -35,6 +35,7 @@ Options:
   --https-entrypoint <NAME>             Traefik HTTPS entryPoint name [default: websecure]
   --web-middlewares <NAME,...>          Middlewares prepended to every HTTP entryPoint router
   --websecure-middlewares <NAME,...>    Middlewares prepended to every HTTPS entryPoint router (e.g. crowdsec@file)
+  --default-rule-syntax <v2|v3>         Rule syntax for routers without ruleSyntax (matches Traefik core.defaultRuleSyntax) [default: v3]
   --allow-encoded-slash                 Allow %2F/%2f in request paths (matches Traefik allowEncodedSlash; still blocks .. traversal)
   --access-log-file <PATH>              Write Traefik-format JSON Lines access logs for CrowdSec log parser
   --acme-email <EMAIL>                  Let's Encrypt registration email [default: $ACME_EMAIL]
@@ -107,6 +108,7 @@ pub(crate) struct PangolinCliArgs {
     pub web_middlewares: Vec<String>,
     pub websecure_middlewares: Vec<String>,
     pub allow_encoded_slash: bool,
+    pub default_rule_syntax: axle::pangolin::rule::RuleSyntax,
     pub access_log_file: Option<PathBuf>,
     pub acme_email: String,
     pub acme_storage: PathBuf,
@@ -407,6 +409,7 @@ pub(super) fn parse_pangolin_flags(
     let mut web_middlewares = Vec::new();
     let mut websecure_middlewares = Vec::new();
     let mut allow_encoded_slash = false;
+    let mut default_rule_syntax = axle::pangolin::rule::RuleSyntax::V3;
     let mut access_log_file = None;
     let mut acme_email = std::env::var("ACME_EMAIL").unwrap_or_default();
     let mut acme_storage = PathBuf::from(
@@ -564,6 +567,13 @@ pub(super) fn parse_pangolin_flags(
             "--websecure-middlewares" => {
                 let v = next_val("--websecure-middlewares")?;
                 extend_csv(&mut websecure_middlewares, &v);
+            }
+            "--default-rule-syntax" => {
+                let v = next_val("--default-rule-syntax")?;
+                default_rule_syntax = axle::pangolin::rule::RuleSyntax::parse(&v).map_err(|e| {
+                    eprintln!("error: invalid --default-rule-syntax: {e}");
+                    2
+                })?;
             }
             "--access-log-file" => {
                 access_log_file = Some(PathBuf::from(next_os_val("--access-log-file")?));
@@ -801,6 +811,7 @@ pub(super) fn parse_pangolin_flags(
         web_middlewares,
         websecure_middlewares,
         allow_encoded_slash,
+        default_rule_syntax,
         access_log_file,
         acme_email,
         acme_storage,

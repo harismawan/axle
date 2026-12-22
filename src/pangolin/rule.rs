@@ -4,8 +4,37 @@ use http::{HeaderMap, Method};
 use ipnet::IpNet;
 use std::net::IpAddr;
 
-/// Compiled Traefik v3 routing rule expression (`Host`, `HostRegexp`, `Path`, `PathPrefix`,
-/// `PathRegexp`, `ClientIP`, `Headers`, `HeadersRegexp`, `Method`, `Query`, `QueryRegexp`,
+/// Traefik router `ruleSyntax` (`v3` default; `v2` enables Go `gorilla/mux` templates such as
+/// `HostRegexp(`{sub:[a-z]+}.example.com`)`, `HostHeader`, and multi-pair `Query`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuleSyntax {
+    V2,
+    #[default]
+    V3,
+}
+
+impl RuleSyntax {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            s if s.eq_ignore_ascii_case("v3") => Ok(Self::V3),
+            s if s.eq_ignore_ascii_case("v2") => Ok(Self::V2),
+            other => Err(format!(
+                "unsupported ruleSyntax '{other}' (expected 'v2' or 'v3')"
+            )),
+        }
+    }
+
+    /// Resolve a router-level `ruleSyntax` override against the static default.
+    pub fn resolve(router_value: Option<&str>, default: Self) -> Result<Self, String> {
+        match router_value.map(str::trim) {
+            None | Some("") => Ok(default),
+            Some(v) => Self::parse(v),
+        }
+    }
+}
+
+/// Compiled Traefik routing rule expression (`Host`, `HostRegexp`, `Path`, `PathPrefix`,
+/// `PathRegexp`, `ClientIP`, `Header`, `HeaderRegexp`, `Method`, `Query`, `QueryRegexp`,
 /// combined with `&&`, `||`, `!`, and parentheses).
 #[derive(Debug, Clone)]
 pub struct TraefikRule {
@@ -49,7 +78,13 @@ impl BoolRuleAst for RuleExpr {
 impl TraefikRule {
     /// Parse and compile a Traefik v3 router rule string.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let expr = parse_bool_rule(raw, "Traefik rule", compile_matcher)?;
+        Self::parse_with_syntax(raw, RuleSyntax::V3)
+    }
+
+    pub fn parse_with_syntax(raw: &str, syntax: RuleSyntax) -> Result<Self, String> {
+        let expr = parse_bool_rule(raw, "Traefik rule", |name, args| {
+            compile_matcher(name, args, syntax)
+        })?;
         Ok(Self {
             raw: raw.to_string(),
             expr,
@@ -839,16 +874,188 @@ where
     }
 }
 
-fn compile_matcher(name: &str, args: Vec<String>) -> Result<RuleExpr, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuxTemplateKind {
+    Host,
+    Path,
+    Query,
+}
+
+const MAX_MUX_TEMPLATE_LEN: usize = 1024;
+
+/// Convert a Traefik v2 (`gorilla/mux`) route template such as `{sub:[a-z]+}.example.com` or
+/// `/users/{id:[0-9]+}` into an unanchored regex body, returning whether it contained variables.
+/// Literal text is escaped; `{name}` uses mux's default variable pattern for `kind`.
+pub(crate) fn mux_template_to_regex(
+    tpl: &str,
+    kind: MuxTemplateKind,
+) -> Result<(String, bool), String> {
+    if tpl.len() > MAX_MUX_TEMPLATE_LEN {
+        return Err(format!(
+            "v2 route template exceeds {MAX_MUX_TEMPLATE_LEN} bytes"
+        ));
+    }
+    let default_pattern = match kind {
+        MuxTemplateKind::Host => "[^.]+",
+        MuxTemplateKind::Path => "[^/]+",
+        MuxTemplateKind::Query => ".*",
+    };
+    let mut out = String::with_capacity(tpl.len() + 8);
+    let mut has_vars = false;
+    let mut chars = tpl.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        match c {
+            '{' => {
+                let mut depth = 1usize;
+                let mut end = None;
+                for (idx, ch) in chars.by_ref() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let end = end.ok_or_else(|| format!("unbalanced braces in v2 template '{tpl}'"))?;
+                let inner = &tpl[start + 1..end];
+                let (var_name, pattern) = match inner.split_once(':') {
+                    Some((n, p)) => (n, p),
+                    None => (inner, default_pattern),
+                };
+                if var_name.trim().is_empty() {
+                    return Err(format!("missing variable name in v2 template '{tpl}'"));
+                }
+                if pattern.is_empty() {
+                    return Err(format!("empty variable pattern in v2 template '{tpl}'"));
+                }
+                out.push_str("(?:");
+                out.push_str(pattern);
+                out.push(')');
+                has_vars = true;
+            }
+            '}' => return Err(format!("unbalanced braces in v2 template '{tpl}'")),
+            '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '^' | '$' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            other => out.push(other),
+        }
+    }
+    Ok((out, has_vars))
+}
+
+fn compile_v2_path_matcher(
+    name: &str,
+    args: Vec<String>,
+    prefix: bool,
+) -> Result<RuleExpr, String> {
+    let mut literals = Vec::new();
+    let mut regexes = Vec::new();
+    for raw in args {
+        if raw.is_empty() {
+            return Err(format!("{name} matcher argument must not be empty"));
+        }
+        let (body, has_vars) = mux_template_to_regex(&raw, MuxTemplateKind::Path)?;
+        if !has_vars {
+            literals.push(raw);
+            continue;
+        }
+        let pattern = if prefix {
+            format!("^{body}")
+        } else {
+            format!("^{body}$")
+        };
+        regexes
+            .push(SimpleRegex::new(&pattern).map_err(|e| format!("invalid {name} '{raw}': {e}"))?);
+    }
+    let literal_expr = match (literals.is_empty(), prefix) {
+        (true, _) => None,
+        (false, true) => Some(RuleExpr::PathPrefix(literals)),
+        (false, false) => Some(RuleExpr::Path(literals)),
+    };
+    let regex_expr = (!regexes.is_empty()).then_some(RuleExpr::PathRegexp(regexes));
+    Ok(match (literal_expr, regex_expr) {
+        (Some(l), Some(r)) => RuleExpr::Or(vec![l, r]),
+        (Some(l), None) => l,
+        (None, Some(r)) => r,
+        (None, None) => return Err(format!("{name} matcher requires an argument")),
+    })
+}
+
+fn compile_v2_query_matcher(args: Vec<String>) -> Result<RuleExpr, String> {
+    let mut items = Vec::with_capacity(args.len());
+    for raw in args {
+        let (key, value) = match raw.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v)),
+            None => (raw.clone(), None),
+        };
+        if key.is_empty() {
+            return Err(format!("invalid v2 Query pair '{raw}'"));
+        }
+        let expr = match value {
+            Some(v) if v.contains('{') => {
+                let (body, _) = mux_template_to_regex(v, MuxTemplateKind::Query)?;
+                let pattern = SimpleRegex::new(&format!("^{body}$"))
+                    .map_err(|e| format!("invalid Query template '{raw}': {e}"))?;
+                RuleExpr::QueryRegexp { key, pattern }
+            }
+            Some(v) if !v.is_empty() => RuleExpr::Query {
+                key,
+                value: Some(v.to_string()),
+            },
+            _ => RuleExpr::Query { key, value: None },
+        };
+        items.push(expr);
+    }
+    Ok(if items.len() == 1 {
+        items.pop().unwrap()
+    } else {
+        RuleExpr::And(items)
+    })
+}
+
+fn compile_host_matcher(args: Vec<String>) -> RuleExpr {
+    RuleExpr::Host(
+        args.into_iter()
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .collect(),
+    )
+}
+
+pub(crate) fn compile_v2_host_regexes(
+    args: Vec<String>,
+    matcher_name: &str,
+) -> Result<Vec<SimpleRegex>, String> {
+    let mut compiled = Vec::with_capacity(args.len());
+    for raw in args {
+        let (body, _) = mux_template_to_regex(raw.trim(), MuxTemplateKind::Host)?;
+        let re = SimpleRegex::new(&format!("(?i)^{body}$"))
+            .map_err(|e| format!("invalid {matcher_name} '{raw}': {e}"))?;
+        compiled.push(re);
+    }
+    Ok(compiled)
+}
+
+fn compile_matcher(name: &str, args: Vec<String>, syntax: RuleSyntax) -> Result<RuleExpr, String> {
     if args.is_empty() {
         return Err(format!("matcher '{name}' requires at least one argument"));
     }
+    let v2 = syntax == RuleSyntax::V2;
     match name {
-        "Host" => Ok(RuleExpr::Host(
-            args.into_iter()
-                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-                .collect(),
-        )),
+        "Host" => Ok(compile_host_matcher(args)),
+        "HostHeader" if v2 => Ok(compile_host_matcher(args)),
+        "HostRegexp" if v2 => Ok(RuleExpr::HostRegexp(compile_v2_host_regexes(
+            args,
+            "HostRegexp",
+        )?)),
+        "Path" if v2 => compile_v2_path_matcher(name, args, false),
+        "PathPrefix" if v2 => compile_v2_path_matcher(name, args, true),
+        "Query" if v2 => compile_v2_query_matcher(args),
         "HostRegexp" => Ok(RuleExpr::HostRegexp(compile_ci_host_regexes(
             args,
             "HostRegexp",
@@ -884,21 +1091,21 @@ fn compile_matcher(name: &str, args: Vec<String>) -> Result<RuleExpr, String> {
             }
             Ok(RuleExpr::Method(methods))
         }
-        "Headers" => {
+        "Header" | "Headers" => {
             if args.len() != 2 {
-                return Err("Headers matcher requires exactly 2 arguments".to_string());
+                return Err(format!("{name} matcher requires exactly 2 arguments"));
             }
             Ok(RuleExpr::Headers {
                 name: args[0].to_ascii_lowercase(),
                 value: args[1].clone(),
             })
         }
-        "HeadersRegexp" => {
+        "HeaderRegexp" | "HeadersRegexp" => {
             if args.len() != 2 {
-                return Err("HeadersRegexp matcher requires exactly 2 arguments".to_string());
+                return Err(format!("{name} matcher requires exactly 2 arguments"));
             }
             let re = SimpleRegex::new(&args[1])
-                .map_err(|e| format!("invalid HeadersRegexp '{}': {e}", args[1]))?;
+                .map_err(|e| format!("invalid {name} '{}': {e}", args[1]))?;
             Ok(RuleExpr::HeadersRegexp {
                 name: args[0].to_ascii_lowercase(),
                 pattern: re,
@@ -1019,6 +1226,113 @@ mod tests {
         // Bogus regex suffix is NOT extracted as an ACME domain
         let alt_host = TraefikRule::parse(r"HostRegexp(`^[^.]+\.(foo|bar)\.com$`)").unwrap();
         assert!(alt_host.extract_domains().is_empty());
+    }
+
+    #[test]
+    fn v3_header_matchers_and_legacy_aliases() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-tenant", "acme".parse().unwrap());
+        for raw in [
+            "Header(`X-Tenant`, `acme`)",
+            "Headers(`X-Tenant`, `acme`)",
+            "HeaderRegexp(`X-Tenant`, `^ac.*$`)",
+            "HeadersRegexp(`X-Tenant`, `^ac.*$`)",
+        ] {
+            let rule = TraefikRule::parse(raw).unwrap();
+            assert!(
+                rule.matches(None, &Method::GET, "/", &hdrs, None, ip),
+                "{raw}"
+            );
+            assert!(
+                !rule.matches(None, &Method::GET, "/", &HeaderMap::new(), None, ip),
+                "{raw}"
+            );
+        }
+        assert!(TraefikRule::parse("Header(`X-Tenant`)").is_err());
+        assert!(TraefikRule::parse("HostHeader(`a.example.com`)").is_err());
+    }
+
+    #[test]
+    fn v2_rule_syntax_compiles_mux_templates() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let hdrs = HeaderMap::new();
+        let parse = |raw: &str| TraefikRule::parse_with_syntax(raw, RuleSyntax::V2).unwrap();
+
+        let host = parse("HostRegexp(`{sub:[a-z]+}.example.com`)");
+        assert!(host.matches(Some("App.example.com"), &Method::GET, "/", &hdrs, None, ip));
+        assert!(!host.matches(Some("a1.example.com"), &Method::GET, "/", &hdrs, None, ip));
+        assert!(!host.matches(Some("a.b.example.com"), &Method::GET, "/", &hdrs, None, ip));
+        assert_eq!(host.extract_domains(), Vec::<String>::new());
+        let default_var = parse("HostRegexp(`{sub}.example.com`)");
+        assert_eq!(default_var.extract_domains(), vec!["*.example.com"]);
+        assert!(default_var.matches_host_only("x.example.com"));
+
+        let path = parse("Path(`/users/{id:[0-9]+}`)");
+        assert!(path.matches(None, &Method::GET, "/users/42", &hdrs, None, ip));
+        assert!(!path.matches(None, &Method::GET, "/users/42/x", &hdrs, None, ip));
+        assert!(!path.matches(None, &Method::GET, "/users/abc", &hdrs, None, ip));
+
+        let prefix = parse("PathPrefix(`/static`, `/t/{tenant}/`)");
+        assert!(prefix.matches(None, &Method::GET, "/static/app.js", &hdrs, None, ip));
+        assert!(prefix.matches(None, &Method::GET, "/t/acme/home", &hdrs, None, ip));
+        assert!(!prefix.matches(None, &Method::GET, "/t/acme", &hdrs, None, ip));
+
+        let literal_dot = parse("Path(`/a.b`)");
+        assert!(literal_dot.matches(None, &Method::GET, "/a.b", &hdrs, None, ip));
+        assert!(!literal_dot.matches(None, &Method::GET, "/axb", &hdrs, None, ip));
+
+        let alias = parse("HostHeader(`a.example.com`, `b.example.com`)");
+        assert_eq!(
+            alias.required_exact_hosts(),
+            Some(vec![
+                "a.example.com".to_string(),
+                "b.example.com".to_string()
+            ])
+        );
+
+        let query = parse("Query(`mobile=true`, `id={id:[0-9]+}`, `debug`)");
+        assert!(query.matches(
+            None,
+            &Method::GET,
+            "/",
+            &hdrs,
+            Some("debug=1&mobile=true&id=7"),
+            ip
+        ));
+        assert!(!query.matches(None, &Method::GET, "/", &hdrs, Some("mobile=true&id=7"), ip));
+        assert!(!query.matches(
+            None,
+            &Method::GET,
+            "/",
+            &hdrs,
+            Some("debug&mobile=true&id=x"),
+            ip
+        ));
+
+        for bad in [
+            "HostRegexp(`{sub:[a-z]+.example.com`)",
+            "Path(`/a}`)",
+            "Path(`/{:x}`)",
+        ] {
+            assert!(
+                TraefikRule::parse_with_syntax(bad, RuleSyntax::V2).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_syntax_resolution() {
+        assert_eq!(
+            RuleSyntax::resolve(None, RuleSyntax::V2).unwrap(),
+            RuleSyntax::V2
+        );
+        assert_eq!(
+            RuleSyntax::resolve(Some(" V3 "), RuleSyntax::V2).unwrap(),
+            RuleSyntax::V3
+        );
+        assert!(RuleSyntax::resolve(Some("v1"), RuleSyntax::V3).is_err());
     }
 
     #[test]

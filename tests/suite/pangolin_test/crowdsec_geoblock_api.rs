@@ -279,6 +279,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
     let state = axle::proxy::l7::GatewayState::from_pangolin(
@@ -702,6 +703,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
     let state = axle::proxy::l7::GatewayState::from_pangolin(
@@ -1037,6 +1039,7 @@ http:
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
 
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
@@ -1257,6 +1260,7 @@ async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
         },
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -1404,6 +1408,7 @@ async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
         },
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let handles2 = spawn_pangolin_reconciler(ctrl_cfg2, stop_rx2).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles2.reconciled.notified())
@@ -1644,6 +1649,7 @@ http:
         },
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
@@ -2063,6 +2069,7 @@ async fn test_pangolin_traefik_prometheus_metrics_certs_and_reload_pruning() {
         },
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
@@ -2367,6 +2374,7 @@ http:
             import_traefik_acme: None,
             ..Default::default()
         },
+        default_rule_syntax: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();

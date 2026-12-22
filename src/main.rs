@@ -421,6 +421,7 @@ async fn main() -> ExitCode {
                     dns_propagation_delay: cli.acme_dns_propagation_delay,
                     eab: cli.acme_eab,
                 },
+                default_rule_syntax: cli.default_rule_syntax,
             };
 
             if ctrl_cfg.insecure_skip_verify {

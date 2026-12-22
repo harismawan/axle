@@ -65,6 +65,7 @@ fn test_tcp_rule_parsing_matching_priority_and_acme_domains() {
         allow_raw_resources: true,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     assert!(
@@ -164,6 +165,7 @@ async fn test_multi_sni_tcp_passthrough_and_fallback_on_single_port() {
         allow_raw_resources: true,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let l4_mgr = axle::proxy::l4::L4Manager::with_workers(
@@ -283,6 +285,7 @@ async fn test_websecure_443_tls_passthrough_coexists_with_l7_https() {
         allow_raw_resources: true,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     assert_eq!(tr.https_tcp_passthrough.len(), 1);
@@ -444,6 +447,7 @@ async fn test_tcp_tls_termination_decrypts_to_plaintext_backend() {
         traefik_api: false,
         traefik_api_listen: None,
         traefik_metrics: false,
+        default_rule_syntax: Default::default(),
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -575,6 +579,7 @@ async fn test_tcp_middlewares_ip_allow_list_inflight_conn_and_unknown_fail_close
         allow_raw_resources: true,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let l4_mgr = axle::proxy::l4::L4Manager::with_workers(
@@ -793,6 +798,7 @@ async fn test_custom_tcp_udp_entrypoints_and_l4_access_logs() {
         traefik_api: false,
         traefik_api_listen: None,
         traefik_metrics: false,
+        default_rule_syntax: Default::default(),
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -1085,6 +1091,7 @@ async fn test_tcp_tls_termination_per_route_mtls_fail_closed_and_l7_isolation() 
         traefik_api: false,
         traefik_api_listen: None,
         traefik_metrics: false,
+        default_rule_syntax: Default::default(),
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -1295,6 +1302,7 @@ async fn test_websecure_passthrough_rejects_wildcard_and_plaintext_on_negated_sn
         allow_raw_resources: true,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     assert_eq!(
@@ -1440,6 +1448,7 @@ tcp:
         allow_raw_resources: true,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
 

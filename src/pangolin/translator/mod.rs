@@ -47,7 +47,7 @@ use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };
 use crate::pangolin::regex::SimpleRegex;
-use crate::pangolin::rule::TraefikRule;
+use crate::pangolin::rule::{RuleSyntax, TraefikRule};
 use crate::pangolin::tcp_rule::TraefikTcpRule;
 use crate::pangolin::traefik_types::{
     strip_provider_suffix, TraefikCircuitBreaker, TraefikDynamicConfig, TraefikHealthCheck,
@@ -103,6 +103,8 @@ pub struct TranslatorOptions {
     pub tcp_entrypoints: BTreeMap<String, u16>,
     /// Custom UDP entrypoint name -> port mappings (e.g. `wg=51820`).
     pub udp_entrypoints: BTreeMap<String, u16>,
+    /// Static `core.defaultRuleSyntax` applied to routers without an explicit `ruleSyntax`.
+    pub default_rule_syntax: RuleSyntax,
 }
 
 /// Reusable CrowdSec instances keyed by `(provider_tag, middleware_name)` so unrelated
@@ -186,6 +188,7 @@ pub fn synthesize_dashboard_config(
             ],
             priority: None,
             tls: None,
+            rule_syntax: None,
         },
     );
     routers.insert(
@@ -201,6 +204,7 @@ pub fn synthesize_dashboard_config(
                 options: None,
                 domains: Vec::new(),
             }),
+            rule_syntax: None,
         },
     );
     routers.insert(
@@ -216,6 +220,7 @@ pub fn synthesize_dashboard_config(
                 options: None,
                 domains: Vec::new(),
             }),
+            rule_syntax: None,
         },
     );
 

@@ -64,6 +64,7 @@ http:
         allow_raw_resources: true,
         tcp_entrypoints: BTreeMap::new(),
         udp_entrypoints: BTreeMap::new(),
+        default_rule_syntax: Default::default(),
     };
 
     let out = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
@@ -219,6 +220,7 @@ fn parses_circuit_breaker_expressions_and_rejects_remote_users_file() {
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     assert_eq!(out.gateway_config.endpoints.len(), 2);
@@ -285,6 +287,7 @@ fn test_opts() -> TranslatorOptions {
         allow_raw_resources: true,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     }
 }
 
@@ -1118,4 +1121,55 @@ udp:
         vec!["UDP port 51820 is already owned by @file".to_string()],
         "rejected @http UDP router should only report the @file ownership error"
     );
+}
+
+#[test]
+fn router_rule_syntax_v2_and_static_default() {
+    let yaml = r#"
+http:
+  routers:
+    legacy:
+      rule: "HostRegexp(`{sub:[a-z]+}.example.com`) && PathPrefix(`/u/{id:[0-9]+}`)"
+      ruleSyntax: v2
+      service: svc
+    modern:
+      rule: "Host(`m.example.com`) && Header(`X-Env`, `prod`)"
+      service: svc
+    bad-syntax:
+      rule: "Host(`b.example.com`)"
+      ruleSyntax: v1
+      service: svc
+    v2-by-default:
+      rule: "HostHeader(`d.example.com`)"
+      service: svc
+  services:
+    svc:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.0.1:80"
+"#;
+    let cfg: TraefikDynamicConfig = serde_saphyr::from_str(yaml).unwrap();
+    let names = |opts: &TranslatorOptions| -> Vec<String> {
+        translate_pangolin_configs(&cfg, &TraefikDynamicConfig::default(), opts)
+            .route_specs
+            .into_iter()
+            .map(|(n, _, _, _)| n)
+            .collect()
+    };
+
+    let v3_default = names(&test_opts());
+    assert!(v3_default.iter().any(|n| n.starts_with("legacy@file")));
+    assert!(v3_default.iter().any(|n| n.starts_with("modern@file")));
+    assert!(!v3_default.iter().any(|n| n.starts_with("bad-syntax@file")));
+    assert!(!v3_default
+        .iter()
+        .any(|n| n.starts_with("v2-by-default@file")));
+
+    let mut v2_opts = test_opts();
+    v2_opts.default_rule_syntax = RuleSyntax::V2;
+    let v2_default = names(&v2_opts);
+    assert!(v2_default
+        .iter()
+        .any(|n| n.starts_with("v2-by-default@file")));
+    assert!(!v2_default.iter().any(|n| n.starts_with("bad-syntax@file")));
 }

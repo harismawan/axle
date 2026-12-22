@@ -207,9 +207,13 @@ impl TraefikApiSnapshot {
                     }
 
                     let priority = router.priority.unwrap_or_else(|| {
-                        TraefikRule::parse(&router.rule)
-                            .map(|r| r.default_priority())
-                            .unwrap_or(0)
+                        crate::pangolin::rule::RuleSyntax::resolve(
+                            router.rule_syntax.as_deref(),
+                            opts.default_rule_syntax,
+                        )
+                        .and_then(|syntax| TraefikRule::parse_with_syntax(&router.rule, syntax))
+                        .map(|r| r.default_priority())
+                        .unwrap_or(0)
                     });
 
                     let using = if router.entry_points.is_empty() {
@@ -1538,6 +1542,7 @@ mod tests {
             allow_raw_resources: true,
             tcp_entrypoints,
             udp_entrypoints: Default::default(),
+            default_rule_syntax: Default::default(),
         };
 
         let mut l4_state = L4DesiredState::default();
@@ -1855,6 +1860,7 @@ mod tests {
             allow_raw_resources: true,
             tcp_entrypoints: Default::default(),
             udp_entrypoints: Default::default(),
+            default_rule_syntax: Default::default(),
         };
         let mut snap = TraefikApiSnapshot::build(
             &TraefikDynamicConfig::default(),

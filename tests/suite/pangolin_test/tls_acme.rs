@@ -94,6 +94,7 @@ async fn pangolin_tls_alpn01_live_handshake_serves_validation_cert_and_blocks_ht
         traefik_metrics: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -853,6 +854,7 @@ tls:
             allow_raw_resources: false,
             tcp_entrypoints: Default::default(),
             udp_entrypoints: Default::default(),
+            default_rule_syntax: Default::default(),
         },
     );
     assert_eq!(translated.file_tls_certs.len(), 2);
@@ -903,6 +905,7 @@ tls:
         traefik_metrics: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -1093,6 +1096,7 @@ async fn pangolin_per_router_named_tls_options_versions_sni_strict_and_mtls() {
         traefik_metrics: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -1504,6 +1508,7 @@ async fn pangolin_phase4_blocker_and_polish_regressions() {
         allow_raw_resources: false,
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
+        default_rule_syntax: Default::default(),
     };
     let translated_inv = translate_pangolin_configs(&file_invalid_min, &http_override, &t_opts);
     assert!(

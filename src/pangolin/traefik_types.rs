@@ -79,6 +79,8 @@ pub struct TraefikHttpRouter {
     pub priority: Option<i64>,
     #[serde(default)]
     pub tls: Option<TraefikRouterTls>,
+    #[serde(default)]
+    pub rule_syntax: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -979,6 +981,8 @@ pub struct TraefikTcpRouter {
     pub priority: Option<i64>,
     #[serde(default)]
     pub tls: Option<TraefikTcpRouterTls>,
+    #[serde(default)]
+    pub rule_syntax: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

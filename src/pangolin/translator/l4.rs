@@ -223,7 +223,10 @@ pub(super) fn translate_l4_state(
                         .push("empty TCP router rule".into());
                     continue;
                 }
-                let rule = match TraefikTcpRule::parse(&router.rule) {
+                let parsed =
+                    RuleSyntax::resolve(router.rule_syntax.as_deref(), opts.default_rule_syntax)
+                        .and_then(|syntax| TraefikTcpRule::parse_with_syntax(&router.rule, syntax));
+                let rule = match parsed {
                     Ok(r) => r,
                     Err(e) => {
                         warn!(

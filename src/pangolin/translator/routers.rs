@@ -79,7 +79,9 @@ fn translate_single_http_router(
             .push("empty router rule".to_string());
         return;
     }
-    let rule = match TraefikRule::parse(&router.rule) {
+    let parsed = RuleSyntax::resolve(router.rule_syntax.as_deref(), opts.default_rule_syntax)
+        .and_then(|syntax| TraefikRule::parse_with_syntax(&router.rule, syntax));
+    let rule = match parsed {
         Ok(r) => r,
         Err(e) => {
             warn!(
