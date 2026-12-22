@@ -572,27 +572,14 @@ pub fn spawn_pangolin_reconciler(
             // Hash any local `@file`-referenced files (CrowdSec API key/templates/CA, htpasswd
             // usersFile, TLS cert/key files) via bounded regular-file reads and GeoBlock `.mmdb`
             // file stamps into the config digest so rotations hot-reload without `/dev/zero` hangs or OOM.
-            let watched_file_digests: Vec<Option<Vec<u8>>> = if last_watched_files.is_empty() {
+            let watched_file_digests = if last_watched_files.is_empty() {
                 Vec::new()
             } else {
                 let entries = last_watched_files.clone();
                 tokio::task::spawn_blocking(move || {
                     entries
-                        .into_iter()
-                        .map(|entry| match entry {
-                            WatchedLocalFile::BoundedContent(p, max_bytes) => {
-                                crate::middleware::traefik_http::read_bounded_regular_file(
-                                    &p,
-                                    "watched local file",
-                                    max_bytes,
-                                )
-                                .ok()
-                            }
-                            WatchedLocalFile::MetadataStamp(p) => {
-                                crate::middleware::geoblock::current_file_stamp(&p)
-                                    .map(|st| format!("{st:?}").into_bytes())
-                            }
-                        })
+                        .iter()
+                        .map(WatchedLocalFile::digest)
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -1017,6 +1004,30 @@ enum WatchedLocalFile {
     MetadataStamp(PathBuf),
 }
 
+impl WatchedLocalFile {
+    /// Digest of the current contents, `None` if the file cannot be read. The files may hold private
+    /// keys, so the contents are cleared here and never leave this function.
+    fn digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::BoundedContent(path, max_bytes) => {
+                let contents = crate::util::read_bounded_regular_file(
+                    path,
+                    "watched local file",
+                    *max_bytes,
+                    true,
+                )
+                .map(crate::util::ZeroizingBytes::new)
+                .ok()?;
+                Some(Sha256::digest(&*contents).into())
+            }
+            Self::MetadataStamp(path) => {
+                let stamp = crate::middleware::geoblock::current_file_stamp(path)?;
+                Some(Sha256::digest(format!("{stamp:?}")).into())
+            }
+        }
+    }
+}
+
 fn collect_watched_local_files(
     file_cfg: &TraefikDynamicConfig,
     _http_cfg: &TraefikDynamicConfig,
@@ -1162,6 +1173,32 @@ fn collect_watched_local_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watched_files_are_identified_by_a_digest_of_their_contents() {
+        let path = std::env::temp_dir().join(format!("axle_watched_{}.pem", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let content = WatchedLocalFile::BoundedContent(path.clone(), 8);
+        let stamp = WatchedLocalFile::MetadataStamp(path.clone());
+        assert_eq!(content.digest(), None);
+        assert_eq!(stamp.digest(), None);
+
+        std::fs::write(&path, "secret 1").unwrap();
+        let first = content.digest();
+        assert_eq!(first, Some(Sha256::digest("secret 1").into()));
+        assert_eq!(content.digest(), first);
+        let first_stamp = stamp.digest();
+        assert!(first_stamp.is_some() && first_stamp != first);
+        std::fs::write(&path, "secret 2").unwrap();
+        assert_ne!(content.digest(), first, "same length, other contents");
+        std::fs::write(&path, "").unwrap();
+        assert!(content.digest().is_some(), "empty is not missing");
+        assert_ne!(stamp.digest(), first_stamp);
+        std::fs::write(&path, "too long!").unwrap();
+        assert_eq!(content.digest(), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(content.digest(), None);
+    }
 
     #[test]
     fn watches_http_and_tcp_transport_certificates() {
