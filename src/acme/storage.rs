@@ -91,6 +91,13 @@ impl StoredCert {
         self.not_after_unix - (lifetime / 3).min(at_most.as_secs())
     }
 
+    /// How much earlier than `renewal_time` to renew this certificate if others are renewed anyway:
+    /// up to an hour, but only a small part of a short lifetime.
+    pub(crate) fn batch_window(&self) -> u64 {
+        let lifetime = self.not_after_unix.saturating_sub(self.not_before_unix);
+        (lifetime / 24).min(60 * 60)
+    }
+
     pub fn needs_renewal(&self) -> bool {
         unix_now().as_secs() >= self.renewal_time(RENEWAL_WINDOW)
     }

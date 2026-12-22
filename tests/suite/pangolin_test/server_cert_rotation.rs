@@ -171,10 +171,14 @@ fn pair_expiring_in(host: &str, left: Duration) -> (String, String) {
     pair_valid(host, 5 * 365 * 24 * HOUR, left)
 }
 
-fn store_acme_cert(config: &AcmeManagerConfig, (cert, key): &(String, String)) {
+fn store_acme_cert(config: &AcmeManagerConfig, pair: &(String, String)) {
+    store_acme_cert_as(config, "stored", pair);
+}
+
+fn store_acme_cert_as(config: &AcmeManagerConfig, name: &str, (cert, key): &(String, String)) {
     let storage = axle::acme::storage::AcmeStorage::new(config.storage_dir.clone()).unwrap();
     storage
-        .save_cert("stored", cert.as_bytes(), key.as_bytes())
+        .save_cert(name, cert.as_bytes(), key.as_bytes())
         .unwrap();
 }
 
@@ -584,9 +588,19 @@ async fn spawn_acme_directory() -> (String, Arc<AtomicUsize>, watch::Sender<bool
 }
 
 fn start_worker(c: &Certs) -> watch::Sender<bool> {
+    start_logged_worker(c, Logs::default())
+}
+
+fn start_logged_worker(c: &Certs, logs: Logs) -> watch::Sender<bool> {
+    use tracing::instrument::WithSubscriber as _;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || logs.clone())
+        .finish();
     let (stop, stopped) = watch::channel(false);
     let client = axle::proxy::l7::client::build_upstream_client(&ServerConfig::default());
-    tokio::spawn(Arc::clone(&c.manager).run_loop(client, stopped));
+    let worker = Arc::clone(&c.manager).run_loop(client, stopped);
+    tokio::spawn(worker.with_subscriber(subscriber));
     stop
 }
 
@@ -747,10 +761,10 @@ impl rcgen::PublicKeyData for CsrKey {
     }
 }
 
-/// An ACME server that issues a certificate for `A` with the parameters from `next`, called with the
-/// number of certificates issued before.
+/// An ACME server that issues certificates with the parameters from `next`, called with the number of
+/// certificates issued before and the host of the order. Handles one order at a time.
 async fn spawn_acme_ca(
-    next: impl Fn(usize) -> rcgen::CertificateParams + Send + Sync + 'static,
+    next: impl Fn(usize, &str) -> rcgen::CertificateParams + Send + Sync + 'static,
 ) -> (String, Arc<AtomicUsize>, watch::Sender<bool>) {
     use base64::prelude::*;
     use x509_cert::der::Decode as _;
@@ -758,9 +772,10 @@ async fn spawn_acme_ca(
     let count = Arc::clone(&issued);
     let next = Arc::new(next);
     let certificate = Arc::new(RwLock::new(String::new()));
+    let host = Arc::new(RwLock::new(String::new()));
     let (addr, stop) = spawn_http_mock(move |req| {
         let (count, next) = (Arc::clone(&count), Arc::clone(&next));
-        let certificate = Arc::clone(&certificate);
+        let (certificate, host) = (Arc::clone(&certificate), Arc::clone(&host));
         async move {
             let base = format!("http://{}", req.headers()[HOST].to_str().unwrap());
             let path = req.uri().path().to_string();
@@ -773,6 +788,12 @@ async fn spawn_acme_ca(
                     "certificate": format!("{base}/cert"),
                 })
             };
+            let decode =
+                |v: &serde_json::Value| BASE64_URL_SAFE_NO_PAD.decode(v.as_str().unwrap()).unwrap();
+            let payload = || -> serde_json::Value {
+                let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                serde_json::from_slice(&decode(&jws["payload"])).unwrap()
+            };
             let answer = match path.as_str() {
                 "/directory" => serde_json::json!({
                     "newNonce": format!("{base}/nonce"),
@@ -780,23 +801,21 @@ async fn spawn_acme_ca(
                     "newOrder": format!("{base}/order"),
                 }),
                 "/account" => serde_json::json!({"status": "valid"}),
-                "/order" => order("ready"),
+                "/order" => {
+                    let ordered = payload()["identifiers"][0]["value"].clone();
+                    *host.write() = ordered.as_str().unwrap().to_string();
+                    order("ready")
+                }
                 "/authz" => serde_json::json!({
                     "status": "valid",
-                    "identifier": {"type": "dns", "value": A},
+                    "identifier": {"type": "dns", "value": host.read().trim_start_matches("*.")},
                     "challenges": [],
                 }),
                 "/finalize" => {
-                    let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let decode = |v: &serde_json::Value| {
-                        BASE64_URL_SAFE_NO_PAD.decode(v.as_str().unwrap()).unwrap()
-                    };
-                    let payload: serde_json::Value =
-                        serde_json::from_slice(&decode(&jws["payload"])).unwrap();
-                    let csr = decode(&payload["csr"]);
+                    let csr = decode(&payload()["csr"]);
                     let csr = x509_cert::request::CertReq::from_der(&csr).unwrap();
                     let key = csr.info.public_key.subject_public_key.raw_bytes().to_vec();
-                    let params = next(count.fetch_add(1, Ordering::SeqCst));
+                    let params = next(count.fetch_add(1, Ordering::SeqCst), &host.read());
                     let ca = rcgen::Issuer::new(
                         rcgen::CertificateParams::default(),
                         rcgen::KeyPair::generate().unwrap(),
@@ -825,9 +844,9 @@ async fn spawn_acme_ca(
 #[tokio::test]
 async fn issued_acme_certificates_are_renewed_when_they_are_due() {
     let soon = Duration::from_secs(5);
-    let (directory, issued, _stop_directory) = spawn_acme_ca(move |n| match n {
-        0 => validity(A, 2 * HOUR - soon, HOUR + soon),
-        _ => validity(A, Duration::ZERO, 24 * HOUR),
+    let (directory, issued, _stop_directory) = spawn_acme_ca(move |n, host| match n {
+        0 => validity(host, 2 * HOUR - soon, HOUR + soon),
+        _ => validity(host, Duration::ZERO, 24 * HOUR),
     })
     .await;
     let c = Certs::new("renew_issued", Some(directory));
@@ -850,10 +869,12 @@ async fn issued_acme_certificates_are_renewed_when_they_are_due() {
 
 #[tokio::test]
 async fn a_certificate_that_is_due_when_issued_is_not_ordered_over_and_over() {
-    let (directory, issued, _stop_directory) = spawn_acme_ca(|_| validity(A, 3 * HOUR, HOUR)).await;
+    let (directory, issued, _stop_directory) =
+        spawn_acme_ca(|_, host| validity(host, 3 * HOUR, HOUR)).await;
     let c = Certs::new("due_when_issued", Some(directory));
     c.configure_with_orders(&[], &[A]);
-    let _stop = start_worker(&c);
+    let logs = Logs::default();
+    let _stop = start_logged_worker(&c, logs.clone());
     assert!(asks_acme(&issued, Duration::from_secs(10)).await);
     for name in ["b1", "b2", "b3", "b4", "b5"] {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -862,4 +883,48 @@ async fn a_certificate_that_is_due_when_issued_is_not_ordered_over_and_over() {
     }
     assert!(c.served(A).is_some(), "it is used nevertheless");
     assert_eq!(issued.load(Ordering::SeqCst), 1);
+    let logs = String::from_utf8(logs.0.read().clone()).unwrap();
+    assert!(logs.contains("retry_in_secs=3600"), "{logs}");
+}
+
+#[tokio::test]
+async fn certificates_that_are_due_soon_are_renewed_in_the_same_round() {
+    let (directory, issued, _stop_directory) =
+        spawn_acme_ca(|_, host| validity(host, Duration::ZERO, 24 * HOUR)).await;
+    let soon = Duration::from_secs(5);
+    let c = Certs::with("batch", |config, _| {
+        config.enabled = true;
+        config.directory_url = directory;
+        // All live for six days, so they are renewed two days before they expire.
+        for (host, due_in) in [(A, soon), (B, HOUR / 2), ("c.example.com", 3 * HOUR)] {
+            let pair = pair_valid(host, 96 * HOUR - due_in, 48 * HOUR + due_in);
+            store_acme_cert_as(config, host, &pair);
+        }
+    });
+    c.configure_with_orders(&[], &[A, B, "c.example.com"]);
+    let _stop = start_worker(&c);
+    let generation = c.generation();
+    let last = c.served("c.example.com");
+    assert!(
+        !asks_acme(&issued, Duration::from_secs(1)).await,
+        "too early"
+    );
+    assert!(asks_acme(&issued, Duration::from_secs(20)).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(issued.load(Ordering::SeqCst), 2);
+    assert_eq!(c.generation(), generation + 1, "one rebuild for both");
+    assert_eq!(c.served("c.example.com"), last);
+}
+
+#[tokio::test]
+async fn hosts_of_a_wildcard_certificate_just_issued_are_not_ordered() {
+    let (directory, issued, _stop_directory) =
+        spawn_acme_ca(|_, host| validity(host, Duration::ZERO, 24 * HOUR)).await;
+    let c = Certs::new("wildcard", Some(directory));
+    c.configure_with_orders(&[], &["*.example.com", A, B]);
+    let _stop = start_worker(&c);
+    assert!(asks_acme(&issued, Duration::from_secs(20)).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(issued.load(Ordering::SeqCst), 1);
+    assert!(c.served(A).is_some() && c.served(A) == c.served(B));
 }
