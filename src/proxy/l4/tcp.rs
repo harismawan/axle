@@ -620,22 +620,42 @@ impl TcpRoute {
 #[cfg(feature = "pangolin")]
 impl TcpRoute {
     fn same_config(&self, other: &Self, shared: &mut crate::util::SharedEq) -> bool {
-        self.router_name == other.router_name
-            && self.entrypoint == other.entrypoint
-            && self.rule == other.rule
-            && self.priority == other.priority
-            && self.servers == other.servers
-            && self.proxy_protocol == other.proxy_protocol
-            && self.sticky_ip == other.sticky_ip
-            && self.tls_mode == other.tls_mode
-            && self.tls_auth.same_policy(&other.tls_auth, shared)
-            && match (&self.tls_options, &other.tls_options) {
+        // No `..`, so that a new field cannot be forgotten here.
+        let Self {
+            router_name,
+            entrypoint,
+            rule,
+            priority,
+            servers,
+            proxy_protocol,
+            sticky_ip,
+            tls_mode,
+            tls_auth,
+            tls_options,
+            middlewares,
+            transport,
+            weights,
+            default_client_cas: _,
+            rr: _,
+            health: _,
+            tls_acceptor_cache: _,
+        } = self;
+        *router_name == other.router_name
+            && *entrypoint == other.entrypoint
+            && *rule == other.rule
+            && *priority == other.priority
+            && *servers == other.servers
+            && *proxy_protocol == other.proxy_protocol
+            && *sticky_ip == other.sticky_ip
+            && *tls_mode == other.tls_mode
+            && tls_auth.same_policy(&other.tls_auth, shared)
+            && match (tls_options, &other.tls_options) {
                 (Some(a), Some(b)) => shared.eq(a, b),
                 (a, b) => a.is_none() && b.is_none(),
             }
-            && shared.eq_with(&self.middlewares, &other.middlewares, same_tcp_middlewares)
-            && self.transport == other.transport
-            && self.weights == other.weights
+            && shared.eq_with(middlewares, &other.middlewares, same_tcp_middlewares)
+            && *transport == other.transport
+            && *weights == other.weights
     }
 }
 
@@ -722,13 +742,23 @@ pub struct TcpTargetSet {
 #[cfg(feature = "pangolin")]
 impl TcpTargetSet {
     pub(crate) fn same_config(&self, other: &Self, shared: &mut crate::util::SharedEq) -> bool {
-        self.servers == other.servers
-            && self.weights == other.weights
-            && self.proxy_protocol == other.proxy_protocol
-            && self.sticky_ip == other.sticky_ip
-            && self.router_name == other.router_name
-            && self.entrypoint == other.entrypoint
-            && same_tcp_routes(&self.routes, &other.routes, shared)
+        // No `..`, so that a new field cannot be forgotten here.
+        let Self {
+            servers,
+            weights,
+            proxy_protocol,
+            sticky_ip,
+            router_name,
+            entrypoint,
+            routes,
+        } = self;
+        *servers == other.servers
+            && *weights == other.weights
+            && *proxy_protocol == other.proxy_protocol
+            && *sticky_ip == other.sticky_ip
+            && *router_name == other.router_name
+            && *entrypoint == other.entrypoint
+            && same_tcp_routes(routes, &other.routes, shared)
     }
 }
 
@@ -1913,6 +1943,117 @@ mod tests {
             .unwrap();
         up_task.abort();
         drop(dead_guard);
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn reload_comparison_notices_a_change_in_every_field() {
+        use crate::tls::{TcpRouteTlsAuth, TlsServerOptions};
+        let weights = |w: u32| Some(Arc::new(L4Weights::new(vec![w, 1])));
+        let rule = |raw: &str| crate::pangolin::tcp_rule::TraefikTcpRule::parse(raw).unwrap();
+        let allow = |net: &str| CompiledTcpMiddleware::IpAllowList([net.parse().unwrap()].into());
+        let auth = |ca: &str, require| TcpRouteTlsAuth::ClientAuth {
+            ca_entries: [ca.to_string()].into(),
+            require,
+            verifier: Arc::default(),
+        };
+        let transport = |fingerprint: &str| {
+            Some(Arc::new(TcpUpstreamTransport {
+                dial_timeout: None,
+                keep_alive: None,
+                termination_delay: None,
+                tls: None,
+                fingerprint: fingerprint.into(),
+            }))
+        };
+        // Built anew each time, so that equal values are not one allocation.
+        let route = || {
+            TcpRoute::new(TcpRouteSpec {
+                router_name: "r".into(),
+                entrypoint: "tcp-1".into(),
+                rule: rule("HostSNI(`a.example.com`)"),
+                priority: 1,
+                servers: vec!["127.0.0.1:1".into(), "127.0.0.1:2".into()],
+                proxy_protocol: None,
+                sticky_ip: false,
+                tls_mode: TcpTlsMode::Terminate,
+                tls_auth: auth("a", true),
+                middlewares: [allow("10.0.0.0/8")].into(),
+                transport: transport("a"),
+                weights: weights(1),
+            })
+            .with_tls_options(Some(Arc::default()))
+        };
+        let mut changed: Vec<(&str, TcpRoute)> = Vec::new();
+        let mut with = |field, change: &dyn Fn(&mut TcpRoute)| {
+            let mut r = route();
+            change(&mut r);
+            changed.push((field, r));
+        };
+        with("router_name", &|r| r.router_name.push('x'));
+        with("entrypoint", &|r| r.entrypoint.push('x'));
+        with("priority", &|r| r.priority = 2);
+        with("servers", &|r| r.servers.reverse());
+        with("sticky_ip", &|r| r.sticky_ip = true);
+        with("rule", &|r| r.rule = rule("HostSNI(`b.example.com`)"));
+        with("proxy_protocol", &|r| {
+            r.proxy_protocol = Some(ProxyProtocolOutVersion::V2)
+        });
+        with("tls_mode", &|r| r.tls_mode = TcpTlsMode::Passthrough);
+        with("tls_auth CA", &|r| r.tls_auth = auth("b", true));
+        with("tls_auth require", &|r| r.tls_auth = auth("a", false));
+        with("tls_auth kind", &|r| {
+            r.tls_auth = TcpRouteTlsAuth::FailClosed
+        });
+        with("tls_options", &|r| {
+            r.tls_options = Some(Arc::new(TlsServerOptions {
+                min_tls13: true,
+                ..Default::default()
+            }))
+        });
+        with("no tls_options", &|r| r.tls_options = None);
+        with("middlewares", &|r| {
+            r.middlewares = [allow("10.0.0.0/9")].into()
+        });
+        with("more middlewares", &|r| {
+            r.middlewares = [allow("10.0.0.0/8"), CompiledTcpMiddleware::RejectAll].into()
+        });
+        with("transport", &|r| r.transport = transport("b"));
+        with("weights", &|r| r.weights = weights(2));
+        with("no weights", &|r| r.weights = None);
+        assert!(route() == route());
+        for (field, other) in &changed {
+            assert!(route() != *other, "route {field}");
+        }
+
+        let set = || TcpTargetSet {
+            servers: vec!["127.0.0.1:1".into(), "127.0.0.1:2".into()],
+            weights: weights(1),
+            proxy_protocol: None,
+            sticky_ip: false,
+            router_name: Some("r".into()),
+            entrypoint: Some("tcp-1".into()),
+            routes: vec![route()],
+        };
+        assert!(set() == set());
+        let mut changed: Vec<(&str, TcpTargetSet)> = Vec::new();
+        let mut with = |field, change: &dyn Fn(&mut TcpTargetSet)| {
+            let mut s = set();
+            change(&mut s);
+            changed.push((field, s));
+        };
+        with("servers", &|s| s.servers.reverse());
+        with("weights", &|s| s.weights = weights(2));
+        with("proxy_protocol", &|s| {
+            s.proxy_protocol = Some(ProxyProtocolOutVersion::V1)
+        });
+        with("sticky_ip", &|s| s.sticky_ip = true);
+        with("router_name", &|s| s.router_name = None);
+        with("entrypoint", &|s| s.entrypoint = None);
+        with("routes", &|s| s.routes[0].priority = 2);
+        for (field, other) in &changed {
+            assert!(set() != *other, "target set {field}");
+        }
     }
 
     #[cfg(feature = "pangolin")]

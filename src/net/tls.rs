@@ -1404,7 +1404,9 @@ pub(crate) fn same_host_tls_entries(a: &[PerHostTlsEntry], b: &[PerHostTlsEntry]
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|(a, b)| a.host == b.host && shared.eq(&a.options, &b.options))
+            .all(|(a, PerHostTlsEntry { host, options })| {
+                a.host == *host && shared.eq(&a.options, options)
+            })
 }
 
 #[cfg(feature = "pangolin")]
@@ -1920,15 +1922,21 @@ impl TcpRouteTlsAuth {
                 Self::ClientAuth {
                     ca_entries: a,
                     require: a_req,
-                    ..
+                    verifier: _,
                 },
                 Self::ClientAuth {
                     ca_entries: b,
                     require: b_req,
-                    ..
+                    verifier: _,
                 },
             ) => a_req == b_req && shared.eq(a, b),
-            _ => false,
+            (
+                Self::InheritDefault
+                | Self::NoClientAuth
+                | Self::ClientAuth { .. }
+                | Self::FailClosed,
+                _,
+            ) => false,
         }
     }
 }
