@@ -135,6 +135,7 @@ fn response_cache_drop_and_lazy_variant_memoization_never_leak_global_budget() {
         excluded_content_types: Vec::new(),
         included_content_types: Vec::new(),
         default_encoding: None,
+        prefer_gzip: false,
     };
     let cache = ResponseCache::new_shared(Duration::from_secs(60), 512 * 1024, Arc::clone(&global));
     let body = Bytes::from("hello world repeating payload ".repeat(100));
@@ -879,6 +880,7 @@ fn compression_rfc9110_qvalue_obs_text_etag_and_weighted_host_deny_unknown_field
         excluded_content_types: Vec::new(),
         included_content_types: Vec::new(),
         default_encoding: None,
+        prefer_gzip: false,
     };
 
     // Malformed q-values (`+0.5`, `1e-2`, `0.0004`) must be ignored (not parsed as 0 or accepted).

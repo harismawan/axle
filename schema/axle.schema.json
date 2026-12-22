@@ -136,7 +136,8 @@
         "brotli": { "type": "boolean", "default": true, "description": "Enable `br` encoding, preferred over gzip when the client accepts both." },
         "excluded_content_types": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["text/*"]], "description": "Media types (exact or trailing-`*` wildcards) never compressed." },
         "included_content_types": { "type": "array", "items": { "type": "string" }, "default": [], "description": "When non-empty, only these media types are compressed." },
-        "default_encoding": { "type": ["string", "null"], "default": null, "examples": ["gzip", "br", "brotli", "identity", "none"], "description": "Encoding used when the request has no `Accept-Encoding`." }
+        "default_encoding": { "type": ["string", "null"], "default": null, "examples": ["gzip", "br", "brotli", "identity", "none"], "description": "Encoding used when the request has no `Accept-Encoding`." },
+        "prefer_gzip": { "type": "boolean", "default": false, "description": "Choose gzip over Brotli when the client weights both equally." }
       }
     },
     "LoggingConfig": {
@@ -203,7 +204,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean", "default": true, "description": "Share rate limits across replicas." },
-        "mode": { "type": "string", "enum": ["exact", "batched"], "default": "exact", "description": "`exact` checks Redis on every request; `batched` admits locally and settles asynchronously." },
+        "mode": { "type": "string", "enum": ["exact", "batched", "local"], "default": "exact", "description": "`exact` checks Redis on every request; `batched` admits locally and settles asynchronously; `local` keeps limiters per node." },
         "max_batch": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 16, "description": "Unreported local admissions per key that trigger an immediate settle in `batched` mode." },
         "settle_interval": { "type": "string", "format": "axle-duration", "default": "50ms", "description": "Background flush interval in `batched` mode. Must be greater than 0." }
       }
@@ -262,7 +263,7 @@
         "header": { "type": ["string", "null"], "default": null, "examples": ["X-Tenant-Id"], "description": "Header to partition by. Required when `strategy` is `header`." },
         "claim": { "type": ["string", "null"], "default": null, "examples": ["sub", "tenant.id"], "description": "Dot-separated token claim to partition by. Required when `strategy` is `jwt_claim`." },
         "overflow_multiplier": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 10, "description": "Scales the shared overflow bucket used when the bucket table is full." },
-        "cluster_mode": { "type": ["string", "null"], "enum": ["exact", "batched", null], "default": null, "description": "Overrides `cluster.rate_limit.mode` for this limiter." }
+        "cluster_mode": { "type": ["string", "null"], "enum": ["exact", "batched", "local", null], "default": null, "description": "Overrides `cluster.rate_limit.mode` for this limiter." }
       }
     },
     "AuthConfig": {

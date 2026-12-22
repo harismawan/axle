@@ -22,6 +22,8 @@ const ERROR_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct CompiledErrors {
     ranges: Vec<(u16, u16)>,
+    /// `statusRewrites` sorted narrowest range first so exact codes win over broad ranges.
+    rewrites: Vec<((u16, u16), StatusCode)>,
     query_template: String,
     hosts: Vec<String>,
     preserve_host: bool,
@@ -80,6 +82,17 @@ impl CompiledErrors {
             ranges.push(parse_status_range(s)?);
         }
 
+        let mut rewrites = Vec::with_capacity(cfg.status_rewrites.len());
+        for (from, to) in &cfg.status_rewrites {
+            let range = parse_status_range(from)?;
+            let status = StatusCode::from_u16(*to)
+                .ok()
+                .filter(|_| (200..=599).contains(to))
+                .ok_or_else(|| format!("invalid errors.statusRewrites target '{to}'"))?;
+            rewrites.push((range, status));
+        }
+        rewrites.sort_by_key(|((lo, hi), _)| (hi - lo, *lo));
+
         let hosts: Vec<String> = backend
             .hosts
             .iter()
@@ -125,6 +138,7 @@ impl CompiledErrors {
 
         Ok(Self {
             ranges,
+            rewrites,
             query_template,
             hosts,
             preserve_host: backend.preserve_host,
@@ -140,8 +154,17 @@ impl CompiledErrors {
         self.ranges.iter().any(|&(lo, hi)| code >= lo && code <= hi)
     }
 
+    /// Client-facing status for `original` after `statusRewrites`.
+    fn rewritten_status(&self, original: StatusCode) -> StatusCode {
+        let code = original.as_u16();
+        self.rewrites
+            .iter()
+            .find(|((lo, hi), _)| (*lo..=*hi).contains(&code))
+            .map_or(original, |(_, to)| *to)
+    }
+
     /// Fetch the custom error page for `original_status`, returning a complete `Response` with
-    /// `original_status`, safe headers from the error service, and its body. Returns `None` if
+    /// `original_status` (or its `statusRewrites` target), safe headers from the error service, and its body. Returns `None` if
     /// the error service fails (caller falls back to original error response).
     pub async fn fetch_error_page(
         &self,
@@ -153,9 +176,11 @@ impl CompiledErrors {
     ) -> Option<Response<ProxyBody>> {
         let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % self.hosts.len();
         let base = &self.hosts[idx];
+        let client_status = self.rewritten_status(original_status);
         let rendered_path = self
             .query_template
-            .replace("{status}", &original_status.as_u16().to_string());
+            .replace("{status}", client_status.as_str())
+            .replace("{originalStatus}", original_status.as_str());
         let full_url = format!("{base}{rendered_path}");
         let uri: Uri = full_url.parse().ok()?;
 
@@ -214,8 +239,8 @@ impl CompiledErrors {
 
         let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
         let mut out_resp = Response::new(full_body(body_bytes));
-        // Always preserve the ORIGINAL error status code from upstream!
-        *out_resp.status_mut() = original_status;
+        // The error service's own status is never surfaced.
+        *out_resp.status_mut() = client_status;
         let out_hdrs = out_resp.headers_mut();
         for (name, val) in resp_parts.headers.iter() {
             if is_hop_by_hop_or_framing(name.as_str())

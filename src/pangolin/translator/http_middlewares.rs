@@ -32,6 +32,8 @@ pub(super) struct CompiledHttpMiddlewareChain {
     pub(super) max_response_body_bytes: Option<usize>,
     pub(super) content_type_auto_detect: Option<bool>,
     pub(super) secure_headers: Vec<Arc<CompiledSecureHeaders>>,
+    pub(super) rate_limit_redis: Option<crate::config::ClusterRedisConfig>,
+    pub(super) grpc_web: bool,
     pub(super) any_failed: bool,
 }
 
@@ -53,6 +55,14 @@ pub(super) fn compile_router_middlewares(
 
     for (mw_ref, mw_owner, is_injected) in &flat_mws {
         chain.apply_single_middleware(ctx, mw_ref, *mw_owner, *is_injected);
+    }
+    if chain.grpc_web && chain.max_response_body_bytes.is_some() {
+        warn!(
+            router = %ctx.router_name,
+            provider = ctx.scope.tag(),
+            "grpcWeb cannot be combined with buffering.maxResponseBodyBytes (gRPC trailers would be lost); failing closed with 500"
+        );
+        chain.any_failed = true;
     }
 
     chain
@@ -250,6 +260,9 @@ impl CompiledHttpMiddlewareChain {
         }
         if let Some(err_mw) = &mw.errors {
             self.apply_errors(ctx, mw_ref, mw_scope, err_mw);
+        }
+        if let Some(gw) = &mw.grpc_web {
+            self.apply_grpc_web(ctx, mw_ref, gw);
         }
         if let Some(ct) = &mw.content_type {
             self.content_type_auto_detect = Some(ct.auto_detect.unwrap_or(false));
@@ -870,6 +883,31 @@ impl CompiledHttpMiddlewareChain {
             overflow_multiplier: 10,
             cluster_mode: None,
         };
+        if let Some(redis) = &rl.redis {
+            let compiled = match compile_rate_limit_redis(redis) {
+                Ok(c) if self.rate_limit_redis.as_ref().is_none_or(|r| *r == c) => c,
+                Ok(_) => {
+                    warn!(
+                        router = %ctx.router_name,
+                        middleware = %mw_ref,
+                        "chained rateLimit middlewares use different redis settings; failing closed with 500"
+                    );
+                    self.any_failed = true;
+                    return;
+                }
+                Err(e) => {
+                    warn!(
+                        router = %ctx.router_name,
+                        middleware = %mw_ref,
+                        error = %e,
+                        "invalid rateLimit.redis; failing closed with 500"
+                    );
+                    self.any_failed = true;
+                    return;
+                }
+            };
+            self.rate_limit_redis = Some(compiled);
+        }
         let cand_from_file = mw_scope == ProviderScope::File;
         match &mut self.rate_limit {
             None => {
@@ -915,6 +953,55 @@ impl CompiledHttpMiddlewareChain {
                 self.rate_limit_from_file = self.rate_limit_from_file || cand_from_file;
             }
         }
+        if self.rate_limit_redis.is_some() {
+            if let Some(limit) = &mut self.rate_limit {
+                limit.cluster_mode = Some(crate::config::ClusterRateLimitMode::Exact);
+            }
+        }
+    }
+
+    fn apply_grpc_web(
+        &mut self,
+        ctx: &RouterMwCompileCtx<'_>,
+        mw_ref: &str,
+        gw: &crate::pangolin::traefik_types::TraefikGrpcWeb,
+    ) {
+        self.grpc_web = true;
+        let origins: Vec<String> = gw
+            .allow_origins
+            .iter()
+            .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty())
+            .collect();
+        if origins.is_empty() {
+            return;
+        }
+        if self.cors.is_some() {
+            warn!(
+                router = %ctx.router_name,
+                middleware = %mw_ref,
+                "grpcWeb.allowOrigins ignored: a headers middleware already configures CORS"
+            );
+            return;
+        }
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        self.cors = Some(CorsConfig {
+            disabled: false,
+            allow_origins: origins,
+            allow_origin_regexes: Vec::new(),
+            allow_methods: list(&["POST", "OPTIONS"]),
+            allow_headers: list(&[
+                "content-type",
+                "x-grpc-web",
+                "x-user-agent",
+                "grpc-timeout",
+                "authorization",
+            ]),
+            expose_headers: list(&["grpc-status", "grpc-message", "grpc-status-details-bin"]),
+            allow_credentials: false,
+            max_age: Duration::from_secs(600),
+            add_vary_header: true,
+        });
     }
 
     fn apply_compress(
@@ -949,14 +1036,39 @@ impl CompiledHttpMiddlewareChain {
             }
             None => None,
         };
+        let mut gzip_rank = None;
+        let mut brotli_rank = None;
+        for (rank, raw) in comp.encodings.iter().enumerate() {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "gzip" => gzip_rank = gzip_rank.or(Some(rank)),
+                "br" => brotli_rank = brotli_rank.or(Some(rank)),
+                "zstd" => debug!(
+                    router = %ctx.router_name,
+                    middleware = %mw_ref,
+                    "compress.encodings zstd is not available; using the remaining encodings"
+                ),
+                bad => {
+                    warn!(
+                        router = %ctx.router_name,
+                        middleware = %mw_ref,
+                        encoding = %bad,
+                        "unsupported compress.encodings entry; failing closed with 500"
+                    );
+                    self.any_failed = true;
+                    return;
+                }
+            }
+        }
+        let default_set = comp.encodings.is_empty();
         self.compression = Some(CompressionConfig {
-            enabled: true,
+            enabled: default_set || gzip_rank.is_some() || brotli_rank.is_some(),
             min_bytes: comp.min_response_body_bytes.unwrap_or(1024),
-            gzip: true,
-            brotli: true,
+            gzip: default_set || gzip_rank.is_some(),
+            brotli: default_set || brotli_rank.is_some(),
             excluded_content_types: comp.excluded_content_types.clone(),
             included_content_types: comp.included_content_types.clone(),
             default_encoding,
+            prefer_gzip: matches!((gzip_rank, brotli_rank), (Some(g), Some(b)) if g < b),
         });
     }
 
@@ -1264,6 +1376,49 @@ pub(super) fn precompile_in_flights(
         }
     }
     map
+}
+
+/// Build the shared Redis backend config for `rateLimit.redis` (single endpoint only).
+fn compile_rate_limit_redis(
+    r: &crate::pangolin::traefik_types::TraefikRateLimitRedis,
+) -> Result<crate::config::ClusterRedisConfig, String> {
+    let endpoint = match r.endpoints.as_slice() {
+        [one] => one.trim(),
+        [] => "127.0.0.1:6379",
+        _ => return Err("multiple redis.endpoints (Redis Cluster) are not supported".into()),
+    };
+    if endpoint.contains(['@', '/', '#', '?'])
+        || endpoint
+            .parse::<http::uri::Authority>()
+            .ok()
+            .and_then(|a| a.port_u16())
+            .is_none()
+    {
+        return Err("redis.endpoints entry must be host:port".into());
+    }
+    let (scheme, fragment) = match &r.tls {
+        None => ("redis", ""),
+        Some(tls) if !tls.extra.is_empty() => {
+            let keys: Vec<&str> = tls.extra.keys().map(String::as_str).collect();
+            return Err(format!("unsupported redis.tls option(s) {keys:?}"));
+        }
+        Some(tls) if tls.insecure_skip_verify == Some(true) => ("rediss", "#insecure"),
+        Some(_) => ("rediss", ""),
+    };
+    let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+    let mut cfg = crate::config::ClusterRedisConfig {
+        url: format!("{scheme}://{endpoint}/{}{fragment}", r.db.unwrap_or(0)),
+        username: non_empty(&r.username),
+        password: non_empty(&r.password),
+        ..Default::default()
+    };
+    if let Some(n) = r.pool_size.filter(|&n| n > 0) {
+        cfg.pool_size = n.min(256);
+    }
+    if let Some(t) = r.read_timeout.as_deref() {
+        cfg.timeout = parse_traefik_duration(t, false)?;
+    }
+    Ok(cfg)
 }
 
 fn build_cors_from_traefik_headers(

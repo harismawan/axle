@@ -285,6 +285,7 @@ server:
 | `excluded_content_types` | `string[]` | `[]` | Exact media types or trailing-`*` wildcards (e.g. `text/*`, `*/*`) excluded from compression (overrides default eligibility). |
 | `included_content_types` | `string[]` | `[]` | Explicit media-type allowlist (exact or trailing-`*` wildcards); when non-empty, only matching `Content-Type` responses are compressed (`text/event-stream` and `application/grpc` remain excluded). |
 | `default_encoding` | `string` | `null` | Fallback encoding when `Accept-Encoding` is absent (`"gzip"`, `"br"`, `"brotli"`, `"identity"`, or `"none"`). |
+| `prefer_gzip` | `bool` | `false` | Choose gzip over Brotli when the client weights both equally. |
 
 Behavior notes:
 - Applies to buffered responses (`output_encoding: json`, cached responses, and small static assets). Streaming `no-op` responses pass through untouched (except optional Pangolin compression, which spills to streaming above `max_body_bytes`).
@@ -394,7 +395,7 @@ rate_limit:
 | `header` | `string` | `null` | HTTP header name to partition by when `strategy: "header"`. Falls back to client IP when absent/empty. |
 | `claim` | `string` | `null` | Dot-separated JWT/introspection claim path to partition by when `strategy: "jwt_claim"` (e.g. `"sub"`, `"tenant.id"`). Falls back to client IP when absent. |
 | `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared overflow bucket when the `100,000`-entry table is saturated. Must be `>= 1`. |
-| `cluster_mode` | `"exact" \| "batched"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional override for cluster rate-limit synchronization mode on either the global `rate_limit` block or `endpoints[].rate_limit` when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
+| `cluster_mode` | `"exact" \| "batched" \| "local"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional override for cluster rate-limit synchronization mode on either the global `rate_limit` block or `endpoints[].rate_limit` when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
 
 Rate-limited requests receive `429 Too Many Requests` with `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining: 0`, and `RateLimit-Reset` headers and increment `axle_rate_limited_total`.
 
@@ -1315,7 +1316,7 @@ cluster:
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | No | `true` | Enables distributed rate limiting across replicas when `cluster.enabled: true`. |
-| `mode` | `"exact" \| "batched"` | No | `"exact"` | Cluster synchronization mode (`exact` = atomic Redis Lua GCRA per request; `batched` = local GCRA admission with async pipelined settling). Overridable via `rate_limit.cluster_mode` (on global `rate_limit` or `endpoints[].rate_limit`). |
+| `mode` | `"exact" \| "batched" \| "local"` | No | `"exact"` | Cluster synchronization mode (`exact` = atomic Redis Lua GCRA per request; `batched` = local GCRA admission with async pipelined settling; `local` = per-node limits without Redis). Overridable via `rate_limit.cluster_mode` (on global `rate_limit` or `endpoints[].rate_limit`). |
 | `max_batch` | `u32` | No | `16` | Maximum unreported local admissions per key in `batched` mode before waking the background settle task immediately. Must be `>= 1`. |
 | `settle_interval` | `duration` | No | `"50ms"` | Background flush interval for unreported counts in `batched` mode. Must be `> 0`. |
 

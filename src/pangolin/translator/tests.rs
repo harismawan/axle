@@ -1511,3 +1511,79 @@ http:
         "failover child fallback is preserved"
     );
 }
+
+#[test]
+fn rate_limit_redis_compress_encodings_and_grpc_web_translate() {
+    let yaml = r#"
+http:
+  middlewares:
+    shared:
+      rateLimit:
+        average: 10
+        redis:
+          endpoints: ["redis.internal:6379"]
+          username: axle
+          password: hunter2
+          db: 3
+          tls: {insecureSkipVerify: true}
+    local: {rateLimit: {average: 10}}
+    other-redis: {rateLimit: {average: 10, redis: {endpoints: ["other:6379"]}}}
+    cluster-redis: {rateLimit: {average: 10, redis: {endpoints: ["a:1", "b:2"]}}}
+    gz-first: {compress: {encodings: [zstd, gzip, br]}}
+    br-only: {compress: {encodings: [br]}}
+    bad-enc: {compress: {encodings: [lzma]}}
+    web: {grpcWeb: {allowOrigins: ["https://app.example.com"]}}
+    buf: {buffering: {maxResponseBodyBytes: 1024}}
+  routers:
+    a-shared: {rule: "Host(`a.example.com`)", entryPoints: [web], service: svc, middlewares: [shared]}
+    b-local: {rule: "Host(`b.example.com`)", entryPoints: [web], service: svc, middlewares: [local]}
+    c-other: {rule: "Host(`c.example.com`)", entryPoints: [web], service: svc, middlewares: [other-redis]}
+    d-cluster: {rule: "Host(`d.example.com`)", entryPoints: [web], service: svc, middlewares: [cluster-redis]}
+    e-gz: {rule: "Host(`e.example.com`)", entryPoints: [web], service: svc, middlewares: [gz-first]}
+    f-br: {rule: "Host(`f.example.com`)", entryPoints: [web], service: svc, middlewares: [br-only]}
+    g-bad: {rule: "Host(`g.example.com`)", entryPoints: [web], service: svc, middlewares: [bad-enc]}
+    h-web: {rule: "Host(`h.example.com`)", entryPoints: [web], service: svc, middlewares: [web]}
+    i-webbuf: {rule: "Host(`i.example.com`)", entryPoints: [web], service: svc, middlewares: [web, buf]}
+  services:
+    svc: {loadBalancer: {servers: [{url: "http://10.0.0.1:80"}]}}
+"#;
+    let cfg: TraefikDynamicConfig = serde_saphyr::from_str(yaml).unwrap();
+    assert!(!format!("{cfg:?}").contains("hunter2"));
+    let out = translate_pangolin_configs(&cfg, &TraefikDynamicConfig::default(), &test_opts());
+    let idx = |name: &str| {
+        out.route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap()
+    };
+    let ep = |name: &str| &out.gateway_config.endpoints[idx(name)];
+
+    let cluster = out.gateway_config.cluster.as_ref().unwrap();
+    assert_eq!(cluster.redis.url, "rediss://redis.internal:6379/3#insecure");
+    assert_eq!(cluster.redis.password.as_deref(), Some("hunter2"));
+    assert!(!cluster.cache.enabled && !cluster.health.enabled);
+    use crate::config::ClusterRateLimitMode as Mode;
+    let mode = |name: &str| ep(name).rate_limit.as_ref().unwrap().cluster_mode;
+    assert_eq!(mode("a-shared@file"), Some(Mode::Exact));
+    assert_eq!(mode("b-local@file"), Some(Mode::Local));
+    assert_eq!(ep("c-other@file").static_status, Some(500));
+    assert_eq!(ep("d-cluster@file").static_status, Some(500));
+
+    let gz = ep("e-gz@file").compression.as_ref().unwrap();
+    assert!(gz.gzip && gz.brotli && gz.prefer_gzip);
+    let br = ep("f-br@file").compression.as_ref().unwrap();
+    assert!(br.brotli && !br.gzip && !br.prefer_gzip);
+    assert_eq!(ep("g-bad@file").static_status, Some(500));
+
+    let web = idx("h-web@file");
+    assert!(out.pangolin_extras[web].as_ref().unwrap().grpc_web);
+    assert_eq!(
+        out.gateway_config.endpoints[web]
+            .cors
+            .as_ref()
+            .unwrap()
+            .allow_origins,
+        vec!["https://app.example.com"]
+    );
+    assert_eq!(ep("i-webbuf@file").static_status, Some(500));
+}

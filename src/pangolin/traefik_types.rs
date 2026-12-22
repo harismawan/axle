@@ -379,6 +379,8 @@ pub struct TraefikHttpMiddleware {
     #[serde(default)]
     pub content_type: Option<TraefikContentType>,
     #[serde(default)]
+    pub grpc_web: Option<TraefikGrpcWeb>,
+    #[serde(default)]
     pub chain: Option<TraefikChainMiddleware>,
     /// Capture unrecognized Traefik middleware types so the translator fails closed instead
     /// of silently dropping security controls.
@@ -412,6 +414,7 @@ impl TraefikHttpMiddleware {
             || self.in_flight_req.is_some()
             || self.errors.is_some()
             || self.content_type.is_some()
+            || self.grpc_web.is_some()
     }
 }
 
@@ -706,11 +709,71 @@ pub struct TraefikRateLimit {
     pub burst: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_criterion: Option<TraefikSourceCriterion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis: Option<TraefikRateLimitRedis>,
+}
+
+/// `rateLimit.redis` distributed rate limiting backend.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikRateLimitRedis {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TraefikRateLimitRedisTls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_size: Option<usize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_number"
+    )]
+    pub read_timeout: Option<String>,
+}
+
+impl std::fmt::Debug for TraefikRateLimitRedis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TraefikRateLimitRedis")
+            .field("endpoints", &self.endpoints)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("db", &self.db)
+            .field("tls", &self.tls)
+            .field("pool_size", &self.pool_size)
+            .field("read_timeout", &self.read_timeout)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikRateLimitRedisTls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insecure_skip_verify: Option<bool>,
+    /// `ca`/`cert`/`key` are not supported by the Redis client and fail closed.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// `grpcWeb` middleware (translates browser gRPC-Web calls to upstream gRPC).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikGrpcWeb {
+    #[serde(default)]
+    pub allow_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikCompress {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encodings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_content_types: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -848,6 +911,10 @@ pub struct TraefikForwardAuth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body_size: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_location_header: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_request_method: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TraefikForwardAuthTls>,
 }
 
@@ -923,6 +990,8 @@ pub struct TraefikInFlightReq {
 pub struct TraefikErrors {
     #[serde(default)]
     pub status: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub status_rewrites: HashMap<String, u16>,
     #[serde(default)]
     pub service: String,
     #[serde(default)]

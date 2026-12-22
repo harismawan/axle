@@ -384,6 +384,34 @@ pub fn translate_pangolin_configs_with_caches(
         .map(|(host, options)| crate::tls::PerHostTlsEntry { host, options })
         .collect();
 
+    // Only limiters that opted into `rateLimit.redis` may use the shared Redis backend.
+    let cluster = acc.rate_limit_redis.take().map(|redis| {
+        for rl in acc
+            .endpoints
+            .iter_mut()
+            .filter_map(|e| e.rate_limit.as_mut())
+        {
+            rl.cluster_mode
+                .get_or_insert(crate::config::ClusterRateLimitMode::Local);
+        }
+        let off = crate::config::ClusterToggle { enabled: false };
+        crate::config::ClusterConfig {
+            enabled: true,
+            redis,
+            rate_limit: Default::default(),
+            cache: crate::config::ClusterCacheConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            introspection: off.clone(),
+            circuit_breaker: off,
+            health: crate::config::ClusterHealthConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        }
+    });
+
     let gateway_config = GatewayConfig {
         version: 1,
         name: "axle-pangolin".to_string(),
@@ -391,7 +419,7 @@ pub fn translate_pangolin_configs_with_caches(
         logging: Default::default(),
         metrics: Default::default(),
         tracing: Default::default(),
-        cluster: None,
+        cluster,
         cors: None,
         rate_limit: None,
         auth: None,

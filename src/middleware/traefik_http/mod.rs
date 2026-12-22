@@ -5,6 +5,7 @@
 //! - `basicAuth` (`{SHA}`, `{SHA256}`, `$apr1$`, `$2a$`/`$2b$`/`$2y$` bcrypt)
 //! - `digestAuth` (RFC 2617/7616 MD5 & SHA-256 with HMAC-signed stateless nonces)
 //! - `forwardAuth`
+//! - `grpcWeb` (gRPC-Web to gRPC translation)
 //! - `inFlightReq` (RAII Drop guard concurrency limiter)
 //! - `errors` (custom error pages from backend services)
 //! - `headers` request-time checks (`allowedHosts`, `sslProxyHeaders`-gated HSTS/HPKP)
@@ -15,6 +16,7 @@ pub mod bcrypt;
 pub mod digest_auth;
 pub mod errors;
 pub mod forward_auth;
+pub mod grpc_web;
 pub mod in_flight;
 pub mod ip_allow_list;
 pub mod secure_headers;

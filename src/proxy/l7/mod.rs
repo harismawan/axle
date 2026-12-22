@@ -2421,6 +2421,15 @@ async fn dispatch_request<'a>(
                 leader.complete_uncacheable();
             }
             #[cfg(feature = "pangolin")]
+            let body = match pangolin_ov.as_deref().and_then(|o| o.grpc_web) {
+                Some(mode) => crate::middleware::traefik_http::grpc_web::wrap_response(
+                    mode,
+                    &mut headers,
+                    body,
+                ),
+                None => body,
+            };
+            #[cfg(feature = "pangolin")]
             if let Some(ov) = &pangolin_ov {
                 for (k, v) in &ov.resp_headers {
                     let _ = headers.try_append(k.clone(), v.clone());

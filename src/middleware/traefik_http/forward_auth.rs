@@ -11,7 +11,7 @@ use crate::proxy::l7::client::{
 use crate::proxy::l7::{full_body, ProxyBody};
 use crate::regex_engine::SimpleRegex;
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{Method, Request, Response, StatusCode, Uri};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -29,6 +29,8 @@ pub struct CompiledForwardAuth {
     auth_request_headers: Option<Vec<HeaderName>>,
     add_auth_cookies_to_response: Vec<String>,
     forward_body: bool,
+    preserve_request_method: bool,
+    preserve_location_header: bool,
     max_body_size: Option<usize>,
     custom_client: Option<UpstreamClient>,
     timeout: Duration,
@@ -59,6 +61,39 @@ pub struct ForwardAuthMutation {
 pub enum ForwardAuthOutcome {
     Allow(ForwardAuthMutation),
     Respond(Response<ProxyBody>),
+}
+
+/// Resolve a relative `Location` from the auth server against the auth address (Traefik default,
+/// disabled by `preserveLocationHeader: true`). Returns `None` when it is already absolute or
+/// cannot be resolved, in which case the header is passed through unchanged.
+fn resolve_location(auth_address: &Uri, location: &HeaderValue) -> Option<HeaderValue> {
+    let loc = location.to_str().ok()?.trim();
+    let scheme = auth_address.scheme_str()?;
+    let authority = auth_address.authority()?;
+    let host_port = authority
+        .as_str()
+        .rsplit_once('@')
+        .map_or(authority.as_str(), |(_, h)| h);
+    let has_scheme = loc.split_once(':').is_some_and(|(s, _)| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    if loc.is_empty() || has_scheme {
+        return None;
+    }
+    let resolved = if loc.starts_with("//") {
+        format!("{scheme}:{loc}")
+    } else if loc.starts_with('/') {
+        format!("{scheme}://{host_port}{loc}")
+    } else if loc.starts_with('?') {
+        format!("{scheme}://{host_port}{}{loc}", auth_address.path())
+    } else {
+        let base = auth_address.path();
+        let dir = base.rsplit_once('/').map_or("", |(d, _)| d);
+        format!("{scheme}://{host_port}{dir}/{loc}")
+    };
+    HeaderValue::from_str(&resolved).ok()
 }
 
 /// Request context passed to `CompiledForwardAuth::execute`.
@@ -211,6 +246,8 @@ impl CompiledForwardAuth {
             auth_request_headers,
             add_auth_cookies_to_response,
             forward_body: cfg.forward_body.unwrap_or(false),
+            preserve_request_method: cfg.preserve_request_method.unwrap_or(false),
+            preserve_location_header: cfg.preserve_location_header.unwrap_or(false),
             max_body_size,
             custom_client,
             timeout: DEFAULT_FORWARD_AUTH_TIMEOUT,
@@ -265,7 +302,7 @@ impl CompiledForwardAuth {
         // `X-Forwarded-*` / `X-Real-IP` / `Forwarded` headers from untrusted peers).
         let effective_trust = self.trust_forward_header && is_l7_trusted;
 
-        let method = if self.forward_body {
+        let method = if self.forward_body || self.preserve_request_method {
             parts.method.clone()
         } else {
             Method::GET
@@ -488,6 +525,12 @@ impl CompiledForwardAuth {
                 || resp_conn_nominated.iter().any(|c| c == name)
             {
                 continue;
+            }
+            if *name == LOCATION && !self.preserve_location_header {
+                if let Some(abs) = resolve_location(&self.address, val) {
+                    let _ = out_hdrs.try_append(LOCATION, abs);
+                    continue;
+                }
             }
             let _ = out_hdrs.try_append(name.clone(), val.clone());
         }

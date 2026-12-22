@@ -214,3 +214,182 @@ tcp:
         .unwrap();
     let _ = std::fs::remove_file(&ca_path);
 }
+
+#[tokio::test]
+async fn test_forward_auth_preserve_options_and_error_status_rewrites() {
+    let (auth_addr, _stop_auth) = spawn_http_mock(|req| async move {
+        Response::builder()
+            .status(StatusCode::FOUND)
+            .header(LOCATION, "/login?m=1")
+            .header("X-Seen-Method", req.method().as_str())
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+    let (failing_addr, _stop_failing) = spawn_http_mock(|_req| async move {
+        Response::builder()
+            .status(StatusCode::IM_A_TEAPOT)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+    let (pages_addr, _stop_pages) = spawn_http_mock(|req| async move {
+        Response::new(Full::new(Bytes::from(req.uri().path().to_string())))
+    })
+    .await;
+    let yaml = format!(
+        r#"
+http:
+  middlewares:
+    fa-default:
+      forwardAuth: {{address: "http://{auth_addr}/check"}}
+    fa-preserve:
+      forwardAuth:
+        address: "http://{auth_addr}/check"
+        preserveLocationHeader: true
+        preserveRequestMethod: true
+    pages:
+      errors:
+        status: ["400-499"]
+        statusRewrites: {{"418": 404, "400-499": 400}}
+        service: pages
+        query: "/{{status}}/{{originalStatus}}"
+  routers:
+    d: {{rule: "Host(`d.example.com`)", entryPoints: [web], middlewares: [fa-default], service: failing}}
+    p: {{rule: "Host(`p.example.com`)", entryPoints: [web], middlewares: [fa-preserve], service: failing}}
+    e: {{rule: "Host(`e.example.com`)", entryPoints: [web], middlewares: [pages], service: failing}}
+  services:
+    failing: {{loadBalancer: {{servers: [{{url: "http://{failing_addr}"}}]}}}}
+    pages: {{loadBalancer: {{servers: [{{url: "http://{pages_addr}"}}]}}}}
+"#
+    );
+    let (addr, _stop) = serve_translated(&yaml, &parity_opts(Vec::new())).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let send = |host: &'static str| {
+        client
+            .post(format!("http://{addr}/x"))
+            .header(HOST, host)
+            .send()
+    };
+
+    let d = send("d.example.com").await.unwrap();
+    assert_eq!(d.status(), 302);
+    assert_eq!(d.headers()["x-seen-method"], "GET");
+    assert_eq!(
+        d.headers()[LOCATION],
+        format!("http://{auth_addr}/login?m=1")
+    );
+
+    let p = send("p.example.com").await.unwrap();
+    assert_eq!(p.headers()["x-seen-method"], "POST");
+    assert_eq!(p.headers()[LOCATION], "/login?m=1");
+
+    let e = send("e.example.com").await.unwrap();
+    assert_eq!(e.status(), 404);
+    assert_eq!(e.text().await.unwrap(), "/404/418");
+}
+
+#[tokio::test]
+async fn test_grpc_web_binary_and_text_round_trip() {
+    use base64::Engine as _;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use std::convert::Infallible;
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = backend.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(req.headers()["content-type"], "application/grpc+proto");
+                    assert_eq!(req.headers()["te"], "trailers");
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    let frames = vec![
+                        Ok::<_, Infallible>(Frame::data(body)),
+                        Ok(Frame::trailers(trailers)),
+                    ];
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", "application/grpc+proto")
+                            .body(StreamBody::new(futures_util::stream::iter(frames)))
+                            .unwrap(),
+                    )
+                });
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(TokioIo::new(sock), svc)
+                        .await;
+            });
+        }
+    });
+    let yaml = format!(
+        r#"
+http:
+  middlewares:
+    web: {{grpcWeb: {{allowOrigins: ["https://app.example.com"]}}}}
+  routers:
+    g: {{rule: "Host(`g.example.com`)", entryPoints: [web], middlewares: [web], service: grpc}}
+  services:
+    grpc: {{loadBalancer: {{servers: [{{url: "h2c://{backend_addr}"}}]}}}}
+"#
+    );
+    let (addr, _stop) = serve_translated(&yaml, &parity_opts(Vec::new())).await;
+    let client = reqwest::Client::new();
+    let msg = [0u8, 0, 0, 0, 3, b'a', b'b', b'c'];
+    let mut expected = msg.to_vec();
+    expected.extend_from_slice(&[0x80, 0, 0, 0, 16]);
+    expected.extend_from_slice(b"grpc-status: 0\r\n");
+
+    let r = client
+        .post(format!("http://{addr}/pkg.Svc/Echo"))
+        .header(HOST, "g.example.com")
+        .header("origin", "https://app.example.com")
+        .header("content-type", "application/grpc-web+proto")
+        .header("x-grpc-web", "1")
+        .body(msg.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "application/grpc-web+proto");
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    assert_eq!(r.bytes().await.unwrap().as_ref(), expected.as_slice());
+
+    let r = client
+        .post(format!("http://{addr}/pkg.Svc/Echo"))
+        .header(HOST, "g.example.com")
+        .header("content-type", "application/grpc-web-text+proto")
+        .body(b64.encode(msg))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.headers()["content-type"],
+        "application/grpc-web-text+proto"
+    );
+    let text = r.text().await.unwrap();
+    let split = b64.encode(msg).len();
+    let mut decoded = b64.decode(&text[..split]).unwrap();
+    decoded.extend(b64.decode(&text[split..]).unwrap());
+    assert_eq!(decoded, expected);
+
+    let bad = client
+        .post(format!("http://{addr}/pkg.Svc/Echo"))
+        .header(HOST, "g.example.com")
+        .header("content-type", "application/grpc-web-text")
+        .body("abc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+}

@@ -330,6 +330,9 @@ pub struct CompressionConfig {
     pub included_content_types: Vec<String>,
     #[serde(default)]
     pub default_encoding: Option<String>,
+    /// Choose gzip over Brotli when the client weights both equally
+    #[serde(default)]
+    pub prefer_gzip: bool,
 }
 
 impl Default for CompressionConfig {
@@ -342,6 +345,7 @@ impl Default for CompressionConfig {
             excluded_content_types: Vec::new(),
             included_content_types: Vec::new(),
             default_encoding: None,
+            prefer_gzip: false,
         }
     }
 }
@@ -912,6 +916,8 @@ pub enum ClusterRateLimitMode {
     Exact,
     /// Admit locally and settle accumulated counts asynchronously
     Batched,
+    /// Keep the limiter per node (no Redis) even when cluster rate limiting is enabled
+    Local,
 }
 
 /// Cluster-wide rate-limiting configuration

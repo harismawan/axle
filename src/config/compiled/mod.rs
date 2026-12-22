@@ -442,6 +442,9 @@ fn wrap_rate_limit(
     if let Some(handle) = cluster {
         if handle.cfg.rate_limit.enabled {
             let mode = cfg.cluster_mode.unwrap_or(handle.cfg.rate_limit.mode);
+            if mode == crate::config::ClusterRateLimitMode::Local {
+                return EffectiveRateLimiter::Local(local);
+            }
             let scope_id = cluster_rate_limit::scope_id_with_hosts(hosts, method, path, cfg);
             return EffectiveRateLimiter::Cluster(ClusterRateLimiter::new_unregistered(
                 local, handle, scope_id, cfg, mode,

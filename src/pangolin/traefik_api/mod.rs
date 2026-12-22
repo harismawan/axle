@@ -1264,6 +1264,12 @@ fn build_api_http_middleware(
             serde_json::to_value(ct).unwrap_or(serde_json::Value::Null),
         );
     }
+    if let Some(gw) = &mw.grpc_web {
+        insert_typed(
+            "grpcWeb",
+            serde_json::to_value(gw).unwrap_or(serde_json::Value::Null),
+        );
+    }
     if let Some(ch) = &mw.chain {
         insert_typed(
             "chain",

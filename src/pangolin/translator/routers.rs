@@ -13,6 +13,8 @@ pub(super) struct HttpRouterTranslateAcc {
     pub(super) mtls_host_map: BTreeMap<String, (Vec<String>, bool)>,
     pub(super) host_tls_map: BTreeMap<String, crate::tls::TlsServerOptions>,
     pub(super) router_errors: HashMap<String, Vec<String>>,
+    /// Single Redis backend shared by every `rateLimit.redis` middleware in this snapshot.
+    pub(super) rate_limit_redis: Option<crate::config::ClusterRedisConfig>,
 }
 
 struct RouterProtoEmitCtx<'a> {
@@ -218,6 +220,21 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         &ctx.router.middlewares,
     );
 
+    if let Some(redis) = mw_chain.rate_limit_redis.take() {
+        match &acc.rate_limit_redis {
+            None => acc.rate_limit_redis = Some(redis),
+            Some(existing) if *existing == redis => {}
+            Some(_) => {
+                warn!(
+                    router = %ctx.router_name,
+                    provider = ctx.scope.tag(),
+                    "rateLimit.redis settings differ from another middleware (one Redis backend is supported); failing closed with 500"
+                );
+                mw_chain.any_failed = true;
+            }
+        }
+    }
+
     let host_override = remove_case_insensitive(&mut mw_chain.req_headers, "host");
     let clear_host = mw_chain
         .remove_req_headers
@@ -420,6 +437,7 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         rate_limit_ip_strategy: mw_chain.rate_limit_ip_strategy,
         rate_limit_use_host: mw_chain.rate_limit_use_host,
         secure_headers: mw_chain.secure_headers,
+        grpc_web: mw_chain.grpc_web,
     };
 
     acc.endpoints.push(ep);

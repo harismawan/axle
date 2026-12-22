@@ -40,6 +40,7 @@ pub struct CompiledCompression {
     pub excluded_content_types: Vec<String>,
     pub included_content_types: Vec<String>,
     pub default_encoding: Option<Encoding>,
+    pub prefer_gzip: bool,
 }
 
 #[inline]
@@ -234,11 +235,22 @@ impl CompiledCompression {
             excluded_content_types,
             included_content_types,
             default_encoding,
+            prefer_gzip: cfg.prefer_gzip,
+        }
+    }
+
+    /// Whether Brotli wins for these effective `q`-values (ties follow `prefer_gzip`).
+    #[inline]
+    fn brotli_wins(&self, eff_br: u16, eff_gzip: u16) -> bool {
+        if self.prefer_gzip {
+            eff_br > eff_gzip
+        } else {
+            eff_br >= eff_gzip
         }
     }
 
     /// Pick the best enabled encoding accepted by the client, honoring RFC 9110 `q`-weights
-    /// across all `Accept-Encoding` headers (ties broken as `br` over `gzip`).
+    /// across all `Accept-Encoding` headers (ties broken as `br` over `gzip` unless `prefer_gzip`).
     /// Falls back to `default_encoding` only when no `Accept-Encoding` header was sent.
     #[inline]
     pub fn negotiate(&self, req_headers: &HeaderMap) -> Option<Encoding> {
@@ -268,7 +280,7 @@ impl CompiledCompression {
 
         if eff_br == 0 && eff_gzip == 0 {
             None
-        } else if eff_br >= eff_gzip {
+        } else if self.brotli_wins(eff_br, eff_gzip) {
             Some(Encoding::Brotli)
         } else {
             Some(Encoding::Gzip)
@@ -276,7 +288,7 @@ impl CompiledCompression {
     }
 
     /// Return all enabled acceptable encodings sorted by descending client `q`-value
-    /// (tie-breaking `Brotli` ahead of `Gzip`). Used for pre-compressed sidecar fallback
+    /// (tie-breaking `Brotli` ahead of `Gzip` unless `prefer_gzip`). Used for pre-compressed sidecar fallback
     /// (e.g. trying `.br` first, then `.gz` when client sends `Accept-Encoding: gzip, deflate, br`).
     pub fn negotiate_ordered(&self, req_headers: &HeaderMap) -> smallvec::SmallVec<[Encoding; 2]> {
         let mut out = smallvec::SmallVec::new();
@@ -287,7 +299,7 @@ impl CompiledCompression {
             self.negotiate_q_values(req_headers.get_all(ACCEPT_ENCODING).iter());
 
         if eff_br > 0 && eff_gzip > 0 {
-            if eff_br >= eff_gzip {
+            if self.brotli_wins(eff_br, eff_gzip) {
                 out.push(Encoding::Brotli);
                 out.push(Encoding::Gzip);
             } else {
@@ -694,6 +706,7 @@ mod tests {
             excluded_content_types: Vec::new(),
             included_content_types: Vec::new(),
             default_encoding: None,
+            prefer_gzip: false,
         };
 
         // Eligible body, no Accept-Encoding from client -> uncompressed, but Vary: Accept-Encoding set
@@ -734,6 +747,7 @@ mod tests {
             excluded_content_types: Vec::new(),
             included_content_types: Vec::new(),
             default_encoding: None,
+            prefer_gzip: false,
         };
         let payload = Bytes::from("{\"k\":\"repeating-json-value-0123456789\"}".repeat(2500));
         assert!(payload.len() > COMPRESS_OFFLOAD_THRESHOLD);
@@ -779,6 +793,7 @@ mod tests {
             excluded_content_types: vec!["text/csv".into()],
             included_content_types: vec!["application/json".into(), "text/*".into()],
             default_encoding: Some("gzip".into()),
+            prefer_gzip: false,
         });
 
         // No Accept-Encoding falls back to default_encoding (gzip)
@@ -817,6 +832,7 @@ mod tests {
             excluded_content_types: Vec::new(),
             included_content_types: vec!["text/*".into(), "*/*".into()],
             default_encoding: None,
+            prefer_gzip: false,
         });
         let mut h_sse = HeaderMap::new();
         h_sse.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -842,6 +858,7 @@ mod tests {
             excluded_content_types: Vec::new(),
             included_content_types: Vec::new(),
             default_encoding: None,
+            prefer_gzip: false,
         });
         let payload = Bytes::from("compressible response body ".repeat(20));
         let mut req = HeaderMap::new();
