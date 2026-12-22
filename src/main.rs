@@ -293,7 +293,7 @@ async fn main() -> ExitCode {
                     }
                 };
 
-            let safe_api_server = axle::config::redact_url_userinfo(kube_client.base_url());
+            let safe_api_server = axle::config::redact_configured_url(kube_client.base_url());
             info!(
                 api_server = %safe_api_server,
                 mode = ?ctrl_cfg.mode,
@@ -433,7 +433,7 @@ async fn main() -> ExitCode {
                 );
             }
             info!(
-                endpoint = %axle::config::redact_url_userinfo(&ctrl_cfg.endpoint),
+                endpoint = %axle::config::redact_configured_url(&ctrl_cfg.endpoint),
                 listen = %ctrl_cfg.server.listen,
                 http_listen = ?ctrl_cfg.server.http_listen,
                 tls = ctrl_cfg.tls_enabled,

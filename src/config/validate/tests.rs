@@ -1367,6 +1367,21 @@ fn redact_url_userinfo_handles_unencoded_delimiters_in_password() {
             "p/ss?123",
             "redis://[REDACTED]@redis.internal:6379",
         ),
+        (
+            "admin:secret-pw@http://host:8080/path",
+            "secret-pw",
+            "[REDACTED]://host:8080/path",
+        ),
+        (
+            "admin:secret-pw@http://u:other@host",
+            "secret-pw",
+            "[REDACTED]://[REDACTED]@host",
+        ),
+        (
+            "u:a://secret-pw@host/path",
+            "secret-pw",
+            "[REDACTED]://[REDACTED]@host/path",
+        ),
     ];
 
     for (raw, secret, expected) in cases {
@@ -1405,6 +1420,20 @@ endpoints:
             err.contains("[REDACTED]"),
             "validation error should include [REDACTED]: {err}"
         );
+    }
+    for valid in [
+        "http://host/path?email=1",
+        "unix+http://host",
+        "HTTP://Host",
+        "x-y.z1://host",
+        "host:8080/path",
+        "/login?next=https://app/",
+        "${1}://www.example.com/${2}",
+        "sqlmap/1.7#stable (https://sqlmap.org)",
+        "+http://www.google.com/bot.html",
+        "",
+    ] {
+        assert_eq!(crate::config::redact_url_userinfo(valid), valid);
     }
 }
 
@@ -1895,4 +1924,272 @@ endpoints:
         err.contains("is not a valid Host value"),
         "expected invalid Host error, got: {err}"
     );
+}
+
+#[test]
+fn configured_urls_hide_credentials_query_and_fragment() {
+    for (url, shown) in [
+        ("ftp://10.0.0.5/a", "ftp://10.0.0.5/a"),
+        ("ftp://u:SECRET@10.0.0.5/a", "ftp://[REDACTED]@10.0.0.5/a"),
+        (
+            "http://10.0.0.5/hook?key=SECRET",
+            "http://10.0.0.5/hook?[REDACTED]",
+        ),
+        (
+            "http://u:SECRET@10.0.0.5/a#SECRET",
+            "http://[REDACTED]@10.0.0.5/a#[REDACTED]",
+        ),
+        (
+            "http://10.0.0.5/hook?notify=ops@example.com&key=SECRET",
+            "http://[REDACTED]",
+        ),
+        (
+            "http://10.0.0.5/hook#ops@example.com&key=SECRET",
+            "http://[REDACTED]",
+        ),
+        ("http://u:SEC?RET@10.0.0.5/a", "http://[REDACTED]"),
+        (
+            "http://u:SEC?RET@10.0.0.5/a?key=SECRET",
+            "http://[REDACTED]",
+        ),
+        ("admin:SECRET@http://10.0.0.5", "[REDACTED]://10.0.0.5"),
+        (
+            "admin:SECRET@http://10.0.0.5?key=SECRET",
+            "[REDACTED]://10.0.0.5?[REDACTED]",
+        ),
+        (
+            "admin:SECRET@http://10.0.0.5/?x=a@b",
+            "[REDACTED]://[REDACTED]",
+        ),
+        ("u:SECRET@host/a", "[REDACTED]@host/a"),
+        ("u:SECRET@host?x=a@b", "[REDACTED]"),
+        ("u:SECRET@x://host?x=a@b", "[REDACTED]://[REDACTED]"),
+        (
+            "rediss://redis:6379/#insecure",
+            "rediss://redis:6379/#insecure",
+        ),
+        (
+            "rediss://u:SECRET@redis:6379/?password=SECRET#insecure",
+            "rediss://[REDACTED]@redis:6379/?[REDACTED]#insecure",
+        ),
+        (
+            "rediss://redis:6379/#SECRET",
+            "rediss://redis:6379/#[REDACTED]",
+        ),
+        ("", ""),
+    ] {
+        assert_eq!(crate::config::redact_configured_url(url), shown, "{url}");
+    }
+}
+
+/// Everything that logs a configured URL or shows it in `Debug` output or an error.
+#[test]
+fn configured_urls_do_not_leak_where_they_are_shown() {
+    const URL: &str = "http://u:SECRET@visible-host/p?token=SECRET#SECRET";
+    let yaml = |url: &str| {
+        format!(
+            r#"
+version: 1
+server: {{listen: "127.0.0.1:8080"}}
+tracing: {{enabled: true, otlp_endpoint: "{url}"}}
+cluster: {{enabled: true, redis: {{url: "{url}"}}}}
+endpoints:
+  - path: "/a"
+    backends: [{{hosts: ["{url}", {{url: "{url}", weight: 2}}], url_pattern: "/a"}}]
+    auth:
+      jwt: {{algorithm: RS256, jwks_url: "{url}"}}
+      introspection: {{url: "{url}", client_id: c, client_secret: s}}
+"#
+        )
+    };
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml(URL)).unwrap();
+    let auth = config.endpoints[0].auth.as_ref().unwrap();
+    let mut shown = vec![
+        format!("{:?}", config.tracing),
+        format!("{:?}", config.cluster),
+        format!("{:?}", config.endpoints[0].backends[0]),
+        format!("{:?}", auth.jwt),
+        format!("{:?}", auth.introspection),
+    ];
+    // Each of these is rejected, with the URL in the message.
+    let everywhere = [
+        "redis.url",
+        "host '",
+        "jwks_url",
+        "introspection.url",
+        "otlp_endpoint",
+    ];
+    for (url, rejected) in [
+        (
+            "ftp://u:SECRET@visible-host/p?token=SECRET",
+            &everywhere[..],
+        ),
+        (URL, &everywhere[..2]),
+    ] {
+        let error = GatewayConfig::from_yaml_str(&yaml(url)).unwrap_err();
+        let error = error.to_string();
+        assert!(!error.contains("SECRET"), "{error}");
+        for name in rejected {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        shown.push(error);
+    }
+
+    let hidden_paths = yaml("http://visible-host").replace(
+        "\"/a\"}]",
+        "\"/{visible-host}?token=SECRET#\", health_check: {path: \"visible-host?token=SECRET\"}}]",
+    );
+    let error = GatewayConfig::from_yaml_str(&hidden_paths).unwrap_err();
+    let error = error.to_string();
+    for name in ["must not contain '#'", "undeclared", "health_check.path"] {
+        assert!(error.contains(name), "{name}: {error}");
+    }
+    shown.push(error);
+
+    let ejection = crate::config::OutlierDetectionConfig {
+        consecutive_failures: 1,
+        base_ejection_time: std::time::Duration::from_secs(5),
+        max_ejection_time: std::time::Duration::from_secs(5),
+        ejection_decay: None,
+    };
+    shown.push(crate::core::util::captured_logs(|| {
+        crate::middleware::health::HostSlot::new(URL.into(), None)
+            .record_passive_failure(1, &ejection)
+            .unwrap();
+    }));
+
+    #[cfg(feature = "k8s")]
+    {
+        use crate::k8s::client::{KubeClient, KubeClientConfig};
+        let client = |base_url: &str| {
+            KubeClient::from_config(KubeClientConfig {
+                base_url: base_url.into(),
+                ca_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                insecure_skip_tls_verify: false,
+                bearer_token: Some("SECRET".into()),
+                bearer_token_file: None,
+            })
+        };
+        for (url, reason) in [
+            ("http://u:SECRET@visible-host /", "invalid API server URL"),
+            ("ftp://u:SECRET@visible-host/", "must use http"),
+            ("SECRET@visible-host", "must use http"),
+            ("http://u:SECRET@visible-host/?token=x", "query string"),
+        ] {
+            let error = client(url).err().unwrap().to_string();
+            assert!(error.contains(reason), "{error}");
+            shown.push(error);
+        }
+        shown.push(crate::core::util::captured_logs(|| {
+            client("http://u:SECRET@visible-host/").unwrap();
+        }));
+    }
+
+    #[cfg(feature = "pangolin")]
+    shown.extend({
+        use crate::acme::dns::Dns01Provider;
+        use crate::middleware::badger::{BadgerConfig, CompiledBadger};
+        use crate::middleware::crowdsec::{CompiledCrowdSec, CrowdSecConfig};
+        use crate::pangolin::metrics_export::*;
+        use crate::pangolin::traefik_types::*;
+        let badger = BadgerConfig {
+            api_base_url: URL.into(),
+            ..Default::default()
+        };
+        let crowdsec = |url: &str| CrowdSecConfig {
+            enabled: true,
+            crowdsec_lapi_key: "k".into(),
+            crowdsec_lapi_host: url.into(),
+            crowdsec_appsec_host: url.into(),
+            ..Default::default()
+        };
+        let captcha = CrowdSecConfig {
+            captcha_provider: "turnstile".into(),
+            captcha_site_key: "k".into(),
+            captcha_secret_key: "k".into(),
+            captcha_verify_url: "ftp://u:SECRET@visible-host/?token=SECRET".into(),
+            ..crowdsec("lapi:8080")
+        };
+        let forward = |address: &str| TraefikForwardAuth {
+            address: address.into(),
+            ..Default::default()
+        };
+        let compile_forward = |address: &str| {
+            crate::middleware::traefik_http::forward_auth::CompiledForwardAuth::compile(
+                &forward(address),
+                &crate::config::ServerConfig::default(),
+            )
+        };
+        let metrics = |url: &str| MetricsExportConfig {
+            influxdb2: Some(InfluxDb2Target {
+                address: url.into(),
+                token: "t".into(),
+                org: "o".into(),
+                bucket: "b".into(),
+            }),
+            otlp: Some(OtlpTarget {
+                endpoint: url.into(),
+                headers: vec![],
+            }),
+            ..Default::default()
+        };
+        let ftp = "ftp://u:SECRET@visible-host/?token=SECRET";
+        vec![
+            format!(
+                "{:?}",
+                TraefikHttpServer {
+                    url: URL.into(),
+                    ..Default::default()
+                }
+            ),
+            format!(
+                "{:?}",
+                TraefikRateLimitRedis {
+                    endpoints: vec![URL.into()],
+                    ..Default::default()
+                }
+            ),
+            format!("{badger:?}"),
+            format!("{:?}", CompiledBadger::compile(&badger, None)),
+            format!("{:?}", crowdsec(URL)),
+            CompiledCrowdSec::compile_with_server_cfg(
+                &captcha,
+                &crate::config::ServerConfig::default(),
+            )
+            .err()
+            .unwrap(),
+            format!("{:?}", forward(URL)),
+            format!("{:?}", compile_forward(URL).unwrap()),
+            compile_forward(ftp).unwrap_err(),
+            format!("{:?}", metrics(URL)),
+            metrics(ftp).validate().unwrap_err(),
+            format!(
+                "{:?}",
+                Dns01Provider::Webhook {
+                    url: URL.into(),
+                    token: None
+                }
+            ),
+            format!(
+                "{:?}",
+                Dns01Provider::Cloudflare {
+                    api_token: "t".into(),
+                    api_base: Some(URL.into())
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::acme::manager::AcmeManagerConfig {
+                    directory_url: URL.into(),
+                    ..Default::default()
+                }
+            ),
+        ]
+    });
+    for text in shown {
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("visible-host"), "{text}");
+    }
 }

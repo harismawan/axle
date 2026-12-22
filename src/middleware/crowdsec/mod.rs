@@ -197,8 +197,8 @@ pub struct CrowdSecConfig {
 
 impl std::fmt::Debug for CrowdSecConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let safe_lapi = crate::config::redact_url_userinfo(&self.crowdsec_lapi_host);
-        let safe_appsec = crate::config::redact_url_userinfo(&self.crowdsec_appsec_host);
+        let safe_lapi = crate::config::redact_configured_url(&self.crowdsec_lapi_host);
+        let safe_appsec = crate::config::redact_configured_url(&self.crowdsec_appsec_host);
         f.debug_struct("CrowdSecConfig")
             .field("enabled", &self.enabled)
             .field("crowdsec_mode", &self.crowdsec_mode)
@@ -323,21 +323,33 @@ pub enum CrowdSecOutcome {
     Block(Response<ProxyBody>),
 }
 
+/// Contents of a key file, cleared when dropped.
+pub(crate) struct KeyFileContents(crate::util::ZeroizingBytes);
+
+impl KeyFileContents {
+    /// The key without surrounding whitespace.
+    fn key(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or_default().trim()
+    }
+}
+
 /// Safely read a CrowdSec API key file from disk (capped at `MAX_KEY_FILE_BYTES`).
-pub(crate) fn read_bounded_key_file(path: &Path) -> Result<String, String> {
+pub(crate) fn read_bounded_key_file(path: &Path) -> Result<KeyFileContents, String> {
     let buf = crate::util::read_bounded_regular_file(
         path,
         "crowdsecLapiKeyFile",
         MAX_KEY_FILE_BYTES,
         true,
     )
+    .map(crate::util::ZeroizingBytes::new)
     .map_err(|e| e.to_string())?;
-    String::from_utf8(buf).map_err(|_| {
-        format!(
+    if std::str::from_utf8(&buf).is_err() {
+        return Err(format!(
             "crowdsecLapiKeyFile '{}' is not valid UTF-8",
             path.display()
-        )
-    })
+        ));
+    }
+    Ok(KeyFileContents(buf))
 }
 
 const LAPI_CACHE_SHARDS: usize = 16;
@@ -548,7 +560,7 @@ async fn try_reload_key_file_shared(
     else {
         return false;
     };
-    let trimmed = raw.trim();
+    let trimmed = raw.key();
     if trimmed.is_empty() {
         return false;
     }
@@ -611,23 +623,20 @@ impl CompiledCrowdSec {
         let mut watched_file_hashes: Vec<(PathBuf, u64, [u8; 32])> = Vec::new();
 
         let key_file_path = cfg.crowdsec_lapi_key_file.trim();
-        let (raw_key, key_file) = if !cfg.crowdsec_lapi_key.trim().is_empty() {
-            (cfg.crowdsec_lapi_key.trim().to_string(), None)
-        } else if !key_file_path.is_empty() {
-            let content = read_bounded_key_file(Path::new(key_file_path))?
-                .trim()
-                .to_string();
-            (content, Some(PathBuf::from(key_file_path)))
-        } else {
-            (String::new(), None)
-        };
+        let inline_key = cfg.crowdsec_lapi_key.trim();
+        let key_file = (inline_key.is_empty() && !key_file_path.is_empty())
+            .then(|| PathBuf::from(key_file_path));
+        let file_contents = key_file.as_deref().map(read_bounded_key_file).transpose()?;
+        let raw_key = file_contents
+            .as_ref()
+            .map_or(inline_key, KeyFileContents::key);
 
         if raw_key.is_empty() {
             return Err(
                 "crowdsec middleware requires crowdsecLapiKey or crowdsecLapiKeyFile".into(),
             );
         }
-        let api_key = Arc::new(RwLock::new(make_sensitive_api_key(&raw_key)?));
+        let api_key = Arc::new(RwLock::new(make_sensitive_api_key(raw_key)?));
 
         let mode_lower = cfg.crowdsec_mode.trim().to_ascii_lowercase();
         let (mode, lapi_enabled, decision_ttl) = match mode_lower.as_str() {
@@ -670,7 +679,7 @@ impl CompiledCrowdSec {
 
         let lapi_base_url = if lapi_enabled {
             let url = normalize_host_url(&cfg.crowdsec_lapi_scheme, &cfg.crowdsec_lapi_host);
-            let safe_url = crate::config::redact_url_userinfo(&url);
+            let safe_url = crate::config::redact_configured_url(&url);
             let test_uri = format!("{url}/v1/decisions");
             let parsed = test_uri
                 .parse::<http::Uri>()
@@ -695,7 +704,7 @@ impl CompiledCrowdSec {
                 "{}/",
                 normalize_host_url(&cfg.crowdsec_appsec_scheme, &cfg.crowdsec_appsec_host)
             );
-            let safe_url = crate::config::redact_url_userinfo(&url);
+            let safe_url = crate::config::redact_configured_url(&url);
             let parsed = url
                 .parse::<http::Uri>()
                 .map_err(|e| format!("invalid crowdsecAppsecHost URI '{safe_url}': {e}"))?;
@@ -757,7 +766,7 @@ impl CompiledCrowdSec {
                 provider.default_verify_url().to_string()
             } else {
                 let u = cfg.captcha_verify_url.trim().to_string();
-                let safe_u = crate::config::redact_url_userinfo(&u);
+                let safe_u = crate::config::redact_configured_url(&u);
                 let parsed = u
                     .parse::<http::Uri>()
                     .map_err(|e| format!("invalid captchaVerifyUrl '{safe_u}': {e}"))?;
@@ -934,7 +943,7 @@ impl CompiledCrowdSec {
                 return false;
             };
             let current = self.api_key.read();
-            if current.as_bytes() != disk_raw.trim().as_bytes() {
+            if current.as_bytes() != disk_raw.key().as_bytes() {
                 return false;
             }
         }
@@ -1392,6 +1401,29 @@ fn current_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_file_changes_are_noticed() {
+        let path = std::env::temp_dir().join(format!("axle_lapi_key_{}", std::process::id()));
+        std::fs::write(&path, " first-key\n").unwrap();
+        let cfg = CrowdSecConfig {
+            enabled: true,
+            crowdsec_lapi_host: "lapi:8080".into(),
+            crowdsec_lapi_key_file: path.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let compiled = CompiledCrowdSec::compile(&cfg).unwrap().unwrap();
+        assert_eq!(compiled.api_key.read().as_bytes(), b"first-key");
+        std::fs::write(&path, "first-key").unwrap();
+        assert!(compiled.matches_config(&cfg), "only whitespace differs");
+        for other in [&b"other-key"[..], b"first-key\xff", b""] {
+            std::fs::write(&path, other).unwrap();
+            assert!(!compiled.matches_config(&cfg));
+        }
+        assert!(CompiledCrowdSec::compile(&cfg).is_err(), "empty key");
+        std::fs::remove_file(&path).unwrap();
+        assert!(CompiledCrowdSec::compile(&cfg).is_err());
+    }
 
     #[test]
     fn parse_lapi_decisions_handles_null_empty_ban_and_captcha_precedence() {

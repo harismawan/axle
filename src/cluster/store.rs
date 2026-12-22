@@ -1,4 +1,4 @@
-use crate::config::{redact_url_userinfo, ClusterRedisConfig, ConfigError};
+use crate::config::{redact_configured_url, ClusterRedisConfig, ConfigError};
 use crate::metrics::Metrics;
 use crate::util::{is_loopback_host, LogThrottle};
 use arc_swap::ArcSwapOption;
@@ -369,7 +369,7 @@ impl RedisStore {
         let conn_info = cfg.url.as_str().into_connection_info().map_err(|_| {
             ConfigError::Compile(format!(
                 "invalid cluster.redis.url '{}'",
-                redact_url_userinfo(&cfg.url)
+                redact_configured_url(&cfg.url)
             ))
         })?;
 
@@ -384,11 +384,11 @@ impl RedisStore {
 
         let startup_warning = match conn_info.addr() {
             ConnectionAddr::Tcp(host, _) if !is_loopback_host(host) => Some(
-                StartupWarning::PlaintextNonLoopback(redact_url_userinfo(&cfg.url).into_owned()),
+                StartupWarning::PlaintextNonLoopback(redact_configured_url(&cfg.url)),
             ),
-            ConnectionAddr::TcpTls { insecure: true, .. } => Some(StartupWarning::InsecureTls(
-                redact_url_userinfo(&cfg.url).into_owned(),
-            )),
+            ConnectionAddr::TcpTls { insecure: true, .. } => {
+                Some(StartupWarning::InsecureTls(redact_configured_url(&cfg.url)))
+            }
             _ => None,
         };
 
@@ -396,7 +396,7 @@ impl RedisStore {
         let client = redis::Client::open(conn_info).map_err(|_| {
             ConfigError::Compile(format!(
                 "failed to configure Redis client for '{}'",
-                redact_url_userinfo(&cfg.url)
+                redact_configured_url(&cfg.url)
             ))
         })?;
 

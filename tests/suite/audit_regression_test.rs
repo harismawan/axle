@@ -4708,3 +4708,32 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[test]
+fn arguments_that_are_not_understood_do_not_show_url_credentials() {
+    let commands = [
+        "run",
+        "check",
+        "run --",
+        #[cfg(feature = "k8s")]
+        "kube",
+        #[cfg(feature = "pangolin")]
+        "pangolin",
+    ];
+    for command in commands {
+        for argument in [
+            "http://u:SECRET@visible-host/p?token=SECRET",
+            "--endpont=http://u:SECRET@visible-host/p?token=SECRET",
+        ] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_axle"))
+                .args(command.split(' '))
+                .arg(argument)
+                .output()
+                .unwrap();
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{command}: {error}");
+            assert!(error.starts_with("error: un"), "{command}: {error}");
+            assert!(!error.contains("SECRET"), "{command}: {error}");
+        }
+    }
+}

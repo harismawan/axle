@@ -547,7 +547,7 @@ impl JwksCache {
         if let Err(err) = self.fetch_and_store(client).await {
             let keep_stale = self.is_within_stale_cap(&snap2);
             if keep_stale {
-                warn!(jwks_url = %crate::config::redact_url_userinfo(&self.url), error = %err, "failed to refresh JWKS; serving stale keys during cooldown");
+                warn!(jwks_url = %crate::config::redact_configured_url(&self.url), error = %err, "failed to refresh JWKS; serving stale keys during cooldown");
                 self.snapshot.store(Arc::new(JwksSnapshot {
                     keys_by_kid: snap2.keys_by_kid.clone(),
                     fallback_key: snap2.fallback_key.clone(),
@@ -555,7 +555,7 @@ impl JwksCache {
                     last_failure_at: Some(Instant::now()),
                 }));
             } else {
-                warn!(jwks_url = %crate::config::redact_url_userinfo(&self.url), error = %err, "failed to refresh JWKS and stale key cap exceeded; failing closed");
+                warn!(jwks_url = %crate::config::redact_configured_url(&self.url), error = %err, "failed to refresh JWKS and stale key cap exceeded; failing closed");
                 self.snapshot.store(Arc::new(JwksSnapshot {
                     keys_by_kid: HashMap::new(),
                     fallback_key: None,

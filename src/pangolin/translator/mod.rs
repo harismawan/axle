@@ -145,7 +145,7 @@ impl ProblemLog {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TranslatorOptions {
     pub server: ServerConfig,
     pub http_entrypoint: String,
@@ -163,6 +163,17 @@ pub struct TranslatorOptions {
     pub udp_entrypoints: BTreeMap<String, u16>,
     /// Static `core.defaultRuleSyntax` applied to routers without an explicit `ruleSyntax`.
     pub default_rule_syntax: RuleSyntax,
+}
+
+impl std::fmt::Debug for TranslatorOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let api_base_url = crate::config::redact_configured_url(&self.api_base_url);
+        f.debug_struct("TranslatorOptions")
+            .field("api_base_url", &api_base_url)
+            .field("http_entrypoint", &self.http_entrypoint)
+            .field("https_entrypoint", &self.https_entrypoint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Reusable CrowdSec instances keyed by `(provider_tag, middleware_name)` so unrelated

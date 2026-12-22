@@ -186,7 +186,10 @@ pub(super) fn parse_kube_flags(
             "--lease-namespace" => lease_namespace = Some(next_val("--lease-namespace")?),
             "--lease-name" => lease_name = Some(next_val("--lease-name")?),
             _ => {
-                eprintln!("error: unexpected argument '{}'", arg.to_string_lossy());
+                eprintln!(
+                    "error: unexpected argument '{}'",
+                    super::shown_argument(&arg)
+                );
                 return Err(2);
             }
         }

@@ -424,7 +424,7 @@ impl StreamPollerState {
 }
 
 async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Receiver<bool>) {
-    let redacted_lapi = crate::config::redact_url_userinfo(&state.lapi_base_url);
+    let redacted_lapi = crate::config::redact_configured_url(&state.lapi_base_url);
     info!(
         lapi = %redacted_lapi,
         interval_secs = state.update_interval.as_secs(),

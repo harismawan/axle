@@ -4,6 +4,7 @@
 use crate::acme::challenge::AcmeChallengeStore;
 use crate::acme::crypto::{build_eab_jws, generate_tls_alpn01_cert, AcmeEabConfig, P256Key};
 use crate::acme::dns::{Dns01Provider, DEFAULT_DNS_PROPAGATION_DELAY};
+use crate::config::redact_configured_url;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
@@ -274,23 +275,25 @@ pub struct AcmeClient {
 /// Validate that an ACME directory URL uses `https://` (or `http://` only for local loopback tests),
 /// rejects embedded userinfo, and returns a canonical `(scheme, canonical_host:effective_port)` origin.
 fn validate_acme_directory_url(url: &str) -> Result<(String, String), String> {
+    let safe_url = || redact_configured_url(url);
     let uri: http::Uri = url
         .parse()
-        .map_err(|e| format!("invalid ACME URL '{url}': {e}"))?;
+        .map_err(|e| format!("invalid ACME URL '{}': {e}", safe_url()))?;
     let scheme = uri
         .scheme_str()
-        .ok_or_else(|| format!("ACME URL '{url}' is missing scheme"))?
+        .ok_or_else(|| format!("ACME URL '{}' is missing scheme", safe_url()))?
         .to_ascii_lowercase();
     let authority = uri
         .authority()
-        .ok_or_else(|| format!("ACME URL '{url}' is missing authority"))?;
+        .ok_or_else(|| format!("ACME URL '{}' is missing authority", safe_url()))?;
     if authority.as_str().contains('@') {
         return Err("ACME URL must not contain embedded userinfo".to_string());
     }
     let raw_host = authority.host();
     if scheme != "https" && !(scheme == "http" && is_loopback_host(raw_host)) {
         return Err(format!(
-            "ACME URL '{url}' must use https:// (plaintext http:// is only allowed for loopback)"
+            "ACME URL '{}' must use https:// (plaintext http:// is only allowed for loopback)",
+            safe_url()
         ));
     }
     let effective_port = authority
@@ -317,7 +320,8 @@ fn validate_acme_endpoint_url(
     let (scheme, authority) = validate_acme_directory_url(url)?;
     if scheme != expected_scheme || authority != expected_authority {
         return Err(format!(
-            "ACME server returned URL '{url}' outside configured directory origin '{expected_scheme}://{expected_authority}'"
+            "ACME server returned URL '{}' outside configured directory origin '{expected_scheme}://{expected_authority}'",
+            redact_configured_url(url)
         ));
     }
     Ok(())
@@ -360,7 +364,8 @@ impl AcmeClient {
         let dir_resp = raw_get(&http, directory_url).await?;
         if !dir_resp.status.is_success() {
             return Err(format!(
-                "ACME directory '{directory_url}' returned HTTP {}",
+                "ACME directory '{}' returned HTTP {}",
+                redact_configured_url(directory_url),
                 dir_resp.status
             ));
         }
@@ -415,7 +420,7 @@ impl AcmeClient {
             validate_acme_endpoint_url(&kid, &expected_scheme, &expected_authority)?;
             client.account_kid = kid;
             info!(
-                directory = %client.directory_url,
+                directory = %redact_configured_url(&client.directory_url),
                 kid = %client.account_kid,
                 "registered ACME v2 account"
             );
@@ -897,8 +902,13 @@ impl AcmeClient {
             let deadline = tokio::time::Instant::now() + ACME_HTTP_TIMEOUT;
             let resp = tokio::time::timeout_at(deadline, self.http.request(req))
                 .await
-                .map_err(|_| format!("ACME POST '{url}' timed out"))?
-                .map_err(|e| format!("ACME POST '{url}' transport error: {e}"))?;
+                .map_err(|_| format!("ACME POST '{}' timed out", redact_configured_url(url)))?
+                .map_err(|e| {
+                    format!(
+                        "ACME POST '{}' transport error: {e}",
+                        redact_configured_url(url)
+                    )
+                })?;
             let status = resp.status();
             let headers = resp.headers().clone();
             self.save_nonce(&headers);
@@ -907,7 +917,12 @@ impl AcmeClient {
                 read_limited_body(resp.into_body(), MAX_ACME_BODY_BYTES),
             )
             .await
-            .map_err(|_| format!("ACME POST '{url}' body read timed out"))?
+            .map_err(|_| {
+                format!(
+                    "ACME POST '{}' body read timed out",
+                    redact_configured_url(url)
+                )
+            })?
             .map_err(|e| format!("ACME response body error: {e:?}"))?;
 
             // RFC 8555 §6.5: retry up to twice (3 attempts total) on badNonce using the fresh
@@ -916,7 +931,7 @@ impl AcmeClient {
                 && status == StatusCode::BAD_REQUEST
                 && String::from_utf8_lossy(&body).contains("badNonce")
             {
-                debug!(url = %url, "ACME server returned badNonce; retrying with fresh nonce");
+                debug!(url = %redact_configured_url(url), "ACME server returned badNonce; retrying with fresh nonce");
                 attempt += 1;
                 continue;
             }
@@ -935,12 +950,17 @@ async fn raw_get(http: &UpstreamClient, url: &str) -> Result<AcmeHttpResp, Strin
         .uri(url)
         .header(USER_AGENT, HeaderValue::from_static("axle-acme/1.0"))
         .body(UpstreamBody::empty())
-        .map_err(|e| format!("failed to build GET '{url}': {e}"))?;
+        .map_err(|e| format!("failed to build GET '{}': {e}", redact_configured_url(url)))?;
     let deadline = tokio::time::Instant::now() + ACME_HTTP_TIMEOUT;
     let resp = tokio::time::timeout_at(deadline, http.request(req))
         .await
-        .map_err(|_| format!("ACME GET '{url}' timed out"))?
-        .map_err(|e| format!("ACME GET '{url}' transport error: {e}"))?;
+        .map_err(|_| format!("ACME GET '{}' timed out", redact_configured_url(url)))?
+        .map_err(|e| {
+            format!(
+                "ACME GET '{}' transport error: {e}",
+                redact_configured_url(url)
+            )
+        })?;
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = tokio::time::timeout_at(
@@ -948,7 +968,12 @@ async fn raw_get(http: &UpstreamClient, url: &str) -> Result<AcmeHttpResp, Strin
         read_limited_body(resp.into_body(), MAX_ACME_BODY_BYTES),
     )
     .await
-    .map_err(|_| format!("ACME GET '{url}' body read timed out"))?
+    .map_err(|_| {
+        format!(
+            "ACME GET '{}' body read timed out",
+            redact_configured_url(url)
+        )
+    })?
     .map_err(|e| format!("ACME GET body error: {e:?}"))?;
     Ok(AcmeHttpResp {
         status,

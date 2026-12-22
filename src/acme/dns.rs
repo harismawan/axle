@@ -4,6 +4,7 @@
 //!   and generic HTTP Webhook.
 //! - Timeout-bounded external hook executable (`--acme-dns-hook`).
 
+use crate::config::redact_configured_url;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use crate::util::{
@@ -82,37 +83,38 @@ pub enum Dns01Provider {
 
 impl std::fmt::Debug for Dns01Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |url: &Option<String>| url.as_deref().map(redact_configured_url);
         match self {
             Self::Cloudflare { api_base, .. } => f
                 .debug_struct("Cloudflare")
                 .field("api_token", &"[REDACTED]")
-                .field("api_base", api_base)
+                .field("api_base", &shown(api_base))
                 .finish(),
             Self::DigitalOcean { api_base, .. } => f
                 .debug_struct("DigitalOcean")
                 .field("api_token", &"[REDACTED]")
-                .field("api_base", api_base)
+                .field("api_base", &shown(api_base))
                 .finish(),
             Self::Porkbun { api_base, .. } => f
                 .debug_struct("Porkbun")
                 .field("api_key", &"[REDACTED]")
                 .field("secret_api_key", &"[REDACTED]")
-                .field("api_base", api_base)
+                .field("api_base", &shown(api_base))
                 .finish(),
             Self::Hetzner { api_base, .. } => f
                 .debug_struct("Hetzner")
                 .field("api_key", &"[REDACTED]")
-                .field("api_base", api_base)
+                .field("api_base", &shown(api_base))
                 .finish(),
             Self::DuckDns { api_base, .. } => f
                 .debug_struct("DuckDns")
                 .field("token", &"[REDACTED]")
-                .field("api_base", api_base)
+                .field("api_base", &shown(api_base))
                 .finish(),
             Self::DeSec { api_base, .. } => f
                 .debug_struct("DeSec")
                 .field("token", &"[REDACTED]")
-                .field("api_base", api_base)
+                .field("api_base", &shown(api_base))
                 .finish(),
             Self::Route53 {
                 session_token,
@@ -126,11 +128,11 @@ impl std::fmt::Debug for Dns01Provider {
                     "session_token",
                     &session_token.as_ref().map(|_| "[REDACTED]"),
                 )
-                .field("api_base", api_base)
+                .field("api_base", &shown(api_base))
                 .finish(),
             Self::Webhook { url, token } => f
                 .debug_struct("Webhook")
-                .field("url", &crate::config::redact_url_userinfo(url))
+                .field("url", &redact_configured_url(url))
                 .field("token", &token.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
             Self::Hook { command } => f.debug_struct("Hook").field("command", command).finish(),
@@ -1270,10 +1272,10 @@ pub fn sign_aws_sigv4(
     } = scope;
     let uri: http::Uri = url
         .parse()
-        .map_err(|e| format!("invalid AWS URL '{url}': {e}"))?;
+        .map_err(|e| format!("invalid AWS URL '{}': {e}", redact_configured_url(url)))?;
     let authority = uri
         .authority()
-        .ok_or_else(|| format!("AWS URL '{url}' missing authority"))?;
+        .ok_or_else(|| format!("AWS URL '{}' missing authority", redact_configured_url(url)))?;
     let host = authority.as_str().to_ascii_lowercase();
     let canonical_uri = if uri.path().is_empty() {
         "/"
@@ -1555,7 +1557,7 @@ async fn webhook_call(
             && !uri.host().is_some_and(is_loopback_host)
         {
             warn!(
-                url = %crate::config::redact_url_userinfo(url),
+                url = %redact_configured_url(url),
                 "sending DNS-01 webhook bearer token over cleartext non-loopback HTTP"
             );
         }

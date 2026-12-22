@@ -26,13 +26,24 @@ const MAX_ACME_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredAccountMeta {
     pub directory_url: String,
     pub email: String,
     pub kid: String,
     #[serde(default)]
     pub jwk_thumbprint: String,
+}
+
+impl std::fmt::Debug for StoredAccountMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let directory_url = crate::config::redact_configured_url(&self.directory_url);
+        f.debug_struct("StoredAccountMeta")
+            .field("directory_url", &directory_url)
+            .field("email", &self.email)
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -72,12 +83,15 @@ impl Drop for StoredCert {
 
 impl StoredCert {
     pub fn needs_renewal(&self) -> bool {
+        self.expires_within(RENEWAL_WINDOW)
+    }
+
+    pub fn expires_within(&self, window: Duration) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let renew_at = self.not_after_unix.saturating_sub(RENEWAL_WINDOW.as_secs());
-        now >= renew_at
+        now >= self.not_after_unix.saturating_sub(window.as_secs())
     }
 
     pub fn is_expired(&self) -> bool {

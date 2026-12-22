@@ -758,7 +758,7 @@ pub struct TracingConfig {
 impl std::fmt::Debug for TracingConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted_headers: Vec<&str> = self.headers.keys().map(String::as_str).collect();
-        let redacted_endpoint = self.otlp_endpoint.as_deref().map(redact_url_userinfo);
+        let redacted_endpoint = self.otlp_endpoint.as_deref().map(redact_configured_url);
         f.debug_struct("TracingConfig")
             .field("enabled", &self.enabled)
             .field("otlp_endpoint", &redacted_endpoint)
@@ -850,7 +850,7 @@ pub struct ClusterRedisConfig {
 impl std::fmt::Debug for ClusterRedisConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClusterRedisConfig")
-            .field("url", &redact_url_userinfo(&self.url))
+            .field("url", &redact_configured_url(&self.url))
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("key_prefix", &self.key_prefix)
@@ -860,19 +860,59 @@ impl std::fmt::Debug for ClusterRedisConfig {
     }
 }
 
+/// RFC 3986 section 3.1.
+fn is_uri_scheme(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 /// Redact any `userinfo@` segment in a URI so embedded credentials are never
 /// exposed in logs, validation errors, or `Debug` output — even when an
-/// unencoded `/`, `?`, `#`, or `@` appears inside the password.
+/// unencoded `/`, `?`, `#`, or `@` appears inside the password, or when they
+/// were written before the scheme (`user:pass@http://host`). Query and fragment
+/// stay; see [`redact_configured_url`].
 pub fn redact_url_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
-    let (prefix, rest) = match url.find("://") {
-        Some(idx) => (&url[..idx + 3], &url[idx + 3..]),
+    let (mut prefix, rest) = match url.find("://") {
+        Some(idx) => url.split_at(idx + 3),
         None => ("", url),
     };
+    // Text such as `/login?next=https://host` or `${1}://host` has no scheme in front either, but
+    // credentials need an `@`, and a `:` if a part of them is on this side.
+    let scheme = prefix.strip_suffix("://").unwrap_or("http");
+    if !is_uri_scheme(scheme)
+        && (scheme.contains('@') || scheme.contains(':') && rest.contains('@'))
+    {
+        prefix = "[REDACTED]://";
+        if !rest.contains('@') {
+            return std::borrow::Cow::Owned(format!("{prefix}{rest}"));
+        }
+    }
     if let Some(at_idx) = rest.rfind('@') {
         std::borrow::Cow::Owned(format!("{prefix}[REDACTED]{}", &rest[at_idx..]))
     } else {
         std::borrow::Cow::Borrowed(url)
     }
+}
+
+/// A configured URL as it may be logged or shown: without credentials, query and fragment, any of
+/// which may hold a token. `#insecure` stays, which only turns off verification for Redis.
+pub fn redact_configured_url(url: &str) -> String {
+    let (url, insecure) = match url.strip_suffix("#insecure") {
+        Some(url) => (url, "#insecure"),
+        None => (url, ""),
+    };
+    let Some(i) = url.find(['?', '#']) else {
+        return format!("{}{insecure}", redact_url_userinfo(url));
+    };
+    // With an `@` after it, this may be the query or a character of the password.
+    if url[i..].contains('@') {
+        let redacted = redact_url_userinfo(url);
+        let scheme = redacted.split_once("[REDACTED]@").map_or("", |(s, _)| s);
+        return format!("{scheme}[REDACTED]{insecure}");
+    }
+    let before = redact_url_userinfo(&url[..i]);
+    format!("{before}{}[REDACTED]{insecure}", &url[i..=i])
 }
 
 impl Default for ClusterRedisConfig {
@@ -1264,7 +1304,7 @@ pub struct IntrospectionAuthConfig {
 
 impl std::fmt::Debug for IntrospectionAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let safe_url = redact_url_userinfo(&self.url);
+        let safe_url = redact_configured_url(&self.url);
         f.debug_struct("IntrospectionAuthConfig")
             .field("url", &safe_url)
             .field("client_id", &self.client_id)
@@ -1343,7 +1383,7 @@ pub struct JwtAuthConfig {
 
 impl std::fmt::Debug for JwtAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let safe_jwks = self.jwks_url.as_deref().map(redact_url_userinfo);
+        let safe_jwks = self.jwks_url.as_deref().map(redact_configured_url);
         f.debug_struct("JwtAuthConfig")
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("jwks_url", &safe_jwks)
@@ -2113,7 +2153,7 @@ fn default_retry_budget_min_per_sec() -> u32 {
 
 /// Upstream host entry supporting both plain URL strings (`"http://host:8080"`, weight = 1)
 /// and weighted objects (`{ url: "http://canary:8080", weight: 10 }`) for canary traffic splitting.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum HostEntry {
     Url(String),
@@ -2122,6 +2162,20 @@ pub enum HostEntry {
         #[serde(default = "default_host_weight")]
         weight: u32,
     },
+}
+
+impl fmt::Debug for HostEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_url = redact_configured_url(self.url());
+        match self {
+            Self::Url(_) => f.debug_tuple("Url").field(&safe_url).finish(),
+            Self::Weighted { weight, .. } => f
+                .debug_struct("Weighted")
+                .field("url", &safe_url)
+                .field("weight", weight)
+                .finish(),
+        }
+    }
 }
 
 fn default_host_weight() -> u32 {

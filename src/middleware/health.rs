@@ -1,5 +1,6 @@
 use crate::cluster::events::{ClusterEvent, ClusterEventSink, EventBus};
 use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
+use crate::config::redact_configured_url;
 use crate::config::{
     DiscoveryConfig, HealthCheckConfig, HealthCheckMode, LbStrategy, OutlierDetectionConfig,
 };
@@ -460,7 +461,7 @@ impl HostSlot {
                 .store(until.saturating_add(decay_ms), Ordering::Release);
             let prev_ejects = self.ejection_count.fetch_add(1, Ordering::AcqRel);
             warn!(
-                host = %self.host,
+                host = %redact_configured_url(&self.host),
                 ejection_ms = dur_ms,
                 ejections = prev_ejects + 1,
                 "passive outlier detection ejected upstream host"
@@ -1222,11 +1223,11 @@ async fn probe_grpc_host(
     let resp = match tokio::time::timeout_at(deadline, client.request(req)).await {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => {
-            debug!(url = probe_url, error = %err, "gRPC health probe request failed");
+            debug!(url = %redact_configured_url(probe_url), error = %err, "gRPC health probe request failed");
             return false;
         }
         Err(_) => {
-            debug!(url = probe_url, "gRPC health probe timed out");
+            debug!(url = %redact_configured_url(probe_url), "gRPC health probe timed out");
             return false;
         }
     };
@@ -1237,7 +1238,7 @@ async fn probe_grpc_host(
     };
     if resp.status() != http::StatusCode::OK || grpc_status_ok(resp.headers()) == Some(false) {
         debug!(
-            url = probe_url,
+            url = %redact_configured_url(probe_url),
             status = resp.status().as_u16(),
             "gRPC health probe returned an error status"
         );
@@ -1267,7 +1268,7 @@ async fn probe_grpc_host(
     }
     let ok = trailers_ok == Some(true) && grpc_health_reply_is_serving(&data);
     if !ok {
-        debug!(url = probe_url, "gRPC health probe did not report SERVING");
+        debug!(url = %redact_configured_url(probe_url), "gRPC health probe did not report SERVING");
     }
     ok
 }
@@ -1400,7 +1401,7 @@ async fn probe_single_host(
                     }
                     RedirectAction::Reject => {
                         debug!(
-                            url = %current_url,
+                            url = %redact_configured_url(&current_url),
                             status,
                             hop,
                             "active health probe rejected cross-origin redirect or exceeded max redirect hops"
@@ -1417,7 +1418,7 @@ async fn probe_single_host(
                 };
                 if !ok {
                     debug!(
-                        url = %current_url,
+                        url = %redact_configured_url(&current_url),
                         status,
                         expected = hc.expected_status,
                         accept_2xx_3xx = hc.accept_2xx_3xx,
@@ -1427,11 +1428,11 @@ async fn probe_single_host(
                 return ok;
             }
             Ok(Err(err)) => {
-                debug!(url = %current_url, error = %err, "active health probe request failed");
+                debug!(url = %redact_configured_url(&current_url), error = %err, "active health probe request failed");
                 return false;
             }
             Err(_) => {
-                debug!(url = %current_url, "active health probe timed out");
+                debug!(url = %redact_configured_url(&current_url), "active health probe timed out");
                 return false;
             }
         }

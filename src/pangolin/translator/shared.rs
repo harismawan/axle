@@ -203,6 +203,7 @@ impl SharedParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::util::captured_logs;
     use crate::tls::PerHostTlsEntry;
     use serde_json::{json, Value};
 
@@ -234,30 +235,6 @@ mod tests {
 
     fn translate(http: Value) -> TranslatedPangolin {
         translate_with(json!({}), http, &opts())
-    }
-
-    /// Run `f` and return everything it logged at the default level.
-    fn captured_logs(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Sink(Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let sink = Sink::default();
-        let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let logs = sink.0.lock().clone();
-        String::from_utf8(logs).unwrap()
     }
 
     fn self_signed_pem(host: &str) -> String {
@@ -622,6 +599,75 @@ mod tests {
             assert_eq!(**mws(port), [CompiledTcpMiddleware::RejectAll]);
         }
         assert_eq!(out.api_snapshot.tcp_routers["over@http"].error.len(), 1);
+    }
+
+    #[test]
+    fn l4_servers_rules_and_weights_are_shared_by_routers_and_ports() {
+        let services = json!({
+            "one": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } },
+            "two": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:2" }] } },
+            "both": { "weighted": { "services": [
+                { "name": "one", "weight": 3 }, { "name": "two" }
+            ] } }
+        });
+        let router = |ports: [&str; 2], service: &str| json!({ "rule": "HostSNI(`a.example.com`)", "service": service, "entryPoints": ports });
+        let cfg = json!({
+            "tcp": {
+                "routers": {
+                    "a": router(["tcp-7001", "tcp-7002"], "both"),
+                    "b": router(["tcp-7003", "tcp-7004"], "both"),
+                    "c": router(["tcp-7005", "tcp-7006"], "one")
+                },
+                "services": services
+            },
+            "udp": {
+                "routers": {
+                    "a": router(["udp-7001", "udp-7002"], "both"),
+                    "b": router(["udp-7003", "udp-7004"], "both")
+                },
+                "services": services
+            }
+        });
+        let out = translate(cfg.clone());
+        let tcp = |port: u16| &out.l4_state.tcp_ports[&port].routes[0];
+        let udp = |port: u16| &out.l4_state.udp_ports[&port];
+        fn same<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap())
+        }
+        assert_eq!(*tcp(7001).servers, ["127.0.0.1:1", "127.0.0.1:2"]);
+        for port in 7002..7005 {
+            assert!(Arc::ptr_eq(&tcp(7001).servers, &tcp(port).servers));
+            assert!(same(&tcp(7001).weights, &tcp(port).weights));
+            assert!(Arc::ptr_eq(&udp(7001).servers, &udp(port).servers));
+            assert!(same(&udp(7001).weights, &udp(port).weights));
+        }
+        assert!(Arc::ptr_eq(&tcp(7001).rule, &tcp(7002).rule));
+        assert!(Arc::ptr_eq(&tcp(7005).servers, &tcp(7006).servers));
+        assert_eq!(*tcp(7005).servers, ["127.0.0.1:1"]);
+        assert!(out.l4_state == translate(cfg).l4_state);
+    }
+
+    #[test]
+    fn sharing_l4_services_does_not_lift_the_limit_for_later_routers() {
+        // One reference to `wide` fits into a router's budget, two do not.
+        let wide = vec![json!({ "address": "127.0.0.1:1" }); 30_000];
+        let router = |port: u16| {
+            json!({
+                "rule": "HostSNI(`*`)", "service": "twice", "entryPoints": [format!("tcp-{port}")]
+            })
+        };
+        let out = translate(json!({ "tcp": {
+            "routers": { "a": router(7001), "b": router(7002), "c": router(7003) },
+            "services": {
+                "wide": { "loadBalancer": { "servers": wide } },
+                "twice": { "weighted": { "services": [{ "name": "wide" }, { "name": "wide" }] } }
+            }
+        } }));
+        assert!(out.l4_state.tcp_ports.is_empty());
+        for name in ["a@http", "b@http", "c@http"] {
+            let errors = &out.api_snapshot.tcp_routers[name].error;
+            assert!(errors[0].contains("too much configuration"), "{errors:?}");
+        }
     }
 
     fn http_routers(middlewares: &[&str], names: &[&str]) -> Value {
@@ -1512,7 +1558,13 @@ mod tests {
         });
         let reload = || {
             let tr = translate_with(file.clone(), json!({}), &opts());
-            let ports: BTreeSet<u16> = tr.l4_state.tcp_ports.keys().copied().collect();
+            let accepts = |port: u16| {
+                let set = &tr.l4_state.tcp_ports[&port];
+                !set.routes
+                    .iter()
+                    .any(|r| *r.middlewares == [CompiledTcpMiddleware::RejectAll])
+            };
+            let tcp = [accepts(7001), accepts(7002)];
             let names: Vec<_> = tr.route_specs.iter().map(|r| r.0.clone()).collect();
             let state = compile_gateway(tr);
             let status = |name: &str| {
@@ -1521,20 +1573,102 @@ mod tests {
             };
             let http = ["mtls", "health", "errors", "http", "h2c", "plain"]
                 .map(|name| status(&format!("{name}@file")));
-            (http, ports.into_iter().collect::<Vec<_>>())
+            (http, tcp)
         };
         assert_eq!(
             reload(),
             (
                 [Some(503), Some(503), Some(500), None, None, None],
-                vec![7002]
+                [false, true]
             )
         );
         std::fs::write(path("key.pem"), id.signing_key.serialize_pem()).unwrap();
-        assert_eq!(reload(), ([None; 6], vec![7001, 7002]));
+        assert_eq!(reload(), ([None; 6], [true, true]));
         std::fs::remove_file(path("key.pem")).unwrap();
         let unreadable = [Some(503), Some(503), Some(500), Some(503), Some(503), None];
-        assert_eq!(reload(), (unreadable, vec![7002]));
+        assert_eq!(reload(), (unreadable, [false, true]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_routers_with_unloadable_files_keep_their_place_and_reject() {
+        let dir = std::env::temp_dir().join(format!("axle_unloadable_tcp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let ca = self_signed_pem("ca.example.com");
+        std::fs::write(path("ca.pem"), &ca).unwrap();
+        std::fs::write(path("broken.pem"), "no certificate").unwrap();
+
+        let router = |service: &str, tls: Value| {
+            json!({
+                "rule": "HostSNI(`a.example.com`)",
+                "service": service,
+                "entryPoints": ["tcp-7001", "websecure"],
+                "priority": 1000,
+                "tls": tls
+            })
+        };
+        // Returns the names of the routes on the port in order, `!` marking those that reject.
+        let routes = |tls: Value, router_tls: Value| {
+            let file = json!({ "tcp": {
+                "serversTransports": { "t": { "tls": tls } },
+                "routers": { "r": router("s", router_tls) },
+                "services": { "s": { "loadBalancer": {
+                    "serversTransport": "t",
+                    "servers": [{ "address": "127.0.0.1:1", "tls": true }]
+                } } }
+            } });
+            let http = json!({ "tcp": {
+                "routers": { "other": {
+                    "rule": "HostSNI(`a.example.com`)", "service": "o", "entryPoints": ["tcp-7001"]
+                } },
+                "services": { "o": { "loadBalancer": {
+                    "servers": [{ "address": "127.0.0.1:2" }]
+                } } }
+            } });
+            let out = translate_with(file, http, &opts());
+            assert!(out.https_tcp_passthrough.is_empty());
+            let failed = out.api_snapshot.tcp_routers["r@file"]
+                .error
+                .iter()
+                .any(|e| {
+                    e.contains("invalid TCP serversTransport") || e.contains("cannot be combined")
+                });
+            let names: Vec<String> = out.l4_state.tcp_ports[&7001]
+                .routes
+                .iter()
+                .map(|r| {
+                    let rejects = *r.middlewares == [CompiledTcpMiddleware::RejectAll];
+                    format!("{}{}", if rejects { "!" } else { "" }, r.router_name)
+                })
+                .collect();
+            (names.join(" "), failed)
+        };
+        let kept = |rejecting: &str| (format!("{rejecting}r@file other@http"), true);
+        let gone = ("other@http".to_string(), true);
+        let cas = |entries: Value| routes(json!({ "rootCAs": entries }), Value::Null);
+        assert_eq!(
+            cas(json!([path("ca.pem")])),
+            ("r@file other@http".into(), false)
+        );
+        for file in ["missing.pem", "broken.pem"] {
+            assert_eq!(cas(json!([path("ca.pem"), path(file)])), kept("!"));
+        }
+        let identity = |cert: &str, key: &str| {
+            let certs = json!([{ "certFile": cert, "keyFile": key }]);
+            routes(json!({ "certificates": certs }), json!({}))
+        };
+        assert_eq!(identity(&path("ca.pem"), &path("missing.pem")), kept("!"));
+        assert_eq!(identity(&path("ca.pem"), &path("ca.pem")), kept("!"));
+
+        // Settings that no file can fix.
+        assert_eq!(cas(json!([ca.replace('M', "!")])), gone);
+        assert_eq!(cas(json!([ca.replace('M', "!"), path("ca.pem")])), gone);
+        assert_eq!(identity(&ca, &path("missing.pem")), gone);
+        assert_eq!(identity("", &path("missing.pem")), gone);
+        let passthrough = json!({ "passthrough": true });
+        let missing = json!({ "rootCAs": [path("missing.pem")] });
+        assert_eq!(routes(missing, passthrough), gone);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

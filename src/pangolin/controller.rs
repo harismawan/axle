@@ -83,7 +83,7 @@ impl std::fmt::Debug for PangolinControllerConfig {
         f.debug_struct("PangolinControllerConfig")
             .field(
                 "endpoint",
-                &crate::config::redact_url_userinfo(&self.endpoint),
+                &crate::config::redact_configured_url(&self.endpoint),
             )
             .field("poll_interval", &self.poll_interval)
             .field(
@@ -92,7 +92,7 @@ impl std::fmt::Debug for PangolinControllerConfig {
             )
             .field(
                 "api_base_url",
-                &crate::config::redact_url_userinfo(&self.api_base_url),
+                &crate::config::redact_configured_url(&self.api_base_url),
             )
             .field("dynamic_config_path", &self.dynamic_config_path)
             .field("dashboard_domain", &self.dashboard_domain)
@@ -451,22 +451,29 @@ pub fn spawn_pangolin_reconciler(
     let poll_interval = cfg.poll_interval.max(Duration::from_millis(200));
 
     // Separate from the poller, so that revoking a client CA does not wait for a Pangolin server that
-    // is slow, failing, or sending configuration that cannot be applied.
+    // is slow, failing, or sending configuration that cannot be applied. Separate from each other, so
+    // that it does not wait for a file system with certificates that does not answer either.
     if tls_mode {
-        let ca_acme = Arc::clone(&acme_manager);
-        let mut ca_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(poll_interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = ca_shutdown.changed() => break,
-                    _ = interval.tick() => {}
+        let refreshes: [fn(&AcmeManager); 2] = [
+            AcmeManager::refresh_client_cas,
+            AcmeManager::refresh_certificates,
+        ];
+        for refresh in refreshes {
+            let manager = Arc::clone(&acme_manager);
+            let mut stop = shutdown.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(poll_interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = interval.tick() => {}
+                    }
+                    let manager = Arc::clone(&manager);
+                    let _ = tokio::task::spawn_blocking(move || refresh(&manager)).await;
                 }
-                let acme_bg = Arc::clone(&ca_acme);
-                let _ = tokio::task::spawn_blocking(move || acme_bg.refresh_client_cas()).await;
-            }
-        });
+            });
+        }
     }
 
     // Spawn Pangolin polling & reconciliation worker
@@ -488,7 +495,7 @@ pub fn spawn_pangolin_reconciler(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         info!(
-            endpoint = %crate::config::redact_url_userinfo(&cfg.endpoint),
+            endpoint = %crate::config::redact_configured_url(&cfg.endpoint),
             poll_interval_ms = cfg.poll_interval.as_millis() as u64,
             allow_raw_resources = cfg.allow_raw_resources,
             tls_enabled = tls_mode,
@@ -519,7 +526,7 @@ pub fn spawn_pangolin_reconciler(
                         .metrics
                         .record_controller_reconcile("pangolin", false);
                     warn!(
-                        endpoint = %crate::config::redact_url_userinfo(&cfg.endpoint),
+                        endpoint = %crate::config::redact_configured_url(&cfg.endpoint),
                         error = %e,
                         "failed to poll Pangolin traefik-config"
                     );
@@ -572,27 +579,14 @@ pub fn spawn_pangolin_reconciler(
             // Hash any local `@file`-referenced files (CrowdSec API key/templates/CA, htpasswd
             // usersFile, TLS cert/key files) via bounded regular-file reads and GeoBlock `.mmdb`
             // file stamps into the config digest so rotations hot-reload without `/dev/zero` hangs or OOM.
-            let watched_file_digests: Vec<Option<Vec<u8>>> = if last_watched_files.is_empty() {
+            let watched_file_digests = if last_watched_files.is_empty() {
                 Vec::new()
             } else {
                 let entries = last_watched_files.clone();
                 tokio::task::spawn_blocking(move || {
                     entries
-                        .into_iter()
-                        .map(|entry| match entry {
-                            WatchedLocalFile::BoundedContent(p, max_bytes) => {
-                                crate::middleware::traefik_http::read_bounded_regular_file(
-                                    &p,
-                                    "watched local file",
-                                    max_bytes,
-                                )
-                                .ok()
-                            }
-                            WatchedLocalFile::MetadataStamp(p) => {
-                                crate::middleware::geoblock::current_file_stamp(&p)
-                                    .map(|st| format!("{st:?}").into_bytes())
-                            }
-                        })
+                        .iter()
+                        .map(WatchedLocalFile::digest)
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -972,7 +966,7 @@ async fn fetch_pangolin_config(
             && !uri.host().is_some_and(crate::util::is_loopback_host)
         {
             warn!(
-                endpoint = %crate::config::redact_url_userinfo(endpoint),
+                endpoint = %crate::config::redact_configured_url(endpoint),
                 "sending Pangolin config_token over cleartext non-loopback HTTP"
             );
         }
@@ -1015,6 +1009,30 @@ async fn fetch_pangolin_config(
 enum WatchedLocalFile {
     BoundedContent(PathBuf, u64),
     MetadataStamp(PathBuf),
+}
+
+impl WatchedLocalFile {
+    /// Digest of the current contents, `None` if the file cannot be read. The files may hold private
+    /// keys, so the contents are cleared here and never leave this function.
+    fn digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::BoundedContent(path, max_bytes) => {
+                let contents = crate::util::read_bounded_regular_file(
+                    path,
+                    "watched local file",
+                    *max_bytes,
+                    true,
+                )
+                .map(crate::util::ZeroizingBytes::new)
+                .ok()?;
+                Some(Sha256::digest(&*contents).into())
+            }
+            Self::MetadataStamp(path) => {
+                let stamp = crate::middleware::geoblock::current_file_stamp(path)?;
+                Some(Sha256::digest(format!("{stamp:?}")).into())
+            }
+        }
+    }
 }
 
 fn collect_watched_local_files(
@@ -1162,6 +1180,32 @@ fn collect_watched_local_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watched_files_are_identified_by_a_digest_of_their_contents() {
+        let path = std::env::temp_dir().join(format!("axle_watched_{}.pem", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let content = WatchedLocalFile::BoundedContent(path.clone(), 8);
+        let stamp = WatchedLocalFile::MetadataStamp(path.clone());
+        assert_eq!(content.digest(), None);
+        assert_eq!(stamp.digest(), None);
+
+        std::fs::write(&path, "secret 1").unwrap();
+        let first = content.digest();
+        assert_eq!(first, Some(Sha256::digest("secret 1").into()));
+        assert_eq!(content.digest(), first);
+        let first_stamp = stamp.digest();
+        assert!(first_stamp.is_some() && first_stamp != first);
+        std::fs::write(&path, "secret 2").unwrap();
+        assert_ne!(content.digest(), first, "same length, other contents");
+        std::fs::write(&path, "").unwrap();
+        assert!(content.digest().is_some(), "empty is not missing");
+        assert_ne!(stamp.digest(), first_stamp);
+        std::fs::write(&path, "too long!").unwrap();
+        assert_eq!(content.digest(), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(content.digest(), None);
+    }
 
     #[test]
     fn watches_http_and_tcp_transport_certificates() {

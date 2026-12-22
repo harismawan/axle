@@ -394,6 +394,17 @@ pub struct L4Manager {
     udp: Mutex<HashMap<SocketAddr, RunningUdpPort>>,
 }
 
+/// Many ports may share one long server list, so only its start is logged for each of them.
+fn log_swapped_servers(protocol: &str, addr: SocketAddr, servers: &[String]) {
+    info!(
+        listen = %addr,
+        protocol,
+        count = servers.len(),
+        servers = ?&servers[..servers.len().min(8)],
+        "hot-swapped L4 targets"
+    );
+}
+
 impl L4Manager {
     pub fn new(bind_ip: IpAddr) -> Self {
         Self::new_with_context(bind_ip, L4RuntimeContext::default())
@@ -545,7 +556,7 @@ impl L4Manager {
                 tcp.insert(
                     addr,
                     TcpTargetSet {
-                        servers: entry.backends.clone(),
+                        servers: entry.backends.clone().into(),
                         proxy_protocol,
                         sticky_ip: entry.sticky_ip,
                         ..Default::default()
@@ -559,7 +570,7 @@ impl L4Manager {
                 udp.insert(
                     addr,
                     UdpTargetSet {
-                        servers: entry.backends.clone(),
+                        servers: entry.backends.clone().into(),
                         sticky_ip: entry.sticky_ip,
                         ..Default::default()
                     },
@@ -680,32 +691,23 @@ impl L4Manager {
                 }
             }
 
-            #[cfg(feature = "pangolin")]
             let mut shared = crate::util::SharedEq::default();
             // Keeps replaced targets alive for `shared`, which identifies values by address.
-            #[cfg(feature = "pangolin")]
             let mut replaced = Vec::new();
             for (&addr, target_set) in desired_tcp {
                 let alive = map.get(&addr).is_some_and(|r| !r.task.is_finished());
                 if alive {
                     if let Some(running) = map.get(&addr) {
                         let current = running.targets.load_full();
-                        #[cfg(feature = "pangolin")]
-                        let unchanged = current.same_config(target_set, &mut shared);
-                        #[cfg(not(feature = "pangolin"))]
-                        let unchanged = *current == *target_set;
-                        if !unchanged {
+                        if !current.same_config(target_set, &mut shared) {
                             running.targets.store(Arc::new(target_set.clone()));
-                            #[cfg(feature = "pangolin")]
                             replaced.push(current);
                             #[cfg(feature = "pangolin")]
                             if !target_set.routes.is_empty() {
                                 info!(listen = %addr, routes = target_set.routes.len(), "hot-swapped L4 TCP routes");
-                            } else {
-                                info!(listen = %addr, servers = ?target_set.servers, "hot-swapped L4 TCP targets");
+                                continue;
                             }
-                            #[cfg(not(feature = "pangolin"))]
-                            info!(listen = %addr, servers = ?target_set.servers, "hot-swapped L4 TCP targets");
+                            log_swapped_servers("TCP", addr, &target_set.servers);
                         }
                     }
                 } else {
@@ -805,14 +807,18 @@ impl L4Manager {
                 }
             }
 
+            let mut shared = crate::util::SharedEq::default();
+            let mut replaced = Vec::new();
             for (&addr, target_set) in desired_udp {
                 let alive = map.get(&addr).is_some_and(|r| !r.task.is_finished());
                 if alive {
                     if let Some(running) = map.get(&addr) {
-                        if running.targets.load().as_ref() != target_set {
+                        let current = running.targets.load_full();
+                        if !current.same_config(target_set, &mut shared) {
                             running.targets.store(Arc::new(target_set.clone()));
                             running.target_gen.fetch_add(1, Ordering::Release);
-                            info!(listen = %addr, servers = ?target_set.servers, "hot-swapped L4 UDP targets");
+                            replaced.push(current);
+                            log_swapped_servers("UDP", addr, &target_set.servers);
                         }
                     }
                 } else {
@@ -1073,7 +1079,7 @@ mod tests {
         tcp_map.insert(
             tcp_listen,
             TcpTargetSet {
-                servers: vec![up_tcp_1_addr.to_string()],
+                servers: [up_tcp_1_addr.to_string()].into(),
                 proxy_protocol: None,
                 sticky_ip: false,
                 ..Default::default()
@@ -1083,7 +1089,7 @@ mod tests {
         udp_map.insert(
             udp_listen,
             UdpTargetSet {
-                servers: vec![up_udp_addr.to_string()],
+                servers: [up_udp_addr.to_string()].into(),
                 sticky_ip: false,
                 ..Default::default()
             },
@@ -1106,7 +1112,7 @@ mod tests {
         assert!(tcp_ok, "L4 TCP SO_REUSEPORT listener did not respond");
 
         // Hot-swap TCP target to up_tcp_2
-        tcp_map.get_mut(&tcp_listen).unwrap().servers = vec![up_tcp_2_addr.to_string()];
+        tcp_map.get_mut(&tcp_listen).unwrap().servers = [up_tcp_2_addr.to_string()].into();
         mgr.reconcile_addrs(&tcp_map, &udp_map);
         {
             let mut conn = TcpStream::connect(tcp_listen).await.unwrap();

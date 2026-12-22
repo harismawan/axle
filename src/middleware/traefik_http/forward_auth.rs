@@ -44,7 +44,7 @@ impl std::fmt::Debug for CompiledForwardAuth {
         f.debug_struct("CompiledForwardAuth")
             .field(
                 "address",
-                &crate::config::redact_url_userinfo(&self.address.to_string()),
+                &crate::config::redact_configured_url(&self.address.to_string()),
             )
             .field("trust_forward_header", &self.trust_forward_header)
             .field("forward_body", &self.forward_body)
@@ -115,7 +115,7 @@ impl CompiledForwardAuth {
         if addr_raw.is_empty() {
             return Err("forwardAuth.address must not be empty".to_string());
         }
-        let safe_addr = crate::config::redact_url_userinfo(addr_raw);
+        let safe_addr = crate::config::redact_configured_url(addr_raw);
         let uri: Uri = addr_raw
             .parse()
             .map_err(|e| format!("invalid forwardAuth.address '{safe_addr}': {e}"))?;

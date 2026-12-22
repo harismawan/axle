@@ -161,7 +161,7 @@ impl CompiledIntrospection {
         cache: Arc<IntrospectionCache>,
         cluster: Option<Arc<ClusterIntrospectionCache>>,
     ) -> Result<Self, ConfigError> {
-        let redacted_url = crate::config::redact_url_userinfo(&cfg.url).into_owned();
+        let redacted_url = crate::config::redact_configured_url(&cfg.url);
         let url = cfg.url.parse::<http::Uri>().map_err(|e| {
             ConfigError::Compile(format!("invalid introspection url '{redacted_url}': {e}"))
         })?;

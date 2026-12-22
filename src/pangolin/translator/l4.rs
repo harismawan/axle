@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::l4::L4Weights;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -138,7 +139,24 @@ fn resolve_tcp_route_tls(
 }
 
 type CompiledTcpTransport =
-    Result<Option<Arc<crate::proxy::l4::tcp::TcpUpstreamTransport>>, String>;
+    Result<Option<Arc<crate::proxy::l4::tcp::TcpUpstreamTransport>>, TcpTransportError>;
+
+#[derive(Debug, Clone)]
+pub(super) struct TcpTransportError {
+    message: String,
+    /// The settings are fine, but a certificate or key file cannot be loaded, perhaps only while it
+    /// is being replaced.
+    local_files: bool,
+}
+
+impl From<String> for TcpTransportError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            local_files: false,
+        }
+    }
+}
 
 const MAX_L4_SERVICE_DEPTH: usize = 8;
 /// Distinct server addresses one weighted service may resolve to.
@@ -147,9 +165,9 @@ const MAX_L4_WEIGHTED_TARGETS: usize = 1024;
 const MAX_L4_ADDRESS_BYTES: usize = 512;
 
 pub(super) struct ResolvedL4Service {
-    pub(super) servers: Vec<String>,
+    pub(super) servers: Arc<[String]>,
     /// Per-server weights for `weighted` services (`None` = plain round-robin).
-    pub(super) weights: Option<Vec<u32>>,
+    pub(super) weights: Option<Arc<L4Weights>>,
     pub(super) tls: bool,
     pub(super) transport: Option<L4TransportRef>,
     pub(super) sticky: bool,
@@ -182,7 +200,7 @@ pub(super) fn merge_weighted_l4_children(
     let sums: Vec<u128> = children
         .iter()
         .map(|(_, c)| match &c.weights {
-            Some(w) => w.iter().map(|&x| u128::from(x)).sum(),
+            Some(w) => w.weights().iter().map(|&x| u128::from(x)).sum(),
             None => c.servers.len() as u128,
         })
         .collect();
@@ -199,7 +217,10 @@ pub(super) fn merge_weighted_l4_children(
     for ((child_weight, child), sum) in children.iter().zip(sums) {
         let factor = (common / sum.max(1)).max(1);
         for (i, server) in child.servers.iter().enumerate() {
-            let own = child.weights.as_ref().map_or(1, |w| u128::from(w[i]));
+            let own = child
+                .weights
+                .as_ref()
+                .map_or(1, |w| u128::from(w.weights()[i]));
             let share = u128::from(*child_weight) * own * factor;
             match index.get(server.as_str()) {
                 Some(&at) => raw[at] += share,
@@ -226,13 +247,19 @@ pub(super) fn merge_weighted_l4_children(
     Ok((servers, weights))
 }
 
-/// Per-router resolution state. Each service is resolved once and shared between references.
+/// Services resolved so far in this translation, by address, so that all routers and ports share
+/// their server lists and weights.
+type SharedL4Services = RefCell<HashMap<*const (), Rc<ResolvedL4Service>>>;
+
+/// Per-router resolution state. Every router is charged for what it references, no matter which
+/// router came first, but the result is taken from `shared` if it is there.
 struct L4ResolveCtx<'a> {
     file_cfg: &'a TraefikDynamicConfig,
     http_cfg: &'a TraefikDynamicConfig,
     reg: &'a ScopedRegistry<'a>,
     budget: ResolutionBudget<'a>,
     resolved: RefCell<HashMap<*const (), Rc<ResolvedL4Service>>>,
+    shared: &'a SharedL4Services,
 }
 
 impl L4ResolveCtx<'_> {
@@ -270,15 +297,28 @@ impl L4ResolveCtx<'_> {
         )
     }
 
-    /// Merge weighted children, charging every reference for the servers it contributes.
-    fn merge(
+    /// Charge every reference to a weighted child for the servers it contributes.
+    fn charge_children(&self, children: &[(u32, Rc<ResolvedL4Service>)]) -> Result<(), String> {
+        children
+            .iter()
+            .try_for_each(|(_, child)| self.charge(child.servers.len(), 0))
+    }
+
+    /// Finish the service at `key`, whose costs have been charged.
+    fn finish(
         &self,
-        children: &[(u32, Rc<ResolvedL4Service>)],
-    ) -> Result<(Vec<String>, Vec<u32>), String> {
-        for (_, child) in children {
-            self.charge(child.servers.len(), 0)?;
+        key: *const (),
+        resolve: impl FnOnce() -> Result<ResolvedL4Service, String>,
+    ) -> Result<Rc<ResolvedL4Service>, String> {
+        let hit = self.shared.borrow().get(&key).cloned();
+        let resolved = match hit {
+            Some(resolved) => resolved,
+            None => Rc::new(resolve()?),
+        };
+        for memo in [self.shared, &self.resolved] {
+            memo.borrow_mut().insert(key, Rc::clone(&resolved));
         }
-        merge_weighted_l4_children(children)
+        Ok(resolved)
     }
 }
 
@@ -355,10 +395,10 @@ fn resolve_tcp_service(
         svc.load_balancer.as_ref().map_or(&[], |lb| &lb.servers),
         svc.weighted.as_ref(),
     )?;
-    let resolved = match (&svc.load_balancer, &svc.weighted) {
-        (Some(lb), None) => {
+    match (&svc.load_balancer, &svc.weighted) {
+        (Some(lb), None) => ctx.finish(key, || {
             let live = || lb.servers.iter().filter(|s| !s.address.trim().is_empty());
-            let servers: Vec<String> = live().map(|s| s.address.trim().to_string()).collect();
+            let servers: Arc<[String]> = live().map(|s| s.address.trim().to_string()).collect();
             if servers.is_empty() {
                 return Err("has no servers".into());
             }
@@ -383,14 +423,14 @@ fn resolve_tcp_service(
                     owner: scope,
                     resolved_in: ctx.reg.resolve_tcp_transport(t, scope).map(|(_, s)| s),
                 });
-            ResolvedL4Service {
+            Ok(ResolvedL4Service {
                 servers,
                 weights: None,
                 tls,
                 transport,
                 sticky: lb.sticky.is_some(),
-            }
-        }
+            })
+        }),
         (None, Some(weighted)) => {
             let mut children: Vec<(u32, Rc<ResolvedL4Service>)> = Vec::new();
             for entry in &weighted.services {
@@ -422,22 +462,21 @@ fn resolve_tcp_service(
                         .into(),
                 );
             }
-            let (tls, transport) = (first.tls, first.transport.clone());
-            let (servers, weights) = ctx.merge(&children)?;
-            ResolvedL4Service {
-                servers,
-                weights: Some(weights),
-                tls,
-                transport,
-                sticky: false,
-            }
+            ctx.charge_children(&children)?;
+            ctx.finish(key, || {
+                let (servers, weights) = merge_weighted_l4_children(&children)?;
+                Ok(ResolvedL4Service {
+                    servers: servers.into(),
+                    weights: Some(Arc::new(L4Weights::new(weights))),
+                    tls: first.tls,
+                    transport: first.transport.clone(),
+                    sticky: false,
+                })
+            })
         }
-        (Some(_), Some(_)) => return Err("specifies both loadBalancer and weighted".into()),
-        (None, None) => return Err("has no loadBalancer or weighted".into()),
-    };
-    let resolved = Rc::new(resolved);
-    ctx.resolved.borrow_mut().insert(key, Rc::clone(&resolved));
-    Ok(resolved)
+        (Some(_), Some(_)) => Err("specifies both loadBalancer and weighted".into()),
+        (None, None) => Err("has no loadBalancer or weighted".into()),
+    }
 }
 
 fn resolve_udp_service(
@@ -457,16 +496,28 @@ fn resolve_udp_service(
         svc.load_balancer.as_ref().map_or(&[], |lb| &lb.servers),
         svc.weighted.as_ref(),
     )?;
-    let (servers, weights, sticky) = match (&svc.load_balancer, &svc.weighted) {
-        (Some(lb), None) => {
-            let servers: Vec<String> = lb
+    let udp = |servers: Arc<[String]>, weights, sticky| {
+        if servers.is_empty() {
+            return Err("has no servers".to_string());
+        }
+        Ok(ResolvedL4Service {
+            servers,
+            weights,
+            tls: false,
+            transport: None,
+            sticky,
+        })
+    };
+    match (&svc.load_balancer, &svc.weighted) {
+        (Some(lb), None) => ctx.finish(key, || {
+            let servers = lb
                 .servers
                 .iter()
                 .map(|s| s.address.trim().to_string())
                 .filter(|a| !a.is_empty())
                 .collect();
-            (servers, None, lb.sticky.is_some())
-        }
+            udp(servers, None, lb.sticky.is_some())
+        }),
         (None, Some(weighted)) => {
             let mut children: Vec<(u32, Rc<ResolvedL4Service>)> = Vec::new();
             for entry in &weighted.services {
@@ -480,24 +531,19 @@ fn resolve_udp_service(
                     })?;
                 children.push((w, resolve_udp_service(ctx, child, depth + 1)?));
             }
-            let (servers, weights) = ctx.merge(&children)?;
-            (servers, Some(weights), false)
+            ctx.charge_children(&children)?;
+            ctx.finish(key, || {
+                let (servers, weights) = merge_weighted_l4_children(&children)?;
+                udp(
+                    servers.into(),
+                    Some(Arc::new(L4Weights::new(weights))),
+                    false,
+                )
+            })
         }
-        (Some(_), Some(_)) => return Err("specifies both loadBalancer and weighted".into()),
-        (None, None) => return Err("has no loadBalancer or weighted".into()),
-    };
-    if servers.is_empty() {
-        return Err("has no servers".into());
+        (Some(_), Some(_)) => Err("specifies both loadBalancer and weighted".into()),
+        (None, None) => Err("has no loadBalancer or weighted".into()),
     }
-    let resolved = Rc::new(ResolvedL4Service {
-        servers,
-        weights,
-        tls: false,
-        transport: None,
-        sticky,
-    });
-    ctx.resolved.borrow_mut().insert(key, Rc::clone(&resolved));
-    Ok(resolved)
 }
 
 /// Record why an L4 router is not served. `reason` may quote values shared by many routers.
@@ -528,7 +574,8 @@ pub(super) fn compile_tcp_upstream_transport(
         return Err(format!(
             "unsupported TCP serversTransport option(s) {:?}",
             abbreviate_keys(t.extra.keys())
-        ));
+        )
+        .into());
     }
     let parse_dur = |raw: &Option<String>, label: &str| -> Result<Option<Duration>, String> {
         match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -560,34 +607,51 @@ pub(super) fn compile_tcp_upstream_transport(
     let mut fp = Sha256::new();
     fp.update(format!("{dial_timeout:?}|{keep_alive:?}|{termination_delay:?}|").as_bytes());
 
+    let file_error = |message: String| TcpTransportError {
+        message,
+        local_files: true,
+    };
     let tls = if servers_use_tls {
         let tcfg = t.tls.clone().unwrap_or_default();
         if !tcfg.extra.is_empty() {
             return Err(format!(
                 "unsupported serversTransport.tls option(s) {:?}",
                 abbreviate_keys(tcfg.extra.keys())
-            ));
+            )
+            .into());
         }
         if tcfg
             .peer_cert_uri
             .as_deref()
             .is_some_and(|u| !u.trim().is_empty())
         {
-            return Err("serversTransport.tls.peerCertURI is not supported".into());
+            return Err("serversTransport.tls.peerCertURI is not supported"
+                .to_string()
+                .into());
         }
         let mut ca_files = Vec::new();
         let mut ca_pems = Vec::new();
         for raw in &tcfg.root_cas {
             let entry = raw.trim();
             if entry.is_empty() {
-                return Err("empty serversTransport.tls.rootCAs entry".into());
+                return Err("empty serversTransport.tls.rootCAs entry"
+                    .to_string()
+                    .into());
             }
             if entry.contains("-----BEGIN ") {
+                crate::tls::load_root_cert_store_from_bytes(
+                    entry.as_bytes(),
+                    "inline rootCA",
+                    "serversTransport.tls.rootCAs",
+                )
+                .map_err(|e| e.to_string())?;
                 ca_pems.push(entry.to_string());
                 fp.update(entry.as_bytes());
             } else if t_scope == ProviderScope::Http {
                 return Err(
-                    "remote @http serversTransport.tls.rootCAs may only contain inline PEM".into(),
+                    "remote @http serversTransport.tls.rootCAs may only contain inline PEM"
+                        .to_string()
+                        .into(),
                 );
             } else {
                 let bytes = crate::tls::read_bounded_tls_file(
@@ -595,18 +659,29 @@ pub(super) fn compile_tcp_upstream_transport(
                     "serversTransport.tls.rootCAs",
                     crate::tls::MAX_TLS_FILE_BYTES,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| file_error(e.to_string()))?;
                 fp.update(&bytes);
                 ca_files.push(entry.to_string());
             }
         }
         let (client_cert_file, client_key_file) = match tcfg.certificates.first() {
             Some(_) if t_scope == ProviderScope::Http => {
-                return Err("remote @http serversTransport.tls.certificates is disallowed".into());
+                return Err(
+                    "remote @http serversTransport.tls.certificates is disallowed"
+                        .to_string()
+                        .into(),
+                );
             }
             Some(c) => {
                 let (cf, kf) = (c.cert_file.trim(), c.key_file.trim());
-                let (cert_pem, key_pem) = super::services::read_transport_client_cert_pair(cf, kf)?;
+                let are_paths = [cf, kf]
+                    .iter()
+                    .all(|p| !p.is_empty() && !p.contains("-----BEGIN"));
+                let (cert_pem, key_pem) = super::services::read_transport_client_cert_pair(cf, kf)
+                    .map_err(|message| TcpTransportError {
+                        message,
+                        local_files: are_paths,
+                    })?;
                 fp.update(&cert_pem);
                 fp.update(&*key_pem);
                 (Some(cf.to_string()), Some(kf.to_string()))
@@ -630,6 +705,7 @@ pub(super) fn compile_tcp_upstream_transport(
             None => None,
         };
         let has_custom_cas = !ca_files.is_empty() || !ca_pems.is_empty();
+        let uses_files = !ca_files.is_empty() || client_cert_file.is_some();
         let insecure = tcfg
             .insecure_skip_verify
             .unwrap_or(!has_custom_cas && opts.insecure_skip_verify);
@@ -643,7 +719,10 @@ pub(super) fn compile_tcp_upstream_transport(
             server_name: None,
             insecure_skip_verify: insecure,
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| TcpTransportError {
+            message: e.to_string(),
+            local_files: uses_files,
+        })?;
         Some(crate::proxy::l4::tcp::TcpUpstreamTls {
             connector: tokio_rustls::TlsConnector::from(Arc::new(client_cfg)),
             server_name,
@@ -700,6 +779,7 @@ pub(super) fn translate_l4_state(
 
     let mut transport_cache: HashMap<(String, &'static str, bool), CompiledTcpTransport> =
         HashMap::new();
+    let shared_services = SharedL4Services::default();
     // For servers with `tls: true` and no transport of their own.
     let default_tls_transport = std::cell::OnceCell::new();
 
@@ -729,7 +809,7 @@ pub(super) fn translate_l4_state(
                     RuleSyntax::resolve(router.rule_syntax.as_deref(), opts.default_rule_syntax)
                         .and_then(|syntax| TraefikTcpRule::parse_with_syntax(&router.rule, syntax));
                 let rule = match parsed {
-                    Ok(r) => r,
+                    Ok(r) => Arc::new(r),
                     Err(e) => {
                         warn!(
                             router = %router_name,
@@ -762,6 +842,7 @@ pub(super) fn translate_l4_state(
                     reg,
                     budget: reg.service_budget(scope),
                     resolved: RefCell::default(),
+                    shared: &shared_services,
                 };
                 let resolved = match resolve_tcp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
@@ -776,11 +857,6 @@ pub(super) fn translate_l4_state(
                         continue;
                     }
                 };
-                let servers = resolved.servers.clone();
-                let weights = resolved
-                    .weights
-                    .clone()
-                    .map(|w| Arc::new(crate::proxy::l4::L4Weights::new(w)));
                 let sticky_ip = resolved.sticky;
 
                 let resolved_transport = resolved
@@ -841,32 +917,34 @@ pub(super) fn translate_l4_state(
                         .clone(),
                     None => Ok(None),
                 };
+                let tls_mode = match &router.tls {
+                    None => TcpTlsMode::None,
+                    Some(t) if t.passthrough => TcpTlsMode::Passthrough,
+                    Some(_) => TcpTlsMode::Terminate,
+                };
+                if tls_mode == TcpTlsMode::Passthrough && resolved.tls {
+                    tcp_router_errors.entry(qualified_name).or_default().push(
+                        "tls.passthrough cannot be combined with TLS upstream servers".into(),
+                    );
+                    continue;
+                }
+                let mut files_missing = false;
                 let transport = match transport {
                     Ok(t) => t,
                     Err(e) => {
                         reject_l4_router(
                             tcp_router_errors,
                             "tcp",
-                            qualified_name,
-                            &format!("invalid TCP serversTransport: {e}"),
+                            qualified_name.clone(),
+                            &format!("invalid TCP serversTransport: {}", e.message),
                         );
-                        continue;
+                        if !e.local_files {
+                            continue;
+                        }
+                        files_missing = true;
+                        None
                     }
                 };
-
-                let tls_mode = match &router.tls {
-                    None => TcpTlsMode::None,
-                    Some(t) if t.passthrough => TcpTlsMode::Passthrough,
-                    Some(_) => TcpTlsMode::Terminate,
-                };
-                if tls_mode == TcpTlsMode::Passthrough
-                    && transport.as_ref().is_some_and(|t| t.tls.is_some())
-                {
-                    tcp_router_errors.entry(qualified_name).or_default().push(
-                        "tls.passthrough cannot be combined with TLS upstream servers".into(),
-                    );
-                    continue;
-                }
                 let (tls_auth, tcp_tls_opts) = if tls_mode == TcpTlsMode::Terminate {
                     resolve_tcp_route_tls(
                         router.tls.as_ref().and_then(|t| t.options.as_deref()),
@@ -900,6 +978,14 @@ pub(super) fn translate_l4_state(
                         .or_default()
                         .push("TCP middleware failed to compile (router failing closed)".into());
                 }
+                // Stay bound and reject new connections until the files can be loaded. Closing the
+                // port would cut open tunnels, and leaving out the route would hand its connections
+                // to another router.
+                let compiled_mws = if files_missing {
+                    Arc::new([CompiledTcpMiddleware::RejectAll]) as Arc<[_]>
+                } else {
+                    compiled_mws
+                };
 
                 let mut bound_any_ep = false;
                 let mut bound_terminating_tcp_port = false;
@@ -932,16 +1018,16 @@ pub(super) fn translate_l4_state(
                                 crate::proxy::l4::tcp::TcpRouteSpec {
                                     router_name: qualified_name.clone(),
                                     entrypoint: ep.clone(),
-                                    rule: rule.clone(),
+                                    rule: Arc::clone(&rule),
                                     priority,
-                                    servers: servers.clone(),
+                                    servers: Arc::clone(&resolved.servers),
                                     proxy_protocol,
                                     sticky_ip,
                                     tls_mode: TcpTlsMode::Passthrough,
                                     tls_auth: TcpRouteTlsAuth::InheritDefault,
                                     middlewares: Arc::clone(&compiled_mws),
                                     transport: transport.clone(),
-                                    weights: weights.clone(),
+                                    weights: resolved.weights.clone(),
                                 },
                             ));
                         } else {
@@ -971,16 +1057,16 @@ pub(super) fn translate_l4_state(
                             TcpRoute::new(crate::proxy::l4::tcp::TcpRouteSpec {
                                 router_name: qualified_name.clone(),
                                 entrypoint: ep.clone(),
-                                rule: rule.clone(),
+                                rule: Arc::clone(&rule),
                                 priority,
-                                servers: servers.clone(),
+                                servers: Arc::clone(&resolved.servers),
                                 proxy_protocol,
                                 sticky_ip,
                                 tls_mode,
                                 tls_auth: tls_auth.clone(),
                                 middlewares: Arc::clone(&compiled_mws),
                                 transport: transport.clone(),
-                                weights: weights.clone(),
+                                weights: resolved.weights.clone(),
                             })
                             .with_tls_options(tcp_tls_opts.clone())
                             .with_default_client_cas(Arc::clone(
@@ -1036,6 +1122,7 @@ pub(super) fn translate_l4_state(
                     reg,
                     budget: reg.service_budget(scope),
                     resolved: RefCell::default(),
+                    shared: &shared_services,
                 };
                 let resolved = match resolve_udp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
@@ -1050,7 +1137,6 @@ pub(super) fn translate_l4_state(
                         continue;
                     }
                 };
-                let servers = resolved.servers.clone();
                 let mut bound_any_udp = false;
                 // Several names may resolve to one port; the last name labels it.
                 let mut ports: BTreeMap<u16, &String> = BTreeMap::new();
@@ -1088,14 +1174,11 @@ pub(super) fn translate_l4_state(
                     }
                     bound_any_udp = true;
                     let target_set = UdpTargetSet {
-                        servers: servers.clone(),
+                        servers: Arc::clone(&resolved.servers),
                         sticky_ip: resolved.sticky,
                         router_name: Some(qualified_name.clone()),
                         entrypoint: Some(ep.clone()),
-                        weights: resolved
-                            .weights
-                            .clone()
-                            .map(|w| Arc::new(crate::proxy::l4::L4Weights::new(w))),
+                        weights: resolved.weights.clone(),
                     };
                     state.udp_ports.insert(port, target_set);
                 }
@@ -1139,7 +1222,7 @@ pub(super) fn translate_l4_state(
             }
         } else {
             TcpTargetSet {
-                servers: Vec::new(),
+                servers: Arc::default(),
                 proxy_protocol: None,
                 sticky_ip: false,
                 router_name: None,

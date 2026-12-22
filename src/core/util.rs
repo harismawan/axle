@@ -743,11 +743,9 @@ pub(crate) fn form_urldecode(raw: &[u8]) -> String {
 
 /// Compares values shared through `Arc` by many owners, looking inside each distinct pair of
 /// allocations only once. Every compared `Arc` must outlive this memo.
-#[cfg(feature = "pangolin")]
 #[derive(Default)]
 pub(crate) struct SharedEq(std::collections::HashMap<(usize, usize), bool>);
 
-#[cfg(feature = "pangolin")]
 impl SharedEq {
     pub(crate) fn eq<T: PartialEq + ?Sized>(
         &mut self,
@@ -776,6 +774,53 @@ impl SharedEq {
         self.0.insert(key, result);
         result
     }
+
+    pub(crate) fn eq_option<T: PartialEq + ?Sized>(
+        &mut self,
+        a: &Option<std::sync::Arc<T>>,
+        b: &Option<std::sync::Arc<T>>,
+    ) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => self.eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Run `f` and return everything it logged at the default level.
+#[cfg(test)]
+pub(crate) fn captured_logs(f: impl FnOnce()) -> String {
+    // With a single dispatcher, tracing lets the thread that reaches a log statement first decide
+    // whether it is enabled, even if that is another test without a subscriber. Hence a second one.
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        )
+    });
+    std::sync::LazyLock::force(&SECOND);
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let logs = sink.0.lock().clone();
+    String::from_utf8(logs).unwrap()
 }
 
 #[cfg(test)]

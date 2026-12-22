@@ -73,7 +73,7 @@ pub(super) fn validate_backend(
 
     for (h_idx, entry) in backend.hosts.iter().enumerate() {
         let host = entry.url();
-        let safe_host = crate::config::redact_url_userinfo(host);
+        let safe_host = crate::config::redact_configured_url(host);
         if !host.starts_with("http://") && !host.starts_with("https://") {
             errors.push(format!(
                 "{b_prefix}: host '{safe_host}' must start with http:// or https://"
@@ -97,9 +97,10 @@ pub(super) fn validate_backend(
     }
 
     if let Some(url_pattern) = &backend.url_pattern {
+        let safe_pattern = crate::config::redact_configured_url(url_pattern);
         if !url_pattern.starts_with('/') {
             errors.push(format!(
-                "{b_prefix}: url_pattern '{url_pattern}' must start with '/'"
+                "{b_prefix}: url_pattern '{safe_pattern}' must start with '/'"
             ));
         }
         if url_pattern.contains('#')
@@ -108,14 +109,14 @@ pub(super) fn validate_backend(
                 .any(|c| c.is_whitespace() || c.is_control())
         {
             errors.push(format!(
-                "{b_prefix}: url_pattern '{url_pattern}' must not contain '#', whitespace, or control characters"
+                "{b_prefix}: url_pattern '{safe_pattern}' must not contain '#', whitespace, or control characters"
             ));
         }
 
         for param in extract_url_pattern_params(url_pattern) {
             if param.is_empty() || !route_params.contains(&param) {
                 errors.push(format!(
-                    "{b_prefix}: url_pattern '{url_pattern}' references undeclared route parameter '{{{param}}}' (not in route '{route_path}')"
+                    "{b_prefix}: url_pattern '{safe_pattern}' references undeclared route parameter '{{{param}}}' (not in route '{route_path}')"
                 ));
             }
         }
@@ -315,7 +316,7 @@ pub(super) fn validate_backend(
         if !hc.path.starts_with('/') {
             errors.push(format!(
                 "{b_prefix}.health_check.path '{}' must start with '/'",
-                hc.path
+                crate::config::redact_configured_url(&hc.path)
             ));
         }
         check_duration_bounds(

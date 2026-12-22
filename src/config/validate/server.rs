@@ -514,7 +514,7 @@ pub(super) fn validate_server_and_global(
     }
     if let Some(ep) = &cfg.tracing.otlp_endpoint {
         let trimmed = ep.trim();
-        let safe_ep = crate::config::redact_url_userinfo(trimmed);
+        let safe_ep = crate::config::redact_configured_url(trimmed);
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             errors.push(format!(
                 "tracing.otlp_endpoint '{safe_ep}' must start with http:// or https://"
@@ -751,17 +751,17 @@ fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
     if url != url.trim() {
         errors.push(format!(
             "cluster.redis.url '{}' must not have leading or trailing whitespace",
-            crate::config::redact_url_userinfo(url)
+            crate::config::redact_configured_url(url)
         ));
     } else if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
         errors.push(format!(
             "cluster.redis.url '{}' must start with redis:// or rediss://",
-            crate::config::redact_url_userinfo(url)
+            crate::config::redact_configured_url(url)
         ));
     } else if redis::IntoConnectionInfo::into_connection_info(url.as_str()).is_err() {
         errors.push(format!(
             "cluster.redis.url '{}' is not a valid Redis URI",
-            crate::config::redact_url_userinfo(url)
+            crate::config::redact_configured_url(url)
         ));
     }
 
@@ -957,7 +957,7 @@ pub(super) fn validate_auth(
             ));
         }
         if let Some(url) = &jwt.jwks_url {
-            let redacted_url = crate::config::redact_url_userinfo(url);
+            let redacted_url = crate::config::redact_configured_url(url);
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 errors.push(format!(
                     "{prefix}.jwt.jwks_url '{redacted_url}' must start with http:// or https://"
@@ -1015,7 +1015,7 @@ pub(super) fn validate_auth(
         }
     }
     if let Some(intro) = &auth.introspection {
-        let redacted_intro_url = crate::config::redact_url_userinfo(&intro.url);
+        let redacted_intro_url = crate::config::redact_configured_url(&intro.url);
         if !intro.url.starts_with("http://") && !intro.url.starts_with("https://") {
             errors.push(format!(
                 "{prefix}.introspection.url '{redacted_intro_url}' must start with http:// or https://"
