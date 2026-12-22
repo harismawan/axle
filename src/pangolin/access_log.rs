@@ -336,6 +336,9 @@ impl PangolinAccessLog {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
 
+        let user_agent = parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+        let user_agent = user_agent.map(|s| redact_header_value(&USER_AGENT, s));
+
         let entry = TraefikAccessLogEntry {
             client_addr,
             client_host: canonical_client.to_string(),
@@ -370,11 +373,7 @@ impl PangolinAccessLog {
             },
             level: "info",
             msg: "",
-            request_user_agent: parts
-                .headers
-                .get(USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| truncate_log_field(s, 512)),
+            request_user_agent: user_agent.as_deref().map(|s| truncate_log_field(s, 512)),
             time: &end_ts,
         };
 
@@ -696,7 +695,7 @@ pub(crate) fn redact_header_value<'a>(name: &HeaderName, value: &'a str) -> Cow<
     if *name != USER_AGENT || value.len() > MAX_FREE_TEXT_BYTES {
         return redact_url_secrets(value);
     }
-    if !value.contains(['@', '?']) {
+    if !value.bytes().any(|b| matches!(b, b'@' | b'?')) {
         return Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len());
@@ -1035,6 +1034,61 @@ pub(crate) fn format_rfc3339_utc_nanos(ts: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_agents_are_redacted_without_any_options() {
+        for format in [AccessLogFormat::Json, AccessLogFormat::Common] {
+            let dir =
+                std::env::temp_dir().join(format!("axle_ua_{format:?}_{}", std::process::id()));
+            let path = dir.join("access.log");
+            let log = PangolinAccessLog::spawn_with_options(
+                path.clone(),
+                "web".into(),
+                "websecure".into(),
+                AccessLogOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let long = format!("{}http://u:SECRET@h/", "x".repeat(500));
+            for (agent, shown) in [
+                ("Mozilla/5.0 (X11; Linux)", "Mozilla/5.0 (X11; Linux)"),
+                (
+                    "Bot (+http://u:SECRET@h/a?token=SECRET; me@h)",
+                    "Bot (+http://[REDACTED]@h/a?token=[REDACTED] me@h)",
+                ),
+                // Redacted before it is cut off at 512 bytes.
+                (&long, "http://[REDA"),
+            ] {
+                let request = http::Request::builder()
+                    .uri("/")
+                    .header("user-agent", agent);
+                let (parts, _) = request.body(()).unwrap().into_parts();
+                log.record(AccessLogRecord {
+                    peer_addr: "10.0.0.9:1234".parse().unwrap(),
+                    client_ip: "10.0.0.9".parse().unwrap(),
+                    is_tls: false,
+                    parts: &parts,
+                    status: 200,
+                    resp_headers: &http::HeaderMap::new(),
+                    duration_ns: 1,
+                    router_name: None,
+                    retry_attempts: 0,
+                });
+                let is_borrowed =
+                    matches!(redact_header_value(&USER_AGENT, agent), Cow::Borrowed(_));
+                assert_eq!(is_borrowed, agent == shown);
+            }
+            log.flush_and_shutdown();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("Mozilla/5.0 (X11; Linux)\""), "{text}");
+            assert!(text.contains("http://[REDACTED]@h/a?token="), "{text}");
+            assert!(text.contains("xhttp://[REDA\""), "{text}");
+            assert!(!text.contains("SECRET"), "{text}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn common_format_escapes_client_controlled_fields() {
