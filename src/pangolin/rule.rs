@@ -364,48 +364,35 @@ pub(crate) fn extract_domains_from_host_regex(re: &SimpleRegex, out: &mut Domain
     pat = pat.strip_prefix('^').unwrap_or(pat);
     pat = pat.strip_suffix('$').unwrap_or(pat);
 
-    // Match required single-label wildcard prefixes:
-    // `[^.]+\.`, `([^.]+)\.`, `(?:[^.]+)\.`, `(?P<name>[^.]+)\.`
-    let mut required_parent = pat
+    // A required label: `[^.]+\.`, or `[^.]+` in a group before the dot.
+    let in_group = strip_group_start(pat);
+    let required_parent = pat
         .strip_prefix(r"[^.]+\.")
-        .or_else(|| pat.strip_prefix(r"([^.]+)\."))
-        .or_else(|| pat.strip_prefix(r"(?:[^.]+)\."));
-    if required_parent.is_none() {
-        if let Some(after_p) = pat.strip_prefix("(?P<") {
-            if let Some((_, after_gt)) = after_p.split_once('>') {
-                required_parent = after_gt.strip_prefix(r"[^.]+)\.");
-            }
-        }
-    }
-    if let Some(rest) = required_parent {
-        let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
-        if is_valid_dns_suffix(&parent) {
-            let wild = format!("*.{parent}");
-            out.insert(wild);
-        }
+        .or_else(|| in_group?.strip_prefix(r"[^.]+)\."));
+    // An optional one: `[^.]+\.` in a group that is optional.
+    let optional_parent = in_group.and_then(|rest| rest.strip_prefix(r"[^.]+\.)?"));
+    let Some(rest) = required_parent.or(optional_parent) else {
         return;
-    }
-
-    // Match optional single-label wildcard prefixes:
-    // `([^.]+\.)?`, `(?:[^.]+\.)?`, `(?P<name>[^.]+\.)?`
-    let mut opt_parent = pat
-        .strip_prefix(r"([^.]+\.)?")
-        .or_else(|| pat.strip_prefix(r"(?:[^.]+\.)?"));
-    if opt_parent.is_none() {
-        if let Some(after_p) = pat.strip_prefix("(?P<") {
-            if let Some((_, after_gt)) = after_p.split_once('>') {
-                opt_parent = after_gt.strip_prefix(r"[^.]+\.)?");
-            }
-        }
-    }
-    if let Some(rest) = opt_parent {
-        let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
-        if is_valid_dns_suffix(&parent) {
-            let wild = format!("*.{parent}");
-            out.insert(wild);
+    };
+    let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
+    if is_valid_dns_suffix(&parent) {
+        out.insert(format!("*.{parent}"));
+        if required_parent.is_none() {
             out.insert(parent);
         }
     }
+}
+
+/// What follows `(`, `(?:`, `(?P<name>` or `(?<name>`.
+fn strip_group_start(pattern: &str) -> Option<&str> {
+    let rest = pattern.strip_prefix('(')?;
+    let Some(flags) = rest.strip_prefix('?') else {
+        return Some(rest);
+    };
+    flags.strip_prefix(':').or_else(|| {
+        let name = flags.strip_prefix("P<").or(flags.strip_prefix('<'))?;
+        name.split_once('>').map(|(_, rest)| rest)
+    })
 }
 
 fn collect_domains(expr: &RuleExpr, out: &mut DomainSet) {
@@ -1489,5 +1476,23 @@ mod tests {
         assert!(matches(&many, "/", Some("a=%41")));
         assert!(!matches(&many, "/", Some(&query)));
         assert!(matches("Query(`a`, `A`)", "/", Some(&query)));
+    }
+
+    #[test]
+    fn domains_of_host_regexes_do_not_depend_on_the_kind_of_group() {
+        let domains = |pattern: &str| {
+            let mut out = DomainSet::default();
+            extract_domains_from_host_regex(&SimpleRegex::new(pattern).unwrap(), &mut out);
+            out.into_vec()
+        };
+        for group in ["(", "(?:", "(?P<sub>", "(?<sub>"] {
+            let required = format!(r"(?i)^{group}[^.]+)\.example\.com$");
+            assert_eq!(domains(&required), ["*.example.com"], "{required}");
+            let optional = format!(r"^{group}[^.]+\.)?example\.com$");
+            assert_eq!(domains(&optional), ["*.example.com", "example.com"]);
+            assert!(domains(&format!(r"^{group}[^.]+)example\.com$")).is_empty());
+        }
+        assert_eq!(domains(r"^[^.]+\.example\.com$"), ["*.example.com"]);
+        assert!(domains(r"^(?i:[^.]+)\.example\.com$").is_empty());
     }
 }
