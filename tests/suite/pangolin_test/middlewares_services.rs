@@ -2954,6 +2954,18 @@ async fn spawn_rewriting_gateway(
     Arc<std::sync::atomic::AtomicUsize>,
     [watch::Sender<bool>; 2],
 ) {
+    spawn_gateway_with_rule("Host(`r.example.com`)", middleware, uses).await
+}
+
+async fn spawn_gateway_with_rule(
+    rule: &str,
+    middleware: serde_json::Value,
+    uses: usize,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    [watch::Sender<bool>; 2],
+) {
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&hits);
     let (backend, stop_backend) = spawn_http_mock(move |req| {
@@ -2964,7 +2976,7 @@ async fn spawn_rewriting_gateway(
     let config: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({ "http": {
         "middlewares": { "m": middleware },
         "routers": { "r": {
-            "rule": "Host(`r.example.com`)",
+            "rule": rule,
             "service": "s",
             "entryPoints": ["web"],
             "middlewares": vec!["m"; uses]
@@ -3053,6 +3065,37 @@ async fn test_pangolin_rewritten_path_too_long_is_rejected() {
             assert_eq!(unchanged.text().await.unwrap(), "/plain");
             assert_eq!(sent(), 2);
         }
+    }
+}
+
+#[tokio::test]
+async fn test_pangolin_requests_whose_regexes_take_too_much_work_are_rejected() {
+    let long = format!("/{}", "a".repeat(30_000));
+    let heavy = "(?:a{1000}){4}b";
+    let none = serde_json::json!({ "addPrefix": { "prefix": "" } });
+    let not_heavy = format!("Host(`r.example.com`) && !PathRegexp(`{heavy}`)");
+    let any = "Host(`r.example.com`)";
+    for (rule, middleware) in [
+        (not_heavy.as_str(), none),
+        (
+            any,
+            serde_json::json!({ "replacePathRegex": { "regex": heavy, "replacement": "x" } }),
+        ),
+        (
+            any,
+            serde_json::json!({ "stripPrefixRegex": { "regex": ["(?:(?:[/a]?){500})*!"] } }),
+        ),
+        (
+            any,
+            serde_json::json!({ "redirectRegex": { "regex": heavy, "replacement": "/x" } }),
+        ),
+    ] {
+        let case = format!("{rule} {middleware}");
+        let (addr, hits, _stops) = spawn_gateway_with_rule(rule, middleware, 1).await;
+        assert_eq!(get_path(addr, &long).await.status(), 414, "{case}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 0, "{case}");
+        let normal = get_path(addr, "/aaa").await;
+        assert_eq!(normal.text().await.unwrap(), "/aaa", "{case}");
     }
 }
 

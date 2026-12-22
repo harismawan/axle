@@ -1,4 +1,4 @@
-use crate::pangolin::regex::SimpleRegex;
+use crate::pangolin::regex::{RegexBudget, SimpleRegex};
 pub(crate) use crate::util::strip_host_port;
 use http::{HeaderMap, Method};
 use ipnet::IpNet;
@@ -113,39 +113,25 @@ impl TraefikRule {
         // into `/` before evaluating Path / PathPrefix / PathRegexp rules so `/app%2Fprivate/x`
         // routes to a protected `PathPrefix(/app/private)` router rather than bypassing into `/app`.
         let effective_path = decode_encoded_slashes(path);
-        let clean_host = host.map(strip_host_port);
-        eval_expr(
-            &self.expr,
-            clean_host,
+        let budget = RegexBudget::default();
+        let is_match = self.matches_prepared(&RuleInput {
+            host: host.map(strip_host_port),
             method,
-            effective_path.as_ref(),
+            path: effective_path.as_ref(),
             headers,
             query,
-            client_ip.to_canonical(),
-        )
+            client_ip: client_ip.to_canonical(),
+            budget: &budget,
+        });
+        is_match && !budget.is_exhausted()
     }
 
     /// Evaluate against pre-normalized request inputs (used by `Router::find_traefik_route` so
-    /// `%2F` decoding, host-port stripping, and IP canonicalization happen once per request).
+    /// `%2F` decoding, host-port stripping, and IP canonicalization happen once per request). The
+    /// result means nothing if `input.budget` is exhausted afterwards.
     #[inline]
-    pub(crate) fn matches_prepared(
-        &self,
-        clean_host: Option<&str>,
-        method: &Method,
-        effective_path: &str,
-        headers: &HeaderMap,
-        query: Option<&str>,
-        canonical_client_ip: IpAddr,
-    ) -> bool {
-        eval_expr(
-            &self.expr,
-            clean_host,
-            method,
-            effective_path,
-            headers,
-            query,
-            canonical_client_ip,
-        )
+    pub(crate) fn matches_prepared(&self, input: &RuleInput<'_>) -> bool {
+        eval_expr(&self.expr, input)
     }
 
     /// If this rule can ONLY match a finite set of exact lowercase hostnames (e.g.,
@@ -165,10 +151,11 @@ impl TraefikRule {
         out.into_vec()
     }
 
-    pub fn matches_host_only(&self, host: &str) -> bool {
+    /// `false` if `budget` is used up.
+    pub fn matches_host_only(&self, host: &str, budget: &RegexBudget) -> bool {
         let h = strip_host_port(host);
-        let ev = eval_host_only(&self.expr, h);
-        ev.possible && ev.pos_true
+        let ev = eval_host_only(&self.expr, h, budget);
+        ev.possible && ev.pos_true && !budget.is_exhausted()
     }
 }
 
@@ -185,7 +172,7 @@ struct HostOnlyEval {
     pos_false: bool,
 }
 
-fn eval_host_only(expr: &RuleExpr, clean_host: &str) -> HostOnlyEval {
+fn eval_host_only(expr: &RuleExpr, clean_host: &str, budget: &RegexBudget) -> HostOnlyEval {
     match expr {
         RuleExpr::And(items) => {
             let mut possible = true;
@@ -193,7 +180,7 @@ fn eval_host_only(expr: &RuleExpr, clean_host: &str) -> HostOnlyEval {
             let mut any_pos_true = false;
             let mut any_falsifying_pos_false = false;
             for e in items {
-                let v = eval_host_only(e, clean_host);
+                let v = eval_host_only(e, clean_host, budget);
                 possible &= v.possible;
                 certain &= v.certain;
                 any_pos_true |= v.pos_true;
@@ -214,7 +201,7 @@ fn eval_host_only(expr: &RuleExpr, clean_host: &str) -> HostOnlyEval {
             let mut any_pos_true = false;
             let mut any_pos_false = false;
             for e in items {
-                let v = eval_host_only(e, clean_host);
+                let v = eval_host_only(e, clean_host, budget);
                 possible |= v.possible;
                 certain |= v.certain;
                 if v.possible && v.pos_true {
@@ -232,7 +219,7 @@ fn eval_host_only(expr: &RuleExpr, clean_host: &str) -> HostOnlyEval {
             }
         }
         RuleExpr::Not(inner) => {
-            let v = eval_host_only(inner, clean_host);
+            let v = eval_host_only(inner, clean_host, budget);
             HostOnlyEval {
                 possible: !v.certain,
                 certain: !v.possible,
@@ -253,7 +240,7 @@ fn eval_host_only(expr: &RuleExpr, clean_host: &str) -> HostOnlyEval {
         }
         RuleExpr::HostRegexp(res) => {
             // HostRegexp patterns are always compiled with leading `(?i)`.
-            let m = res.iter().any(|re| re.is_match(clean_host));
+            let m = res.iter().any(|re| re.is_match_within(clean_host, budget));
             HostOnlyEval {
                 possible: m,
                 certain: m,
@@ -480,49 +467,60 @@ pub(crate) fn matches_path_prefix(path: &str, prefix: &str) -> bool {
     }
 }
 
-fn eval_expr(
-    expr: &RuleExpr,
-    host: Option<&str>,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    query: Option<&str>,
-    client_ip: IpAddr,
-) -> bool {
+/// What HTTP rules are evaluated against.
+pub(crate) struct RuleInput<'a> {
+    /// Without port and trailing dot.
+    pub host: Option<&'a str>,
+    pub method: &'a Method,
+    /// With `%2F` decoded.
+    pub path: &'a str,
+    pub headers: &'a HeaderMap,
+    pub query: Option<&'a str>,
+    /// IPv4-mapped IPv6 addresses as IPv4.
+    pub client_ip: IpAddr,
+    /// Shared by all rules tried for the request.
+    pub budget: &'a RegexBudget,
+}
+
+fn eval_expr(expr: &RuleExpr, input: &RuleInput<'_>) -> bool {
+    let budget = input.budget;
     match expr {
-        RuleExpr::And(items) => items
-            .iter()
-            .all(|e| eval_expr(e, host, method, path, headers, query, client_ip)),
-        RuleExpr::Or(items) => items
-            .iter()
-            .any(|e| eval_expr(e, host, method, path, headers, query, client_ip)),
-        RuleExpr::Not(inner) => !eval_expr(inner, host, method, path, headers, query, client_ip),
-        RuleExpr::Host(hosts) => match host {
+        RuleExpr::And(items) => items.iter().all(|e| eval_expr(e, input)),
+        RuleExpr::Or(items) => items.iter().any(|e| eval_expr(e, input)),
+        RuleExpr::Not(inner) => !eval_expr(inner, input),
+        RuleExpr::Host(hosts) => match input.host {
             Some(clean) => hosts.iter().any(|cand| cand.eq_ignore_ascii_case(clean)),
             None => false,
         },
-        RuleExpr::HostRegexp(res) => match host {
+        RuleExpr::HostRegexp(res) => match input.host {
             // `host` is already port/trailing-dot stripped by `matches`/`matches_prepared`,
             // and `HostRegexp` patterns are compiled with leading `(?i)` (no allocation needed).
-            Some(clean) => res.iter().any(|re| re.is_match(clean)),
+            Some(clean) => res.iter().any(|re| re.is_match_within(clean, budget)),
             None => false,
         },
-        RuleExpr::Path(paths) => paths.iter().any(|p| p == path),
-        RuleExpr::PathPrefix(prefixes) => prefixes.iter().any(|p| matches_path_prefix(path, p)),
-        RuleExpr::PathRegexp(res) => res.iter().any(|re| re.is_match(path)),
-        RuleExpr::ClientIp(nets) => nets.iter().any(|net| net.contains(&client_ip)),
-        RuleExpr::Method(methods) => methods.iter().any(|m| m == method),
-        RuleExpr::Headers { name, value } => headers
+        RuleExpr::Path(paths) => paths.iter().any(|p| p == input.path),
+        RuleExpr::PathPrefix(prefixes) => {
+            prefixes.iter().any(|p| matches_path_prefix(input.path, p))
+        }
+        RuleExpr::PathRegexp(res) => res.iter().any(|re| re.is_match_within(input.path, budget)),
+        RuleExpr::ClientIp(nets) => nets.iter().any(|net| net.contains(&input.client_ip)),
+        RuleExpr::Method(methods) => methods.iter().any(|m| m == input.method),
+        RuleExpr::Headers { name, value } => input
+            .headers
             .get_all(name.as_str())
             .iter()
             .filter_map(|v| v.to_str().ok())
             .any(|v| v == value),
-        RuleExpr::HeadersRegexp { name, pattern } => headers
+        RuleExpr::HeadersRegexp { name, pattern } => input
+            .headers
             .get_all(name.as_str())
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .any(|v| pattern.is_match(v)),
-        RuleExpr::Query { key, value } => match query {
+            .any(|v| {
+                budget.spend(v.len() / 8);
+                pattern.is_match_within(v, budget)
+            }),
+        RuleExpr::Query { key, value } => match query_within(input) {
             Some(q) => q.split('&').any(|pair| {
                 let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
                 let k = decode_query_component(raw_k);
@@ -531,7 +529,7 @@ fn eval_expr(
             }),
             None => false,
         },
-        RuleExpr::QueryRegexp { key, pattern } => match query {
+        RuleExpr::QueryRegexp { key, pattern } => match query_within(input) {
             Some(q) => q.split('&').any(|pair| {
                 let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
                 let k = decode_query_component(raw_k);
@@ -539,11 +537,22 @@ fn eval_expr(
                     return false;
                 }
                 let v = decode_query_component(raw_v);
-                pattern.is_match(&v)
+                pattern.is_match_within(&v, budget)
             }),
             None => false,
         },
     }
+}
+
+/// The query, if there is one and the budget allows to go through it. Rules can do so many times.
+fn query_within<'a>(input: &RuleInput<'a>) -> Option<&'a str> {
+    let query = input.query?;
+    let is_encoded = query.bytes().any(|b| matches!(b, b'%' | b'+'));
+    input.budget.spend(match is_encoded {
+        true => query.len() * 4,
+        false => query.len() / 4,
+    });
+    (!input.budget.is_exhausted()).then_some(query)
 }
 
 /// Percent-decode a query key or value (converting `+` to space, matching Go `net/url.ParseQuery`).
@@ -1274,7 +1283,7 @@ mod tests {
         assert_eq!(host.extract_domains(), Vec::<String>::new());
         let default_var = parse("HostRegexp(`{sub}.example.com`)");
         assert_eq!(default_var.extract_domains(), vec!["*.example.com"]);
-        assert!(default_var.matches_host_only("x.example.com"));
+        assert!(default_var.matches_host_only("x.example.com", &RegexBudget::default()));
 
         let path = parse("Path(`/users/{id:[0-9]+}`)");
         assert!(path.matches(None, &Method::GET, "/users/42", &hdrs, None, ip));
@@ -1361,38 +1370,38 @@ mod tests {
     #[test]
     fn matches_host_only_rejects_negated_and_unscoped_clauses() {
         let neg = TraefikRule::parse("!(Host(`blocked.example.com`))").unwrap();
-        assert!(!neg.matches_host_only("evil.com"));
-        assert!(!neg.matches_host_only("blocked.example.com"));
+        assert!(!neg.matches_host_only("evil.com", &RegexBudget::default()));
+        assert!(!neg.matches_host_only("blocked.example.com", &RegexBudget::default()));
 
         let path_only = TraefikRule::parse("PathPrefix(`/health`)").unwrap();
-        assert!(!path_only.matches_host_only("evil.com"));
+        assert!(!path_only.matches_host_only("evil.com", &RegexBudget::default()));
 
         let mixed_or =
             TraefikRule::parse("Host(`a.example.com`) || PathPrefix(`/health`)").unwrap();
-        assert!(mixed_or.matches_host_only("a.example.com"));
-        assert!(!mixed_or.matches_host_only("evil.com"));
+        assert!(mixed_or.matches_host_only("a.example.com", &RegexBudget::default()));
+        assert!(!mixed_or.matches_host_only("evil.com", &RegexBudget::default()));
 
         let scoped_neg = TraefikRule::parse(
             r"!Host(`blocked.example.com`) && HostRegexp(`^[^.]+\.example\.com$`)",
         )
         .unwrap();
-        assert!(scoped_neg.matches_host_only("app.example.com"));
-        assert!(!scoped_neg.matches_host_only("blocked.example.com"));
-        assert!(!scoped_neg.matches_host_only("evil.com"));
+        assert!(scoped_neg.matches_host_only("app.example.com", &RegexBudget::default()));
+        assert!(!scoped_neg.matches_host_only("blocked.example.com", &RegexBudget::default()));
+        assert!(!scoped_neg.matches_host_only("evil.com", &RegexBudget::default()));
 
         // Negated conjunction with non-host predicate still matches on non-/admin paths
         let conditional_neg = TraefikRule::parse(
             r"HostRegexp(`^[^.]+\.example\.com$`) && !(Host(`a.example.com`) && PathPrefix(`/admin`))",
         )
         .unwrap();
-        assert!(conditional_neg.matches_host_only("a.example.com"));
-        assert!(conditional_neg.matches_host_only("b.example.com"));
-        assert!(!conditional_neg.matches_host_only("evil.com"));
+        assert!(conditional_neg.matches_host_only("a.example.com", &RegexBudget::default()));
+        assert!(conditional_neg.matches_host_only("b.example.com", &RegexBudget::default()));
+        assert!(!conditional_neg.matches_host_only("evil.com", &RegexBudget::default()));
 
         // Double negation preserves positive host matching
         let double_neg = TraefikRule::parse("!!Host(`a.example.com`)").unwrap();
-        assert!(double_neg.matches_host_only("a.example.com"));
-        assert!(!double_neg.matches_host_only("evil.com"));
+        assert!(double_neg.matches_host_only("a.example.com", &RegexBudget::default()));
+        assert!(!double_neg.matches_host_only("evil.com", &RegexBudget::default()));
     }
 
     #[test]
@@ -1420,5 +1429,30 @@ mod tests {
             required("Host(`b.x`, `a.x`, `c.x`) && Host(`c.x`, `b.x`)").unwrap(),
             ["b.x", "c.x"]
         );
+    }
+
+    #[test]
+    fn rules_do_not_match_when_they_take_too_much_work() {
+        let headers = HeaderMap::new();
+        let matches = |rule: &str, path: &str, query: Option<&str>| {
+            let rule = TraefikRule::parse(rule).unwrap();
+            let ip = "192.0.2.1".parse().unwrap();
+            rule.matches(None, &Method::GET, path, &headers, query, ip)
+        };
+        let long = format!("/{}", "a".repeat(60_000));
+        let heavy = "PathRegexp(`(?:a{1000}){4}b`)";
+        for rule in [
+            format!("!{heavy}"),
+            format!("{heavy} || PathPrefix(`/`)"),
+            format!("!({heavy} && Method(`GET`))"),
+        ] {
+            assert!(matches(&rule, "/aaa", None), "{rule}");
+            assert!(!matches(&rule, &long, None), "{rule}");
+        }
+        let query = "a=%41&".repeat(5_000);
+        let many = vec!["!Query(`b`, `c`)"; 100].join(" && ");
+        assert!(matches(&many, "/", Some("a=%41")));
+        assert!(!matches(&many, "/", Some(&query)));
+        assert!(matches("Query(`a`, `A`)", "/", Some(&query)));
     }
 }

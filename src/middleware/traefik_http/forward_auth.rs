@@ -8,7 +8,7 @@ use crate::proxy::l7::client::{
     parse_connection_headers, ParsedUpstreamTls, UpstreamBody, UpstreamClient, UpstreamProtocolMode,
 };
 use crate::proxy::l7::{full_body, ProxyBody};
-use crate::regex_engine::SimpleRegex;
+use crate::regex_engine::{RegexBudget, SimpleRegex};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{Method, Request, Response, StatusCode, Uri};
@@ -280,9 +280,12 @@ impl CompiledForwardAuth {
     fn collect_spoofable_headers(&self, incoming: &HeaderMap) -> Vec<HeaderName> {
         let mut out = self.auth_response_headers.to_vec();
         if let Some(re) = &self.auth_response_headers_regex {
+            let budget = RegexBudget::default();
+            // If there are too many to check, the rest may be spoofed as well.
+            let may_match = |name: &str| re.is_match_within(name, &budget) || budget.is_exhausted();
             for name in incoming.keys() {
                 if !is_hop_by_hop_or_framing(name.as_str())
-                    && re.is_match(name.as_str())
+                    && may_match(name.as_str())
                     && !out.contains(name)
                 {
                     out.push(name.clone());
@@ -464,6 +467,7 @@ impl CompiledForwardAuth {
             };
 
             let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
+            let budget = RegexBudget::default();
             for (name, val) in resp_parts.headers.iter() {
                 if is_hop_by_hop_or_framing(name.as_str())
                     || resp_conn_nominated.iter().any(|c| c == name)
@@ -474,7 +478,7 @@ impl CompiledForwardAuth {
                 let allowed_regex = self
                     .auth_response_headers_regex
                     .as_ref()
-                    .is_some_and(|re| re.is_match(name.as_str()));
+                    .is_some_and(|re| re.is_match_within(name.as_str(), &budget));
                 if allowed_exact || allowed_regex {
                     mutation
                         .set_request_headers
@@ -551,6 +555,30 @@ impl CompiledForwardAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headers_that_are_too_expensive_to_check_count_as_spoofed() {
+        let auth = CompiledForwardAuth::compile(
+            &crate::pangolin::traefik_types::TraefikForwardAuth {
+                address: "http://auth.internal/".into(),
+                auth_response_headers_regex: Some("(?:x{1000}){4}|^x-user-".into()),
+                ..Default::default()
+            },
+            &ServerConfig::default(),
+        )
+        .unwrap();
+        let spoofable = |names: &[&str]| {
+            let names = names.iter().map(|name| name.parse::<HeaderName>().unwrap());
+            let headers: HeaderMap = names.map(|n| (n, HeaderValue::from_static("1"))).collect();
+            auth.collect_spoofable_headers(&headers).len()
+        };
+        assert_eq!(spoofable(&["accept", "x-user-id"]), 1);
+        let long = "y".repeat(100);
+        let expensive: Vec<String> = (0..40).map(|i| format!("{}{i}", "x".repeat(990))).collect();
+        let mut names: Vec<&str> = expensive.iter().map(String::as_str).collect();
+        names.extend([long.as_str(), "accept", "x-user-id"]);
+        assert!(spoofable(&names) >= 3, "the last ones are not checked");
+    }
 
     #[test]
     fn relative_locations_resolve_against_the_auth_address() {

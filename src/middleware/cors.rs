@@ -128,11 +128,12 @@ impl CompiledCors {
         let allowed_origin_val = if self.allow_any_origin {
             Some(HeaderValue::from_static("*"))
         } else if let Some(orig) = origin {
+            let budget = crate::regex_engine::RegexBudget::default();
             if self.allowed_origins.contains(orig)
                 || self
                     .allowed_origin_regexes
                     .iter()
-                    .any(|re| re.is_match(orig))
+                    .any(|re| re.is_match_within(orig, &budget))
             {
                 HeaderValue::from_str(orig).ok()
             } else {

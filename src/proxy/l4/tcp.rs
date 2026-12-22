@@ -1356,11 +1356,14 @@ async fn serve_multi_router_tcp_conn(
         (None, Vec::new())
     };
 
-    let Some(route) = snap
-        .routes
-        .iter()
-        .find(|r| r.rule.matches(sni.as_deref(), peer_addr.ip()))
-    else {
+    let budget = crate::regex_engine::RegexBudget::default();
+    let matching = snap.routes.iter().find_map(|r| {
+        let is_match = r
+            .rule
+            .matches_within(sni.as_deref(), peer_addr.ip(), &budget);
+        is_match.map(|is_match| is_match.then_some(r)).transpose()
+    });
+    let Some(route) = matching.and_then(Result::ok) else {
         debug!(
             peer = %peer_addr,
             listen = %local_addr,

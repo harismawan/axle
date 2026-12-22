@@ -769,6 +769,8 @@ async fn handle_request_parts(
                             query: parts.uri.query(),
                             client_ip,
                         })
+                        .ok()
+                        .flatten()
                         .map(|m| m.endpoint)
                 } else {
                     state.router.find_for_preflight_protocol(
@@ -898,28 +900,30 @@ async fn handle_request_parts(
                         client_ip,
                     })
             } else {
-                state.router.find_for_request(
+                Ok(state.router.find_for_request(
                     is_tls,
                     req_host,
                     routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
-                )
+                ))
             }
             #[cfg(not(feature = "pangolin"))]
-            state.router.find_for_request(
+            Ok(state.router.find_for_request(
                 is_tls,
                 req_host,
                 routing_method,
                 path,
                 &parts.headers,
                 parts.uri.query(),
-            )
+            ))
         };
         #[cfg(feature = "pangolin")]
         let router_tracing_off = pre_matched
             .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
             .and_then(|m| m.endpoint.pangolin.as_deref())
             .is_some_and(|p| p.observability.tracing_off);
         #[cfg(not(feature = "pangolin"))]
@@ -959,6 +963,8 @@ async fn handle_request_parts(
             let server_addr = server_addr_owned.as_deref().unwrap_or("");
             let route_template = pre_matched
                 .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
                 .map(|m| m.endpoint.path.as_str())
                 .or_else(|| {
                     if state.router.default_backend().is_some()
@@ -1087,6 +1093,8 @@ async fn handle_request_parts(
                         query: parts.uri.query(),
                         client_ip,
                     })
+                    .ok()
+                    .flatten()
                     .map(|m| m.endpoint)
             } else {
                 state
@@ -1300,7 +1308,8 @@ fn finalize_buffered_response(
 
 enum PreMatch<'a> {
     Unresolved,
-    Resolved(Option<RouteMatch<'a>>),
+    /// An error if matching the rules takes too much work, so that the route is unknown.
+    Resolved(Result<Option<RouteMatch<'a>>, crate::regex_engine::RegexLimit>),
 }
 
 /// Out-of-line boxed helper for async-IO auth (JWKS/introspection) or `jwt_claim` rate limiting
@@ -1524,29 +1533,46 @@ async fn dispatch_request<'a>(
                         client_ip: ctx.client_ip,
                     })
             } else {
-                state.router.find_for_request(
+                Ok(state.router.find_for_request(
                     ctx.is_tls,
                     req_host,
                     routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
-                )
+                ))
             }
             #[cfg(not(feature = "pangolin"))]
-            state.router.find_for_request(
+            Ok(state.router.find_for_request(
                 ctx.is_tls,
                 req_host,
                 routing_method,
                 path,
                 &parts.headers,
                 parts.uri.query(),
-            )
+            ))
         }
     };
     let matched = match matched_opt {
-        Some(m) => m,
-        None => {
+        Ok(Some(m)) => m,
+        Err(_) => {
+            if let Some(rl) = &state.config.global_rate_limit {
+                if let Some(resp) = enforce_pre_auth_rate_limit(
+                    rl,
+                    ctx.client_ip,
+                    &parts.headers,
+                    &state.metrics,
+                    None,
+                )
+                .await
+                {
+                    return (resp, None);
+                }
+            }
+            let message = "request URI too long to match against the routes";
+            return (error_json(StatusCode::URI_TOO_LONG, message), None);
+        }
+        Ok(None) => {
             let req_host = if state.router.has_host_routes() {
                 ctx.validated_host
             } else {

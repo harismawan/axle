@@ -975,7 +975,7 @@ mod tests {
 
     #[test]
     fn repeated_rewrites_cannot_grow_the_path_without_limit() {
-        use crate::regex_engine::OutputTooLong;
+        use crate::regex_engine::RegexLimit::OutputTooLong;
         let rewritten = |mw: Value, count: usize| {
             let tr = translate(json!({ "http": {
                 "middlewares": { "m": mw },
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn overlong_regex_rewrites_are_errors_with_and_without_encoded_slashes() {
-        use crate::regex_engine::OutputTooLong;
+        use crate::regex_engine::RegexLimit::OutputTooLong;
         let tr = translate(json!({ "http": {
             "middlewares": { "m": { "replacePathRegex": {
                 "regex": "_", "replacement": "/private/"
@@ -1011,6 +1011,28 @@ mod tests {
             assert_eq!(rewrite("/a%2F_"), Ok(Some("/a%2F/private/".into())));
             let long = format!("/a%2F{}", "_".repeat(8000));
             assert_eq!(rewrite(&long), Err(OutputTooLong));
+        }
+    }
+
+    #[test]
+    fn the_work_of_all_regexes_of_a_router_is_limited_together() {
+        use crate::regex_engine::RegexLimit::TooMuchWork;
+        for mw in [
+            json!({ "replacePathRegex": { "regex": "(.*)!(.*)", "replacement": "$2" } }),
+            json!({ "stripPrefixRegex": { "regex": ["[^!]*!"] } }),
+        ] {
+            let tr = translate(json!({ "http": {
+                "middlewares": { "m": mw },
+                "routers": http_routers(&["m"; 200], &["r"]),
+                "services": app_service()
+            } }));
+            let pg = tr.pangolin_extras[0].as_ref().unwrap();
+            for encoded in [false, true] {
+                let rewrite = |path: &str| pg.apply_path_ops_with_options(path, encoded);
+                assert_eq!(rewrite("/a%2Fb/c"), Ok(None));
+                let long = format!("/a%2F{}", "a".repeat(60_000));
+                assert_eq!(rewrite(&long), Err(TooMuchWork));
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use axle::regex_engine::RegexBudget;
 
 #[tokio::test]
 async fn test_pangolin_crowdsec_lapi_appsec_access_log_security_headers_and_encoded_slash() {
@@ -1266,24 +1267,34 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
         status: http::StatusCode::FOUND,
     };
     assert!(open_rr
-        .evaluate("https://app.example.com/go///evil.com", "/go///evil.com")
+        .evaluate(
+            "https://app.example.com/go///evil.com",
+            "/go///evil.com",
+            &RegexBudget::default()
+        )
         .unwrap()
         .is_none());
     assert!(open_rr
-        .evaluate("https://app.example.com/go//\\evil.com", "/go//\\evil.com")
+        .evaluate(
+            "https://app.example.com/go//\\evil.com",
+            "/go//\\evil.com",
+            &RegexBudget::default()
+        )
         .unwrap()
         .is_none());
     assert!(open_rr
         .evaluate(
             "https://app.example.com/go/javascript:alert(1)",
-            "/go/javascript:alert(1)"
+            "/go/javascript:alert(1)",
+            &RegexBudget::default()
         )
         .unwrap()
         .is_none());
     assert!(open_rr
         .evaluate(
             "https://app.example.com/go/data:text/html,hi",
-            "/go/data:text/html,hi"
+            "/go/data:text/html,hi",
+            &RegexBudget::default()
         )
         .unwrap()
         .is_none());
@@ -1294,14 +1305,22 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
     };
     assert_eq!(
         rel_rr
-            .evaluate("https://app.example.com/other", "/other")
+            .evaluate(
+                "https://app.example.com/other",
+                "/other",
+                &RegexBudget::default()
+            )
             .unwrap()
             .map(|(_, loc)| loc.to_str().unwrap().to_string()),
         Some("/auth/org".to_string())
     );
     assert!(
         rel_rr
-            .evaluate("https://app.example.com/auth/org", "/auth/org")
+            .evaluate(
+                "https://app.example.com/auth/org",
+                "/auth/org",
+                &RegexBudget::default()
+            )
             .unwrap()
             .is_none(),
         "origin-relative redirectRegex must suppress self-redirect loop"

@@ -1,7 +1,7 @@
 //! Traefik v3 TCP routing rule compiler and evaluator (`HostSNI`, `HostSNIRegexp`, `ClientIP`,
 //! boolean operators `&&`, `||`, `!`, and parentheses).
 
-use crate::pangolin::regex::SimpleRegex;
+use crate::pangolin::regex::{RegexBudget, RegexLimit, SimpleRegex};
 use crate::pangolin::rule::{
     compile_ci_host_regexes, compile_client_ip_nets, compile_v2_host_regexes,
     extract_domains_from_host_regex, parse_bool_rule, BoolRuleAst, DomainSet, RuleSyntax,
@@ -76,8 +76,23 @@ impl TraefikTcpRule {
 
     /// Evaluate the compiled TCP rule against the peeked TLS ClientHello SNI (if any) and client IP.
     pub fn matches(&self, sni: Option<&str>, client_ip: IpAddr) -> bool {
+        self.matches_within(sni, client_ip, &RegexBudget::default()) == Ok(true)
+    }
+
+    /// Like `matches`, but an error if `budget`, which all rules tried for a connection share, is used
+    /// up, so that the route is unknown.
+    pub(crate) fn matches_within(
+        &self,
+        sni: Option<&str>,
+        client_ip: IpAddr,
+        budget: &RegexBudget,
+    ) -> Result<bool, RegexLimit> {
         let norm_sni = sni.map(|s| s.trim().trim_end_matches('.'));
-        eval_tcp_expr(&self.expr, norm_sni, client_ip.to_canonical())
+        let is_match = eval_tcp_expr(&self.expr, norm_sni, client_ip.to_canonical(), budget);
+        match budget.is_exhausted() {
+            true => Err(RegexLimit::TooMuchWork),
+            false => Ok(is_match),
+        }
     }
 
     /// Returns `true` if evaluating this rule requires peeking TLS ClientHello SNI.
@@ -101,11 +116,20 @@ impl TraefikTcpRule {
     }
 }
 
-fn eval_tcp_expr(expr: &TcpRuleExpr, sni: Option<&str>, client_ip: IpAddr) -> bool {
+fn eval_tcp_expr(
+    expr: &TcpRuleExpr,
+    sni: Option<&str>,
+    client_ip: IpAddr,
+    budget: &RegexBudget,
+) -> bool {
     match expr {
-        TcpRuleExpr::And(items) => items.iter().all(|e| eval_tcp_expr(e, sni, client_ip)),
-        TcpRuleExpr::Or(items) => items.iter().any(|e| eval_tcp_expr(e, sni, client_ip)),
-        TcpRuleExpr::Not(inner) => !eval_tcp_expr(inner, sni, client_ip),
+        TcpRuleExpr::And(items) => items
+            .iter()
+            .all(|e| eval_tcp_expr(e, sni, client_ip, budget)),
+        TcpRuleExpr::Or(items) => items
+            .iter()
+            .any(|e| eval_tcp_expr(e, sni, client_ip, budget)),
+        TcpRuleExpr::Not(inner) => !eval_tcp_expr(inner, sni, client_ip, budget),
         TcpRuleExpr::HostSni { hosts, wildcard } => {
             if *wildcard {
                 return true;
@@ -117,7 +141,7 @@ fn eval_tcp_expr(expr: &TcpRuleExpr, sni: Option<&str>, client_ip: IpAddr) -> bo
         }
         // HostSNIRegexp patterns are compiled with leading `(?i)`, so no allocation is needed.
         TcpRuleExpr::HostSniRegexp(res) => match sni {
-            Some(s) if !s.is_empty() => res.iter().any(|re| re.is_match(s)),
+            Some(s) if !s.is_empty() => res.iter().any(|re| re.is_match_within(s, budget)),
             _ => false,
         },
         TcpRuleExpr::ClientIp(nets) => nets.iter().any(|net| net.contains(&client_ip)),
@@ -284,5 +308,17 @@ mod tests {
             ")".repeat(100)
         );
         assert!(TraefikTcpRule::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn rules_that_take_too_much_work_are_errors() {
+        let heavy = vec!["HostSNIRegexp(`(?:[a-z.]?){1000}!`)"; 40].join(" || ");
+        let rule = TraefikTcpRule::parse(&format!("!({heavy})")).unwrap();
+        let ip = "192.0.2.1".parse().unwrap();
+        let matches = |sni: &str| rule.matches_within(Some(sni), ip, &RegexBudget::default());
+        assert_eq!(matches("a.example.com"), Ok(true));
+        let long = format!("{}.example.com", "a".repeat(240));
+        assert_eq!(matches(&long), Err(RegexLimit::TooMuchWork));
+        assert!(!rule.matches(Some(&long), ip));
     }
 }

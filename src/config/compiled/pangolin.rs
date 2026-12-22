@@ -1,5 +1,5 @@
 use super::*;
-use crate::regex_engine::{OutputTooLong, RegexReplacer};
+use crate::regex_engine::{RegexBudget, RegexLimit, RegexReplacer};
 
 /// Ordered Traefik/Pangolin path rewrite operation evaluated in exact middleware chain order.
 #[derive(Debug, Clone)]
@@ -124,8 +124,9 @@ impl CompiledRedirectRegex {
         &self,
         full_url: &str,
         incoming_pq: &str,
-    ) -> Result<Option<(StatusCode, HeaderValue)>, OutputTooLong> {
-        let target = self.replacer.replace_all(full_url)?;
+        budget: &RegexBudget,
+    ) -> Result<Option<(StatusCode, HeaderValue)>, RegexLimit> {
+        let target = self.replacer.replace_all(full_url, budget)?;
         Ok(target.and_then(|target| self.checked_target(target, full_url, incoming_pq)))
     }
 
@@ -226,7 +227,7 @@ impl CompiledPangolinEndpoint {
     /// Execute all configured path rewrite operations in exact Traefik middleware order,
     /// always normalizing empty or non-leading-slash outputs to start with `'/'`. Returns `Ok(None)`
     /// if no operation applies, and an error if the path gets longer than a URI may be.
-    pub fn apply_path_ops(&self, path: &str) -> Result<Option<String>, OutputTooLong> {
+    pub fn apply_path_ops(&self, path: &str) -> Result<Option<String>, RegexLimit> {
         self.apply_path_ops_with_options(path, false)
     }
 
@@ -237,12 +238,21 @@ impl CompiledPangolinEndpoint {
         &self,
         path: &str,
         allow_encoded_slash: bool,
-    ) -> Result<Option<String>, OutputTooLong> {
+    ) -> Result<Option<String>, RegexLimit> {
         if self.path_ops.is_empty() {
             return Ok(None);
         }
         let mut cur = path.to_string();
         let mut changed = false;
+        let budget = RegexBudget::default();
+        let decode = |cur: &str| {
+            if !allow_encoded_slash {
+                return None;
+            }
+            let decoded = decode_encoded_slashes_with_map(cur);
+            budget.spend(cur.len() / if decoded.is_some() { 1 } else { 8 });
+            decoded
+        };
         for op in &self.path_ops {
             match &**op {
                 CompiledPathOp::StripPrefix(prefixes) => {
@@ -258,17 +268,14 @@ impl CompiledPangolinEndpoint {
                 }
                 CompiledPathOp::StripPrefixRegex(regexes) => {
                     for re in regexes {
-                        let raw_end = if allow_encoded_slash {
-                            if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur)
-                            {
-                                re.find(&decoded)
-                                    .filter(|&(s, _)| s == 0)
-                                    .and_then(|(_, e)| byte_map.get(e).copied())
-                            } else {
-                                re.find(&cur).filter(|&(s, _)| s == 0).map(|(_, e)| e)
-                            }
+                        let raw_end = if let Some((decoded, byte_map)) = decode(&cur) {
+                            re.find(&decoded, &budget)?
+                                .filter(|&(s, _)| s == 0)
+                                .and_then(|(_, e)| byte_map.get(e).copied())
                         } else {
-                            re.find(&cur).filter(|&(s, _)| s == 0).map(|(_, e)| e)
+                            re.find(&cur, &budget)?
+                                .filter(|&(s, _)| s == 0)
+                                .map(|(_, e)| e)
                         };
                         if let Some(end) = raw_end {
                             cur = normalize_rewritten_path(&cur[end..], allow_encoded_slash);
@@ -303,14 +310,10 @@ impl CompiledPangolinEndpoint {
                     changed = true;
                 }
                 CompiledPathOp::ReplacePathRegex(replacer) => {
-                    let replaced = if allow_encoded_slash {
-                        if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur) {
-                            replacer.replace_all_mapped(&decoded, &cur, &byte_map)
-                        } else {
-                            replacer.replace_all(&cur)
-                        }
+                    let replaced = if let Some((decoded, byte_map)) = decode(&cur) {
+                        replacer.replace_all_mapped(&decoded, &cur, &byte_map, &budget)
                     } else {
-                        replacer.replace_all(&cur)
+                        replacer.replace_all(&cur, &budget)
                     };
                     if let Some(replaced) = replaced? {
                         cur = if replaced.starts_with('/') {
@@ -324,7 +327,7 @@ impl CompiledPangolinEndpoint {
             }
             // Repeated rewrites can multiply the length, so stop before it gets out of hand.
             if cur.len() > MAX_REWRITTEN_PATH_BYTES {
-                return Err(OutputTooLong);
+                return Err(RegexLimit::OutputTooLong);
             }
         }
         Ok(changed.then_some(cur))

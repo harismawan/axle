@@ -1338,7 +1338,12 @@ fn pangolin_regex_pikevm_bounds_depth_memory_and_replacement_output() {
 
     // Massive replacement amplification must fail closed with an error instead of OOMing.
     let amp = axle::pangolin::regex::RegexReplacer::new(r"^(.*)$", &"$1".repeat(20)).unwrap();
-    assert!(amp.replace_all(&"a".repeat(20_000)).is_err());
+    assert!(amp
+        .replace_all(
+            &"a".repeat(20_000),
+            &axle::regex_engine::RegexBudget::default()
+        )
+        .is_err());
 }
 
 #[cfg(feature = "k8s")]
@@ -1590,7 +1595,10 @@ fn pangolin_rule_flat_chain_caps_nodes_and_regex_rejects_invalid_braces() {
         .collect::<Vec<_>>()
         .join(" || ");
     let parsed = TraefikRule::parse(&ok_or).expect("50-clause OR rule should parse");
-    assert!(parsed.matches_host_only("h49.example.com"));
+    assert!(parsed.matches_host_only(
+        "h49.example.com",
+        &axle::regex_engine::RegexBudget::default()
+    ));
 
     // Invalid braced quantifiers must fail compilation rather than matching literally.
     assert!(SimpleRegex::new("a{1001}").is_err());
