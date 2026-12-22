@@ -1141,11 +1141,11 @@ http:
     };
     assert_eq!(
         pg_ep.apply_path_ops_with_options("/api%2Fv1/projects/a%2Fb", true),
-        Some("/projects/a%2Fb".to_string())
+        Ok(Some("/projects/a%2Fb".to_string()))
     );
     assert_eq!(
         pg_ep.apply_path_ops_with_options("/api%2Fv1%2Fprojects/a%2Fb", true),
-        Some("/projects/a%2Fb".to_string())
+        Ok(Some("/projects/a%2Fb".to_string()))
     );
 
     let pg_regex_ep = axle::config::compiled::CompiledPangolinEndpoint {
@@ -1158,7 +1158,7 @@ http:
     };
     assert_eq!(
         pg_regex_ep.apply_path_ops_with_options("/api%2Fv1/projects/org%2Frepo", true),
-        Some("/projects/org%2Frepo".to_string()),
+        Ok(Some("/projects/org%2Frepo".to_string())),
         "ReplacePathRegex with allow_encoded_slash must preserve %2F inside captured remainders"
     );
 }
@@ -1257,7 +1257,7 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
     };
     assert_eq!(
         pg_regex_ep.apply_path_ops_with_options("/api%2Fv1%2Fprojects/a%2Fb", true),
-        Some("/projects/a%2Fb".to_string()),
+        Ok(Some("/projects/a%2Fb".to_string())),
         "ReplacePathRegex must normalize leading %2F to / just like StripPrefix"
     );
 
@@ -1269,21 +1269,25 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
     };
     assert!(open_rr
         .evaluate("https://app.example.com/go///evil.com", "/go///evil.com")
+        .unwrap()
         .is_none());
     assert!(open_rr
         .evaluate("https://app.example.com/go//\\evil.com", "/go//\\evil.com")
+        .unwrap()
         .is_none());
     assert!(open_rr
         .evaluate(
             "https://app.example.com/go/javascript:alert(1)",
             "/go/javascript:alert(1)"
         )
+        .unwrap()
         .is_none());
     assert!(open_rr
         .evaluate(
             "https://app.example.com/go/data:text/html,hi",
             "/go/data:text/html,hi"
         )
+        .unwrap()
         .is_none());
     let rel_rr = axle::config::compiled::CompiledRedirectRegex {
         regex: axle::pangolin::regex::SimpleRegex::new("^https?://[^/]+(/.*)").unwrap(),
@@ -1293,12 +1297,14 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
     assert_eq!(
         rel_rr
             .evaluate("https://app.example.com/other", "/other")
+            .unwrap()
             .map(|(_, loc)| loc.to_str().unwrap().to_string()),
         Some("/auth/org".to_string())
     );
     assert!(
         rel_rr
             .evaluate("https://app.example.com/auth/org", "/auth/org")
+            .unwrap()
             .is_none(),
         "origin-relative redirectRegex must suppress self-redirect loop"
     );

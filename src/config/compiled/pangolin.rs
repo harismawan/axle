@@ -1,4 +1,5 @@
 use super::*;
+use crate::regex_engine::OutputTooLong;
 
 /// Ordered Traefik/Pangolin path rewrite operation evaluated in exact middleware chain order.
 #[derive(Debug, Clone)]
@@ -121,9 +122,23 @@ impl CompiledRedirectRegex {
     /// Evaluate `redirectRegex` against the full incoming URL (`scheme://host[:port]/path[?query]`).
     /// Returns `Some((status, Location))` when matched, the target is a safe `http://`/`https://`
     /// or origin-relative single-slash URL, and the target differs from both `full_url` and
-    /// `incoming_pq` (preventing self-redirect loops on relative replacements).
-    pub fn evaluate(&self, full_url: &str, incoming_pq: &str) -> Option<(StatusCode, HeaderValue)> {
+    /// `incoming_pq` (preventing self-redirect loops on relative replacements). A target that is
+    /// too long is an error, because the request must not reach the service instead.
+    pub fn evaluate(
+        &self,
+        full_url: &str,
+        incoming_pq: &str,
+    ) -> Result<Option<(StatusCode, HeaderValue)>, OutputTooLong> {
         let target = self.regex.replace_all(full_url, &self.replacement)?;
+        Ok(target.and_then(|target| self.checked_target(target, full_url, incoming_pq)))
+    }
+
+    fn checked_target(
+        &self,
+        target: String,
+        full_url: &str,
+        incoming_pq: &str,
+    ) -> Option<(StatusCode, HeaderValue)> {
         if target.is_empty() || target == full_url || target == incoming_pq {
             return None;
         }
@@ -209,13 +224,13 @@ pub(super) fn normalize_rewritten_path(raw: &str, allow_encoded_slash: bool) -> 
 }
 
 /// Longest path after any rewrite, which is also the longest URI the `http` crate accepts.
-pub const MAX_REWRITTEN_PATH_BYTES: usize = u16::MAX as usize - 1;
+const MAX_REWRITTEN_PATH_BYTES: usize = u16::MAX as usize - 1;
 
 impl CompiledPangolinEndpoint {
     /// Execute all configured path rewrite operations in exact Traefik middleware order,
-    /// always normalizing empty or non-leading-slash outputs to start with `'/'`. A result longer
-    /// than [`MAX_REWRITTEN_PATH_BYTES`] may be incomplete and must not be used.
-    pub fn apply_path_ops(&self, path: &str) -> Option<String> {
+    /// always normalizing empty or non-leading-slash outputs to start with `'/'`. Returns `Ok(None)`
+    /// if no operation applies, and an error if the path gets longer than a URI may be.
+    pub fn apply_path_ops(&self, path: &str) -> Result<Option<String>, OutputTooLong> {
         self.apply_path_ops_with_options(path, false)
     }
 
@@ -226,9 +241,9 @@ impl CompiledPangolinEndpoint {
         &self,
         path: &str,
         allow_encoded_slash: bool,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, OutputTooLong> {
         if self.path_ops.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut cur = path.to_string();
         let mut changed = false;
@@ -308,7 +323,7 @@ impl CompiledPangolinEndpoint {
                     } else {
                         regex.replace_all(&cur, replacement)
                     };
-                    if let Some(replaced) = replaced {
+                    if let Some(replaced) = replaced? {
                         cur = if replaced.starts_with('/') {
                             replaced
                         } else {
@@ -320,10 +335,10 @@ impl CompiledPangolinEndpoint {
             }
             // Repeated rewrites can multiply the length, so stop before it gets out of hand.
             if cur.len() > MAX_REWRITTEN_PATH_BYTES {
-                break;
+                return Err(OutputTooLong);
             }
         }
-        changed.then_some(cur)
+        Ok(changed.then_some(cur))
     }
 }
 

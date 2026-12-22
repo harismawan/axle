@@ -2944,24 +2944,30 @@ async fn test_pangolin_weighted_mirroring_and_failover_services() {
     let _ = gw_srv.await;
 }
 
-#[tokio::test]
-async fn test_pangolin_rewritten_path_too_long_is_rejected() {
+/// A gateway for `r.example.com` whose only router uses `middleware` `uses` times. The backend
+/// answers with the path it receives and counts its requests.
+async fn spawn_rewriting_gateway(
+    middleware: serde_json::Value,
+    uses: usize,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    [watch::Sender<bool>; 2],
+) {
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&hits);
-    let (backend, _stop_backend) = spawn_http_mock(move |_| {
+    let (backend, stop_backend) = spawn_http_mock(move |req| {
         seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        async { Response::new(full_body("ok")) }
+        async move { Response::new(full_body(req.uri().path().to_string())) }
     })
     .await;
     let config: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({ "http": {
-        "middlewares": { "double": { "replacePathRegex": {
-            "regex": "^(.*)$", "replacement": "$1$1"
-        } } },
+        "middlewares": { "m": middleware },
         "routers": { "r": {
             "rule": "Host(`r.example.com`)",
             "service": "s",
             "entryPoints": ["web"],
-            "middlewares": vec!["double"; 1000]
+            "middlewares": vec!["m"; uses]
         } },
         "services": { "s": { "loadBalancer": {
             "servers": [{ "url": format!("http://{backend}") }]
@@ -3003,13 +3009,70 @@ async fn test_pangolin_rewritten_path_too_long_is_rejected() {
         })
         .await;
     });
-    let response = reqwest::Client::new()
-        .get(format!("http://{addr}/ab"))
+    (addr, hits, [stop_backend, stop_tx])
+}
+
+async fn get_path(addr: SocketAddr, path: &str) -> reqwest::Response {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}{path}"))
         .header(HOST, "r.example.com")
         .send()
         .await
-        .unwrap();
-    assert_eq!(response.status(), 414);
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_pangolin_rewritten_path_too_long_is_rejected() {
+    let rewrite = |regex: &str, replacement: &str| serde_json::json!({ "replacePathRegex": { "regex": regex, "replacement": replacement } });
+    let underscores = format!("/{}", "_".repeat(8000));
+    for (middleware, uses, normal, long) in [
+        (rewrite("^(.*)$", "$1$1"), 1000, None, "/ab"),
+        (
+            rewrite("_", "/private/"),
+            1,
+            Some(("/a_b", "/a/private/b")),
+            underscores.as_str(),
+        ),
+        (
+            rewrite("^/_(.*)$", &"/$1".repeat(20)),
+            1,
+            Some(("/_", "////////////////////")),
+            underscores.as_str(),
+        ),
+    ] {
+        let (addr, hits, _stops) = spawn_rewriting_gateway(middleware, uses).await;
+        let sent = || hits.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(get_path(addr, long).await.status(), 414);
+        assert_eq!(sent(), 0, "the backend must not see the original path");
+        if let Some((path, rewritten)) = normal {
+            assert_eq!(get_path(addr, path).await.text().await.unwrap(), rewritten);
+            let unchanged = get_path(addr, "/plain").await;
+            assert_eq!(unchanged.text().await.unwrap(), "/plain");
+            assert_eq!(sent(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_pangolin_redirect_target_too_long_is_rejected() {
+    let redirect = serde_json::json!({ "redirectRegex": {
+        "regex": "_", "replacement": "/private/"
+    } });
+    let (addr, hits, _stops) = spawn_rewriting_gateway(redirect, 1).await;
+    let long = get_path(addr, &format!("/{}", "_".repeat(8000))).await;
+    assert_eq!(long.status(), 414);
+    assert!(!long.headers().contains_key(LOCATION));
     assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 0);
-    let _ = stop_tx.send(true);
+
+    let normal = get_path(addr, "/a_b").await;
+    assert_eq!(normal.status(), 302);
+    assert_eq!(
+        normal.headers()[LOCATION],
+        "http://r.example.com/a/private/b"
+    );
+    let unchanged = get_path(addr, "/plain").await;
+    assert_eq!(unchanged.text().await.unwrap(), "/plain");
 }

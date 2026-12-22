@@ -1336,11 +1336,11 @@ fn pangolin_regex_pikevm_bounds_depth_memory_and_replacement_output() {
     let long = format!("{}needle", "x".repeat(50_000));
     assert!(re.is_match(&long));
 
-    // Massive replacement amplification must fail closed with None instead of OOMing.
+    // Massive replacement amplification must fail closed with an error instead of OOMing.
     let amp = SimpleRegex::new(r"^(.*)$").unwrap();
     let big_src = "a".repeat(20_000);
     let huge_repl = "$1".repeat(20);
-    assert!(amp.replace_all(&big_src, &huge_repl).is_none());
+    assert!(amp.replace_all(&big_src, &huge_repl).is_err());
 }
 
 #[cfg(feature = "k8s")]

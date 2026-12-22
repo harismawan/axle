@@ -116,11 +116,17 @@ fn preserves_ordered_path_ops_across_strip_add_and_regex() {
         ],
         ..Default::default()
     };
-    assert_eq!(ep.apply_path_ops("/v2/users/42").as_deref(), Some("/u/42"));
-    assert_eq!(ep.apply_path_ops("/v1").as_deref(), Some("/internal/"));
+    assert_eq!(
+        ep.apply_path_ops("/v2/users/42").unwrap().as_deref(),
+        Some("/u/42")
+    );
+    assert_eq!(
+        ep.apply_path_ops("/v1").unwrap().as_deref(),
+        Some("/internal/")
+    );
     // Segment-aware: /v10 must not strip /v1
     assert_eq!(
-        ep.apply_path_ops("/v10/other").as_deref(),
+        ep.apply_path_ops("/v10/other").unwrap().as_deref(),
         Some("/internal/v10/other")
     );
 
@@ -136,7 +142,9 @@ fn preserves_ordered_path_ops_across_strip_add_and_regex() {
         ..Default::default()
     };
     assert_eq!(
-        ep2.apply_path_ops("/api/v2/tenant/items").as_deref(),
+        ep2.apply_path_ops("/api/v2/tenant/items")
+            .unwrap()
+            .as_deref(),
         Some("/svc/items")
     );
 
@@ -145,7 +153,7 @@ fn preserves_ordered_path_ops_across_strip_add_and_regex() {
         ..Default::default()
     };
     assert_eq!(
-        ep3.apply_path_ops("/anything/here").as_deref(),
+        ep3.apply_path_ops("/anything/here").unwrap().as_deref(),
         Some("/fixed/target")
     );
 }

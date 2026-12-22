@@ -57,6 +57,7 @@ Limits on single settings (all routers):
 | `stripPrefix` `prefixes` and `stripPrefixRegex` `regex` | 1024 entries in total per router, counting repeated middlewares each time | Router answers `500` |
 | `forwardAuth` `authResponseHeaders`, `authRequestHeaders` and `addAuthCookiesToResponse` | 1024 entries in total per router, counting repeated middlewares each time | Router answers `500` |
 | Path after any rewrite | 65,534 bytes | Request is answered with `414` |
+| `redirectRegex` target | 4 times the length of the requested URL, but at least 65,536 bytes | Request is answered with `414` |
 | `rateLimit` `sourceCriterion.requestHeaderName` | 256 bytes | Router answers `500` |
 | `Host` set through `customRequestHeaders` | 260 bytes | Ignored, the client's `Host` is forwarded |
 | `healthCheck.hostname`, `Host` in `healthCheck.headers` | 260 bytes | Ignored |

@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn repeated_rewrites_cannot_grow_the_path_without_limit() {
-        use crate::config::compiled::MAX_REWRITTEN_PATH_BYTES as MAX;
+        use crate::regex_engine::OutputTooLong;
         let rewritten = |mw: Value, count: usize| {
             let tr = translate(json!({ "http": {
                 "middlewares": { "m": mw },
@@ -937,15 +937,35 @@ mod tests {
                 "services": app_service()
             } }));
             let pg = tr.pangolin_extras[0].as_ref().unwrap();
-            pg.apply_path_ops("/ab").unwrap().len()
+            pg.apply_path_ops("/ab").map(|path| path.unwrap().len())
         };
         let double = json!({ "replacePathRegex": { "regex": "^(.*)$", "replacement": "$1$1" } });
-        assert_eq!(rewritten(double.clone(), 14), 3 << 14);
+        assert_eq!(rewritten(double.clone(), 14), Ok(3 << 14));
         // Without the limit this is 3 * 2^20 bytes, and 1024 uses exhaust the memory.
-        assert!((MAX + 1..=2 * MAX).contains(&rewritten(double, 20)));
+        assert_eq!(rewritten(double, 20), Err(OutputTooLong));
         let long = json!({ "addPrefix": { "prefix": format!("/{}", "p".repeat(16_000)) } });
-        assert_eq!(rewritten(long.clone(), 4), 4 * 16_001 + 3);
-        assert_eq!(rewritten(long, 1000), 5 * 16_001 + 3);
+        assert_eq!(rewritten(long.clone(), 4), Ok(4 * 16_001 + 3));
+        assert_eq!(rewritten(long, 5), Err(OutputTooLong));
+    }
+
+    #[test]
+    fn overlong_regex_rewrites_are_errors_with_and_without_encoded_slashes() {
+        use crate::regex_engine::OutputTooLong;
+        let tr = translate(json!({ "http": {
+            "middlewares": { "m": { "replacePathRegex": {
+                "regex": "_", "replacement": "/private/"
+            } } },
+            "routers": http_routers(&["m"], &["r"]),
+            "services": app_service()
+        } }));
+        let pg = tr.pangolin_extras[0].as_ref().unwrap();
+        for encoded in [false, true] {
+            let rewrite = |path: &str| pg.apply_path_ops_with_options(path, encoded);
+            assert_eq!(rewrite("/a%2Fb"), Ok(None));
+            assert_eq!(rewrite("/a%2F_"), Ok(Some("/a%2F/private/".into())));
+            let long = format!("/a%2F{}", "_".repeat(8000));
+            assert_eq!(rewrite(&long), Err(OutputTooLong));
+        }
     }
 
     #[test]
