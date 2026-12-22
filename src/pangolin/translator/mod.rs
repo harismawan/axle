@@ -9,6 +9,7 @@ mod l4;
 mod registry;
 mod routers;
 mod services;
+mod shared;
 mod tls;
 
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub(crate) use l4::resolve_l4_entrypoint_port;
 use l4::*;
 use registry::*;
 use routers::{remove_case_insensitive, translate_http_routers, HttpRouterTranslateAcc};
+use shared::*;
 use tls::*;
 
 use crate::acme::manager::{DesiredCertOrder, FileTlsCertRef};
@@ -48,7 +50,7 @@ use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };
 use crate::pangolin::regex::SimpleRegex;
-use crate::pangolin::rule::{RuleSyntax, TraefikRule};
+use crate::pangolin::rule::{DomainSet, RuleSyntax, TraefikRule};
 use crate::pangolin::tcp_rule::TraefikTcpRule;
 use crate::pangolin::traefik_types::{
     strip_provider_suffix, TraefikCircuitBreaker, TraefikDynamicConfig, TraefikHealthCheck,
@@ -141,10 +143,12 @@ pub struct TranslatedPangolin {
     pub pangolin_extras: Vec<Option<CompiledPangolinEndpoint>>,
     pub route_specs: Vec<(String, TraefikRule, i64, Option<ListenerProtocol>)>,
     pub cert_orders: BTreeSet<DesiredCertOrder>,
-    pub mtls_hosts: Vec<(String, Vec<String>, bool)>,
+    pub mtls_hosts: Vec<(String, Arc<[String]>, bool)>,
     pub host_tls_entries: Vec<crate::tls::PerHostTlsEntry>,
     pub default_tls_options: crate::tls::TlsServerOptions,
     pub file_tls_certs: Vec<FileTlsCertRef>,
+    /// Local client CA files of every `tls.options` entry in use, by HTTP or TCP routers.
+    pub client_ca_files: BTreeSet<String>,
     pub l4_state: L4DesiredState,
     /// TCP TLS passthrough routes bound to the HTTPS entrypoint (e.g. `websecure` on `:443`),
     /// sorted by priority descending.
@@ -396,7 +400,7 @@ pub fn translate_pangolin_configs_with_caches(
         (L4DesiredState::default(), Vec::new())
     };
 
-    let mtls_hosts: Vec<(String, Vec<String>, bool)> = acc
+    let mtls_hosts: Vec<(String, Arc<[String]>, bool)> = acc
         .mtls_host_map
         .into_iter()
         .map(|(h, (cas, req))| (h, cas, req))
@@ -458,6 +462,7 @@ pub fn translate_pangolin_configs_with_caches(
         l4: Default::default(),
     };
 
+    let client_ca_files = reg.shared.client_ca_files(&default_tls_options);
     let compiled_crowdsecs = reg.export_crowdsec_cache();
     let compiled_geoblocks = reg.export_geoblock_cache();
     let middleware_errors = reg.export_middleware_errors();
@@ -483,6 +488,7 @@ pub fn translate_pangolin_configs_with_caches(
         host_tls_entries,
         default_tls_options,
         file_tls_certs,
+        client_ca_files,
         l4_state,
         https_tcp_passthrough,
         compiled_crowdsecs,

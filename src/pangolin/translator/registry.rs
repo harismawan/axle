@@ -93,6 +93,19 @@ pub(super) struct ScopedRegistry<'a> {
     http_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
     file_resolution_budget: Cell<usize>,
     http_resolution_budget: Cell<usize>,
+    file_default_tls: Option<&'a TraefikTlsOption>,
+    http_default_tls: Option<&'a TraefikTlsOption>,
+    pub(super) shared: SharedParts,
+}
+
+fn find_default_tls_option(cfg: &TraefikDynamicConfig) -> Option<&TraefikTlsOption> {
+    let options = &cfg.tls.as_ref()?.options;
+    options.get("default").or_else(|| {
+        options
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("default"))
+            .map(|(_, v)| v)
+    })
 }
 
 impl<'a> ScopedRegistry<'a> {
@@ -174,6 +187,9 @@ impl<'a> ScopedRegistry<'a> {
             http_geoblocks,
             file_resolution_budget: Cell::new(MAX_TOTAL_RESOLUTION_COST),
             http_resolution_budget: Cell::new(MAX_TOTAL_RESOLUTION_COST),
+            file_default_tls: find_default_tls_option(file),
+            http_default_tls: find_default_tls_option(http),
+            shared: SharedParts::default(),
         }
     }
 
@@ -208,11 +224,14 @@ impl<'a> ScopedRegistry<'a> {
             owner,
             |_, _| true,
             |scope, name| match scope {
-                ProviderScope::File => self.file_in_flights.get(name).cloned(),
-                ProviderScope::Http => self.http_in_flights.get(name).cloned(),
+                ProviderScope::File => self.file_in_flights.get(name),
+                ProviderScope::Http => self.http_in_flights.get(name),
             },
         )
-        .map(|(v, _)| v)
+        .map(|(v, _)| match v {
+            Ok(compiled) => Ok(Arc::clone(compiled)),
+            Err(e) => Err(clip(e, 512).to_string()),
+        })
     }
 
     pub(super) fn export_crowdsec_cache(&self) -> CrowdSecStateCache {
@@ -281,7 +300,7 @@ impl<'a> ScopedRegistry<'a> {
         match target {
             ProviderScope::File => match self.file_badgers.get(name) {
                 Some(Ok(cb)) => BadgerResolution::Compiled(Arc::clone(cb)),
-                Some(Err(e)) => BadgerResolution::Failed(e.clone()),
+                Some(Err(e)) => BadgerResolution::Failed(clip(e, 512).to_string()),
                 None if name.eq_ignore_ascii_case("badger") => BadgerResolution::Failed(format!(
                     "Badger middleware '{raw_ref}' not defined in @file provider"
                 )),
@@ -289,10 +308,10 @@ impl<'a> ScopedRegistry<'a> {
             },
             ProviderScope::Http => match self.http_badgers.get(name) {
                 Some(Ok(cb)) => BadgerResolution::Compiled(Arc::clone(cb)),
-                Some(Err(e)) => BadgerResolution::Failed(e.clone()),
+                Some(Err(e)) => BadgerResolution::Failed(clip(e, 512).to_string()),
                 None if name.eq_ignore_ascii_case("badger") => match &self.default_http_badger {
                     Ok(cb) => BadgerResolution::Compiled(Arc::clone(cb)),
-                    Err(e) => BadgerResolution::Failed(e.clone()),
+                    Err(e) => BadgerResolution::Failed(clip(e, 512).to_string()),
                 },
                 None => BadgerResolution::NotBadger,
             },
@@ -314,7 +333,7 @@ impl<'a> ScopedRegistry<'a> {
         let to_res = |entry: &Result<Option<Arc<T>>, String>| match entry {
             Ok(Some(v)) => PluginResolution::Compiled(Arc::clone(v)),
             Ok(None) => PluginResolution::Disabled,
-            Err(e) => PluginResolution::Failed(e.clone()),
+            Err(e) => PluginResolution::Failed(clip(e, 512).to_string()),
         };
         match split_provider_ref(raw_ref) {
             ProviderRef::External(n, _) => {
@@ -481,23 +500,17 @@ impl<'a> ScopedRegistry<'a> {
         owner: ProviderScope,
     ) -> Option<(&'a TraefikTlsOption, ProviderScope)> {
         let lookup_default = |scope: ProviderScope| {
-            let map = match scope {
-                ProviderScope::File => self.file.tls.as_ref().map(|t| &t.options),
-                ProviderScope::Http => self.http.tls.as_ref().map(|t| &t.options),
-            }?;
-            map.get("default")
-                .or_else(|| {
-                    map.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("default"))
-                        .map(|(_, v)| v)
+            match scope {
+                ProviderScope::File => self.file_default_tls,
+                ProviderScope::Http => self.http_default_tls,
+            }
+            .filter(|o| {
+                o.client_auth.as_ref().is_some_and(|ca| {
+                    let t = ca.client_auth_type.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("NoClientCert")
                 })
-                .filter(|o| {
-                    o.client_auth.as_ref().is_some_and(|ca| {
-                        let t = ca.client_auth_type.trim();
-                        !t.is_empty() && !t.eq_ignore_ascii_case("NoClientCert")
-                    })
-                })
-                .map(|o| (o, scope))
+            })
+            .map(|o| (o, scope))
         };
         // `@file` operator-configured default.clientAuth takes precedence over `@http` so
         // remote `@http` configs cannot clear or downgrade operator global mTLS defaults.

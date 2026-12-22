@@ -2,38 +2,26 @@ use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub(super) fn compile_tcp_ip_allow_list(
-    source_range: &[String],
-    router_name: &str,
-    mw_ref: &str,
-) -> CompiledTcpMiddleware {
+fn compile_tcp_ip_allow_list(source_range: &[String]) -> Result<Arc<[IpNet]>, String> {
     if source_range.is_empty() {
-        warn!(
-            router = %router_name,
-            middleware = %mw_ref,
-            "TCP ipAllowList/ipWhiteList has empty sourceRange; failing closed"
-        );
-        return CompiledTcpMiddleware::RejectAll;
+        return Err("ipAllowList/ipWhiteList has empty sourceRange".into());
     }
-    let mut nets = Vec::with_capacity(source_range.len());
-    for raw in source_range {
-        let trimmed = raw.trim();
-        let net = if let Ok(n) = trimmed.parse::<IpNet>() {
-            canonicalize_ip_net(n)
-        } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            IpNet::from(ip.to_canonical())
-        } else {
-            warn!(
-                router = %router_name,
-                middleware = %mw_ref,
-                entry = %raw,
-                "TCP ipAllowList/ipWhiteList contains invalid IP/CIDR; failing closed"
-            );
-            return CompiledTcpMiddleware::RejectAll;
-        };
-        nets.push(net);
-    }
-    CompiledTcpMiddleware::IpAllowList(nets)
+    source_range
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if let Ok(n) = trimmed.parse::<IpNet>() {
+                Ok(canonicalize_ip_net(n))
+            } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                Ok(IpNet::from(ip.to_canonical()))
+            } else {
+                Err(format!(
+                    "ipAllowList/ipWhiteList contains invalid IP/CIDR '{}'",
+                    clip(raw, 128)
+                ))
+            }
+        })
+        .collect()
 }
 
 pub(super) fn compile_tcp_middlewares(
@@ -44,57 +32,43 @@ pub(super) fn compile_tcp_middlewares(
     inflight_cache: &mut HashMap<(String, String), Arc<TcpInFlightLimiter>>,
 ) -> Vec<CompiledTcpMiddleware> {
     let mut out = Vec::with_capacity(mw_refs.len());
+    // A router may repeat a broken reference any number of times, so log one line with a count.
+    let mut failures = 0usize;
+    let mut first_failure = None;
+    let mut reject = |mw_ref: &str, error: &str| {
+        failures += 1;
+        first_failure.get_or_insert_with(|| (clip(mw_ref, 128).to_string(), error.to_string()));
+        CompiledTcpMiddleware::RejectAll
+    };
     for mw_ref in mw_refs {
         let Some((mw, mw_scope, mw_name)) = reg.resolve_tcp_middleware(mw_ref, owner) else {
-            warn!(
-                router = %router_name,
-                provider = owner.tag(),
-                middleware = %mw_ref,
-                "referenced TCP middleware could not be resolved; failing closed"
-            );
-            out.push(CompiledTcpMiddleware::RejectAll);
+            out.push(reject(mw_ref, "middleware could not be resolved"));
             continue;
         };
         if !mw.extra.is_empty() {
-            let mut unknown: Vec<&str> = mw.extra.keys().map(String::as_str).collect();
-            unknown.sort_unstable();
-            warn!(
-                router = %router_name,
-                provider = mw_scope.tag(),
-                middleware = %mw_ref,
-                unsupported_keys = ?abbreviate_keys(&unknown),
-                "TCP middleware uses unsupported type(s); failing closed"
-            );
-            out.push(CompiledTcpMiddleware::RejectAll);
+            let keys = reg
+                .shared
+                .unknown_keys
+                .get(&mw.extra, || abbreviate_keys(mw.extra.keys()).into());
+            out.push(reject(mw_ref, &format!("unsupported type(s) {keys:?}")));
             continue;
         }
         let mut matched_any = false;
-        if let Some(ref al) = mw.ip_allow_list {
+        for list in mw.ip_allow_list.iter().chain(&mw.ip_white_list) {
             matched_any = true;
-            out.push(compile_tcp_ip_allow_list(
-                &al.source_range,
-                router_name,
-                mw_ref,
-            ));
-        }
-        if let Some(ref wl) = mw.ip_white_list {
-            matched_any = true;
-            out.push(compile_tcp_ip_allow_list(
-                &wl.source_range,
-                router_name,
-                mw_ref,
-            ));
+            let nets = reg
+                .shared
+                .tcp_ip_allow_lists
+                .compile(list, || compile_tcp_ip_allow_list(&list.source_range));
+            out.push(match nets {
+                Ok(nets) => CompiledTcpMiddleware::IpAllowList(nets),
+                Err(e) => reject(mw_ref, &e),
+            });
         }
         if let Some(ref ifc) = mw.in_flight_conn {
             matched_any = true;
             if ifc.amount == 0 {
-                warn!(
-                    router = %router_name,
-                    provider = mw_scope.tag(),
-                    middleware = %mw_ref,
-                    "TCP inFlightConn has amount=0; failing closed"
-                );
-                out.push(CompiledTcpMiddleware::RejectAll);
+                out.push(reject(mw_ref, "inFlightConn has amount=0"));
             } else {
                 let key = (mw_scope.tag().to_string(), mw_name);
                 let limiter = inflight_cache
@@ -104,24 +78,28 @@ pub(super) fn compile_tcp_middlewares(
             }
         }
         if !matched_any {
-            warn!(
-                router = %router_name,
-                provider = mw_scope.tag(),
-                middleware = %mw_ref,
-                "TCP middleware has no recognized configuration; failing closed"
-            );
-            out.push(CompiledTcpMiddleware::RejectAll);
+            out.push(reject(mw_ref, "no recognized configuration"));
         }
+    }
+    if let Some((middleware, error)) = first_failure {
+        warn!(
+            router = %clip(router_name, 256),
+            provider = owner.tag(),
+            middleware,
+            error,
+            count = failures,
+            "invalid TCP middleware; failing closed"
+        );
     }
     out
 }
 
-pub(super) fn resolve_tcp_route_tls(
+fn resolve_tcp_route_tls(
     explicit_opt: Option<&str>,
     owner: ProviderScope,
     reg: &ScopedRegistry<'_>,
     router_name: &str,
-) -> (TcpRouteTlsAuth, Option<crate::tls::TlsServerOptions>) {
+) -> (TcpRouteTlsAuth, Option<Arc<crate::tls::TlsServerOptions>>) {
     let trimmed = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
     match trimmed {
         None => (TcpRouteTlsAuth::InheritDefault, None),
@@ -130,24 +108,17 @@ pub(super) fn resolve_tcp_route_tls(
             let Some((opt, opt_scope)) = reg.resolve_tls_option(raw, owner) else {
                 warn!(
                     router = %router_name,
-                    option = %raw,
+                    option = %clip(raw, 128),
                     provider = owner.tag(),
                     "TCP router references unknown tls.options; failing closed"
                 );
                 return (TcpRouteTlsAuth::FailClosed, None);
             };
-            let (compiled_opts, _) = translate_named_tls_option(opt, opt_scope, raw);
-            if compiled_opts.fail_closed {
-                return (TcpRouteTlsAuth::FailClosed, Some(compiled_opts));
-            }
-            let auth = match &compiled_opts.default_client_auth {
-                Some((cas, req)) => TcpRouteTlsAuth::ClientAuth {
-                    ca_entries: cas.clone(),
-                    require: *req,
-                },
-                None => TcpRouteTlsAuth::NoClientAuth,
-            };
-            (auth, Some(compiled_opts))
+            let compiled = shared_tls_option(opt, opt_scope, raw, reg);
+            (
+                compiled.tcp_auth.clone(),
+                Some(Arc::clone(&compiled.options)),
+            )
         }
     }
 }
@@ -686,6 +657,19 @@ pub(super) fn compile_tcp_upstream_transport(
     )))
 }
 
+/// Warn once per router about the entry points it could not be bound to.
+fn warn_unbound_entrypoints(protocol: &str, router_name: &str, unbound: &BTreeSet<&str>) {
+    if !unbound.is_empty() {
+        warn!(
+            router = %clip(router_name, 256),
+            protocol,
+            count = unbound.len(),
+            entrypoints = ?abbreviate_keys(unbound),
+            "ignoring entry points without valid port number or --tcp-entrypoint/--udp-entrypoint mapping"
+        );
+    }
+}
+
 pub(super) fn translate_l4_state(
     file_cfg: &TraefikDynamicConfig,
     http_cfg: &TraefikDynamicConfig,
@@ -702,6 +686,8 @@ pub(super) fn translate_l4_state(
 
     let mut transport_cache: HashMap<(String, &'static str, bool), CompiledTcpTransport> =
         HashMap::new();
+    // For servers with `tls: true` and no transport of their own.
+    let default_tls_transport = std::cell::OnceCell::new();
 
     for (scope, cfg) in [
         (ProviderScope::File, file_cfg),
@@ -833,12 +819,12 @@ pub(super) fn translate_l4_state(
                             })
                             .clone()
                     }
-                    None if resolved.tls => compile_tcp_upstream_transport(
-                        &TraefikTcpServersTransport::default(),
-                        svc_scope,
-                        true,
-                        opts,
-                    ),
+                    None if resolved.tls => default_tls_transport
+                        .get_or_init(|| {
+                            let settings = TraefikTcpServersTransport::default();
+                            compile_tcp_upstream_transport(&settings, svc_scope, true, opts)
+                        })
+                        .clone(),
                     None => Ok(None),
                 };
                 let transport = match transport {
@@ -903,8 +889,16 @@ pub(super) fn translate_l4_state(
 
                 let mut bound_any_ep = false;
                 let mut bound_terminating_tcp_port = false;
+                // Several names may resolve to one port; the router is bound to it once, under the
+                // first name.
+                let mut bound_ports = BTreeSet::new();
+                let mut seen_https = false;
+                let mut unbound = BTreeSet::new();
                 for ep in &router.entry_points {
                     if ep == &opts.https_entrypoint {
+                        if std::mem::replace(&mut seen_https, true) {
+                            continue;
+                        }
                         if tls_mode == TcpTlsMode::Passthrough {
                             if !rule.needs_sni() {
                                 warn!(
@@ -952,6 +946,9 @@ pub(super) fn translate_l4_state(
                     } else if let Some(port) =
                         resolve_l4_entrypoint_port(ep, "tcp-", &opts.tcp_entrypoints)
                     {
+                        if !bound_ports.insert(port) {
+                            continue;
+                        }
                         bound_any_ep = true;
                         if tls_mode == TcpTlsMode::Terminate {
                             bound_terminating_tcp_port = true;
@@ -971,16 +968,16 @@ pub(super) fn translate_l4_state(
                                 transport: transport.clone(),
                                 weights: weights.clone(),
                             })
-                            .with_tls_options(tcp_tls_opts.clone()),
+                            .with_tls_options(tcp_tls_opts.clone())
+                            .with_default_client_cas(Arc::clone(
+                                &reg.shared.default_tcp_client_cas,
+                            )),
                         );
                     } else {
-                        warn!(
-                            router = %router_name,
-                            entrypoint = %ep,
-                            "ignoring TCP entrypoint without valid port number or --tcp-entrypoint mapping"
-                        );
+                        unbound.insert(ep.as_str());
                     }
                 }
+                warn_unbound_entrypoints("tcp", router_name, &unbound);
                 if !bound_any_ep && !tcp_router_errors.contains_key(&qualified_name) {
                     tcp_router_errors
                         .entry(qualified_name.clone())
@@ -1041,48 +1038,52 @@ pub(super) fn translate_l4_state(
                 };
                 let servers = resolved.servers.clone();
                 let mut bound_any_udp = false;
+                // Several names may resolve to one port; the last name labels it.
+                let mut ports: BTreeMap<u16, &String> = BTreeMap::new();
+                let mut unbound = BTreeSet::new();
                 for ep in &router.entry_points {
-                    if let Some(port) =
-                        resolve_l4_entrypoint_port(ep, "udp-", &opts.udp_entrypoints)
-                    {
-                        // Never allow remote `@http` to silently hijack an operator `@file` UDP port.
-                        if scope == ProviderScope::Http
-                            && state
-                                .udp_ports
-                                .get(&port)
-                                .and_then(|existing| existing.router_name.as_deref())
-                                .is_some_and(|r| r.ends_with("@file"))
-                        {
-                            warn!(
-                                router = %qualified_name,
-                                port,
-                                "rejecting @http UDP router attempting to overwrite @file UDP port"
-                            );
-                            udp_router_errors
-                                .entry(qualified_name.clone())
-                                .or_default()
-                                .push(format!("UDP port {port} is already owned by @file"));
-                            continue;
+                    match resolve_l4_entrypoint_port(ep, "udp-", &opts.udp_entrypoints) {
+                        Some(port) => {
+                            ports.insert(port, ep);
                         }
-                        bound_any_udp = true;
-                        let target_set = UdpTargetSet {
-                            servers: servers.clone(),
-                            sticky_ip: resolved.sticky,
-                            router_name: Some(qualified_name.clone()),
-                            entrypoint: Some(ep.clone()),
-                            weights: resolved
-                                .weights
-                                .clone()
-                                .map(|w| Arc::new(crate::proxy::l4::L4Weights::new(w))),
-                        };
-                        state.udp_ports.insert(port, target_set);
-                    } else {
-                        warn!(
-                            router = %router_name,
-                            entrypoint = %ep,
-                            "ignoring UDP entrypoint without valid port number or --udp-entrypoint mapping"
-                        );
+                        None => {
+                            unbound.insert(ep.as_str());
+                        }
                     }
+                }
+                warn_unbound_entrypoints("udp", router_name, &unbound);
+                for (port, ep) in ports {
+                    // Never allow remote `@http` to silently hijack an operator `@file` UDP port.
+                    if scope == ProviderScope::Http
+                        && state
+                            .udp_ports
+                            .get(&port)
+                            .and_then(|existing| existing.router_name.as_deref())
+                            .is_some_and(|r| r.ends_with("@file"))
+                    {
+                        warn!(
+                            router = %clip(&qualified_name, 256),
+                            port,
+                            "rejecting @http UDP router attempting to overwrite @file UDP port"
+                        );
+                        udp_router_errors
+                            .entry(qualified_name.clone())
+                            .or_default()
+                            .push(format!("UDP port {port} is already owned by @file"));
+                        continue;
+                    }
+                    bound_any_udp = true;
+                    let target_set = UdpTargetSet {
+                        servers: servers.clone(),
+                        sticky_ip: resolved.sticky,
+                        router_name: Some(qualified_name.clone()),
+                        entrypoint: Some(ep.clone()),
+                        weights: resolved
+                            .weights
+                            .clone()
+                            .map(|w| Arc::new(crate::proxy::l4::L4Weights::new(w))),
+                    };
+                    state.udp_ports.insert(port, target_set);
                 }
                 if !bound_any_udp && !udp_router_errors.contains_key(&qualified_name) {
                     udp_router_errors

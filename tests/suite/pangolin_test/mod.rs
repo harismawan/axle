@@ -237,6 +237,7 @@ fn make_tls_connector(
     crate::common::build_insecure_tls_connector_with(versions, alpn)
 }
 
+mod client_ca_rotation;
 mod core_badger;
 mod crowdsec_geoblock_api;
 mod middlewares_services;

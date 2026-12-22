@@ -3119,10 +3119,10 @@ endpoints:
         Arc::clone(&resolver),
         &[PerHostTlsEntry {
             host: "mtls.example.com".into(),
-            options: TlsServerOptions {
+            options: Arc::new(TlsServerOptions {
                 default_client_auth: Some((vec![ca_ck.cert.pem()], true)),
                 ..Default::default()
-            },
+            }),
         }],
         &TlsServerOptions::default(),
     ));

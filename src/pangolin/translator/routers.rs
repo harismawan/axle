@@ -10,8 +10,8 @@ pub(super) struct HttpRouterTranslateAcc {
     pub(super) pangolin_extras: Vec<Option<CompiledPangolinEndpoint>>,
     pub(super) route_specs: Vec<(String, TraefikRule, i64, Option<ListenerProtocol>)>,
     pub(super) cert_orders: BTreeSet<DesiredCertOrder>,
-    pub(super) mtls_host_map: BTreeMap<String, (Vec<String>, bool)>,
-    pub(super) host_tls_map: BTreeMap<String, crate::tls::TlsServerOptions>,
+    pub(super) mtls_host_map: BTreeMap<String, (Arc<[String]>, bool)>,
+    pub(super) host_tls_map: BTreeMap<String, Arc<crate::tls::TlsServerOptions>>,
     pub(super) router_errors: HashMap<String, Vec<String>>,
     /// Single Redis backend shared by every `rateLimit.redis` middleware in this snapshot.
     pub(super) rate_limit_redis: Option<crate::config::ClusterRedisConfig>,

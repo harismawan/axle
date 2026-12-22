@@ -306,7 +306,7 @@ impl TcpInFlightLimiter {
 #[derive(Debug, Clone)]
 pub enum CompiledTcpMiddleware {
     /// Allow only client IPs matching at least one canonicalized CIDR (fail-closed if empty).
-    IpAllowList(Vec<IpNet>),
+    IpAllowList(Arc<[IpNet]>),
     /// Bound concurrent connections per client IP with RAII Drop guard.
     InFlightConn(Arc<TcpInFlightLimiter>),
     /// Fail-closed sentinel for unknown, unresolved, or misconfigured TCP middlewares.
@@ -489,13 +489,24 @@ pub struct TcpRoute {
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
-    pub tls_options: Option<crate::tls::TlsServerOptions>,
+    pub tls_options: Option<Arc<crate::tls::TlsServerOptions>>,
     pub middlewares: Vec<CompiledTcpMiddleware>,
     pub transport: Option<Arc<TcpUpstreamTransport>>,
     pub weights: Option<Arc<L4Weights>>,
+    /// Parsed client CAs of `tls.options.default`, shared by the routes of one translation.
+    default_client_cas: Arc<crate::tls::CaVerifierCell>,
     rr: Arc<AtomicUsize>,
     health: Arc<TcpPassiveHealth>,
-    tls_acceptor_cache: Arc<Mutex<Option<(u64, tokio_rustls::TlsAcceptor)>>>,
+    tls_acceptor_cache: Arc<Mutex<Option<CachedTlsAcceptor>>>,
+}
+
+#[cfg(feature = "pangolin")]
+struct CachedTlsAcceptor {
+    tls_gen: u64,
+    acceptor: tokio_rustls::TlsAcceptor,
+    /// Set when a client CA file could not be loaded: the acceptor rejects every handshake and is
+    /// replaced after this time.
+    retry_at: Option<Instant>,
 }
 
 #[cfg(feature = "pangolin")]
@@ -551,13 +562,14 @@ impl TcpRoute {
             middlewares: spec.middlewares,
             transport: spec.transport,
             weights: spec.weights,
+            default_client_cas: Arc::default(),
             rr: Arc::new(AtomicUsize::new(0)),
             health: Arc::new(TcpPassiveHealth::default()),
             tls_acceptor_cache: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub fn with_tls_options(mut self, opts: Option<crate::tls::TlsServerOptions>) -> Self {
+    pub fn with_tls_options(mut self, opts: Option<Arc<crate::tls::TlsServerOptions>>) -> Self {
         self.tls_options = opts;
         self
     }
@@ -568,6 +580,11 @@ impl TcpRoute {
             weights: self.weights.as_deref(),
             sticky_ip: self.sticky_ip,
         }
+    }
+
+    pub(crate) fn with_default_client_cas(mut self, cas: Arc<crate::tls::CaVerifierCell>) -> Self {
+        self.default_client_cas = cas;
+        self
     }
 
     pub fn select_server(&self, peer: SocketAddr) -> Option<&str> {
@@ -601,8 +618,8 @@ impl TcpRoute {
 }
 
 #[cfg(feature = "pangolin")]
-impl PartialEq for TcpRoute {
-    fn eq(&self, other: &Self) -> bool {
+impl TcpRoute {
+    fn same_config(&self, other: &Self, shared: &mut crate::util::SharedEq) -> bool {
         self.router_name == other.router_name
             && self.entrypoint == other.entrypoint
             && self.rule == other.rule
@@ -611,11 +628,42 @@ impl PartialEq for TcpRoute {
             && self.proxy_protocol == other.proxy_protocol
             && self.sticky_ip == other.sticky_ip
             && self.tls_mode == other.tls_mode
-            && self.tls_auth == other.tls_auth
-            && self.tls_options == other.tls_options
-            && self.middlewares == other.middlewares
+            && self.tls_auth.same_policy(&other.tls_auth, shared)
+            && match (&self.tls_options, &other.tls_options) {
+                (Some(a), Some(b)) => shared.eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+            && self.middlewares.len() == other.middlewares.len()
+            && self
+                .middlewares
+                .iter()
+                .zip(&other.middlewares)
+                .all(|pair| match pair {
+                    (
+                        CompiledTcpMiddleware::IpAllowList(a),
+                        CompiledTcpMiddleware::IpAllowList(b),
+                    ) => shared.eq(a, b),
+                    (a, b) => a == b,
+                })
             && self.transport == other.transport
             && self.weights == other.weights
+    }
+}
+
+/// Equality of two route lists, comparing each distinct pair of shared parts only once.
+#[cfg(feature = "pangolin")]
+pub(crate) fn same_tcp_routes(
+    a: &[TcpRoute],
+    b: &[TcpRoute],
+    shared: &mut crate::util::SharedEq,
+) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_config(b, shared))
+}
+
+#[cfg(feature = "pangolin")]
+impl PartialEq for TcpRoute {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_config(other, &mut Default::default())
     }
 }
 
@@ -651,7 +699,8 @@ impl TcpTargets<'_> {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(feature = "pangolin"), derive(PartialEq, Eq))]
 pub struct TcpTargetSet {
     pub servers: Vec<String>,
     pub weights: Option<Arc<L4Weights>>,
@@ -665,6 +714,29 @@ pub struct TcpTargetSet {
     #[cfg(feature = "pangolin")]
     pub routes: Vec<TcpRoute>,
 }
+
+#[cfg(feature = "pangolin")]
+impl TcpTargetSet {
+    pub(crate) fn same_config(&self, other: &Self, shared: &mut crate::util::SharedEq) -> bool {
+        self.servers == other.servers
+            && self.weights == other.weights
+            && self.proxy_protocol == other.proxy_protocol
+            && self.sticky_ip == other.sticky_ip
+            && self.router_name == other.router_name
+            && self.entrypoint == other.entrypoint
+            && same_tcp_routes(&self.routes, &other.routes, shared)
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl PartialEq for TcpTargetSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_config(other, &mut Default::default())
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl Eq for TcpTargetSet {}
 
 /// Bind `count` Linux `SO_REUSEPORT` non-blocking TCP sockets for thread-per-core L4 TCP scaling.
 #[cfg(target_os = "linux")]
@@ -1015,8 +1087,8 @@ where
         let guard = route.tls_acceptor_cache.lock();
         guard
             .as_ref()
-            .filter(|(g, _)| *g == cur_gen)
-            .map(|(_, acc)| acc.clone())
+            .filter(|c| c.tls_gen == cur_gen && c.retry_at.is_none_or(|t| Instant::now() < t))
+            .map(|c| c.acceptor.clone())
     };
 
     let tls = match cached {
@@ -1025,14 +1097,15 @@ where
             let resolver_clone = Arc::clone(resolver_swap);
             let auth_clone = route.tls_auth.clone();
             let effective_opts = match &route.tls_options {
-                Some(route_opts) => route_opts.clone(),
+                Some(route_opts) => Arc::clone(route_opts),
                 None => runtime
                     .tls_options
                     .as_ref()
-                    .map(|o| o.load().as_ref().clone())
+                    .map(|o| o.load_full())
                     .unwrap_or_default(),
             };
-            let built = tokio::select! {
+            let default_cas = Arc::clone(&route.default_client_cas);
+            let (built, retry_at) = tokio::select! {
                 _ = conn_shutdown.changed() => return None,
                 res = tokio::task::spawn_blocking(move || {
                     let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
@@ -1041,9 +1114,15 @@ where
                         } else {
                             Arc::new(crate::tls::DynamicSniCertResolver(resolver_clone))
                         };
-                    crate::tls::build_raw_tcp_tls_acceptor(dyn_resolver, &auth_clone, &effective_opts)
+                    crate::tls::build_raw_tcp_tls_acceptor(
+                        dyn_resolver,
+                        &auth_clone,
+                        &effective_opts,
+                        &default_cas,
+                        cur_gen,
+                    )
                 }) => match res {
-                    Ok(acc) => acc,
+                    Ok(built) => built,
                     Err(e) => {
                         warn!(
                             peer = %peer_addr,
@@ -1056,8 +1135,14 @@ where
                 }
             };
             let mut guard = route.tls_acceptor_cache.lock();
-            if guard.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
-                *guard = Some((cur_gen, built.clone()));
+            if guard.as_ref().is_none_or(|c| {
+                c.tls_gen < cur_gen || (c.tls_gen == cur_gen && c.retry_at.is_some())
+            }) {
+                *guard = Some(CachedTlsAcceptor {
+                    tls_gen: cur_gen,
+                    acceptor: built.clone(),
+                    retry_at,
+                });
             }
             built
         }
@@ -1824,5 +1909,87 @@ mod tests {
             .unwrap();
         up_task.abort();
         drop(dead_guard);
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[tokio::test]
+    async fn tcp_route_recovers_from_a_temporarily_missing_client_ca_file() {
+        use rustls::pki_types::pem::PemObject;
+        let identity = rcgen::generate_simple_self_signed(vec!["db.example.com".into()]).unwrap();
+        let (cert_pem, key_pem) = (identity.cert.pem(), identity.signing_key.serialize_pem());
+        let path = std::env::temp_dir().join(format!("axle_tcp_ca_{}.pem", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let route = TcpRoute::new(TcpRouteSpec {
+            router_name: "r".into(),
+            entrypoint: "tcp-1".into(),
+            rule: crate::pangolin::tcp_rule::TraefikTcpRule::parse("HostSNI(`*`)").unwrap(),
+            priority: 1,
+            servers: vec!["127.0.0.1:1".into()],
+            proxy_protocol: None,
+            sticky_ip: false,
+            tls_mode: TcpTlsMode::Terminate,
+            tls_auth: crate::tls::TcpRouteTlsAuth::ClientAuth {
+                ca_entries: Arc::new([path.to_str().unwrap().to_string()]),
+                require: true,
+                verifier: Arc::default(),
+            },
+            middlewares: Vec::new(),
+            transport: None,
+            weights: None,
+        })
+        .with_tls_options(Some(Arc::default()));
+        let resolver = crate::tls::SniCertResolver::from_pem_entries(&[crate::tls::PemCertEntry {
+            hosts: vec!["db.example.com".into()],
+            cert_pem: cert_pem.clone().into_bytes(),
+            key_pem: key_pem.clone().into_bytes(),
+            default: true,
+        }])
+        .unwrap();
+        let runtime = L4RuntimeContext {
+            tcp_cert_resolver: Some(Arc::new(ArcSwap::from_pointee(resolver))),
+            ..Default::default()
+        };
+        let client_cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(crate::tls::NoCertificateVerification))
+            .with_client_auth_cert(
+                vec![
+                    rustls::pki_types::CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap(),
+                ],
+                rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let accepts = || async {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (_stop_tx, mut stop_rx) = watch::channel(false);
+            let name = rustls::pki_types::ServerName::try_from("db.example.com").unwrap();
+            let (_client, accepted) = tokio::join!(
+                connector.connect(name, client),
+                terminate_tcp_tls(
+                    server,
+                    "127.0.0.1:1".parse().unwrap(),
+                    &route,
+                    &runtime,
+                    &mut stop_rx
+                )
+            );
+            accepted.is_some()
+        };
+        let retry_at = || route.tls_acceptor_cache.lock().as_ref().unwrap().retry_at;
+
+        assert!(!accepts().await);
+        let first_retry = retry_at().expect("the rejecting acceptor expires");
+        assert!(!accepts().await);
+        assert_eq!(
+            retry_at(),
+            Some(first_retry),
+            "connections before that reuse it"
+        );
+        std::fs::write(&path, &cert_pem).unwrap();
+        tokio::time::sleep_until(first_retry.into()).await;
+        assert!(accepts().await, "same TLS generation, readable file");
+        assert!(retry_at().is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

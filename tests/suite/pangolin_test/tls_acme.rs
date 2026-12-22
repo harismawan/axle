@@ -1427,6 +1427,7 @@ async fn pangolin_phase4_blocker_and_polish_regressions() {
             key_file: file_key.to_string_lossy().into_owned(),
             is_default: false,
         }],
+        Default::default(),
     );
     let exported_str = std::fs::read_to_string(&export_path2).unwrap();
     let exported_json: serde_json::Value = serde_json::from_str(&exported_str).unwrap();
@@ -1456,6 +1457,7 @@ async fn pangolin_phase4_blocker_and_polish_regressions() {
             key_file: file_key.to_string_lossy().into_owned(),
             is_default: false,
         }],
+        Default::default(),
     );
     // Start a temporary TLS listener on tls_holder and verify file.example.com still serves file_ck!
     let prev_acceptor = tls_holder.load().as_ref().clone().unwrap();
@@ -1556,6 +1558,7 @@ async fn pangolin_phase4_blocker_and_polish_regressions() {
         vec![],
         Some(translated_inv.default_tls_options),
         vec![],
+        Default::default(),
     );
     assert!(
         per_host_seen.load(Ordering::SeqCst),

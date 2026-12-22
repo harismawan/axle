@@ -741,6 +741,28 @@ pub(crate) fn form_urldecode(raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Compares values shared through `Arc` by many owners, looking inside each distinct pair of
+/// allocations only once. Every compared `Arc` must outlive this memo.
+#[cfg(feature = "pangolin")]
+#[derive(Default)]
+pub(crate) struct SharedEq(std::collections::HashMap<(usize, usize), bool>);
+
+#[cfg(feature = "pangolin")]
+impl SharedEq {
+    pub(crate) fn eq<T: PartialEq + ?Sized>(
+        &mut self,
+        a: &std::sync::Arc<T>,
+        b: &std::sync::Arc<T>,
+    ) -> bool {
+        let addr = |v: &std::sync::Arc<T>| std::sync::Arc::as_ptr(v).cast::<()>().addr();
+        std::sync::Arc::ptr_eq(a, b)
+            || *self
+                .0
+                .entry((addr(a), addr(b)))
+                .or_insert_with(|| **a == **b)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,5 +886,27 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn shared_eq_compares_each_pair_of_allocations_once() {
+        use std::sync::Arc;
+        struct Counted<'a>(u8, &'a AtomicUsize);
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0 == other.0
+            }
+        }
+        let count = AtomicUsize::new(0);
+        let [a, b, c] = [1, 1, 2].map(|v| Arc::new(Counted(v, &count)));
+        let mut shared = SharedEq::default();
+        for _ in 0..10 {
+            assert!(shared.eq(&a, &a));
+            assert!(shared.eq(&a, &b));
+            assert!(!shared.eq(&a, &c));
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 }

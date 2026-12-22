@@ -160,9 +160,9 @@ impl TraefikRule {
     /// Extract valid exact or wildcard DNS domains referenced by `Host(...)` and Pangolin-style
     /// `HostRegexp(...)` clauses (for ACME certificate discovery and host-based lookup).
     pub fn extract_domains(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = DomainSet::default();
         collect_domains(&self.expr, &mut out);
-        out
+        out.into_vec()
     }
 
     pub fn matches_host_only(&self, host: &str) -> bool {
@@ -273,18 +273,14 @@ fn eval_host_only(expr: &RuleExpr, clean_host: &str) -> HostOnlyEval {
 fn collect_required_exact_hosts(expr: &RuleExpr) -> Option<Vec<String>> {
     match expr {
         RuleExpr::Host(hosts) => {
-            let mut out = Vec::with_capacity(hosts.len());
+            let mut out = DomainSet::default();
             for h in hosts {
                 let norm = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                if !norm.is_empty() && !out.contains(&norm) {
-                    out.push(norm);
+                if !norm.is_empty() {
+                    out.insert(norm);
                 }
             }
-            if out.is_empty() {
-                None
-            } else {
-                Some(out)
-            }
+            Some(out.into_vec()).filter(|hosts| !hosts.is_empty())
         }
         RuleExpr::And(items) => {
             let mut narrowed: Option<Vec<String>> = None;
@@ -292,10 +288,10 @@ fn collect_required_exact_hosts(expr: &RuleExpr) -> Option<Vec<String>> {
                 if let Some(sub) = collect_required_exact_hosts(item) {
                     narrowed = match narrowed {
                         None => Some(sub),
-                        Some(prev) => {
-                            let inter: Vec<String> =
-                                prev.into_iter().filter(|h| sub.contains(h)).collect();
-                            Some(inter)
+                        Some(mut prev) => {
+                            let sub: std::collections::HashSet<String> = sub.into_iter().collect();
+                            prev.retain(|h| sub.contains(h));
+                            Some(prev)
                         }
                     };
                 }
@@ -306,16 +302,14 @@ fn collect_required_exact_hosts(expr: &RuleExpr) -> Option<Vec<String>> {
             if items.is_empty() {
                 return None;
             }
-            let mut union: Vec<String> = Vec::new();
+            let mut union = DomainSet::default();
             for item in items {
                 let sub = collect_required_exact_hosts(item)?;
                 for h in sub {
-                    if !union.contains(&h) {
-                        union.push(h);
-                    }
+                    union.insert(h);
                 }
             }
-            Some(union)
+            Some(union.into_vec())
         }
         _ => None,
     }
@@ -336,7 +330,27 @@ fn is_valid_dns_suffix(s: &str) -> bool {
         })
 }
 
-pub(crate) fn extract_domains_from_host_regex(re: &SimpleRegex, out: &mut Vec<String>) {
+/// Domains in the order they were first added, without duplicates.
+#[derive(Default)]
+pub(crate) struct DomainSet {
+    seen: std::collections::HashSet<String>,
+    ordered: Vec<String>,
+}
+
+impl DomainSet {
+    pub(crate) fn insert(&mut self, domain: String) {
+        if !self.seen.contains(&domain) {
+            self.seen.insert(domain.clone());
+            self.ordered.push(domain);
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        self.ordered
+    }
+}
+
+pub(crate) fn extract_domains_from_host_regex(re: &SimpleRegex, out: &mut DomainSet) {
     let mut pat = re.as_str().strip_prefix("(?i)").unwrap_or(re.as_str());
     pat = pat.strip_prefix('^').unwrap_or(pat);
     pat = pat.strip_suffix('$').unwrap_or(pat);
@@ -358,9 +372,7 @@ pub(crate) fn extract_domains_from_host_regex(re: &SimpleRegex, out: &mut Vec<St
         let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
         if is_valid_dns_suffix(&parent) {
             let wild = format!("*.{parent}");
-            if !out.contains(&wild) {
-                out.push(wild);
-            }
+            out.insert(wild);
         }
         return;
     }
@@ -381,17 +393,13 @@ pub(crate) fn extract_domains_from_host_regex(re: &SimpleRegex, out: &mut Vec<St
         let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
         if is_valid_dns_suffix(&parent) {
             let wild = format!("*.{parent}");
-            if !out.contains(&wild) {
-                out.push(wild);
-            }
-            if !out.contains(&parent) {
-                out.push(parent);
-            }
+            out.insert(wild);
+            out.insert(parent);
         }
     }
 }
 
-fn collect_domains(expr: &RuleExpr, out: &mut Vec<String>) {
+fn collect_domains(expr: &RuleExpr, out: &mut DomainSet) {
     match expr {
         RuleExpr::And(items) | RuleExpr::Or(items) => {
             for item in items {
@@ -402,8 +410,8 @@ fn collect_domains(expr: &RuleExpr, out: &mut Vec<String>) {
         RuleExpr::Host(hosts) => {
             for h in hosts {
                 let norm = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                if !norm.is_empty() && !out.contains(&norm) {
-                    out.push(norm);
+                if !norm.is_empty() {
+                    out.insert(norm);
                 }
             }
         }
@@ -1385,5 +1393,32 @@ mod tests {
         let double_neg = TraefikRule::parse("!!Host(`a.example.com`)").unwrap();
         assert!(double_neg.matches_host_only("a.example.com"));
         assert!(!double_neg.matches_host_only("evil.com"));
+    }
+
+    #[test]
+    fn extracted_domains_keep_their_order_without_duplicates() {
+        let rule = TraefikRule::parse(
+            r"Host(`b.example.com`, `a.example.com`) || Host(`B.example.com.`) || HostRegexp(`^[^.]+\.a\.example\.com$`) || Host(`c.example.com`, `a.example.com`)",
+        )
+        .unwrap();
+        assert_eq!(
+            rule.extract_domains(),
+            [
+                "b.example.com",
+                "a.example.com",
+                "*.a.example.com",
+                "c.example.com"
+            ]
+        );
+        let required =
+            |raw: &str| collect_required_exact_hosts(&TraefikRule::parse(raw).unwrap().expr);
+        assert_eq!(
+            required("Host(`b.x`, `a.x`, `b.x`) || Host(`a.x`, `c.x`)").unwrap(),
+            ["b.x", "a.x", "c.x"]
+        );
+        assert_eq!(
+            required("Host(`b.x`, `a.x`, `c.x`) && Host(`c.x`, `b.x`)").unwrap(),
+            ["b.x", "c.x"]
+        );
     }
 }
