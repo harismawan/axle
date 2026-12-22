@@ -931,8 +931,8 @@ mod tests {
             min_bytes: 64,
             gzip: true,
             brotli: true,
-            excluded_content_types: Vec::new(),
-            included_content_types: Vec::new(),
+            excluded_content_types: Default::default(),
+            included_content_types: Default::default(),
             default_encoding: None,
             prefer_gzip: false,
         };
@@ -1042,8 +1042,8 @@ mod tests {
             min_bytes: 32,
             gzip: true,
             brotli: true,
-            excluded_content_types: Vec::new(),
-            included_content_types: Vec::new(),
+            excluded_content_types: Default::default(),
+            included_content_types: Default::default(),
             default_encoding: None,
             prefer_gzip: false,
         };

@@ -911,7 +911,7 @@ fn build_load_balancer_plan(
             Some(BackendTlsConfig {
                 ca_file: None,
                 ca_files,
-                ca_pems,
+                ca_pems: ca_pems.into(),
                 client_cert_file,
                 client_key_file,
                 server_name,

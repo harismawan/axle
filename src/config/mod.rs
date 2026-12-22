@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -1691,6 +1692,10 @@ pub struct EndpointConfig {
     /// Optional ordered failover fallback backends (used by Traefik `failover` services when primary has no healthy targets or fails)
     #[serde(skip)]
     pub fallback_backends: Vec<BackendConfig>,
+    /// Settings already compiled by a control plane, applied on top of the plain fields above.
+    /// Not part of response cache fingerprints, so not for endpoints with `cache_ttl`.
+    #[serde(skip)]
+    pub precompiled: compiled::PrecompiledParts,
 }
 
 fn default_method() -> String {
@@ -1736,6 +1741,7 @@ impl Default for EndpointConfig {
             extra_mirrors: Vec::new(),
             backends: Vec::new(),
             fallback_backends: Vec::new(),
+            precompiled: Default::default(),
         }
     }
 }
@@ -1853,6 +1859,65 @@ fn validate_dns_hostname(host: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Inline PEM bundles, shared between the backends that trust them and compared by digest.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(from = "Vec<String>", into = "Vec<String>")]
+pub struct PemBundles {
+    pems: Arc<[String]>,
+    digest: [u8; 32],
+}
+
+impl From<Vec<String>> for PemBundles {
+    fn from(pems: Vec<String>) -> Self {
+        use sha2::{Digest as _, Sha256};
+        if pems.is_empty() {
+            return Self::default();
+        }
+        let mut hasher = Sha256::new();
+        for pem in &pems {
+            hasher.update((pem.len() as u64).to_be_bytes());
+            hasher.update(pem);
+        }
+        Self {
+            pems: pems.into(),
+            digest: hasher.finalize().into(),
+        }
+    }
+}
+
+impl From<PemBundles> for Vec<String> {
+    fn from(bundles: PemBundles) -> Self {
+        bundles.pems.to_vec()
+    }
+}
+
+impl std::ops::Deref for PemBundles {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.pems
+    }
+}
+
+impl PartialEq for PemBundles {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+impl Eq for PemBundles {}
+
+impl std::hash::Hash for PemBundles {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
+
+impl std::fmt::Debug for PemBundles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.pems.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackendTlsConfig {
@@ -1864,7 +1929,7 @@ pub struct BackendTlsConfig {
     pub ca_files: Vec<String>,
     /// Inline PEM-encoded CA certificate bundles trusted when verifying upstream TLS certificates
     #[serde(default)]
-    pub ca_pems: Vec<String>,
+    pub ca_pems: PemBundles,
     /// Path to a PEM client certificate chain for upstream mTLS
     #[serde(default)]
     pub client_cert_file: Option<String>,

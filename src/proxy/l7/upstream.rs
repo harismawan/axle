@@ -187,7 +187,7 @@ pub(crate) fn populate_upstream_headers<
     }
 
     // Gateway-controlled backend static extra headers override any client values.
-    for (name, value) in &ctx.backend.extra_headers {
+    for (name, value) in ctx.backend.extra_headers.iter() {
         if is_hop_by_hop_header(name.as_str()) {
             continue;
         }

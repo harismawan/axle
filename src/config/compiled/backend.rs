@@ -16,9 +16,9 @@ pub struct CompiledBackend {
     pub allow: Option<FieldTree>,
     pub deny: Option<FieldTree>,
     pub mapping: Vec<CompiledMapping>,
-    pub extra_headers: Vec<(HeaderName, HeaderValue)>,
+    pub extra_headers: Arc<[(HeaderName, HeaderValue)]>,
     pub add_headers: Vec<(HeaderName, HeaderValue)>,
-    pub remove_request_headers: Vec<HeaderName>,
+    pub remove_request_headers: Arc<[HeaderName]>,
     pub on_error: ErrorStrategy,
     pub fallback: Option<serde_json::Value>,
     pub retries: u32,
@@ -62,9 +62,9 @@ pub struct BackendCompileCtx<'a> {
     pub server_cfg: &'a ServerConfig,
     pub ep_id: &'a EndpointId,
     pub ep_metrics_key: &'a str,
-    pub merged_ep_req_headers: &'a HashMap<HeaderName, HeaderValue>,
+    pub merged_ep_req_headers: &'a Arc<[(HeaderName, HeaderValue)]>,
     pub ep_add_req_headers: &'a [(HeaderName, HeaderValue)],
-    pub ep_remove_req_headers: &'a [HeaderName],
+    pub ep_remove_req_headers: &'a Arc<[HeaderName]>,
     pub registry: &'a Metrics,
     pub cluster: Option<&'a Arc<ClusterHandle>>,
 }
@@ -142,18 +142,28 @@ impl CompiledBackend {
         };
 
         // Pre-merge global -> endpoint `request_headers` -> backend `extra_headers` (backend wins)
-        let mut merged_req = merged_ep_req_headers.clone();
-        insert_header_map(&mut merged_req, &cfg.extra_headers, "extra header")?;
-        let extra_headers: Vec<(HeaderName, HeaderValue)> = merged_req.into_iter().collect();
+        let extra_headers = if cfg.extra_headers.is_empty() {
+            Arc::clone(merged_ep_req_headers)
+        } else {
+            let mut merged_req: HashMap<HeaderName, HeaderValue> =
+                merged_ep_req_headers.iter().cloned().collect();
+            insert_header_map(&mut merged_req, &cfg.extra_headers, "extra header")?;
+            merged_req.into_iter().collect()
+        };
         let add_headers: Vec<(HeaderName, HeaderValue)> = ep_add_req_headers.to_vec();
 
         // Pre-merge global + endpoint + backend `remove_request_headers` (deduplicated)
-        let mut remove_request_headers: Vec<HeaderName> = ep_remove_req_headers.to_vec();
-        extend_unique_header_names(
-            &mut remove_request_headers,
-            &cfg.remove_request_headers,
-            "remove_request_headers",
-        )?;
+        let remove_request_headers = if cfg.remove_request_headers.is_empty() {
+            Arc::clone(ep_remove_req_headers)
+        } else {
+            let mut names = ep_remove_req_headers.to_vec();
+            extend_unique_header_names(
+                &mut names,
+                &cfg.remove_request_headers,
+                "remove_request_headers",
+            )?;
+            names.into()
+        };
 
         let target_path = cfg
             .target
@@ -313,7 +323,12 @@ impl CompiledBackend {
             } else {
                 UpstreamProtocolMode::Auto
             };
-            let key = CustomTlsClientKey::new(effective_server, &tls_cfg, mode);
+            let key = CustomTlsClientKey::new(
+                effective_server,
+                &tls_cfg,
+                mode,
+                &mut carryover.file_stamps,
+            );
             let built = reuse_or_init_dedup(
                 key,
                 carryover.prev.map(|p| &p.custom_tls_clients),
@@ -335,6 +350,7 @@ impl CompiledBackend {
                     effective_server,
                     &tls_cfg,
                     UpstreamProtocolMode::Http1Only,
+                    &mut carryover.file_stamps,
                 );
                 Some(reuse_or_init_dedup(
                     ws_key,
@@ -367,6 +383,7 @@ impl CompiledBackend {
                     effective_server,
                     &tls_cfg,
                     UpstreamProtocolMode::Http2Only,
+                    &mut carryover.file_stamps,
                 );
                 Some(reuse_or_init_dedup(
                     probe_key,

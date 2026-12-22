@@ -652,7 +652,7 @@ pub(super) fn compile_tcp_upstream_transport(
         let client_cfg = crate::proxy::l7::client::build_custom_tls_config(&BackendTlsConfig {
             ca_file: None,
             ca_files,
-            ca_pems,
+            ca_pems: ca_pems.into(),
             client_cert_file,
             client_key_file,
             server_name: None,

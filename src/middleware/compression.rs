@@ -7,6 +7,7 @@ use http::header::{
     CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, VARY,
 };
 use std::io::Write;
+use std::sync::Arc;
 
 /// Responses at or above this byte size are compressed on Tokio's blocking thread pool
 /// so large gzip workloads do not stall async reactor worker threads.
@@ -37,8 +38,8 @@ pub struct CompiledCompression {
     pub min_bytes: usize,
     pub gzip: bool,
     pub brotli: bool,
-    pub excluded_content_types: Vec<String>,
-    pub included_content_types: Vec<String>,
+    pub excluded_content_types: Arc<[String]>,
+    pub included_content_types: Arc<[String]>,
     pub default_encoding: Option<Encoding>,
     pub prefer_gzip: bool,
 }
@@ -703,8 +704,8 @@ mod tests {
             min_bytes: 64,
             gzip: true,
             brotli: true,
-            excluded_content_types: Vec::new(),
-            included_content_types: Vec::new(),
+            excluded_content_types: Default::default(),
+            included_content_types: Default::default(),
             default_encoding: None,
             prefer_gzip: false,
         };
@@ -744,8 +745,8 @@ mod tests {
             min_bytes: 64,
             gzip: true,
             brotli: true,
-            excluded_content_types: Vec::new(),
-            included_content_types: Vec::new(),
+            excluded_content_types: Default::default(),
+            included_content_types: Default::default(),
             default_encoding: None,
             prefer_gzip: false,
         };
@@ -853,7 +854,7 @@ mod tests {
             min_bytes: 16,
             gzip: true,
             brotli: true,
-            excluded_content_types: Vec::new(),
+            excluded_content_types: Default::default(),
             included_content_types: vec!["text/*".into(), "*/*".into()],
             default_encoding: None,
             prefer_gzip: false,
@@ -879,8 +880,8 @@ mod tests {
             min_bytes: 16,
             gzip: true,
             brotli: false,
-            excluded_content_types: Vec::new(),
-            included_content_types: Vec::new(),
+            excluded_content_types: Default::default(),
+            included_content_types: Default::default(),
             default_encoding: None,
             prefer_gzip: false,
         });

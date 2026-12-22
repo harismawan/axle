@@ -132,8 +132,8 @@ fn response_cache_drop_and_lazy_variant_memoization_never_leak_global_budget() {
         min_bytes: 16,
         gzip: true,
         brotli: true,
-        excluded_content_types: Vec::new(),
-        included_content_types: Vec::new(),
+        excluded_content_types: Default::default(),
+        included_content_types: Default::default(),
         default_encoding: None,
         prefer_gzip: false,
     };
@@ -877,8 +877,8 @@ fn compression_rfc9110_qvalue_obs_text_etag_and_weighted_host_deny_unknown_field
         min_bytes: 16,
         gzip: true,
         brotli: true,
-        excluded_content_types: Vec::new(),
-        included_content_types: Vec::new(),
+        excluded_content_types: Default::default(),
+        included_content_types: Default::default(),
         default_encoding: None,
         prefer_gzip: false,
     };

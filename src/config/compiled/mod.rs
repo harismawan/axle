@@ -19,9 +19,9 @@ use endpoint::{
 };
 pub use endpoint::{
     CarryoverState, CompiledEndpoint, CompiledHeaderMatch, CompiledMirror, CompiledQueryParamMatch,
-    EndpointId, ReloadStateRegistry,
+    EndpointId, PrecompiledParts, ReloadStateRegistry, StaticHeaders,
 };
-pub use fingerprint::PoolConfigFingerprint;
+pub use fingerprint::{FileStamps, PoolConfigFingerprint};
 #[cfg(feature = "pangolin")]
 pub use pangolin::{
     CompiledPangolinEndpoint, CompiledPathOp, CompiledRedirectRegex, CompiledStickyCookie,
@@ -527,6 +527,7 @@ impl CompiledGateway {
             prev: prev_state,
             next: &mut next_state,
             resets: &mut resets,
+            file_stamps: Default::default(),
         };
 
         let global_rate_limit = match &cfg.rate_limit {

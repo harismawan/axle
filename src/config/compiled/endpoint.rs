@@ -96,10 +96,10 @@ pub struct CompiledEndpoint {
     /// and serve RFC 9110 byte ranges directly from memory (`!cache_forwards_range && !removes_accept_ranges`).
     pub cache_serves_byte_ranges: bool,
     pub input_query_strings: QueryFilter,
-    pub remove_request_headers: Vec<HeaderName>,
+    pub remove_request_headers: Arc<[HeaderName]>,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
-    pub set_response_headers: Vec<(HeaderName, HeaderValue)>,
-    pub remove_response_headers: Vec<HeaderName>,
+    pub set_response_headers: Arc<[(HeaderName, HeaderValue)]>,
+    pub remove_response_headers: Arc<[HeaderName]>,
     pub cache: Option<Arc<ResponseCache>>,
     pub cluster_cache: Option<Arc<ClusterCache>>,
     pub rate_limit: Option<EffectiveRateLimiter>,
@@ -168,12 +168,12 @@ impl CompiledEndpoint {
     #[inline]
     pub fn apply_response_headers(&self, headers: &mut http::HeaderMap) {
         if !self.remove_response_headers.is_empty() {
-            for k in &self.remove_response_headers {
+            for k in self.remove_response_headers.iter() {
                 headers.remove(k);
             }
         }
         if !self.set_response_headers.is_empty() {
-            for (k, v) in &self.set_response_headers {
+            for (k, v) in self.set_response_headers.iter() {
                 headers.remove(k);
                 let _ = headers.try_insert(k.clone(), v.clone());
             }
@@ -183,6 +183,33 @@ impl CompiledEndpoint {
                 let _ = headers.try_append(k.clone(), v.clone());
             }
         }
+    }
+}
+
+/// Static header changes of an endpoint, shareable between endpoints.
+#[derive(Default)]
+pub struct StaticHeaders {
+    pub set_request: Arc<[(HeaderName, HeaderValue)]>,
+    pub remove_request: Arc<[HeaderName]>,
+    pub set_response: Arc<[(HeaderName, HeaderValue)]>,
+    pub remove_response: Arc<[HeaderName]>,
+}
+
+/// Endpoint settings compiled once by a control plane and shared by the endpoints that use them.
+#[derive(Clone, Default)]
+pub struct PrecompiledParts {
+    pub headers: Option<Arc<StaticHeaders>>,
+    pub cors: Option<Arc<CompiledCors>>,
+    pub compression: Option<CompiledCompression>,
+}
+
+impl std::fmt::Debug for PrecompiledParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrecompiledParts")
+            .field("headers", &self.headers.is_some())
+            .field("cors", &self.cors.is_some())
+            .field("compression", &self.compression.is_some())
+            .finish()
     }
 }
 
@@ -216,6 +243,7 @@ pub struct CarryoverState<'a> {
     pub prev: Option<&'a ReloadStateRegistry>,
     pub next: &'a mut ReloadStateRegistry,
     pub resets: &'a mut Vec<String>,
+    pub file_stamps: FileStamps,
 }
 
 /// Registry of stateful components owned by a `CompiledGateway`, used to carry unchanged
@@ -254,13 +282,18 @@ pub(super) fn insert_header_map(
 fn merge_header_maps(
     base: &HashMap<String, String>,
     override_map: &HashMap<String, String>,
+    precompiled: Option<&Arc<[(HeaderName, HeaderValue)]>>,
     base_label: &str,
     override_label: &str,
-) -> Result<HashMap<HeaderName, HeaderValue>, ConfigError> {
+) -> Result<Arc<[(HeaderName, HeaderValue)]>, ConfigError> {
+    if let Some(shared) = precompiled.filter(|_| base.is_empty() && override_map.is_empty()) {
+        return Ok(Arc::clone(shared));
+    }
     let mut merged = HashMap::with_capacity(base.len() + override_map.len());
     insert_header_map(&mut merged, base, base_label)?;
     insert_header_map(&mut merged, override_map, override_label)?;
-    Ok(merged)
+    merged.extend(precompiled.into_iter().flat_map(|h| h.iter().cloned()));
+    Ok(merged.into_iter().collect())
 }
 
 pub(super) fn extend_unique_header_names(
@@ -281,12 +314,21 @@ pub(super) fn extend_unique_header_names(
 fn merge_header_names(
     base: &[String],
     extra: &[String],
+    precompiled: Option<&Arc<[HeaderName]>>,
     label: &str,
-) -> Result<Vec<HeaderName>, ConfigError> {
+) -> Result<Arc<[HeaderName]>, ConfigError> {
+    if let Some(shared) = precompiled.filter(|_| base.is_empty() && extra.is_empty()) {
+        return Ok(Arc::clone(shared));
+    }
     let mut out = Vec::with_capacity(base.len() + extra.len());
     extend_unique_header_names(&mut out, base, label)?;
     extend_unique_header_names(&mut out, extra, label)?;
-    Ok(out)
+    for name in precompiled.into_iter().flat_map(|names| names.iter()) {
+        if !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    Ok(out.into())
 }
 
 pub(super) fn merge_lowercase_map(
@@ -516,13 +558,19 @@ impl CompiledEndpoint {
         let cache_max_bytes = cfg.cache_max_bytes.unwrap_or(defaults.cache_max_bytes);
         let access_log = cfg.access_log.unwrap_or(defaults.access_log);
 
+        let precompiled_headers = cfg.precompiled.headers.as_deref();
         let compression = match &cfg.compression {
+            None if cfg.precompiled.compression.is_some() => {
+                let precompiled = cfg.precompiled.compression.clone();
+                precompiled.filter(|c| c.enabled)
+            }
             Some(c) if c.enabled => Some(CompiledCompression::compile(c)),
             Some(_) => None, // explicitly disabled on endpoint
             None => defaults.compression.cloned(),
         };
 
         let cors = match &cfg.cors {
+            None if cfg.precompiled.cors.is_some() => cfg.precompiled.cors.clone(),
             Some(c) if c.disabled => None,
             Some(c) => Some(Arc::new(CompiledCors::compile(c)?)),
             None => defaults.cors.cloned(),
@@ -583,6 +631,7 @@ impl CompiledEndpoint {
         let merged_req_hdrs = merge_header_maps(
             defaults.request_headers,
             &cfg.request_headers,
+            precompiled_headers.map(|h| &h.set_request),
             "global request header",
             "endpoint request header",
         )?;
@@ -591,6 +640,7 @@ impl CompiledEndpoint {
         let remove_request_headers = merge_header_names(
             defaults.remove_request_headers,
             &cfg.remove_request_headers,
+            precompiled_headers.map(|h| &h.remove_request),
             "remove_request_headers",
         )?;
 
@@ -619,11 +669,11 @@ impl CompiledEndpoint {
         let mut response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
             defaults.response_headers,
             &cfg.response_headers,
+            None,
             "global response header",
             "response header",
         )?
-        .into_iter()
-        .collect();
+        .to_vec();
         for (k, v) in &cfg.extra_response_headers {
             let hn = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| ConfigError::Compile(format!("invalid response header '{k}': {e}")))?;
@@ -634,19 +684,19 @@ impl CompiledEndpoint {
         }
 
         // Merge global set_response_headers with endpoint set_response_headers (endpoint wins)
-        let set_response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
+        let set_response_headers = merge_header_maps(
             defaults.set_response_headers,
             &cfg.set_response_headers,
+            precompiled_headers.map(|h| &h.set_response),
             "global set_response_headers",
             "set_response_headers",
-        )?
-        .into_iter()
-        .collect();
+        )?;
 
         // Merge global + endpoint remove_response_headers (deduplicated)
         let remove_response_headers = merge_header_names(
             defaults.remove_response_headers,
             &cfg.remove_response_headers,
+            precompiled_headers.map(|h| &h.remove_response),
             "remove_response_headers",
         )?;
 
