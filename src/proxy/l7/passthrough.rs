@@ -271,7 +271,7 @@ pub async fn execute_passthrough_backend(
     #[cfg(not(feature = "pangolin"))]
     let content_type_auto_detect = false;
 
-    let start_host_idx = backend.next_host_index();
+    let start_host_idx = backend.start_index_for_client(req.client_ip);
     // Retries are only possible when the request body is not streamed (e.g., empty body or GET/HEAD)
     let max_attempts = if !is_ws && !is_streamed && backend.can_retry_method(method) {
         backend.retries + 1

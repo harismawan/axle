@@ -1911,6 +1911,24 @@ pub struct HealthCheckConfig {
     /// Follow same-origin HTTP 3xx redirects during active health checks (up to 5 hops)
     #[serde(default)]
     pub follow_redirects: bool,
+    /// Probe protocol: plain HTTP request or the gRPC health protocol (`grpc.health.v1.Health/Check`)
+    #[serde(default)]
+    pub mode: HealthCheckMode,
+    /// HTTP method used for probes in `http` mode (default: GET)
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Interval between probes of hosts currently marked unhealthy (default: `interval`)
+    #[serde(default, with = "duration_serde")]
+    pub unhealthy_interval: Option<Duration>,
+}
+
+/// Active health check probe protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheckMode {
+    #[default]
+    Http,
+    Grpc,
 }
 
 impl Default for HealthCheckConfig {
@@ -1928,6 +1946,9 @@ impl Default for HealthCheckConfig {
             headers: HashMap::new(),
             accept_2xx_3xx: false,
             follow_redirects: false,
+            mode: HealthCheckMode::Http,
+            method: None,
+            unhealthy_interval: None,
         }
     }
 }
@@ -2063,6 +2084,8 @@ pub enum LbStrategy {
     RoundRobin,
     /// Lock-free weighted least-connections (exact scan for <= 8 hosts, P2C for > 8 hosts)
     LeastConnections,
+    /// Weighted rendezvous hashing (highest random weight) keyed on the resolved client IP
+    Hrw,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

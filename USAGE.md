@@ -701,7 +701,7 @@ endpoints:
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `hosts` | `(string \| { url, weight })[]` | Yes, unless `discovery` is set | `[]` | Static upstream base URLs (`http://` or `https://`) as plain strings (weight = `1`) or weighted objects `{ url: "...", weight: 90 }` (`weight >= 1`) for canary traffic splitting. Mutually exclusive with `discovery`. |
-| `lb_strategy` | `"round_robin" \| "least_connections"` | No | `"round_robin"` | `"round_robin"` uses pre-expanded O(1) lock-free smooth weighted round-robin (with proportional redistribution if a host is unhealthy); `"least_connections"` picks the healthy host with lowest weighted active load (`in_flight / weight`, exact scan for `<= 8` hosts, Power-of-Two-Choices for `> 8` hosts). |
+| `lb_strategy` | `"round_robin" \| "least_connections" \| "hrw"` | No | `"round_robin"` | `"round_robin"` uses pre-expanded O(1) lock-free smooth weighted round-robin (with proportional redistribution if a host is unhealthy); `"least_connections"` picks the healthy host with lowest weighted active load (`in_flight / weight`, exact scan for `<= 8` hosts, Power-of-Two-Choices for `> 8` hosts); `"hrw"` pins each resolved client IP to a host via weighted rendezvous hashing, remapping only the clients of a host that becomes unavailable. |
 | `discovery` | `DiscoveryConfig` | Yes, unless `hosts` is set | `null` | Dynamic background DNS A/AAAA host discovery (mutually exclusive with `hosts`). See [Section 10.2](#102-backendsdiscovery). |
 | `url_pattern` | `string` | No | Incoming request path | Optional upstream path/query template (must start with `'/'`). Every `{param}` placeholder must be declared in the endpoint's route `path`. When omitted, the incoming matched request path is forwarded verbatim. |
 | `strip_prefix` | `string` | No | `null` | Optional leading path prefix stripped at a segment boundary from the upstream path (must start with `'/'`, e.g. `"/api/v1"` turns `"/api/v1/users"` into `"/users"`, `"/api/v1"` into `"/"`, and leaves `"/api/v10/users"` untouched). |
@@ -780,6 +780,9 @@ Active background HTTP health probing (`HealthCheckConfig`). Each tick probes al
 | `port` | `u16` | No | Backend host port | Optional port override (`>= 1`) for health probe requests. |
 | `hostname` | `string` | No | Backend host | Optional `Host` header override sent on health probe requests. |
 | `headers` | `map<string, string>` | No | `{}` | Extra HTTP headers sent on health probe requests. |
+| `mode` | `"http" \| "grpc"` | No | `"http"` | Probe protocol. `"grpc"` calls the standard gRPC health protocol (`grpc.health.v1.Health/Check`, empty service name) over HTTP/2 (`h2c` for `http://` hosts) and requires a `SERVING` reply; `path`, `method`, `expected_status`, `accept_2xx_3xx`, and `follow_redirects` are ignored. |
+| `method` | `string` | No | `GET` | HTTP method used for `http` mode probes. |
+| `unhealthy_interval` | `duration` | No | `interval` | Interval between probes of hosts currently marked unhealthy. Must be `> 0`. |
 
 ### 10.4 `backends[].outlier_detection`
 

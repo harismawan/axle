@@ -1437,3 +1437,77 @@ udp:
     udp_servers.sort();
     assert_eq!(udp_servers, vec!["10.0.1.1:53", "10.0.1.2:53"]);
 }
+
+#[test]
+fn service_health_strategy_and_passive_checks_translate() {
+    let yaml = r#"
+http:
+  routers:
+    grpc: {rule: "Host(`g.example.com`)", entryPoints: [web], service: grpc-svc}
+    hrw: {rule: "Host(`h.example.com`)", entryPoints: [web], service: hrw-svc}
+    bad: {rule: "Host(`b.example.com`)", entryPoints: [web], service: bad-svc}
+    nested: {rule: "Host(`n.example.com`)", entryPoints: [web], service: weighted-over-failover}
+  services:
+    grpc-svc:
+      loadBalancer:
+        servers: [{url: "h2c://10.0.0.1:50051"}]
+        healthCheck: {mode: grpc, interval: 5s, unhealthyInterval: 1s}
+        passiveHealthCheck: {failureWindow: 20s, maxFailedAttempts: 3}
+    hrw-svc:
+      loadBalancer:
+        strategy: hrw
+        servers: [{url: "http://10.0.0.1:80"}, {url: "http://10.0.0.2:80"}]
+        healthCheck: {path: /up, method: HEAD}
+    bad-svc:
+      loadBalancer:
+        strategy: fastest
+        servers: [{url: "http://10.0.0.1:80"}]
+    primary:
+      loadBalancer:
+        servers: [{url: "http://10.0.1.1:80"}]
+    backup:
+      loadBalancer:
+        servers: [{url: "http://10.0.1.2:80"}]
+    fo:
+      failover: {service: primary, fallback: backup, healthCheck: {}}
+    weighted-over-failover:
+      weighted:
+        healthCheck: {}
+        services: [{name: fo, weight: 1}, {name: hrw-svc, weight: 1}]
+"#;
+    let cfg: TraefikDynamicConfig = serde_saphyr::from_str(yaml).unwrap();
+    let out = translate_pangolin_configs(&cfg, &TraefikDynamicConfig::default(), &test_opts());
+    let ep = |name: &str| {
+        let idx = out
+            .route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap();
+        &out.gateway_config.endpoints[idx]
+    };
+
+    let grpc = &ep("grpc@file").backends[0];
+    let hc = grpc.health_check.as_ref().unwrap();
+    assert_eq!(hc.mode, crate::config::HealthCheckMode::Grpc);
+    assert_eq!(hc.unhealthy_interval, Some(Duration::from_secs(1)));
+    let od = grpc.outlier_detection.as_ref().unwrap();
+    assert_eq!(od.consecutive_failures, 3);
+    assert_eq!(od.base_ejection_time, Duration::from_secs(20));
+
+    let hrw = &ep("hrw@file").backends[0];
+    assert_eq!(hrw.lb_strategy, LbStrategy::Hrw);
+    assert_eq!(
+        hrw.health_check.as_ref().unwrap().method.as_deref(),
+        Some("HEAD")
+    );
+
+    assert_eq!(ep("bad@file").static_status, Some(503));
+
+    let nested = ep("nested@file");
+    assert_eq!(nested.backends[0].hosts.len(), 3);
+    assert_eq!(
+        nested.fallback_backends.len(),
+        1,
+        "failover child fallback is preserved"
+    );
+}

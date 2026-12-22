@@ -2203,6 +2203,7 @@ async fn dispatch_request<'a>(
         max_body_bytes: max_body,
         endpoint_deadline,
         tracing_enabled: state.config.tracing_enabled,
+        client_ip: ctx.client_ip,
     };
 
     // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror(s)

@@ -374,8 +374,10 @@ impl CompiledBackend {
         let (health_pool, cluster_health_pool_id) = if cfg.health_check.is_some()
             || cfg.outlier_detection.is_some()
             || cfg.discovery.is_some()
-            || cfg.lb_strategy == LbStrategy::LeastConnections
-        {
+            || matches!(
+                cfg.lb_strategy,
+                LbStrategy::LeastConnections | LbStrategy::Hrw
+            ) {
             let pool_id = (ep_id.clone(), backend_idx);
             let fp = HealthPoolFingerprint::from_backend(&hosts, &weights, cfg);
             let pool = reuse_or_init_fingerprinted(
@@ -518,6 +520,18 @@ impl CompiledBackend {
     }
 
     /// Lock-free round-robin / weighted starting cursor.
+    /// Starting cursor for host selection: a stable client-IP hash for `hrw`, otherwise the next
+    /// round-robin cursor.
+    #[inline]
+    pub fn start_index_for_client(&self, client_ip: std::net::IpAddr) -> usize {
+        match &self.health_pool {
+            Some(pool) if pool.lb_strategy == LbStrategy::Hrw => {
+                crate::middleware::health::hrw_client_seed(client_ip)
+            }
+            _ => self.next_host_index(),
+        }
+    }
+
     #[inline]
     pub fn next_host_index(&self) -> usize {
         if let Some(pool) = &self.health_pool {

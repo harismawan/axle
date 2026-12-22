@@ -173,20 +173,26 @@ pub(super) fn compile_sticky_cookie(
 }
 
 pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> {
-    if let Some(mode) = hc.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        if !mode.eq_ignore_ascii_case("http") {
+    let grpc = match hc.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        None => false,
+        Some(mode) if mode.eq_ignore_ascii_case("http") => false,
+        Some(mode) if mode.eq_ignore_ascii_case("grpc") => true,
+        Some(mode) => {
             warn!(
                 mode = %mode,
-                "unsupported Traefik loadBalancer.healthCheck.mode (only 'http' is supported); skipping active health check"
+                "unsupported Traefik loadBalancer.healthCheck.mode (expected 'http' or 'grpc'); skipping active health check"
             );
             return None;
         }
-    }
-    let path = hc
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())?;
+    };
+    let path = if grpc {
+        "/"
+    } else {
+        hc.path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())?
+    };
     if !path.starts_with('/') || path.contains('#') || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
         warn!(path = %path, "ignoring invalid Traefik loadBalancer.healthCheck.path");
@@ -198,6 +204,22 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         .as_deref()
         .and_then(|s| parse_traefik_duration_opt(s, false, "healthCheck.interval"))
         .unwrap_or(Duration::from_secs(30));
+    let unhealthy_interval = hc
+        .unhealthy_interval
+        .as_deref()
+        .and_then(|s| parse_traefik_duration_opt(s, false, "healthCheck.unhealthyInterval"));
+    let method = hc
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .and_then(|m| match http::Method::from_bytes(m.as_bytes()) {
+            Ok(_) => Some(m.to_string()),
+            Err(_) => {
+                warn!(method = %m, "ignoring invalid Traefik healthCheck.method");
+                None
+            }
+        });
     let timeout = hc
         .timeout
         .as_deref()
@@ -289,6 +311,13 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         headers,
         accept_2xx_3xx,
         follow_redirects: hc.follow_redirects.unwrap_or(true),
+        mode: if grpc {
+            crate::config::HealthCheckMode::Grpc
+        } else {
+            crate::config::HealthCheckMode::Http
+        },
+        method,
+        unhealthy_interval,
     })
 }
 
@@ -692,9 +721,42 @@ pub(super) fn build_load_balancer_plan(
         }
     }
 
-    let lb_strategy = match lb.strategy.as_deref() {
-        Some("p2c") | Some("leasttime") | Some("leastconn") => LbStrategy::LeastConnections,
-        _ => LbStrategy::RoundRobin,
+    let lb_strategy = match lb.strategy.as_deref().map(str::trim).unwrap_or("") {
+        "" => LbStrategy::RoundRobin,
+        s if s.eq_ignore_ascii_case("wrr") => LbStrategy::RoundRobin,
+        s if ["p2c", "leasttime", "leastconn"]
+            .iter()
+            .any(|k| s.eq_ignore_ascii_case(k)) =>
+        {
+            LbStrategy::LeastConnections
+        }
+        s if s.eq_ignore_ascii_case("hrw") => LbStrategy::Hrw,
+        other => {
+            warn!(
+                provider = svc_scope.tag(),
+                strategy = %other,
+                "unsupported loadBalancer.strategy (expected wrr, p2c, hrw, or leasttime); failing closed with 503"
+            );
+            return ServicePlan::status(503);
+        }
+    };
+    let outlier_detection = match &lb.passive_health_check {
+        None => None,
+        Some(phc) => {
+            let window = phc
+                .failure_window
+                .as_deref()
+                .and_then(|s| {
+                    parse_traefik_duration_opt(s, false, "passiveHealthCheck.failureWindow")
+                })
+                .unwrap_or(Duration::from_secs(10));
+            Some(crate::config::OutlierDetectionConfig {
+                consecutive_failures: phc.max_failed_attempts.unwrap_or(1).max(1),
+                base_ejection_time: window,
+                max_ejection_time: window,
+                ejection_decay: None,
+            })
+        }
     };
 
     let (preserve_host, host_header) = if let Some(explicit_host) = host_override {
@@ -773,6 +835,7 @@ pub(super) fn build_load_balancer_plan(
         http2_keep_alive_timeout,
         tls: tls_cfg,
         health_check,
+        outlier_detection,
         ..Default::default()
     };
 
@@ -796,6 +859,7 @@ fn build_weighted_plan(
     visited: &mut Vec<*const TraefikHttpService>,
 ) -> ServicePlan {
     let mut resolved_children: Vec<(u32, BackendConfig, Option<Duration>)> = Vec::new();
+    let mut child_fallbacks: Vec<BackendConfig> = Vec::new();
     for entry in &weighted.services {
         let child_weight = entry.weight.unwrap_or(1);
         if child_weight == 0 {
@@ -813,6 +877,8 @@ fn build_weighted_plan(
         if child_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
+        // Keep `failover` children's fallbacks reachable once every weighted host is unavailable.
+        child_fallbacks.extend(child_plan.fallback_backends);
         if let Some(backend) = child_plan.backends.into_iter().next() {
             if !backend.hosts.is_empty() {
                 resolved_children.push((child_weight, backend, child_plan.endpoint_timeout));
@@ -954,7 +1020,7 @@ fn build_weighted_plan(
 
     ServicePlan {
         backends: vec![combined_backend],
-        fallback_backends: Vec::new(),
+        fallback_backends: child_fallbacks,
         mirror: None,
         extra_mirrors: Vec::new(),
         sticky_cookie,

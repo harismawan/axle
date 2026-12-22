@@ -181,7 +181,18 @@ pub struct TraefikHttpLoadBalancer {
     #[serde(default)]
     pub health_check: Option<TraefikHealthCheck>,
     #[serde(default)]
+    pub passive_health_check: Option<TraefikPassiveHealthCheck>,
+    #[serde(default)]
     pub response_forwarding: Option<TraefikResponseForwarding>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikPassiveHealthCheck {
+    #[serde(default)]
+    pub failure_window: Option<String>,
+    #[serde(default)]
+    pub max_failed_attempts: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -207,6 +218,10 @@ pub struct TraefikHealthCheck {
     pub status: Option<u16>,
     #[serde(default)]
     pub follow_redirects: Option<bool>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub unhealthy_interval: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

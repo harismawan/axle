@@ -344,7 +344,7 @@ async fn call_backend_raw(
 
     let method = backend.method_override.as_ref().unwrap_or(req.method);
 
-    let start_host_idx = backend.next_host_index();
+    let start_host_idx = backend.start_index_for_client(req.client_ip);
     let max_attempts = if backend.can_retry_method(method) {
         backend.retries + 1
     } else {
