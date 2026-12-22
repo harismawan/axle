@@ -45,7 +45,7 @@
   - A router compiled separately for HTTP and HTTPS (different `--web-middlewares` and `--websecure-middlewares`, or a middleware that depends on the scheme, such as `redirectScheme`) resolves its service twice.
   - HTTP routers are resolved first, then TCP, then UDP, each in name order. Routers beyond a limit fail closed with a logged warning.
 - **Durations:** values over 64 characters are invalid.
-- **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed.
+- **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed. TCP routers may list at most 1024 middlewares; a router with more stays bound to its ports and rejects every connection.
 - **Weighted TCP/UDP services:** at most 1024 distinct servers.
 
 Single values that would be copied for every router (all routers):

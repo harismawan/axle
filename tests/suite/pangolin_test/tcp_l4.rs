@@ -1464,7 +1464,7 @@ tcp:
     assert_eq!(port_5501.routes.len(), 1);
     assert_eq!(
         port_5501.routes[0].middlewares,
-        vec![CompiledTcpMiddleware::RejectAll],
+        [CompiledTcpMiddleware::RejectAll].into(),
         "@http MUST NOT backfill missing @file TCP middleware"
     );
     assert_eq!(

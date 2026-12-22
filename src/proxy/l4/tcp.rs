@@ -490,7 +490,7 @@ pub struct TcpRoute {
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
     pub tls_options: Option<Arc<crate::tls::TlsServerOptions>>,
-    pub middlewares: Vec<CompiledTcpMiddleware>,
+    pub middlewares: Arc<[CompiledTcpMiddleware]>,
     pub transport: Option<Arc<TcpUpstreamTransport>>,
     pub weights: Option<Arc<L4Weights>>,
     /// Parsed client CAs of `tls.options.default`, shared by the routes of one translation.
@@ -540,7 +540,7 @@ pub struct TcpRouteSpec {
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
-    pub middlewares: Vec<CompiledTcpMiddleware>,
+    pub middlewares: Arc<[CompiledTcpMiddleware]>,
     pub transport: Option<Arc<TcpUpstreamTransport>>,
     pub weights: Option<Arc<L4Weights>>,
 }
@@ -633,21 +633,25 @@ impl TcpRoute {
                 (Some(a), Some(b)) => shared.eq(a, b),
                 (a, b) => a.is_none() && b.is_none(),
             }
-            && self.middlewares.len() == other.middlewares.len()
-            && self
-                .middlewares
-                .iter()
-                .zip(&other.middlewares)
-                .all(|pair| match pair {
-                    (
-                        CompiledTcpMiddleware::IpAllowList(a),
-                        CompiledTcpMiddleware::IpAllowList(b),
-                    ) => shared.eq(a, b),
-                    (a, b) => a == b,
-                })
+            && shared.eq_with(&self.middlewares, &other.middlewares, same_tcp_middlewares)
             && self.transport == other.transport
             && self.weights == other.weights
     }
+}
+
+#[cfg(feature = "pangolin")]
+fn same_tcp_middlewares(
+    a: &[CompiledTcpMiddleware],
+    b: &[CompiledTcpMiddleware],
+    shared: &mut crate::util::SharedEq,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (CompiledTcpMiddleware::IpAllowList(a), CompiledTcpMiddleware::IpAllowList(b)) => {
+                shared.eq(a, b)
+            }
+            (a, b) => a == b,
+        })
 }
 
 /// Equality of two route lists, comparing each distinct pair of shared parts only once.
@@ -1933,7 +1937,7 @@ mod tests {
                 require: true,
                 verifier: Arc::default(),
             },
-            middlewares: Vec::new(),
+            middlewares: Arc::default(),
             transport: None,
             weights: None,
         })

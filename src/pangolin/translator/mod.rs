@@ -113,6 +113,38 @@ fn abbreviate_keys<S: AsRef<str>>(keys: impl IntoIterator<Item = S>) -> Vec<Stri
         .collect()
 }
 
+/// Limits the log lines about one router's middlewares. A router can repeat a broken reference any
+/// number of times, directly or through a shared chain, so repeats are not logged.
+#[derive(Default)]
+struct ProblemLog {
+    /// Distinct `(reference, kind)` problems seen so far.
+    seen: std::collections::HashSet<(String, &'static str)>,
+}
+
+impl ProblemLog {
+    /// Distinct middleware problems logged for each router and protocol.
+    const MAX_LOGGED: usize = 8;
+
+    /// Record a problem and tell whether to log it.
+    fn should_log(&mut self, mw_ref: &str, kind: &'static str) -> bool {
+        self.seen.insert((clip(mw_ref, 128).to_string(), kind))
+            && self.seen.len() <= Self::MAX_LOGGED
+    }
+
+    /// Log how many problems were left out.
+    fn finish(&self, router_name: &str, scope: ProviderScope) {
+        let not_shown = self.seen.len().saturating_sub(Self::MAX_LOGGED);
+        if not_shown > 0 {
+            warn!(
+                router = %clip(router_name, 256),
+                provider = scope.tag(),
+                not_shown,
+                "router has more middleware problems than are logged"
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TranslatorOptions {
     pub server: ServerConfig,

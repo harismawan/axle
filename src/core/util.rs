@@ -754,12 +754,27 @@ impl SharedEq {
         a: &std::sync::Arc<T>,
         b: &std::sync::Arc<T>,
     ) -> bool {
+        self.eq_with(a, b, |a, b, _| a == b)
+    }
+
+    /// Like [`Self::eq`], for values that contain further shared parts.
+    pub(crate) fn eq_with<T: ?Sized>(
+        &mut self,
+        a: &std::sync::Arc<T>,
+        b: &std::sync::Arc<T>,
+        same: impl FnOnce(&T, &T, &mut Self) -> bool,
+    ) -> bool {
+        if std::sync::Arc::ptr_eq(a, b) {
+            return true;
+        }
         let addr = |v: &std::sync::Arc<T>| std::sync::Arc::as_ptr(v).cast::<()>().addr();
-        std::sync::Arc::ptr_eq(a, b)
-            || *self
-                .0
-                .entry((addr(a), addr(b)))
-                .or_insert_with(|| **a == **b)
+        let key = (addr(a), addr(b));
+        if let Some(&known) = self.0.get(&key) {
+            return known;
+        }
+        let result = same(a, b, self);
+        self.0.insert(key, result);
+        result
     }
 }
 

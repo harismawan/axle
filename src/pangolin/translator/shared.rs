@@ -546,8 +546,9 @@ mod tests {
                 "routers": {
                     "a": router(7001, json!(["allow", "allow@http", "limit"])),
                     "b": router(7002, json!(["allow", "limit"])),
-                    "c": router(7003, json!(vec!["bad"; 100])),
-                    "d": router(7004, json!(vec!["odd"; 100]))
+                    "c": router(7003, json!([["bad"; 100], ["gone"; 100]].concat())),
+                    "d": router(7004, json!(vec!["odd"; 100])),
+                    "e": router(7005, json!((0..20).map(|i| format!("gone{i}")).collect::<Vec<_>>()))
                 },
                 "services": { "db": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } } }
             } })));
@@ -570,14 +571,46 @@ mod tests {
             (CompiledTcpMiddleware::InFlightConn(a), CompiledTcpMiddleware::InFlightConn(b))
                 if Arc::ptr_eq(a, b)
         ));
-        for port in [7003, 7004] {
+        for port in [7003, 7004, 7005] {
             assert!(mws(port)
                 .iter()
                 .all(|m| *m == CompiledTcpMiddleware::RejectAll));
         }
-        assert_eq!(logs.matches("invalid TCP middleware").count(), 2, "{logs}");
-        assert_eq!(logs.matches("count=100").count(), 2);
-        assert!(logs.len() < 4096);
+        let logged = |middleware: &str, kind: &str| {
+            let fields = format!("middleware={middleware} kind=\"{kind}\"");
+            logs.matches(&fields).count()
+        };
+        assert_eq!(logged("bad", "ipAllowList"), 1, "{logs}");
+        assert_eq!(logged("gone", "middleware"), 1, "{logs}");
+        assert_eq!(logged("odd", "middleware"), 1, "{logs}");
+        assert_eq!(logs.matches("invalid TCP middleware").count(), 3 + 8);
+        assert_eq!(logs.matches("not_shown=12").count(), 1);
+        assert!(logs.len() < 8192);
+    }
+
+    #[test]
+    fn tcp_middleware_lists_are_limited_and_shared_by_all_ports() {
+        let router = |ports: std::ops::Range<u16>, count: usize| {
+            json!({
+                "rule": "HostSNI(`*`)",
+                "service": "db",
+                "entryPoints": ports.map(|p| format!("tcp-{p}")).collect::<Vec<_>>(),
+                "middlewares": vec!["allow"; count]
+            })
+        };
+        let out = translate(json!({ "tcp": {
+            "middlewares": { "allow": { "ipAllowList": { "sourceRange": ["127.0.0.1"] } } },
+            "routers": { "max": router(7001..7011, 1024), "over": router(7011..7021, 1025) },
+            "services": { "db": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } } }
+        } }));
+        let mws = |port: u16| &out.l4_state.tcp_ports[&port].routes[0].middlewares;
+        assert_eq!(mws(7001).len(), 1024);
+        assert!(Arc::ptr_eq(mws(7001), mws(7010)));
+        assert!(out.api_snapshot.tcp_routers["max@http"].error.is_empty());
+        for port in 7011..7021 {
+            assert_eq!(**mws(port), [CompiledTcpMiddleware::RejectAll]);
+        }
+        assert_eq!(out.api_snapshot.tcp_routers["over@http"].error.len(), 1);
     }
 
     fn http_routers(middlewares: &[&str], names: &[&str]) -> Value {

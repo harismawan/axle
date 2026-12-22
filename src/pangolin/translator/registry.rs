@@ -37,6 +37,9 @@ pub(super) enum PluginResolution<T> {
 const MAX_ROUTER_RESOLUTION_COST: usize = 65_536;
 const MAX_TOTAL_RESOLUTION_COST: usize = 1 << 20;
 
+/// Middlewares one router may use, after expanding `chain`.
+pub(super) const MAX_ROUTER_MIDDLEWARES: usize = 1024;
+
 pub(super) struct ResolutionBudget<'a> {
     scope: ProviderScope,
     router: Cell<usize>,
@@ -585,11 +588,10 @@ impl<'a> ScopedRegistry<'a> {
         owner: ProviderScope,
         depth: usize,
     ) -> (Vec<(String, ProviderScope)>, bool) {
-        const MAX_FLATTENED_MIDDLEWARES: usize = 1024;
         if depth > 8 {
             return (Vec::new(), true);
         }
-        let mut out = Vec::with_capacity(names.len().min(MAX_FLATTENED_MIDDLEWARES));
+        let mut out = Vec::with_capacity(names.len().min(MAX_ROUTER_MIDDLEWARES));
         for raw in names {
             if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
                 if let Some(chain) = &mw.chain {
@@ -601,14 +603,14 @@ impl<'a> ScopedRegistry<'a> {
                         self.flatten_middlewares(&chain.middlewares, mw_scope, depth + 1);
                     out.extend(sub);
                     // A broken chain fails the router, so stop instead of expanding further.
-                    if sub_broken || out.len() > MAX_FLATTENED_MIDDLEWARES {
+                    if sub_broken || out.len() > MAX_ROUTER_MIDDLEWARES {
                         return (out, true);
                     }
                     continue;
                 }
             }
             out.push((raw.clone(), owner));
-            if out.len() > MAX_FLATTENED_MIDDLEWARES {
+            if out.len() > MAX_ROUTER_MIDDLEWARES {
                 return (out, true);
             }
         }

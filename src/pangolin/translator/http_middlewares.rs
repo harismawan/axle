@@ -34,12 +34,8 @@ pub(super) struct CompiledHttpMiddlewareChain {
     pub(super) grpc_web: bool,
     pub(super) grpc_web_cors: Option<Arc<GrpcWebCors>>,
     pub(super) any_failed: bool,
-    /// Distinct `(reference, kind)` problems seen so far.
-    problems: std::collections::HashSet<(String, &'static str)>,
+    problems: ProblemLog,
 }
-
-/// Distinct middleware problems logged for each router and protocol.
-const MAX_LOGGED_PROBLEMS: usize = 8;
 
 /// Header entries accepted in one `headers` middleware, and in total for one router.
 const MAX_HEADER_ENTRIES: usize = 1024;
@@ -76,15 +72,7 @@ pub(super) fn compile_router_middlewares(
         );
     }
 
-    let not_shown = chain.problems.len().saturating_sub(MAX_LOGGED_PROBLEMS);
-    if not_shown > 0 {
-        warn!(
-            router = %ctx.router_name,
-            provider = ctx.scope.tag(),
-            not_shown,
-            "router has more middleware problems than are logged"
-        );
-    }
+    chain.problems.finish(ctx.router_name, ctx.scope);
     chain
 }
 
@@ -168,13 +156,6 @@ fn flatten_router_and_cli_middlewares(
 }
 
 impl CompiledHttpMiddlewareChain {
-    /// Record a problem and tell whether to log it. A router can repeat a broken reference any
-    /// number of times, directly or through a shared chain, so repeats are not logged.
-    fn should_log(&mut self, mw_ref: &str, kind: &'static str) -> bool {
-        self.problems.insert((clip(mw_ref, 128).to_string(), kind))
-            && self.problems.len() <= MAX_LOGGED_PROBLEMS
-    }
-
     /// Fail the router closed because of the middleware `mw_ref`.
     fn fail(
         &mut self,
@@ -184,7 +165,7 @@ impl CompiledHttpMiddlewareChain {
         error: &str,
     ) {
         self.any_failed = true;
-        if self.should_log(mw_ref, kind) {
+        if self.problems.should_log(mw_ref, kind) {
             warn!(
                 router = %ctx.router_name,
                 provider = ctx.scope.tag(),
@@ -439,7 +420,7 @@ impl CompiledHttpMiddlewareChain {
             Some(p) => match p.parse::<u16>() {
                 Ok(n) if n > 0 => Some(n),
                 _ => {
-                    if self.should_log(mw_ref, "redirectScheme port") {
+                    if self.problems.should_log(mw_ref, "redirectScheme port") {
                         warn!(
                             router = %ctx.router_name,
                             port = %clip(p, 128),

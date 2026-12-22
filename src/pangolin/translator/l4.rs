@@ -30,19 +30,32 @@ pub(super) fn compile_tcp_middlewares(
     reg: &ScopedRegistry<'_>,
     router_name: &str,
     inflight_cache: &mut HashMap<(String, String), Arc<TcpInFlightLimiter>>,
-) -> Vec<CompiledTcpMiddleware> {
-    let mut out = Vec::with_capacity(mw_refs.len());
-    // A router may repeat a broken reference any number of times, so log one line with a count.
-    let mut failures = 0usize;
-    let mut first_failure = None;
-    let mut reject = |mw_ref: &str, error: &str| {
-        failures += 1;
-        first_failure.get_or_insert_with(|| (clip(mw_ref, 128).to_string(), error.to_string()));
+) -> Arc<[CompiledTcpMiddleware]> {
+    let mut problems = ProblemLog::default();
+    let mut reject = |mw_ref: &str, kind: &'static str, error: &str| {
+        if problems.should_log(mw_ref, kind) {
+            warn!(
+                router = %clip(router_name, 256),
+                provider = owner.tag(),
+                middleware = %clip(mw_ref, 128),
+                kind,
+                error = %clip(error, 512),
+                "invalid TCP middleware; failing closed"
+            );
+        }
         CompiledTcpMiddleware::RejectAll
     };
+    if mw_refs.len() > MAX_ROUTER_MIDDLEWARES {
+        let error = format!(
+            "{} references (at most {MAX_ROUTER_MIDDLEWARES} are allowed)",
+            mw_refs.len()
+        );
+        return Arc::new([reject("(all middlewares)", "middleware", &error)]);
+    }
+    let mut out = Vec::with_capacity(mw_refs.len());
     for mw_ref in mw_refs {
         let Some((mw, mw_scope, mw_name)) = reg.resolve_tcp_middleware(mw_ref, owner) else {
-            out.push(reject(mw_ref, "middleware could not be resolved"));
+            out.push(reject(mw_ref, "middleware", "could not be resolved"));
             continue;
         };
         if !mw.extra.is_empty() {
@@ -50,7 +63,11 @@ pub(super) fn compile_tcp_middlewares(
                 .shared
                 .unknown_keys
                 .get(&mw.extra, || abbreviate_keys(mw.extra.keys()).into());
-            out.push(reject(mw_ref, &format!("unsupported type(s) {keys:?}")));
+            out.push(reject(
+                mw_ref,
+                "middleware",
+                &format!("unsupported type(s) {keys:?}"),
+            ));
             continue;
         }
         let mut matched_any = false;
@@ -62,13 +79,13 @@ pub(super) fn compile_tcp_middlewares(
                 .compile(list, || compile_tcp_ip_allow_list(&list.source_range));
             out.push(match nets {
                 Ok(nets) => CompiledTcpMiddleware::IpAllowList(nets),
-                Err(e) => reject(mw_ref, &e),
+                Err(e) => reject(mw_ref, "ipAllowList", &e),
             });
         }
         if let Some(ref ifc) = mw.in_flight_conn {
             matched_any = true;
             if ifc.amount == 0 {
-                out.push(reject(mw_ref, "inFlightConn has amount=0"));
+                out.push(reject(mw_ref, "inFlightConn", "amount is 0"));
             } else {
                 let key = (mw_scope.tag().to_string(), mw_name);
                 let limiter = inflight_cache
@@ -78,20 +95,11 @@ pub(super) fn compile_tcp_middlewares(
             }
         }
         if !matched_any {
-            out.push(reject(mw_ref, "no recognized configuration"));
+            out.push(reject(mw_ref, "middleware", "no recognized configuration"));
         }
     }
-    if let Some((middleware, error)) = first_failure {
-        warn!(
-            router = %clip(router_name, 256),
-            provider = owner.tag(),
-            middleware,
-            error,
-            count = failures,
-            "invalid TCP middleware; failing closed"
-        );
-    }
-    out
+    problems.finish(router_name, owner);
+    out.into()
 }
 
 fn resolve_tcp_route_tls(
@@ -925,7 +933,7 @@ pub(super) fn translate_l4_state(
                                     sticky_ip,
                                     tls_mode: TcpTlsMode::Passthrough,
                                     tls_auth: TcpRouteTlsAuth::InheritDefault,
-                                    middlewares: compiled_mws.clone(),
+                                    middlewares: Arc::clone(&compiled_mws),
                                     transport: transport.clone(),
                                     weights: weights.clone(),
                                 },
@@ -964,7 +972,7 @@ pub(super) fn translate_l4_state(
                                 sticky_ip,
                                 tls_mode,
                                 tls_auth: tls_auth.clone(),
-                                middlewares: compiled_mws.clone(),
+                                middlewares: Arc::clone(&compiled_mws),
                                 transport: transport.clone(),
                                 weights: weights.clone(),
                             })
