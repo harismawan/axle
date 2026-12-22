@@ -10,7 +10,7 @@ pub(crate) use kube::KubeCliArgs;
 pub(crate) use pangolin::PangolinCliArgs;
 
 use common::strip_ascii_prefix;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -67,6 +67,11 @@ Options:
     )
 }
 
+/// An argument that is not understood may still be, or contain, a URL with credentials.
+fn shown_argument(arg: &OsStr) -> String {
+    axle::config::redact_configured_url(&arg.to_string_lossy())
+}
+
 fn parse_config_flag(
     subcmd: &str,
     mut args: impl Iterator<Item = OsString>,
@@ -79,7 +84,7 @@ fn parse_config_flag(
         }
         if arg == "--" {
             if let Some(extra) = args.next() {
-                eprintln!("error: unexpected argument '{}'", extra.to_string_lossy());
+                eprintln!("error: unexpected argument '{}'", shown_argument(&extra));
                 return Err(2);
             }
             break;
@@ -109,7 +114,7 @@ fn parse_config_flag(
                 continue;
             }
         }
-        eprintln!("error: unexpected argument '{}'", arg.to_string_lossy());
+        eprintln!("error: unexpected argument '{}'", shown_argument(&arg));
         return Err(2);
     }
     Ok(config)

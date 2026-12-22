@@ -244,7 +244,7 @@ pub struct TraefikResponseForwarding {
     pub flush_interval: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikHttpServer {
     #[serde(default)]
@@ -253,6 +253,16 @@ pub struct TraefikHttpServer {
     pub weight: Option<u32>,
     #[serde(default)]
     pub preserve_path: Option<bool>,
+}
+
+impl std::fmt::Debug for TraefikHttpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TraefikHttpServer")
+            .field("url", &crate::config::redact_configured_url(&self.url))
+            .field("weight", &self.weight)
+            .field("preserve_path", &self.preserve_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -863,8 +873,10 @@ pub struct TraefikRateLimitRedis {
 
 impl std::fmt::Debug for TraefikRateLimitRedis {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let endpoints = self.endpoints.iter();
+        let endpoints = endpoints.map(|e| crate::config::redact_configured_url(e));
         f.debug_struct("TraefikRateLimitRedis")
-            .field("endpoints", &self.endpoints)
+            .field("endpoints", &endpoints.collect::<Vec<_>>())
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("db", &self.db)

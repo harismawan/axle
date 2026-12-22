@@ -203,6 +203,7 @@ impl SharedParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::util::captured_logs;
     use crate::tls::PerHostTlsEntry;
     use serde_json::{json, Value};
 
@@ -234,40 +235,6 @@ mod tests {
 
     fn translate(http: Value) -> TranslatedPangolin {
         translate_with(json!({}), http, &opts())
-    }
-
-    /// Run `f` and return everything it logged at the default level.
-    fn captured_logs(f: impl FnOnce()) -> String {
-        // With a single dispatcher, tracing lets the thread that reaches a log statement first decide
-        // whether it is enabled, even if that is another test without a subscriber. Hence a second one.
-        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
-            tracing::Dispatch::new(
-                tracing_subscriber::fmt()
-                    .with_writer(std::io::sink)
-                    .finish(),
-            )
-        });
-        std::sync::LazyLock::force(&SECOND);
-        #[derive(Clone, Default)]
-        struct Sink(Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let sink = Sink::default();
-        let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let logs = sink.0.lock().clone();
-        String::from_utf8(logs).unwrap()
     }
 
     fn self_signed_pem(host: &str) -> String {

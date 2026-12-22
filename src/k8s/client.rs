@@ -367,25 +367,23 @@ impl KubeClient {
         crate::tls::ensure_crypto_provider();
 
         let base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
-        let parsed_uri: Uri = base_url.parse().map_err(|e| {
-            KubeError::Config(format!(
-                "invalid API server URL '{}': {e}",
-                crate::config::redact_configured_url(&base_url)
-            ))
-        })?;
+        let safe_url = crate::config::redact_configured_url(&base_url);
+        let parsed_uri: Uri = base_url
+            .parse()
+            .map_err(|e| KubeError::Config(format!("invalid API server URL '{safe_url}': {e}")))?;
         if !matches!(parsed_uri.scheme_str(), Some("http" | "https")) {
             return Err(KubeError::Config(format!(
-                "API server URL '{base_url}' must use http:// or https://"
+                "API server URL '{safe_url}' must use http:// or https://"
             )));
         }
         if parsed_uri.authority().is_none() {
             return Err(KubeError::Config(format!(
-                "API server URL '{base_url}' is missing host/authority"
+                "API server URL '{safe_url}' is missing host/authority"
             )));
         }
         if parsed_uri.query().is_some() {
             return Err(KubeError::Config(format!(
-                "API server URL '{base_url}' must not contain a query string"
+                "API server URL '{safe_url}' must not contain a query string"
             )));
         }
 
@@ -407,7 +405,7 @@ impl KubeClient {
             && !parsed_uri.host().is_some_and(crate::util::is_loopback_host)
         {
             warn!(
-                api_server = %crate::config::redact_configured_url(&base_url),
+                api_server = %safe_url,
                 "sending Kubernetes bearer token over cleartext non-loopback HTTP"
             );
         }
@@ -1255,7 +1253,7 @@ fn build_client_tls_config(
 
 // Minimal Kubeconfig YAML schema
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct KubeConfigFile {
     #[serde(default, rename = "current-context")]
     current_context: String,
@@ -1267,13 +1265,13 @@ struct KubeConfigFile {
     users: Vec<KubeConfigNamedUser>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct KubeConfigNamedCluster {
     name: String,
     cluster: KubeConfigCluster,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct KubeConfigCluster {
     server: String,
     #[serde(default, rename = "certificate-authority")]

@@ -2035,13 +2035,65 @@ endpoints:
         shown.push(error);
     }
 
+    let hidden_paths = yaml("http://visible-host").replace(
+        "\"/a\"}]",
+        "\"/{visible-host}?token=SECRET#\", health_check: {path: \"visible-host?token=SECRET\"}}]",
+    );
+    let error = GatewayConfig::from_yaml_str(&hidden_paths).unwrap_err();
+    let error = error.to_string();
+    for name in ["must not contain '#'", "undeclared", "health_check.path"] {
+        assert!(error.contains(name), "{name}: {error}");
+    }
+    shown.push(error);
+
+    let ejection = crate::config::OutlierDetectionConfig {
+        consecutive_failures: 1,
+        base_ejection_time: std::time::Duration::from_secs(5),
+        max_ejection_time: std::time::Duration::from_secs(5),
+        ejection_decay: None,
+    };
+    shown.push(crate::core::util::captured_logs(|| {
+        crate::middleware::health::HostSlot::new(URL.into(), None)
+            .record_passive_failure(1, &ejection)
+            .unwrap();
+    }));
+
+    #[cfg(feature = "k8s")]
+    {
+        use crate::k8s::client::{KubeClient, KubeClientConfig};
+        let client = |base_url: &str| {
+            KubeClient::from_config(KubeClientConfig {
+                base_url: base_url.into(),
+                ca_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                insecure_skip_tls_verify: false,
+                bearer_token: Some("SECRET".into()),
+                bearer_token_file: None,
+            })
+        };
+        for (url, reason) in [
+            ("http://u:SECRET@visible-host /", "invalid API server URL"),
+            ("ftp://u:SECRET@visible-host/", "must use http"),
+            ("SECRET@visible-host", "must use http"),
+            ("http://u:SECRET@visible-host/?token=x", "query string"),
+        ] {
+            let error = client(url).err().unwrap().to_string();
+            assert!(error.contains(reason), "{error}");
+            shown.push(error);
+        }
+        shown.push(crate::core::util::captured_logs(|| {
+            client("http://u:SECRET@visible-host/").unwrap();
+        }));
+    }
+
     #[cfg(feature = "pangolin")]
     shown.extend({
         use crate::acme::dns::Dns01Provider;
         use crate::middleware::badger::{BadgerConfig, CompiledBadger};
         use crate::middleware::crowdsec::{CompiledCrowdSec, CrowdSecConfig};
         use crate::pangolin::metrics_export::*;
-        use crate::pangolin::traefik_types::TraefikForwardAuth;
+        use crate::pangolin::traefik_types::*;
         let badger = BadgerConfig {
             api_base_url: URL.into(),
             ..Default::default()
@@ -2085,6 +2137,20 @@ endpoints:
         };
         let ftp = "ftp://u:SECRET@visible-host/?token=SECRET";
         vec![
+            format!(
+                "{:?}",
+                TraefikHttpServer {
+                    url: URL.into(),
+                    ..Default::default()
+                }
+            ),
+            format!(
+                "{:?}",
+                TraefikRateLimitRedis {
+                    endpoints: vec![URL.into()],
+                    ..Default::default()
+                }
+            ),
             format!("{badger:?}"),
             format!("{:?}", CompiledBadger::compile(&badger, None)),
             format!("{:?}", crowdsec(URL)),

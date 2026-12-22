@@ -461,7 +461,7 @@ impl HostSlot {
                 .store(until.saturating_add(decay_ms), Ordering::Release);
             let prev_ejects = self.ejection_count.fetch_add(1, Ordering::AcqRel);
             warn!(
-                host = %self.host,
+                host = %redact_configured_url(&self.host),
                 ejection_ms = dur_ms,
                 ejections = prev_ejects + 1,
                 "passive outlier detection ejected upstream host"

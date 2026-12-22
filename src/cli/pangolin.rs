@@ -926,7 +926,8 @@ pub(super) fn parse_pangolin_flags(
                 parse_l4_entrypoint_mapping("--udp-entrypoint", &v, &mut udp_entrypoints)?;
             }
             other => {
-                eprintln!("error: unrecognized flag '{other}' for 'axle pangolin'");
+                let shown = super::shown_argument(other.as_ref());
+                eprintln!("error: unrecognized flag '{shown}' for 'axle pangolin'");
                 return Err(2);
             }
         }
