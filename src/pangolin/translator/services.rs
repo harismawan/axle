@@ -190,6 +190,7 @@ pub(super) fn compile_sticky_cookie(
 const MAX_HOST_BYTES: usize = 260;
 /// Health check settings are copied for every router that uses the service.
 const MAX_HEALTH_CHECK_PATH_BYTES: usize = 2048;
+const MAX_HEALTH_CHECK_METHOD_BYTES: usize = 32;
 const MAX_HEALTH_CHECK_HEADER_BYTES: usize = 8 * 1024;
 
 pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> {
@@ -237,8 +238,8 @@ pub(super) fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCh
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .and_then(|m| match http::Method::from_bytes(m.as_bytes()) {
-            Ok(_) => Some(m.to_string()),
-            Err(_) => {
+            Ok(_) if m.len() <= MAX_HEALTH_CHECK_METHOD_BYTES => Some(m.to_string()),
+            _ => {
                 warn!(method = %clip(m, 128), "ignoring invalid Traefik healthCheck.method");
                 None
             }

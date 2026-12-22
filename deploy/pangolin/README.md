@@ -58,6 +58,7 @@ Single values that would be copied for every router (all routers):
 | `Host` set through `customRequestHeaders` | 260 bytes | Ignored, the client's `Host` is forwarded |
 | `healthCheck.hostname`, `Host` in `healthCheck.headers` | 260 bytes | Ignored |
 | `healthCheck.path` | 2048 bytes | No active health check |
+| `healthCheck.method` | 32 bytes | Ignored, `GET` is used |
 | `healthCheck.headers` | 8 KiB, counting 32 bytes extra per entry | Further entries are skipped |
 
 ## Not Supported

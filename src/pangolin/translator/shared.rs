@@ -1448,6 +1448,13 @@ mod tests {
         assert_eq!(hc.hostname, None);
         assert_eq!(hc.headers.len(), 8 * 1024 / (7 + 1 + 32));
         assert!(!hc.headers.contains_key("host"));
+        let method = |len: usize| {
+            health(json!({ "path": "/", "method": "M".repeat(len) }))
+                .unwrap()
+                .method
+        };
+        assert_eq!(method(32), Some("M".repeat(32)));
+        assert_eq!(method(33), None);
         let path = |len: usize| health(json!({ "path": format!("/{}", "p".repeat(len - 1)) }));
         assert!(path(2048).is_some());
         assert!(path(2049).is_none());
