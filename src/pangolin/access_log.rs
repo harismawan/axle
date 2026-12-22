@@ -10,9 +10,10 @@
 
 use super::access_log_options::{AccessLogFormat, AccessLogOptions, FieldMode};
 use arc_swap::ArcSwapOption;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, REFERER, USER_AGENT};
+use http::header::{HeaderName, CONTENT_LENGTH, CONTENT_TYPE, REFERER, USER_AGENT};
 use http::Version;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::net::SocketAddr;
@@ -617,9 +618,9 @@ pub(crate) fn is_sensitive_query_param(key: &str) -> bool {
 }
 
 /// Redact sensitive query parameters (`?api_key=...`) in an arbitrary URL/path string.
-fn redact_query_params(raw: &str) -> std::borrow::Cow<'_, str> {
+fn redact_query_params(raw: &str) -> Cow<'_, str> {
     let Some((before_q, rest)) = raw.split_once('?') else {
-        return std::borrow::Cow::Borrowed(raw);
+        return Cow::Borrowed(raw);
     };
     let (query, frag) = match rest.split_once('#') {
         Some((q, f)) => (q, Some(f)),
@@ -659,13 +660,13 @@ fn redact_query_params(raw: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     if !changed {
-        return std::borrow::Cow::Borrowed(raw);
+        return Cow::Borrowed(raw);
     }
     if let Some(f) = frag {
         rebuilt.push('#');
         rebuilt.push_str(f);
     }
-    std::borrow::Cow::Owned(rebuilt)
+    Cow::Owned(rebuilt)
 }
 
 /// Redact both URL userinfo (`user:pass@`) and sensitive query parameters (`?api_key=...`) in
@@ -675,19 +676,75 @@ fn redact_query_params(raw: &str) -> std::borrow::Cow<'_, str> {
 /// (e.g. `?email=alice@example.com&api_key=s3cr3t`) cannot strip `?` and leak trailing secrets;
 /// if `redact_url_userinfo` modifies the URL (e.g. `?` inside userinfo `user:p?ss@host/p?token=x`),
 /// runs query redaction once more on the redacted URL.
-pub(crate) fn redact_url_secrets(raw: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn redact_url_secrets(raw: &str) -> Cow<'_, str> {
     let q_first = redact_query_params(raw);
     match crate::config::redact_url_userinfo(q_first.as_ref()) {
-        std::borrow::Cow::Borrowed(_) => q_first,
-        std::borrow::Cow::Owned(userinfo_redacted) => {
-            std::borrow::Cow::Owned(redact_query_params(&userinfo_redacted).into_owned())
+        Cow::Borrowed(_) => q_first,
+        Cow::Owned(userinfo_redacted) => {
+            Cow::Owned(redact_query_params(&userinfo_redacted).into_owned())
         }
     }
 }
 
-fn decode_query_key_for_redaction(raw: &str) -> std::borrow::Cow<'_, str> {
+/// Redact a header value for the access log. Headers that hold one URL are handled as such; in all
+/// others, for example `User-Agent`, only the URLs within the text are, so that the rest stays
+/// readable and searchable.
+pub(crate) fn redact_header_value<'a>(name: &HeaderName, value: &'a str) -> Cow<'a, str> {
+    use http::header::{CONTENT_LOCATION, LOCATION, ORIGIN, REFERER};
+    let is_delimiter = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'');
+    let is_url = [REFERER, LOCATION, CONTENT_LOCATION, ORIGIN].contains(name)
+        || !value.contains("://") && !value.contains(is_delimiter);
+    if is_url {
+        return redact_url_secrets(value);
+    }
+    let mut out = String::new();
+    let mut changed = false;
+    for piece in value.split_inclusive(is_delimiter) {
+        let text = piece.trim_end_matches(is_delimiter);
+        let safe = if has_url_credentials(text) {
+            redact_url_secrets(text)
+        } else {
+            redact_query_params(text)
+        };
+        changed |= matches!(safe, Cow::Owned(_));
+        out.push_str(&safe);
+        out.push_str(&piece[text.len()..]);
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+/// Whether an `@` in `text` can belong to the credentials of a URL, and not to an e-mail address
+/// next to it as in `+http://host/bot;me@host`.
+fn has_url_credentials(text: &str) -> bool {
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let is_end = |c: char| matches!(c, '/' | '?' | '#' | ';' | ',' | '(' | ')');
+    text.match_indices("://").any(|(i, separator)| {
+        if text[..i].trim_end_matches(is_scheme).ends_with('@') {
+            return true;
+        }
+        let Some((before_at, _)) = text[i + separator.len()..].rsplit_once('@') else {
+            return false;
+        };
+        // `user@` or `user:pass@`, or a password that contains characters like `/`.
+        !before_at.contains(is_end)
+            || before_at.match_indices(':').any(|(colon, _)| {
+                let next = &before_at[colon + 1..];
+                let after_port = next.trim_start_matches(|c: char| c.is_ascii_digit());
+                let is_port = after_port.len() < next.len() && after_port.starts_with(is_end);
+                let is_scheme = next.starts_with("//")
+                    || before_at[..colon].to_ascii_lowercase().ends_with("mailto");
+                !is_port && !is_scheme
+            })
+    })
+}
+
+fn decode_query_key_for_redaction(raw: &str) -> Cow<'_, str> {
     if !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
-        return std::borrow::Cow::Borrowed(raw);
+        return Cow::Borrowed(raw);
     }
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -715,7 +772,7 @@ fn decode_query_key_for_redaction(raw: &str) -> std::borrow::Cow<'_, str> {
             }
         }
     }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn sanitize_log_path_and_query(path: &str, query: Option<&str>) -> String {
@@ -1160,6 +1217,88 @@ mod tests {
         assert_eq!(v["ClientHost"], "2001:db8::1");
         assert_eq!(v["ClientPort"], "54321");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_values_keep_their_text_and_hide_url_credentials() {
+        let redact = |name: &str, value: &str| {
+            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
+            redact_header_value(&name, value).into_owned()
+        };
+        for (name, unchanged) in [
+            ("user-agent", "sqlmap/1.7#stable (https://sqlmap.org)"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            ),
+            (
+                "user-agent",
+                "Bot/1.0 (+https://bot.example/info; bot@bot.example)",
+            ),
+            (
+                "user-agent",
+                "Bot/1.0 (+https://bot.example:8443/info;bot@bot.example)",
+            ),
+            (
+                "user-agent",
+                "Bot/1.0 (http://bot.example;mailto:bot@bot.example)",
+            ),
+            ("user-agent", "Bot (me@bot.example,http://bot.example)"),
+            ("link", "<https://app.example/a>; rel=\"next\", </b>; rel=x"),
+            ("location", "/login?next=https://app/"),
+            ("location", "/login?next=https://app/path"),
+            ("referer", "https://app.example/path?q=1#top"),
+        ] {
+            assert_eq!(redact(name, unchanged), unchanged, "{name}");
+        }
+        for (name, value, expected) in [
+            (
+                "referer",
+                "https://u:SECRET@app/x",
+                "https://[REDACTED]@app/x",
+            ),
+            (
+                "referer",
+                "https://u:SEC/RET@app/x",
+                "https://[REDACTED]@app/x",
+            ),
+            ("location", "https://SECRET@app/", "https://[REDACTED]@app/"),
+            (
+                "location",
+                "/login?next=https://u:SECRET@app/",
+                "/login?next=https://[REDACTED]@app/",
+            ),
+            (
+                "location",
+                "https://app/cb?code=SECRET&x=1",
+                "https://app/cb?code=[REDACTED]&x=1",
+            ),
+            (
+                "user-agent",
+                "Bot (+http://u:SECRET@bot.example/a; bot@bot.example)",
+                "Bot (+http://[REDACTED]@bot.example/a; bot@bot.example)",
+            ),
+            (
+                "user-agent",
+                "Bot u:SECRET@http://bot.example/ x",
+                "Bot [REDACTED]://bot.example/ x",
+            ),
+            (
+                "x-proxy",
+                "via http://u:SEC;RET@proxy:3128 now",
+                "via http://[REDACTED]@proxy:3128 now",
+            ),
+            (
+                "link",
+                "<https://SECRET@app/a?token=SECRET>; rel=next",
+                "<https://[REDACTED]@app/a?token=[REDACTED]>; rel=next",
+            ),
+            ("x-proxy", "u:SECRET@proxy:3128", "[REDACTED]@proxy:3128"),
+        ] {
+            let redacted = redact(name, value);
+            assert_eq!(redacted, expected, "{name}");
+            assert!(!redacted.contains("SECRET"));
+        }
     }
 
     #[test]

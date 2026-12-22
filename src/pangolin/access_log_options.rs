@@ -157,7 +157,7 @@ impl AccessLogOptions {
                             .collect::<Vec<_>>()
                             .join(", ");
                         // `Referer` / `Location` style URLs can carry session tokens.
-                        let safe = super::access_log::redact_url_secrets(&joined);
+                        let safe = super::access_log::redact_header_value(name, &joined);
                         super::access_log::truncate_log_field(&safe, MAX_HEADER_VALUE_BYTES)
                             .to_string()
                     }
@@ -226,7 +226,8 @@ mod tests {
         .unwrap()
         .clone();
         let mut req = HeaderMap::new();
-        req.insert("user-agent", "curl".parse().unwrap());
+        let agent = "Bot/1.0 (+https://bot.example/; me@bot.example)";
+        req.insert("user-agent", agent.parse().unwrap());
         req.insert("authorization", "Bearer hunter2".parse().unwrap());
         req.insert("x-auth-key", "hunter2".parse().unwrap());
         req.insert("apikey", "hunter2".parse().unwrap());
@@ -241,7 +242,7 @@ mod tests {
         assert_eq!(entry["ClientHost"], REDACTED);
         assert!(!entry.contains_key("RequestPath"));
         assert_eq!(entry["RouterName"], "r");
-        assert_eq!(entry["request_User-Agent"], "curl");
+        assert_eq!(entry["request_User-Agent"], agent);
         assert_eq!(entry["request_Authorization"], REDACTED);
         assert_eq!(entry["downstream_Set-Cookie"], REDACTED);
         assert!(!entry.contains_key("request_X-Noise"));

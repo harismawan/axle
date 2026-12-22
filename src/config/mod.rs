@@ -876,8 +876,12 @@ pub fn redact_url_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
         Some(idx) => url.split_at(idx + 3),
         None => ("", url),
     };
-    let scheme = prefix.strip_suffix("://");
-    if scheme.is_some_and(|s| !is_uri_scheme(s)) {
+    // Text such as `/login?next=https://host` or `${1}://host` has no scheme in front either, but
+    // credentials need an `@`, and a `:` if a part of them is on this side.
+    let scheme = prefix.strip_suffix("://").unwrap_or("http");
+    if !is_uri_scheme(scheme)
+        && (scheme.contains('@') || scheme.contains(':') && rest.contains('@'))
+    {
         prefix = "[REDACTED]://";
         if !rest.contains('@') {
             return std::borrow::Cow::Owned(format!("{prefix}{rest}"));

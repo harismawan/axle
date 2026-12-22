@@ -1427,6 +1427,10 @@ endpoints:
         "HTTP://Host",
         "x-y.z1://host",
         "host:8080/path",
+        "/login?next=https://app/",
+        "${1}://www.example.com/${2}",
+        "sqlmap/1.7#stable (https://sqlmap.org)",
+        "+http://www.google.com/bot.html",
         "",
     ] {
         assert_eq!(crate::config::redact_url_userinfo(valid), valid);
