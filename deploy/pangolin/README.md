@@ -20,6 +20,24 @@
 | Raw TCP & UDP Resources | Dynamic L4 TCP/UDP listener manager (hot-binds/unbinds ports without restart): `HostSNI`/`HostSNIRegexp`/`ClientIP`, TLS passthrough & termination (with per-route `tls.options`), TCP `ipAllowList`/`inFlightConn`, TCP/UDP `weighted` services, TCP `serversTransport` (`dialTimeout`, `dialKeepAlive`, `terminationDelay`, `tls` with `serverName`/`rootCAs`/`certificates`/`insecureSkipVerify` for `servers[].tls: true`), outbound HAProxy PROXY protocol v1/v2 (`pp-transport-v1`/`v2`), `--l4-bind-ip`, custom `--tcp-entrypoint`/`--udp-entrypoint` |
 | Traefik API, Health & Metrics | Read-only Traefik v3 REST API (`--traefik-api`, `--traefik-api-listen`, secret-redacted), `--ping-on-web` (`/ping`), Traefik-compatible Prometheus metrics (`--traefik-metrics` + `axle_traefik_metrics_overflow_total`), push exporters for the same metrics (`--metrics-statsd-*`, `--metrics-datadog-*`, `--metrics-influxdb2-*`, `--metrics-otlp-*` over OTLP/HTTP JSON, `--metrics-push-interval`), access log format/filters/fields (`--access-log-format`, `--access-log-status-codes`, `--access-log-min-duration`, `--access-log-retry-attempts`, `--access-log-field*`, `--access-log-header*`; credential headers are always redacted), per-router `observability` (`accessLogs`, `metrics`, `tracing`), and OpenTelemetry OTLP tracing (`--tracing-enabled`, `--tracing-endpoint`, `--tracing-protocol`, `--tracing-service-name`, `--tracing-sample-ratio`, `--tracing-trust-incoming`) |
 
+## Reusing Traefik's Static Config
+
+`--traefik-config=/etc/traefik/traefik_config.yml` translates Traefik's static file into the equivalent `axle pangolin` flags at startup. It covers `entryPoints` (addresses, middlewares, HTTP to HTTPS redirect, HTTP/3, trusted IPs, PROXY protocol, idle/write timeouts), `providers.http`/`file`, `certificatesResolvers`, `api`, `ping`, `log`, `accessLog`, `metrics`, `tracing`, `serversTransport`, and `core.defaultRuleSyntax`.
+
+- Precedence: explicit flags, then the imported file, then environment variables and defaults. List flags such as `--trusted-proxies` add to the imported values.
+- Settings without an Axle equivalent print a `warning: --traefik-config: ...` line on stderr. Review these once when migrating.
+- `forwardedHeaders.insecure` and `proxyProtocol.insecure` are never imported; name the proxies instead.
+- `serversTransport.insecureSkipVerify: true` is imported and disables upstream certificate verification globally, as in Traefik. Add `--verify-upstream-tls` to keep verification on.
+- Only YAML is supported, and changes need a restart.
+
+`--https-redirect` (also set by the import) only redirects hosts named by a router `Host`/`HostRegexp` rule; other hosts get `404`, so it cannot be used as an open redirect.
+
+## Not Supported
+
+- The Traefik dashboard UI (the read-only REST API is available).
+- Traefik's plugin runtime (Yaegi/WASM). Badger, CrowdSec, and GeoBlock are built in; middlewares using other plugins fail closed.
+- `zstd` compression, Redis Cluster for `rateLimit.redis`, `peerCertURI`/SPIFFE for TCP upstreams, the TCP `ALPN` matcher, and OTLP/gRPC metrics (use OTLP/HTTP).
+
 ## Upstream TLS Verification (Secure by Default)
 
 `axle pangolin` verifies upstream HTTPS certificates by default. If your Pangolin stack proxies to internal HTTPS backends using self-signed certificates:
@@ -29,7 +47,7 @@
 
 ## Quick Migration From Traefik
 
-1. In your Pangolin `docker-compose.yml`, replace the `traefik:` service with the `axle:` block from [docker-compose.yml](./docker-compose.yml).
+1. In your Pangolin `docker-compose.yml`, replace the `traefik:` service with the `axle:` block from [docker-compose.yml](./docker-compose.yml). Add `--traefik-config=/etc/traefik/traefik_config.yml` to carry over custom static settings.
 2. By default the compose snippet sets `user: "0:0"` (matching Traefik) so Axle can immediately bind ports `80`/`443` and import Traefik's `0600 root:root` `/letsencrypt/acme.json`. To run Axle as its default non-root distroless user (`65532:65532`), remove `user: "0:0"`, add `sysctls: ["net.ipv4.ip_unprivileged_port_start=0"]` to the `gerbil` service (whose network namespace Axle shares), and run `chown -R 65532:65532 ./config/letsencrypt`.
 3. On first startup, Axle automatically imports valid certificates from `/letsencrypt/acme.json` if present so existing Let's Encrypt certs continue serving immediately.
 4. Run `docker compose up -d axle`.

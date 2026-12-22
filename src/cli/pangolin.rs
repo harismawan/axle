@@ -1,5 +1,6 @@
 use super::common::{
-    extend_csv, parse_positive_duration, parse_socket_addr_cli, split_os_flag, CommonServerFlags,
+    extend_csv, parse_nonzero_port, parse_positive_duration, parse_socket_addr_cli, split_os_flag,
+    CommonServerFlags,
 };
 use axle::pangolin::access_log_options::{AccessLogFormat, AccessLogOptions, FieldMode};
 use axle::pangolin::metrics_export::{
@@ -14,6 +15,7 @@ Run Axle as a full drop-in Traefik replacement in a Pangolin DMZ
 Usage: axle pangolin [OPTIONS]
 
 Options:
+  --traefik-config <PATH>               Import Traefik's static traefik_config.yml (read at startup; other flags override it)
   --endpoint <URL>                      Pangolin traefik-config HTTP endpoint [default: $PANGOLIN_ENDPOINT or http://pangolin:3001/api/v1/traefik-config]
   --poll-interval <DURATION>            Config polling interval [default: 5s]
   --config-token <TOKEN>                Optional Bearer token for traefik-config [default: $TRAEFIK_CONFIG_TOKEN]
@@ -25,6 +27,9 @@ Options:
   --listen <IP:PORT>                    Primary HTTPS listener [default: 0.0.0.0:443]
   --http-listen <IP:PORT>               Plain-HTTP listener (redirects + ACME HTTP-01) [default: 0.0.0.0:80]
   --no-tls                              Run HTTP-only on --listen (disables TLS & ACME)
+  --https-redirect                      Redirect plain HTTP to HTTPS (ACME challenges and /ping stay reachable)
+  --https-redirect-port <PORT>          HTTPS port in redirect Location [default: omitted (443)]
+  --https-redirect-temporary            Use 307 instead of 308 for --https-redirect
   --http3                               Enable HTTP/3 (QUIC) on --listen UDP port and advertise Alt-Svc
   --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
   --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics, /ping
@@ -116,6 +121,7 @@ pub(crate) struct PangolinCliArgs {
     pub listen: String,
     pub http_listen: Option<String>,
     pub no_tls: bool,
+    pub https_redirect: Option<axle::config::HttpsRedirectConfig>,
     pub http3: bool,
     pub http3_advertised_port: Option<u16>,
     pub admin_listen: Option<String>,
@@ -551,9 +557,44 @@ fn resolve_dns_provider(
     }
 }
 
+const MAX_TRAEFIK_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Expand `--traefik-config` into flags placed before the explicit ones, so the latter win.
+fn expand_traefik_config(args: Vec<OsString>) -> Result<Vec<OsString>, i32> {
+    let mut path: Option<OsString> = None;
+    for (i, arg) in args.iter().enumerate() {
+        let (flag, inline) = split_os_flag(arg);
+        if flag == "--traefik-config" {
+            path = inline.or_else(|| args.get(i + 1).cloned());
+        }
+    }
+    let Some(path) = path.map(PathBuf::from) else {
+        return Ok(args);
+    };
+    let fail = |e: String| {
+        eprintln!("error: --traefik-config '{}': {e}", path.display());
+        2
+    };
+    let bytes =
+        axle::pangolin::static_config::read_static_config_file(&path, MAX_TRAEFIK_CONFIG_BYTES)
+            .map_err(fail)?;
+    let import =
+        axle::pangolin::static_config::import_traefik_static_config(&bytes).map_err(fail)?;
+    for warning in &import.warnings {
+        eprintln!("warning: --traefik-config: {warning}");
+    }
+    Ok(import
+        .args
+        .into_iter()
+        .map(OsString::from)
+        .chain(args)
+        .collect())
+}
+
 pub(super) fn parse_pangolin_flags(
-    mut args: impl Iterator<Item = OsString>,
+    args: impl Iterator<Item = OsString>,
 ) -> Result<PangolinCliArgs, i32> {
+    let mut args = expand_traefik_config(args.collect())?.into_iter();
     let mut common = CommonServerFlags::new("0.0.0.0:443");
     let mut endpoint = std::env::var("PANGOLIN_ENDPOINT")
         .ok()
@@ -573,6 +614,9 @@ pub(super) fn parse_pangolin_flags(
     let mut dashboard_api_url = "http://pangolin:3000".to_string();
     let mut http_listen: Option<String> = Some("0.0.0.0:80".to_string());
     let mut no_tls = false;
+    let mut https_redirect = false;
+    let mut https_redirect_port = None;
+    let mut https_redirect_temporary = false;
     let mut http3 = false;
     let mut ping_on_web = false;
     let mut traefik_api = false;
@@ -640,6 +684,14 @@ pub(super) fn parse_pangolin_flags(
         }
         if arg == "--no-tls" {
             no_tls = true;
+            continue;
+        }
+        if arg == "--https-redirect" {
+            https_redirect = true;
+            continue;
+        }
+        if arg == "--https-redirect-temporary" {
+            https_redirect_temporary = true;
             continue;
         }
         if arg == "--http3" {
@@ -717,6 +769,13 @@ pub(super) fn parse_pangolin_flags(
         }
 
         match flag {
+            "--traefik-config" => {
+                next_os_val("--traefik-config")?;
+            }
+            "--https-redirect-port" => {
+                let v = next_val("--https-redirect-port")?;
+                https_redirect_port = Some(parse_nonzero_port("--https-redirect-port", &v)?);
+            }
             "--endpoint" => endpoint = next_val("--endpoint")?,
             "--poll-interval" => {
                 let v = next_val("--poll-interval")?;
@@ -867,6 +926,23 @@ pub(super) fn parse_pangolin_flags(
         http_listen = None;
     }
 
+    if (https_redirect_port.is_some() || https_redirect_temporary) && !https_redirect {
+        eprintln!(
+            "error: --https-redirect-port and --https-redirect-temporary require --https-redirect"
+        );
+        return Err(2);
+    }
+    if https_redirect && http_listen.is_none() {
+        eprintln!("error: --https-redirect requires TLS and a plain-HTTP --http-listen");
+        return Err(2);
+    }
+    let https_redirect = https_redirect.then(|| axle::config::HttpsRedirectConfig {
+        enabled: true,
+        status_code: if https_redirect_temporary { 307 } else { 308 },
+        port: https_redirect_port,
+        exclude_paths: vec!["/.well-known/acme-challenge/".to_string()],
+    });
+
     let (parsed_listen, parsed_http_listen, parsed_admin_listen) =
         common.validate_common(http_listen.as_deref())?;
 
@@ -979,6 +1055,7 @@ pub(super) fn parse_pangolin_flags(
         listen: common.listen,
         http_listen,
         no_tls,
+        https_redirect,
         http3,
         http3_advertised_port: common.http3_advertised_port,
         admin_listen: common.admin_listen,

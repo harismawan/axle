@@ -367,6 +367,7 @@ async fn main() -> ExitCode {
                 max_body_bytes: cli.max_body_bytes,
                 idle_timeout: cli.idle_timeout,
                 write_timeout: cli.write_timeout,
+                https_redirect: cli.https_redirect,
                 http3: cli.http3 && !cli.no_tls,
                 http3_advertised_port: cli.http3_advertised_port,
                 proxy_protocol: cli.proxy_protocol,
@@ -833,6 +834,59 @@ mod tests {
                 parse_cli_from(os(&["pangolin", bad])),
                 Err(2),
                 "expected failure for {bad}"
+            );
+        }
+        // --traefik-config supplies defaults that explicit flags override
+        let static_cfg =
+            std::env::temp_dir().join(format!("axle_traefik_static_{}.yml", std::process::id()));
+        std::fs::write(
+            &static_cfg,
+            r#"
+entryPoints:
+  web:
+    address: ":80"
+    http: {redirections: {entryPoint: {to: websecure}}}
+  websecure:
+    address: ":8443"
+    http3: {}
+    forwardedHeaders: {trustedIPs: [10.0.0.0/8]}
+  ssh: {address: ":2222"}
+providers: {http: {endpoint: "http://pangolin:3001/x", pollInterval: 7}}
+certificatesResolvers: {le: {acme: {email: a@example.com, storage: /le/acme.json, httpChallenge: {}}}}
+accessLog: {filePath: /tmp/a.log, format: json, fields: {headers: {names: {User-Agent: keep}}}}
+log: {level: DEBUG}
+"#,
+        )
+        .unwrap();
+        let import_flag = format!("--traefik-config={}", static_cfg.display());
+        match parse_cli_from(os(&["pangolin", "--log-level=warn", &import_flag]))
+            .expect("valid Traefik static config")
+        {
+            Commands::Pangolin(p) => {
+                assert_eq!(p.listen, "0.0.0.0:8443");
+                assert_eq!(p.endpoint, "http://pangolin:3001/x");
+                assert_eq!(p.poll_interval, std::time::Duration::from_secs(7));
+                assert_eq!(p.trusted_proxies, vec!["10.0.0.0/8"]);
+                assert_eq!(p.tcp_entrypoints.get("ssh"), Some(&2222));
+                assert_eq!(p.log_level, "warn", "explicit flags win in any position");
+                assert!(p.http3);
+                let redirect = p.https_redirect.unwrap();
+                assert_eq!((redirect.status_code, redirect.port), (308, Some(8443)));
+                assert_eq!(p.acme_storage, std::path::Path::new("/le"));
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&static_cfg);
+        for bad in [
+            &["pangolin", "--traefik-config=/nonexistent.yml"][..],
+            &["pangolin", "--traefik-config"][..],
+            &["pangolin", "--https-redirect", "--no-tls"][..],
+            &["pangolin", "--https-redirect-port=8443"][..],
+        ] {
+            assert_eq!(
+                parse_cli_from(os(bad)),
+                Err(2),
+                "expected failure for {bad:?}"
             );
         }
         // Ephemeral port 0 listeners must not falsely collide

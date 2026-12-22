@@ -49,6 +49,7 @@ services:
       - --admin-listen=127.0.0.1:9090
       - --acme-storage=/letsencrypt
       # Optional features:
+      # - --traefik-config=/etc/traefik/traefik_config.yml  # import Traefik static settings
       # - --http3
       # - --access-log-file=/var/log/axle/access.log
       # - --traefik-api
