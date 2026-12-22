@@ -1367,6 +1367,21 @@ fn redact_url_userinfo_handles_unencoded_delimiters_in_password() {
             "p/ss?123",
             "redis://[REDACTED]@redis.internal:6379",
         ),
+        (
+            "admin:secret-pw@http://host:8080/path",
+            "secret-pw",
+            "[REDACTED]://host:8080/path",
+        ),
+        (
+            "admin:secret-pw@http://u:other@host",
+            "secret-pw",
+            "[REDACTED]://[REDACTED]@host",
+        ),
+        (
+            "u:a://secret-pw@host/path",
+            "secret-pw",
+            "[REDACTED]://[REDACTED]@host/path",
+        ),
     ];
 
     for (raw, secret, expected) in cases {
@@ -1405,6 +1420,16 @@ endpoints:
             err.contains("[REDACTED]"),
             "validation error should include [REDACTED]: {err}"
         );
+    }
+    for valid in [
+        "http://host/path?email=1",
+        "unix+http://host",
+        "HTTP://Host",
+        "x-y.z1://host",
+        "host:8080/path",
+        "",
+    ] {
+        assert_eq!(crate::config::redact_url_userinfo(valid), valid);
     }
 }
 

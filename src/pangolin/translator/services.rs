@@ -484,21 +484,17 @@ use crate::util::{gcd_u128, lcm_u128};
 
 /// Hide credentials, the query and the fragment of a rejected server URL.
 fn redact_server_url(url: &str) -> String {
-    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-    if scheme.is_some_and(|s| !s.bytes().all(|b| b.is_ascii_alphanumeric())) {
-        return "[REDACTED]".into();
-    }
+    use crate::config::redact_url_userinfo;
     let Some(i) = url.find(['?', '#']) else {
-        return crate::config::redact_url_userinfo(url).into_owned();
+        return redact_url_userinfo(url).into_owned();
     };
     // With an `@` after it, this may be the query or a character of the password.
     if url[i..].contains('@') {
-        return match scheme {
-            Some(scheme) => format!("{scheme}://[REDACTED]"),
-            None => "[REDACTED]".into(),
-        };
+        let redacted = redact_url_userinfo(url);
+        let scheme = redacted.split_once("[REDACTED]@").map_or("", |(s, _)| s);
+        return format!("{scheme}[REDACTED]");
     }
-    let before = crate::config::redact_url_userinfo(&url[..i]);
+    let before = redact_url_userinfo(&url[..i]);
     format!("{before}{}[REDACTED]", &url[i..=i])
 }
 
@@ -1498,12 +1494,18 @@ mod tests {
                 "http://u:SEC?RET@10.0.0.5/a?key=SECRET",
                 "http://[REDACTED]",
             ),
-            ("admin:SECRET@http://10.0.0.5", "[REDACTED]"),
-            ("admin:SECRET@http://10.0.0.5?key=SECRET", "[REDACTED]"),
-            ("admin:SECRET@http://10.0.0.5/?x=a@b", "[REDACTED]"),
+            ("admin:SECRET@http://10.0.0.5", "[REDACTED]://10.0.0.5"),
+            (
+                "admin:SECRET@http://10.0.0.5?key=SECRET",
+                "[REDACTED]://10.0.0.5?[REDACTED]",
+            ),
+            (
+                "admin:SECRET@http://10.0.0.5/?x=a@b",
+                "[REDACTED]://[REDACTED]",
+            ),
             ("u:SECRET@host/a", "[REDACTED]@host/a"),
             ("u:SECRET@host?x=a@b", "[REDACTED]"),
-            ("u:SECRET@x://host?x=a@b", "[REDACTED]"),
+            ("u:SECRET@x://host?x=a@b", "[REDACTED]://[REDACTED]"),
         ] {
             assert_eq!(redact_server_url(url), logged, "{url}");
         }

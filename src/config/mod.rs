@@ -860,14 +860,29 @@ impl std::fmt::Debug for ClusterRedisConfig {
     }
 }
 
+/// RFC 3986 section 3.1.
+fn is_uri_scheme(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 /// Redact any `userinfo@` segment in a URI so embedded credentials are never
 /// exposed in logs, validation errors, or `Debug` output — even when an
-/// unencoded `/`, `?`, `#`, or `@` appears inside the password.
+/// unencoded `/`, `?`, `#`, or `@` appears inside the password, or when they
+/// were written before the scheme (`user:pass@http://host`).
 pub fn redact_url_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
-    let (prefix, rest) = match url.find("://") {
-        Some(idx) => (&url[..idx + 3], &url[idx + 3..]),
+    let (mut prefix, rest) = match url.find("://") {
+        Some(idx) => url.split_at(idx + 3),
         None => ("", url),
     };
+    let scheme = prefix.strip_suffix("://");
+    if scheme.is_some_and(|s| !is_uri_scheme(s)) {
+        prefix = "[REDACTED]://";
+        if !rest.contains('@') {
+            return std::borrow::Cow::Owned(format!("{prefix}{rest}"));
+        }
+    }
     if let Some(at_idx) = rest.rfind('@') {
         std::borrow::Cow::Owned(format!("{prefix}[REDACTED]{}", &rest[at_idx..]))
     } else {
