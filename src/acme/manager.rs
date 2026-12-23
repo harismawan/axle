@@ -355,6 +355,8 @@ pub struct AcmeManager {
     on_tls_updated: RwLock<Option<PerHostTlsCallback>>,
     orders_ok: AtomicU64,
     orders_err: AtomicU64,
+    /// An export that failed at startup, for the worker.
+    due_export: Mutex<Option<DueExport>>,
 }
 
 impl AcmeManager {
@@ -437,12 +439,9 @@ impl AcmeManager {
         tls_holder: TlsAcceptorHolder,
     ) -> std::io::Result<Arc<Self>> {
         // None of this is read again later, so wait for storage that is slow to come up.
-        const PATIENCE: Duration = match cfg!(test) {
-            true => Duration::from_secs(1),
-            false => Duration::from_secs(60),
-        };
-        let (storage, initial_certs) =
-            storage::retry_for(PATIENCE, || Self::load_stored_certs(&cfg))?;
+        let (storage, initial_certs) = storage::retry_for(storage::PATIENCE_AT_STARTUP, || {
+            Self::load_stored_certs(&cfg)
+        })?;
 
         let mgr = Arc::new(Self {
             cfg,
@@ -463,17 +462,19 @@ impl AcmeManager {
             on_tls_updated: RwLock::new(None),
             orders_ok: AtomicU64::new(0),
             orders_err: AtomicU64::new(0),
+            due_export: Mutex::default(),
         });
         if mgr.cfg.tls_enabled {
             mgr.rebuild_tls_acceptor();
-            mgr.sync_traefik_acme_json_blocking();
+            let mut is_exported = mgr.sync_traefik_acme_json_blocking();
             if mgr.cfg.enabled && mgr.has_active_acme_certs() {
                 let saved_kid = mgr
                     .storage
                     .as_ref()
                     .and_then(|s| s.load_account_meta())
                     .map(|m| m.kid);
-                mgr.maybe_export_traefik_acme(saved_kid.as_deref());
+                is_exported &= mgr.maybe_export_traefik_acme(saved_kid.as_deref());
+                *mgr.due_export.lock() = (!is_exported).then(|| DueExport::now(saved_kid));
             }
         }
         Ok(mgr)
@@ -525,36 +526,57 @@ impl AcmeManager {
             .unwrap_or_else(|| "letsencrypt".to_string())
     }
 
-    fn sync_traefik_acme_json_blocking(&self) {
+    /// Tells whether it succeeded, or there was nothing to do.
+    fn sync_traefik_acme_json_blocking(&self) -> bool {
         let Some(ref storage) = self.storage else {
-            return;
+            return true;
         };
         let active_acme = self.snapshot_active_acme_certs();
         if active_acme.is_empty() {
-            return;
+            return true;
         }
         let acme_json_path = storage.dir().join("acme.json");
         let refs: Vec<&StoredCert> = active_acme.iter().collect();
-        if let Err(e) = storage.sync_traefik_acme_json(&acme_json_path, &refs) {
+        let synced = storage.sync_traefik_acme_json(&acme_json_path, &refs);
+        if let Err(e) = &synced {
             warn!(
                 path = %acme_json_path.display(),
                 error = %e,
                 "failed to sync ACME certificates to Traefik acme.json"
             );
         }
+        synced.is_ok()
     }
 
-    async fn sync_and_export_traefik_acme_async(&self, account_kid: Option<String>) {
+    /// Bring `acme.json` files up to date if that is due, and set when to try it again if it fails.
+    async fn export_if_due(&self, due: &mut Option<DueExport>) {
+        let Some(DueExport { at, delay, kid }) = due else {
+            return;
+        };
+        if Instant::now() < *at {
+            return;
+        }
+        if self.sync_and_export_traefik_acme_async(kid.clone()).await {
+            *due = None;
+        } else {
+            *delay = (*delay * 2).clamp(FAILURE_BACKOFF_INITIAL, FAILURE_BACKOFF_MAX);
+            *at = Instant::now() + *delay;
+        }
+    }
+
+    /// Tells whether everything succeeded.
+    async fn sync_and_export_traefik_acme_async(&self, account_kid: Option<String>) -> bool {
         let storage = self.storage.clone();
         let export_path = self.cfg.export_traefik_acme.clone();
         if storage.is_none() && export_path.is_none() {
-            return;
+            return true;
         }
         let active_acme = self.snapshot_active_acme_certs();
         let default_res = self.default_export_resolver_name();
         let email = self.cfg.email.clone();
         let res = tokio::task::spawn_blocking(move || {
             let refs: Vec<&StoredCert> = active_acme.iter().collect();
+            let mut is_complete = true;
             let storage_acme_path = storage.as_ref().map(|st| st.dir().join("acme.json"));
             let export_same_as_storage = match (&storage_acme_path, &export_path) {
                 (Some(sp), Some(ep)) => paths_equivalent(sp, ep),
@@ -575,10 +597,11 @@ impl AcmeManager {
                                 error = %e,
                                 "failed to sync/export ACME certificates to Traefik acme.json"
                             );
+                            is_complete = false;
                         }
                     }
                 }
-                return;
+                return is_complete;
             }
             if let (Some(st), Some(ref acme_path)) = (&storage, &storage_acme_path) {
                 if !refs.is_empty() {
@@ -588,6 +611,7 @@ impl AcmeManager {
                             error = %e,
                             "failed to sync ACME certificates to Traefik acme.json"
                         );
+                        is_complete = false;
                     }
                 }
             }
@@ -609,21 +633,25 @@ impl AcmeManager {
                         error = %e,
                         "failed to export ACME certificates to Traefik acme.json"
                     );
+                    is_complete = false;
                 }
             }
+            is_complete
         })
         .await;
-        if let Err(e) = res {
+        res.unwrap_or_else(|e| {
             warn!(
                 error = %e,
                 "blocking task panicked while syncing/exporting Traefik acme.json"
             );
-        }
+            false
+        })
     }
 
-    fn maybe_export_traefik_acme(&self, account_kid: Option<&str>) {
+    /// Tells whether it succeeded, or there was nothing to do.
+    fn maybe_export_traefik_acme(&self, account_kid: Option<&str>) -> bool {
         let Some(ref export_path) = self.cfg.export_traefik_acme else {
-            return;
+            return true;
         };
         let active_acme = self.snapshot_active_acme_certs();
         if active_acme.is_empty() && export_path.exists() {
@@ -631,17 +659,18 @@ impl AcmeManager {
                 path = %export_path.display(),
                 "skipping Traefik acme.json export with zero active ACME certs to preserve existing file"
             );
-            return;
+            return true;
         }
         let default_res = self.default_export_resolver_name();
         let active_refs: Vec<&StoredCert> = active_acme.iter().collect();
-        match export_traefik_acme_json(
+        let exported = export_traefik_acme_json(
             export_path,
             &default_res,
             &self.cfg.email,
             account_kid,
             &active_refs,
-        ) {
+        );
+        match &exported {
             Ok(()) => {
                 info!(
                     path = %export_path.display(),
@@ -657,6 +686,7 @@ impl AcmeManager {
                 );
             }
         }
+        exported.is_ok()
     }
 
     pub fn set_per_host_tls_callback<F>(&self, cb: F)
@@ -1299,6 +1329,7 @@ impl AcmeManager {
 
         let mut client: Option<AcmeClient> = None;
         let mut ignore_saved_kid = false;
+        let mut export = self.due_export.lock().take();
         let mut init_backoff: Option<(Instant, Duration)> = None;
         let mut account_reset_backoff: Option<Duration> = None;
         let mut backoff: HashMap<DesiredCertOrder, (Instant, Duration)> = HashMap::new();
@@ -1627,10 +1658,7 @@ impl AcmeManager {
                         if rebuild_due {
                             self.rebuild_after_issuance().await;
                         }
-                        self.sync_and_export_traefik_acme_async(Some(
-                            acme.account_kid().to_string(),
-                        ))
-                        .await;
+                        export = Some(DueExport::now(Some(acme.account_kid().to_string())));
                     } else if !account_missing {
                         account_reset_backoff = None;
                     }
@@ -1646,9 +1674,13 @@ impl AcmeManager {
                 }
             }
 
+            self.export_if_due(&mut export).await;
             let init_is_failing = had_pending && client.is_none();
             let init_retry = init_backoff.filter(|_| init_is_failing);
-            let sleep = self.sleep_time(&backoff, init_retry.map(|(retry_at, _)| retry_at));
+            let mut sleep = self.sleep_time(&backoff, init_retry.map(|(retry_at, _)| retry_at));
+            if let Some(export) = &export {
+                sleep = sleep.min(export.at.saturating_duration_since(Instant::now()));
+            }
 
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -1656,6 +1688,25 @@ impl AcmeManager {
                 _ = renewal_tick.tick() => {}
                 _ = tokio::time::sleep(sleep) => {}
             }
+        }
+    }
+}
+
+/// Certificates that have to be written to `acme.json` files.
+struct DueExport {
+    at: Instant,
+    /// How long the last try was put off.
+    delay: Duration,
+    /// The ACME account, if known.
+    kid: Option<String>,
+}
+
+impl DueExport {
+    fn now(kid: Option<String>) -> Self {
+        Self {
+            at: Instant::now(),
+            delay: Duration::ZERO,
+            kid,
         }
     }
 }
@@ -1813,6 +1864,56 @@ mod tests {
         assert_eq!(*seen.lock(), [before]);
         let after = live();
         assert!(after.0 != before.0 && after.1 == before.1 + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// For example at the next issuance, weeks after the storage was gone and back.
+    #[tokio::test]
+    async fn files_that_are_read_rarely_are_read_at_once_after_an_outage() {
+        use crate::core::storage::hold;
+        let (manager, dir) = manager("rare", 5 * HOUR, &[]);
+        let stored = manager.storage.clone().unwrap();
+        let key = stored
+            .load_or_create_account_key()
+            .unwrap()
+            .jwk_thumbprint();
+        let meta = StoredAccountMeta {
+            directory_url: "https://acme.example.com".into(),
+            email: String::new(),
+            kid: "kid".into(),
+            jwk_thumbprint: key.clone(),
+        };
+        stored.save_account_meta(&meta).unwrap();
+        let acme_json = dir.join("acme.json");
+        std::fs::write(&acme_json, "{}").unwrap();
+
+        let held = hold::hold(&dir);
+        let failed = stored.load_or_create_account_key().err().unwrap();
+        assert!(failed.contains("does not answer"), "{failed}");
+        assert!(stored.load_account_meta().is_none());
+        let mut export = Some(DueExport::now(None));
+        manager.export_if_due(&mut export).await;
+        let retry = export.as_ref().expect("it is tried again");
+        assert_eq!(retry.delay, FAILURE_BACKOFF_INITIAL);
+        let exported = || std::fs::read_to_string(&acme_json).unwrap();
+        assert_eq!(exported(), "{}");
+        // Nobody reads any of them for a long time.
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while hold::blocked_threads(&dir) > 0 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let loaded = stored.load_or_create_account_key().unwrap();
+        assert_eq!(loaded.jwk_thumbprint(), key);
+        assert_eq!(stored.load_account_meta().unwrap().kid, "kid");
+        manager.export_if_due(&mut export).await;
+        assert_eq!(exported(), "{}", "not due yet");
+        export.as_mut().unwrap().at = Instant::now();
+        manager.export_if_due(&mut export).await;
+        assert!(export.is_none());
+        assert!(exported().contains("a.example.com"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

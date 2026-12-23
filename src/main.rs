@@ -5,7 +5,7 @@ mod cli;
 use arc_swap::ArcSwap;
 use axle::config::GatewayConfig;
 use axle::proxy::l7::GatewayState;
-use axle::server::{build_tls_acceptor, run_server_thread_per_core};
+use axle::server::{build_tls_acceptor, run_server_thread_per_core, wait_for_storage};
 #[cfg(unix)]
 use axle::server::{reload_state_from_file_with_tls, TlsAcceptorHolder};
 use axle::telemetry::init_logging_and_tracing;
@@ -147,7 +147,7 @@ async fn main() -> ExitCode {
             }
         },
         Commands::Run { config } => {
-            let cfg = match GatewayConfig::from_file(&config) {
+            let cfg = match wait_for_storage(|| GatewayConfig::from_file(&config)) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("ERROR: {e}");
@@ -168,7 +168,7 @@ async fn main() -> ExitCode {
             // parsed by the acceptor is passed directly into `GatewayState` (eliminates startup
             // duplicate-read TOCTOU races that could permanently return 421 until SIGHUP).
             let tls_acceptor = match &cfg.server.tls {
-                Some(tls_cfg) => match build_tls_acceptor(tls_cfg) {
+                Some(tls_cfg) => match wait_for_storage(|| build_tls_acceptor(tls_cfg)) {
                     Ok(a) => Some(a),
                     Err(e) => {
                         log_fatal_error(&telemetry_guard, "TLS configuration error", &e);
@@ -183,10 +183,9 @@ async fn main() -> ExitCode {
                 .as_ref()
                 .map(|a| axle::tls::listener_mtls_policy_hash_for_config(a.config()));
 
-            let state = match GatewayState::from_config_with_listener_policy_hash(
-                &cfg,
-                startup_mtls_hash,
-            ) {
+            let state = match wait_for_storage(|| {
+                GatewayState::from_config_with_listener_policy_hash(&cfg, startup_mtls_hash)
+            }) {
                 Ok(s) => s,
                 Err(e) => {
                     log_fatal_error(&telemetry_guard, "gateway state initialization failed", &e);
@@ -282,16 +281,16 @@ async fn main() -> ExitCode {
                 ctrl_cfg.enable_https_redirect(cli.https_redirect_port);
             }
 
-            let kube_client =
-                match axle::k8s::client::KubeClient::discover(ctrl_cfg.kubeconfig.as_deref()) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        log_fatal_error(&telemetry_guard, "Kubernetes client discovery failed", &e);
-                        let _ =
-                            tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
-                        return ExitCode::FAILURE;
-                    }
-                };
+            let kube_client = match wait_for_storage(|| {
+                axle::k8s::client::KubeClient::discover(ctrl_cfg.kubeconfig.as_deref())
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    log_fatal_error(&telemetry_guard, "Kubernetes client discovery failed", &e);
+                    let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
+                    return ExitCode::FAILURE;
+                }
+            };
 
             let safe_api_server = axle::config::redact_configured_url(kube_client.base_url());
             info!(

@@ -1187,12 +1187,15 @@ fn recovered_databases(failed: &mut FailedFiles, current: &WatchedFiles) -> Vec<
         if current.get(file) != Some(&Some(*digest)) || Instant::now() < *retry_at {
             continue;
         }
+        let limit = crate::middleware::geoblock::MAX_MMDB_FILE_BYTES;
+        match crate::util::read_bounded_regular_file(path, "databaseFilePath", limit, true) {
+            Ok(_) => recovered.push(file.clone()),
+            // Blocked, so nothing has been tried that would have to wait for the next interval.
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(_) => {}
+        }
         *interval = (*interval * 2).min(LAST_RETRY);
         *retry_at = Instant::now() + *interval;
-        let limit = crate::middleware::geoblock::MAX_MMDB_FILE_BYTES;
-        if crate::util::read_bounded_regular_file(path, "databaseFilePath", limit, true).is_ok() {
-            recovered.push(file.clone());
-        }
     }
     recovered
 }
@@ -2519,6 +2522,30 @@ mod tests {
             let watched = collect_watched_local_files(&cfg, &TraefikDynamicConfig::default());
             assert_eq!(watched.len(), 3);
         }
+    }
+
+    #[test]
+    fn a_blocked_database_does_not_wait_for_another_interval() {
+        let files = Files::new("blocked_database");
+        files.write("geo", "x");
+        let file = WatchedLocalFile::MetadataStamp(files.path("geo"));
+        let digest = file.digest().unwrap();
+        let current = WatchedFiles::from([(file.clone(), Some(digest))]);
+        let due = (Instant::now(), FIRST_RETRY);
+        let mut failed = FailedFiles::from([((file.clone(), digest), due)]);
+        let held = files.hold("geo");
+        for _ in 0..3 {
+            assert!(recovered_databases(&mut failed, &current).is_empty());
+            assert!(failed.values().all(|retry| *retry == due), "still due");
+        }
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while recovered_databases(&mut failed, &current).is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(failed.values().all(|(at, _)| *at > due.0));
+        let _ = std::fs::remove_dir_all(&files.0);
     }
 
     #[test]

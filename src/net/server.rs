@@ -922,12 +922,17 @@ pub fn reload_state_from_file_with_tls(
     tls_holder: Option<&ArcSwap<Option<TlsAcceptor>>>,
     path: &Path,
 ) -> Result<Vec<&'static str>, crate::config::ConfigError> {
-    // Files that were blocked before may only have to be tried again. Nobody else does that here.
-    const PATIENCE: Duration = Duration::from_secs(2);
-    crate::core::storage::retry_for(PATIENCE, || {
+    use crate::core::storage::{retry_for, PATIENCE_OF_RARE_READERS};
+    retry_for(PATIENCE_OF_RARE_READERS, || {
         let new_cfg = GatewayConfig::from_file(path)?;
         reload_state_from_config_with_tls(holder, tls_holder, &new_cfg)
     })
+}
+
+/// Repeat `load` for up to a minute while files that it reads are on storage that does not answer, which
+/// may just be slow to come up.
+pub fn wait_for_storage<T, E>(load: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    crate::core::storage::retry_for(crate::core::storage::PATIENCE_AT_STARTUP, load)
 }
 
 /// Reload a parsed `GatewayConfig` into an existing `ArcSwap<GatewayState>`, preserving metrics.
@@ -2753,6 +2758,23 @@ mod tests {
         assert_eq!(*in_use.lock(), [old]);
         assert_ne!(hash((*tls.load_full()).as_ref().unwrap()), old);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_waits_for_storage_that_is_slow_to_come_up() {
+        use crate::core::storage::hold;
+        let path = std::env::temp_dir().join(format!("axle_slow_start_{}", std::process::id()));
+        std::fs::write(&path, "version: 1\nendpoints: []\n").unwrap();
+        let load = || crate::config::GatewayConfig::from_file(&path).map_err(|e| e.to_string());
+        let expected = load().err();
+        let held = hold::hold(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(wait_for_storage(load).err(), expected);
+        release.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -138,12 +138,7 @@ impl AcmeStorage {
     pub fn load_or_create_account_key(&self) -> Result<P256Key, String> {
         let _lock = acquire_dir_lock(&self.dir);
         let path = self.dir.join("account.key");
-        match crate::util::read_bounded_regular_file(
-            &path,
-            "ACME account key",
-            MAX_TLS_FILE_BYTES as u64,
-            true,
-        ) {
+        match read_account_file(&path, "ACME account key") {
             Ok(raw) => {
                 let pem = ZeroizingBytes::new(raw);
                 return P256Key::from_pkcs8_pem(&pem);
@@ -255,13 +250,7 @@ impl AcmeStorage {
 
     pub fn load_account_meta(&self) -> Option<StoredAccountMeta> {
         let path = self.dir.join("account.json");
-        let bytes = crate::util::read_bounded_regular_file(
-            &path,
-            "ACME account metadata",
-            MAX_TLS_FILE_BYTES as u64,
-            true,
-        )
-        .ok()?;
+        let bytes = read_account_file(&path, "ACME account metadata").ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
@@ -848,10 +837,17 @@ fn build_traefik_cert_entry(
     })
 }
 
+fn read_account_file(path: &Path, label: &str) -> std::io::Result<Vec<u8>> {
+    let limit = MAX_TLS_FILE_BYTES as u64;
+    let read = || crate::util::read_bounded_regular_file(path, label, limit, true);
+    storage::retry_for(storage::PATIENCE_OF_RARE_READERS, read)
+}
+
 /// Open `path` directly without following symlinks or blocking on FIFOs/device nodes, verify it is
 /// a regular file, and read up to `max_bytes`. Returns `Ok(None)` when `path` does not exist.
 fn read_regular_file_capped(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
-    match crate::util::read_bounded_regular_file(path, "acme.json", max_bytes, false) {
+    let read = || crate::util::read_bounded_regular_file(path, "acme.json", max_bytes, false);
+    match storage::retry_for(storage::PATIENCE_OF_RARE_READERS, read) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),

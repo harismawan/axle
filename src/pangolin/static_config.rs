@@ -204,9 +204,9 @@ pub fn read_static_config_file(path: &std::path::Path, max_bytes: u64) -> Result
     {
         return Err("TOML is not supported; convert the file to YAML".into());
     }
-    let bytes =
-        crate::util::read_bounded_regular_file(path, "Traefik static config", max_bytes, true)
-            .map_err(|e| e.to_string())?;
+    let label = "Traefik static config";
+    let read = || crate::util::read_bounded_regular_file(path, label, max_bytes, true);
+    let bytes = crate::server::wait_for_storage(read).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())
 }
 

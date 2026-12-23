@@ -22,10 +22,21 @@ use tracing::{info, warn};
 static STORAGE: LazyLock<Storage> = LazyLock::new(|| Storage {
     patience: Duration::from_secs(10),
     short_patience: Duration::from_millis(250),
+    max_hanging: 512,
+    max_hanging_with_retries: 384,
     state: Mutex::default(),
     #[cfg(test)]
     pause_giving_up: Duration::ZERO,
 });
+
+/// For [`retry_for`] in a caller that reads a file only once in a while. The file may still count as
+/// blocked since the last time, and only this call shows that it is not any more.
+pub(crate) const PATIENCE_OF_RARE_READERS: Duration = Duration::from_secs(2);
+/// For [`retry_for`] at startup, when storage may be slow to come up.
+pub(crate) const PATIENCE_AT_STARTUP: Duration = match cfg!(test) {
+    true => Duration::from_secs(1),
+    false => Duration::from_secs(60),
+};
 
 /// How long one pass may wait in total for files that are given up.
 const PATIENCE_PER_PASS: Duration = Duration::from_secs(60);
@@ -36,17 +47,18 @@ const SLOWEST_ERROR: Duration = Duration::from_secs(1);
 /// While an attempt hangs, the next one is made after this time, which doubles with each that hangs.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LAST_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
-/// Limits for attempts that hang. With these intervals, those of one file last for about a week. The
-/// further attempts for files stop earlier, so that they never keep another file from being read.
+/// With these intervals, the attempts for one file last for about a week.
 const MAX_HANGING_PER_FILE: usize = 18;
-const MAX_HANGING_WITH_RETRIES: usize = 384;
-const MAX_HANGING: usize = 512;
 
 struct Storage {
     /// How long to wait for a file without any progress.
     patience: Duration,
     /// The same after one was given up in the same pass.
     short_patience: Duration,
+    /// Limits for attempts that hang. Further ones for blocked files stop earlier, so that they never
+    /// keep another file from being read.
+    max_hanging: usize,
+    max_hanging_with_retries: usize,
     state: Mutex<State>,
     /// Makes races while an attempt is given up likely.
     #[cfg(test)]
@@ -201,6 +213,7 @@ pub(crate) fn retry_for<T, E>(limit: Duration, f: impl Fn() -> Result<T, E>) -> 
     loop {
         let (result, reads) = observe(&f);
         if result.is_ok() || reads.blocked.is_empty() || started.elapsed() >= limit {
+            reads.repeat();
             return result;
         }
         loop {
@@ -239,7 +252,7 @@ impl Storage {
             if self.is_blocked(&mut state, &access) || left.is_zero() {
                 return Err(blocked());
             }
-            if state.hanging() >= MAX_HANGING {
+            if state.hanging() >= self.max_hanging {
                 static WARN_THROTTLE: LogThrottle = LogThrottle::new(60);
                 if let Some(suppressed) = WARN_THROTTLE.should_log() {
                     warn!(path = %path.display(), suppressed, "not reading this file, because too many others do not answer");
@@ -316,8 +329,8 @@ impl Storage {
             return true;
         }
         let limit = match file.hanging {
-            0 => MAX_HANGING,
-            _ => MAX_HANGING_WITH_RETRIES,
+            0 => self.max_hanging,
+            _ => self.max_hanging_with_retries,
         };
         if hanging >= limit || file.hanging >= MAX_HANGING_PER_FILE {
             static WARN_THROTTLE: LogThrottle = LogThrottle::new(24 * 60 * 60);
@@ -651,6 +664,9 @@ mod tests {
             let storage = Storage {
                 patience: D::from_millis(patience_ms),
                 short_patience: D::from_millis(short_ms),
+                // Each of them is a thread here.
+                max_hanging: 60,
+                max_hanging_with_retries: 48,
                 state: Mutex::default(),
                 pause_giving_up: D::from_millis(1),
             };
@@ -958,7 +974,7 @@ mod tests {
 
     #[test]
     fn many_dead_files_cost_little_time_and_do_not_affect_others() {
-        for count in [1, 20, 300] {
+        for count in [1, 10, 40] {
             let test = Test::new(1000, 5);
             let names: Vec<String> = (0..count).map(|n| format!("/m/{n}")).collect();
             let files: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -979,7 +995,7 @@ mod tests {
             assert!(started.elapsed() < D::from_secs(1), "nobody waits");
             assert_eq!(
                 test.hanging(),
-                (2 * count).min(MAX_HANGING_WITH_RETRIES.max(count))
+                (2 * count).min(test.storage.max_hanging_with_retries)
             );
             test.reads(&["/m/healthy"]);
 
@@ -995,7 +1011,9 @@ mod tests {
     #[test]
     fn no_file_is_read_when_too_many_attempts_hang() {
         let test = Test::new(1, 1);
-        let names: Vec<String> = (0..MAX_HANGING + 10).map(|n| format!("/m/{n}")).collect();
+        let names: Vec<String> = (0..test.storage.max_hanging + 10)
+            .map(|n| format!("/m/{n}"))
+            .collect();
         let files: Vec<&str> = names.iter().map(String::as_str).collect();
         let mount = test.mount(&files, Hang);
         test.mount(&["/healthy"], FINE);
@@ -1003,7 +1021,7 @@ mod tests {
             assert!(test.pass(&files).iter().all(|result| *result == BLOCKED));
             assert_eq!(test.pass(&["/healthy"]), [BLOCKED]);
         });
-        assert_eq!(test.hanging(), MAX_HANGING);
+        assert_eq!(test.hanging(), test.storage.max_hanging);
         assert!(logs.matches("too many others").count() <= 1, "{logs}");
         test.change(&mount, FINE);
         test.until_hanging(0);
