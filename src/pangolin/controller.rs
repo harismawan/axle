@@ -643,8 +643,8 @@ pub fn spawn_pangolin_reconciler(
                 }
             }
             if !can_reload {
-                // Translating the configuration would read these files, and whatever needs them would
-                // fail. So everything stays as it is, until the storage answers.
+                // Translating the configuration would read these files, and log at every poll that
+                // whatever needs them fails. So everything stays as it is, until the storage answers.
                 worker_state
                     .load()
                     .metrics

@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, LazyLock};
 use std::time::Duration;
@@ -38,11 +39,11 @@ pub(crate) fn with_timeout<T: Send + 'static>(
     path: &Path,
     access: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
-    let stalled = || {
+    let give_up = |message: String| {
         STALLS.set(STALLS.get() + 1);
-        let message = format!("storage does not answer for '{}'", path.display());
         io::Error::new(io::ErrorKind::TimedOut, message)
     };
+    let stalled = || give_up(format!("storage does not answer for '{}'", path.display()));
     let timeout = {
         let blocked = STALLED.lock();
         if blocked.contains_key(path) {
@@ -62,17 +63,26 @@ pub(crate) fn with_timeout<T: Send + 'static>(
         .spawn(move || {
             #[cfg(test)]
             hold::wait(&owned_path);
-            if done.send(access()).is_err() {
+            let result = catch_unwind(AssertUnwindSafe(access));
+            if done.send(result).is_err() {
                 give_back(&owned_path);
             }
+        })
+        .map_err(|e| {
+            warn!(path = %path.display(), error = %e, "cannot start a thread to read this file");
+            give_up(format!(
+                "cannot start a thread to read '{}': {e}",
+                path.display()
+            ))
         })?;
+    let unwrap = |result: std::thread::Result<T>| result.unwrap_or_else(|e| resume_unwind(e));
     if let Ok(result) = result.recv_timeout(timeout) {
-        return Ok(result);
+        return Ok(unwrap(result));
     }
     let mut blocked = STALLED.lock();
     // It may have finished just now. From here on, its thread fails to send.
     if let Ok(result) = result.try_recv() {
-        return Ok(result);
+        return Ok(unwrap(result));
     }
     drop(result);
     let count = blocked.entry(path.to_path_buf()).or_default();
@@ -173,6 +183,11 @@ mod tests {
         assert_eq!(stalls() - before, 20);
         assert_eq!(hold::blocked_threads(&dir), 1);
         assert!(read(Path::new("/another/file")).is_ok());
+        let panicking = || with_timeout(Path::new("/panics"), || panic!("expected by the test"));
+        for _ in 0..2 {
+            let caught = catch_unwind(|| drop(panicking()));
+            assert!(caught.is_err(), "as if called directly, and not blocked");
+        }
 
         drop(held);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
