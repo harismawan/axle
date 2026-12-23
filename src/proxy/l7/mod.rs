@@ -1535,6 +1535,7 @@ async fn dispatch_request<'a>(
     };
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
+        #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))]
         PreMatch::Unresolved(regex_budget) => {
             let req_host = if state.router.has_host_routes() {
                 ctx.validated_host
