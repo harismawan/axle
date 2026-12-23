@@ -668,6 +668,51 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_counts_of_both_providers_are_separate() {
+        let config = |port: u16| {
+            json!({
+                "http": {
+                    "middlewares": { "limit": { "inFlightReq": { "amount": 1 } } },
+                    "routers": { "r": {
+                        "rule": format!("Host(`h{port}.example.com`)"), "service": "s",
+                        "middlewares": ["limit"]
+                    } },
+                    "services": { "s": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:1" }] } } }
+                },
+                "tcp": {
+                    "middlewares": { "limit": { "inFlightConn": { "amount": 1 } } },
+                    "routers": { "r": {
+                        "rule": "HostSNI(`*`)", "service": "s", "middlewares": ["limit"],
+                        "entryPoints": [format!("tcp-{port}")]
+                    } },
+                    "services": { "s": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } } }
+                }
+            })
+        };
+        let out = translate_with(config(7001), config(7002), &opts());
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let tcp = |port: u16| {
+            let middlewares = &out.l4_state.tcp_ports[&port].routes[0].middlewares;
+            enforce_tcp_middlewares(middlewares, ip)
+        };
+        let _held = tcp(7001).unwrap();
+        assert!(tcp(7001).is_none() && tcp(7002).is_some());
+        let mut http: Vec<_> = out
+            .pangolin_extras
+            .iter()
+            .flatten()
+            .map(|extras| &extras.in_flight_reqs[0])
+            .collect();
+        http.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        assert_eq!(http.len(), 2);
+        let headers = http::HeaderMap::new();
+        let held = http
+            .iter()
+            .map(|l| l.try_acquire(ip, ip, false, &headers, None));
+        assert!(held.collect::<Vec<_>>().iter().all(Option::is_some));
+    }
+
+    #[test]
     fn l4_servers_rules_and_weights_are_shared_by_routers_and_ports() {
         let services = json!({
             "one": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } },
@@ -2133,16 +2178,18 @@ mod tests {
             verifier: Arc::default(),
         };
         let logs = captured_logs(|| {
-            // Every generation reads the file again, however recent the last attempt.
-            for tls_gen in 0..100 {
-                let (_, _, retry_at) = crate::tls::build_raw_tcp_tls_acceptor(
+            for number in 0..100 {
+                let tls = crate::tls::TlsGeneration {
+                    number,
+                    ..Default::default()
+                };
+                crate::tls::build_raw_tcp_tls_acceptor(
                     Arc::new(crate::tls::SniCertResolver::empty()),
                     &auth,
                     &TlsServerOptions::default(),
                     &CaVerifierCell::default(),
-                    tls_gen,
+                    &tls,
                 );
-                assert!(retry_at.is_some());
             }
         });
         assert_eq!(logs.matches("mTLS CA bundle invalid").count(), 1, "{logs}");

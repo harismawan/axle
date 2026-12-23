@@ -307,11 +307,13 @@ pub fn spawn_pangolin_reconciler(
     let client_connections = Arc::<ClientConnections>::default();
     let connections = Arc::clone(&client_connections);
     acme_manager.set_per_host_tls_callback(move |new_per_host: Option<Arc<PerHostTlsConfig>>| {
-        per_host_cb.store(Arc::new(new_per_host.clone()));
+        let per_host = new_per_host.clone();
+        // First, so that handshakes with the new configuration always find the policies for it.
         connections.set_policies(move |host| {
-            let per_host = new_per_host.as_ref();
+            let per_host = per_host.as_ref();
             per_host.map_or_else(Default::default, |tls| tls.client_auth_policy(host))
         });
+        per_host_cb.store(Arc::new(new_per_host));
     });
 
     // Build initial state from static dynamic_config.yml / directory / dashboard routes immediately
@@ -423,12 +425,7 @@ pub fn spawn_pangolin_reconciler(
         } else {
             None
         },
-        tls_options: if tls_mode {
-            Some(acme_manager.tls_options_holder())
-        } else {
-            None
-        },
-        tls_gen: if tls_mode {
+        tls_generation: if tls_mode {
             Some(acme_manager.tls_generation())
         } else {
             None
@@ -773,6 +770,7 @@ pub fn spawn_pangolin_reconciler(
                         .await;
                     }
                     worker_l4.reconcile(&translated.l4_state);
+                    worker_l4.check_client_certificates();
                     let mut next_api_snapshot = translated.api_snapshot;
                     next_api_snapshot.apply_runtime_meta(
                         &translator_opts,
@@ -1351,6 +1349,11 @@ mod tests {
         }
     }
 
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
     fn new_ca() -> String {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -1591,6 +1594,7 @@ mod tests {
         files.write("http-ca.pem", new_ca());
         files.write("tcp-ca.pem", new_ca());
         // Everything is defined, but only `used` is what a router refers to.
+        let tcp_port = free_port();
         let dynamic = |used: &str| {
             let mut services = services();
             services["ca"] = json!({ "loadBalancer": {
@@ -1603,7 +1607,8 @@ mod tests {
             };
             let tcp_routers = match used {
                 "tcp-ca.pem" => json!({ "r": {
-                    "rule": "HostSNI(`*`)", "service": "s", "entryPoints": ["tcp-0"]
+                    "rule": "HostSNI(`*`)", "service": "s",
+                    "entryPoints": [format!("tcp-{tcp_port}")]
                 } }),
                 _ => json!({}),
             };
@@ -1674,6 +1679,179 @@ mod tests {
             drop(held);
             let blocked = format!("{kind} is free again");
             eventually(&blocked, || gw.files.blocked_threads() == 0).await;
+        }
+    }
+
+    /// TCP routes use the same CA files as HTTPS hosts, with the same exception for one that does not
+    /// answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_routes_go_on_without_a_client_ca_file_that_does_not_answer() {
+        let files = Files::new("tcp_ca");
+        for name in ["a.pem", "b.pem"] {
+            files.write(name, new_ca());
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["a.example.com".into()]).unwrap();
+        files.write("server.crt", params.self_signed(&key).unwrap().pem());
+        files.write("server.key", key.serialize_pem());
+        let tcp_port = free_port();
+        let dynamic = |routers: &[&str]| {
+            let router = json!({
+                "rule": "HostSNI(`*`)", "service": "s",
+                "entryPoints": [format!("tcp-{tcp_port}")],
+                "tls": { "options": "both" }
+            });
+            let routers = routers
+                .iter()
+                .map(|name| (name.to_string(), router.clone()));
+            let ca_files = [files.path("a.pem"), files.path("b.pem")];
+            json!({
+                "tls": {
+                    "options": { "both": { "clientAuth": {
+                        "clientAuthType": "RequireAndVerifyClientCert", "caFiles": ca_files
+                    } } },
+                    "certificates": [{
+                        "certFile": files.path("server.crt"), "keyFile": files.path("server.key")
+                    }]
+                },
+                "tcp": {
+                    "routers": routers.collect::<serde_json::Map<_, _>>(),
+                    "services": { "s": { "loadBalancer": {
+                        "servers": [{ "address": "127.0.0.1:9" }]
+                    } } }
+                }
+            })
+            .to_string()
+        };
+        let two_routers = dynamic(&["r", "new"]);
+        files.write("dynamic.yml", dynamic(&["r"]));
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+        let policy = |router: &str| gw.handles.l4_manager.client_auth_policy(router);
+        let rejects_all = Some(crate::tls::REJECT_ALL_MTLS_POLICY_HASH);
+        let before = policy("r@file");
+        assert!(before.is_some() && before != rejects_all);
+
+        let held = gw.files.hold("a.pem");
+        gw.files.write("b.pem", new_ca());
+        eventually("the other file is used", || policy("r@file") != before).await;
+        let changed = policy("r@file");
+        assert_ne!(changed, rejects_all);
+        gw.files.write("dynamic.yml", two_routers);
+        eventually("a router is added", || policy("new@file").is_some()).await;
+        assert_eq!(
+            policy("new@file"),
+            changed,
+            "it does not need to read the file"
+        );
+
+        gw.files.write("a.pem", new_ca());
+        gw.polls_again().await;
+        assert_eq!(policy("r@file"), changed);
+        drop(held);
+        eventually("the file is read again", || policy("r@file") != changed).await;
+
+        // Nothing is checked again without a change.
+        gw.polls_again().await;
+        let routes = gw.handles.l4_manager.tls_routes();
+        gw.poll("p2");
+        gw.gets_router("p2@http").await;
+        assert!(Arc::ptr_eq(&routes, &gw.handles.l4_manager.tls_routes()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connections_are_tracked_for_as_long_as_they_are_open() {
+        use rustls::pki_types::pem::PemObject as _;
+        let files = Files::new("tracked");
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        files.write("ca.pem", params.self_signed(&ca_key).unwrap().pem());
+        let issuer = rcgen::Issuer::new(params, ca_key);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["a.example.com".into()]).unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap().pem();
+        files.write("server.crt", &cert);
+        files.write("server.key", key.serialize_pem());
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = backend.accept().await {
+                open.push(stream);
+            }
+        });
+        let tcp_port = free_port();
+        let dynamic = json!({
+            "tls": {
+                "options": { "mtls": { "clientAuth": {
+                    "clientAuthType": "RequireAndVerifyClientCert",
+                    "caFiles": [files.path("ca.pem")]
+                } } },
+                "certificates": [{
+                    "certFile": files.path("server.crt"), "keyFile": files.path("server.key")
+                }]
+            },
+            "http": {
+                "routers": { "a": {
+                    "rule": "Host(`a.example.com`)", "service": "s",
+                    "entryPoints": ["websecure"], "tls": { "options": "mtls" }
+                } },
+                "services": services()
+            },
+            "tcp": {
+                "routers": { "a": {
+                    "rule": "HostSNI(`*`)", "service": "s",
+                    "entryPoints": [format!("tcp-{tcp_port}")], "tls": { "options": "mtls" }
+                } },
+                "services": { "s": { "loadBalancer": {
+                    "servers": [{ "address": backend_addr.to_string() }]
+                } } }
+            }
+        });
+        files.write("dynamic.yml", dynamic.to_string());
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_port = listener.local_addr().unwrap().port();
+        tokio::spawn(crate::server::serve_with_listener_and_tls_holder(
+            listener,
+            Arc::clone(&gw.handles.state_holder),
+            Arc::clone(&gw.handles.tls_holder),
+            std::future::pending(),
+        ));
+
+        let client = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(crate::tls::NoCertificateVerification))
+            .with_client_auth_cert(
+                vec![rustls::pki_types::CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()],
+                rustls::pki_types::PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes())
+                    .unwrap(),
+            )
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let state = gw.handles.state_holder.load_full();
+        let https = Arc::clone(&state.client_connections);
+        let tcp = Arc::clone(&gw.handles.l4_manager.runtime().client_connections);
+        for (port, tracked) in [(https_port, https), (tcp_port, tcp)] {
+            let mut open = Vec::new();
+            for count in 1..=3 {
+                let name = rustls::pki_types::ServerName::try_from("a.example.com").unwrap();
+                let stream = loop {
+                    // The TCP port is bound a moment after the reload.
+                    match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                        Ok(stream) => break stream,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                };
+                open.push(connector.connect(name, stream).await.unwrap());
+                eventually("it is tracked", || tracked.len() == count).await;
+            }
+            open.pop();
+            eventually("one has ended", || tracked.len() == 2).await;
+            drop(open);
+            eventually("all have ended", || tracked.len() == 0).await;
         }
     }
 

@@ -145,7 +145,7 @@ impl Certs {
     }
 
     fn generation(&self) -> u64 {
-        self.manager.tls_generation().load(Ordering::SeqCst)
+        self.manager.tls_generation().load().number
     }
 }
 

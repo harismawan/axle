@@ -166,9 +166,7 @@ pub struct L4RuntimeContext {
     #[cfg(feature = "pangolin")]
     pub tcp_cert_resolver: Option<Arc<ArcSwap<crate::tls::SniCertResolver>>>,
     #[cfg(feature = "pangolin")]
-    pub tls_options: Option<Arc<ArcSwap<crate::tls::TlsServerOptions>>>,
-    #[cfg(feature = "pangolin")]
-    pub tls_gen: Option<Arc<AtomicU64>>,
+    pub tls_generation: Option<Arc<ArcSwap<crate::tls::TlsGeneration>>>,
     #[cfg(feature = "pangolin")]
     pub access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
@@ -179,6 +177,12 @@ pub struct L4RuntimeContext {
 }
 
 impl L4RuntimeContext {
+    #[cfg(feature = "pangolin")]
+    pub(crate) fn tls_generation(&self) -> Arc<crate::tls::TlsGeneration> {
+        let live = self.tls_generation.as_ref();
+        live.map(|live| live.load_full()).unwrap_or_default()
+    }
+
     pub fn with_metrics(metrics: Arc<crate::metrics::Metrics>) -> Self {
         Self {
             metrics: Some(metrics),
@@ -188,9 +192,7 @@ impl L4RuntimeContext {
             #[cfg(feature = "pangolin")]
             tcp_cert_resolver: None,
             #[cfg(feature = "pangolin")]
-            tls_options: None,
-            #[cfg(feature = "pangolin")]
-            tls_gen: None,
+            tls_generation: None,
             #[cfg(feature = "pangolin")]
             access_log: None,
         }
@@ -516,9 +518,6 @@ struct CachedTlsAcceptor {
     tls_gen: u64,
     acceptor: tokio_rustls::TlsAcceptor,
     client_auth: ClientAuthPolicy,
-    /// Set when a client CA file could not be loaded: the acceptor rejects every handshake and is
-    /// replaced after this time.
-    retry_at: Option<Instant>,
 }
 
 #[cfg(feature = "pangolin")]
@@ -561,32 +560,19 @@ pub struct TcpRouteSpec {
 impl TcpRoute {
     fn effective_tls_options(
         &self,
-        runtime: &L4RuntimeContext,
+        tls: &crate::tls::TlsGeneration,
     ) -> Arc<crate::tls::TlsServerOptions> {
-        match &self.tls_options {
-            Some(route_opts) => Arc::clone(route_opts),
-            None => runtime
-                .tls_options
-                .as_ref()
-                .map(|o| o.load_full())
-                .unwrap_or_default(),
-        }
+        Arc::clone(self.tls_options.as_ref().unwrap_or(&tls.options))
     }
 
-    /// What this route wants from client certificates, if it terminates TLS. May read local files.
-    pub(crate) fn client_auth_policy(
-        &self,
-        runtime: &L4RuntimeContext,
-        tls_gen: u64,
-    ) -> Option<ClientAuthPolicy> {
-        (self.tls_mode == TcpTlsMode::Terminate).then(|| {
-            crate::tls::tcp_client_auth_policy(
-                &self.tls_auth,
-                &self.effective_tls_options(runtime),
-                &self.default_client_cas,
-                tls_gen,
-            )
-        })
+    /// What this route wants from client certificates.
+    pub(crate) fn client_auth_policy(&self, tls: &crate::tls::TlsGeneration) -> ClientAuthPolicy {
+        crate::tls::tcp_client_auth_policy(
+            &self.tls_auth,
+            &self.effective_tls_options(tls),
+            &self.default_client_cas,
+            tls,
+        )
     }
 
     pub fn new(spec: TcpRouteSpec) -> Self {
@@ -1150,17 +1136,13 @@ where
         );
         return None;
     };
-    let cur_gen = runtime
-        .tls_gen
-        .as_ref()
-        .map(|g| g.load(Ordering::Acquire))
-        .unwrap_or(0);
+    let generation = runtime.tls_generation();
 
     let cached = {
         let guard = route.tls_acceptor_cache.lock();
         guard
             .as_ref()
-            .filter(|c| c.tls_gen == cur_gen && c.retry_at.is_none_or(|t| Instant::now() < t))
+            .filter(|c| c.tls_gen >= generation.number)
             .map(|c| (c.acceptor.clone(), c.client_auth.clone()))
     };
 
@@ -1169,9 +1151,10 @@ where
         None => {
             let resolver_clone = Arc::clone(resolver_swap);
             let auth_clone = route.tls_auth.clone();
-            let effective_opts = route.effective_tls_options(runtime);
+            let effective_opts = route.effective_tls_options(&generation);
             let default_cas = Arc::clone(&route.default_client_cas);
-            let (built, client_auth, retry_at) = tokio::select! {
+            let tls_gen = generation.number;
+            let (built, client_auth) = tokio::select! {
                 _ = conn_shutdown.changed() => return None,
                 res = tokio::task::spawn_blocking(move || {
                     let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
@@ -1185,7 +1168,7 @@ where
                         &auth_clone,
                         &effective_opts,
                         &default_cas,
-                        cur_gen,
+                        &generation,
                     )
                 }) => match res {
                     Ok(built) => built,
@@ -1201,14 +1184,11 @@ where
                 }
             };
             let mut guard = route.tls_acceptor_cache.lock();
-            if guard.as_ref().is_none_or(|c| {
-                c.tls_gen < cur_gen || (c.tls_gen == cur_gen && c.retry_at.is_some())
-            }) {
+            if guard.as_ref().is_none_or(|c| c.tls_gen < tls_gen) {
                 *guard = Some(CachedTlsAcceptor {
-                    tls_gen: cur_gen,
+                    tls_gen,
                     acceptor: built.clone(),
                     client_auth: client_auth.clone(),
-                    retry_at,
                 });
             }
             (built, client_auth)
@@ -1243,25 +1223,15 @@ where
     if !client_auth.asks_for_certificate() {
         return Some((stream, None));
     }
-    let handle = match ConnectionHandle::tcp(stream.get_ref().0.client_socket()) {
-        Ok(handle) => handle,
-        Err(e) => {
-            warn!(
-                peer = %peer_addr,
-                router = %route.router_name,
-                error = %e,
-                "cannot keep track of a TCP tunnel with client authentication; closing it"
-            );
-            return None;
-        }
-    };
+    let handle = ConnectionHandle::tcp(stream.get_ref().0.client_socket());
     let chain = stream.get_ref().1.peer_certificates();
-    let guard = runtime.client_connections.add(AcceptedClient {
+    let client = AcceptedClient {
+        peer: peer_addr,
         name: Some(route.router_name.as_str().into()),
         chain: chain.unwrap_or_default().into(),
         policy,
-        handle,
-    })?;
+    };
+    let guard = runtime.client_connections.add(client, handle)?;
     Some((stream, Some(guard)))
 }
 
@@ -2167,8 +2137,7 @@ mod tests {
         use rustls::pki_types::pem::PemObject;
         let identity = rcgen::generate_simple_self_signed(vec!["db.example.com".into()]).unwrap();
         let (cert_pem, key_pem) = (identity.cert.pem(), identity.signing_key.serialize_pem());
-        let path = std::env::temp_dir().join(format!("axle_tcp_ca_{}.pem", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        const CA_FILE: &str = "/pki/ca.pem";
         let route = TcpRoute::new(TcpRouteSpec {
             router_name: "r".into(),
             entrypoint: "tcp-1".into(),
@@ -2181,7 +2150,7 @@ mod tests {
             sticky_ip: false,
             tls_mode: TcpTlsMode::Terminate,
             tls_auth: crate::tls::TcpRouteTlsAuth::ClientAuth {
-                ca_entries: Arc::new([path.to_str().unwrap().to_string()]),
+                ca_entries: Arc::new([CA_FILE.to_string()]),
                 require: true,
                 verifier: Arc::default(),
             },
@@ -2199,6 +2168,7 @@ mod tests {
         .unwrap();
         let runtime = L4RuntimeContext {
             tcp_cert_resolver: Some(Arc::new(ArcSwap::from_pointee(resolver))),
+            tls_generation: Some(Arc::default()),
             ..Default::default()
         };
         let client_cfg = rustls::ClientConfig::builder()
@@ -2231,20 +2201,18 @@ mod tests {
             );
             accepted.is_some()
         };
-        let retry_at = || route.tls_acceptor_cache.lock().as_ref().unwrap().retry_at;
-
         assert!(!accepts().await);
-        let first_retry = retry_at().expect("the rejecting acceptor expires");
-        assert!(!accepts().await);
-        assert_eq!(
-            retry_at(),
-            Some(first_retry),
-            "connections before that reuse it"
-        );
-        std::fs::write(&path, &cert_pem).unwrap();
-        tokio::time::sleep_until(first_retry.into()).await;
-        assert!(accepts().await, "same TLS generation, readable file");
-        assert!(retry_at().is_none());
-        let _ = std::fs::remove_file(&path);
+        let contents = Ok(Arc::new(cert_pem.clone().into_bytes()));
+        let next = crate::tls::TlsGeneration {
+            number: 1,
+            client_cas: HashMap::from([(CA_FILE.to_string(), contents)]),
+            ..Default::default()
+        };
+        runtime
+            .tls_generation
+            .as_ref()
+            .unwrap()
+            .store(Arc::new(next));
+        assert!(accepts().await);
     }
 }

@@ -15,8 +15,8 @@ use crate::server::TlsAcceptorHolder;
 use crate::tls::{
     build_rejecting_tls_acceptor, build_tls_acceptor_with_client_cas, local_client_ca_files,
     read_bounded_private_key_file, read_bounded_tls_file, same_host_tls_entries, ClientCaFiles,
-    PemCertEntry, PerHostTlsConfig, PerHostTlsEntry, SniCertResolver, TlsServerOptions,
-    MAX_TLS_FILE_BYTES,
+    PemCertEntry, PerHostTlsConfig, PerHostTlsEntry, SniCertResolver, TlsGeneration,
+    TlsServerOptions, MAX_TLS_FILE_BYTES,
 };
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -315,13 +315,13 @@ impl FileCerts {
 type TrackedClientCas = BTreeMap<String, Option<Arc<Vec<u8>>>>;
 
 /// Read the files again, or go on with what is loaded if the storage does not answer.
-fn read_client_cas(tracked: &TrackedClientCas) -> ClientCaFiles {
+fn read_client_cas(tracked: &TrackedClientCas) -> ClientCaFiles<'static> {
     let loaded = tracked.iter();
     let loaded = loaded.filter_map(|(path, loaded)| Some((path.clone(), loaded.clone()?)));
     ClientCaFiles::with_last_known(loaded.collect())
 }
 
-fn client_cas_changed(tracked: &TrackedClientCas, files: &ClientCaFiles) -> bool {
+fn client_cas_changed(tracked: &TrackedClientCas, files: &ClientCaFiles<'_>) -> bool {
     tracked
         .iter()
         .any(|(path, loaded)| files.contents(path) != *loaded)
@@ -335,8 +335,7 @@ pub struct AcmeManager {
     challenge_store: Arc<AcmeChallengeStore>,
     tls_holder: TlsAcceptorHolder,
     sni_resolver: Arc<ArcSwap<SniCertResolver>>,
-    live_tls_options: Arc<ArcSwap<TlsServerOptions>>,
-    tls_gen: Arc<AtomicU64>,
+    tls_generation: Arc<ArcSwap<TlsGeneration>>,
     /// Keyed by unique cert fingerprint (`__static__:<fp>` for CLI static certs) to avoid SAN[0] collisions.
     certs: RwLock<BTreeMap<String, StoredCert>>,
     file_certs: RwLock<FileCerts>,
@@ -436,8 +435,7 @@ impl AcmeManager {
             challenge_store,
             tls_holder,
             sni_resolver: Arc::new(ArcSwap::from_pointee(SniCertResolver::empty())),
-            live_tls_options: Arc::new(ArcSwap::from_pointee(TlsServerOptions::default())),
-            tls_gen: Arc::new(AtomicU64::new(0)),
+            tls_generation: Arc::default(),
             certs: RwLock::new(initial_certs),
             file_certs: RwLock::default(),
             live_until: AtomicU64::new(u64::MAX),
@@ -657,12 +655,8 @@ impl AcmeManager {
         Arc::clone(&self.sni_resolver)
     }
 
-    pub fn tls_options_holder(&self) -> Arc<ArcSwap<TlsServerOptions>> {
-        Arc::clone(&self.live_tls_options)
-    }
-
-    pub fn tls_generation(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.tls_gen)
+    pub fn tls_generation(&self) -> Arc<ArcSwap<TlsGeneration>> {
+        Arc::clone(&self.tls_generation)
     }
 
     /// Snapshot cumulative ACME certificate order outcomes `(ok, error)`.
@@ -812,6 +806,7 @@ impl AcmeManager {
                 false
             }
         };
+        let files = read_client_cas(&tracked);
         *tracked = client_ca_files
             .into_iter()
             .map(|path| {
@@ -819,7 +814,6 @@ impl AcmeManager {
                 (path, loaded)
             })
             .collect();
-        let files = read_client_cas(&tracked);
         if file_certs_changed
             || host_tls_changed
             || opts_changed
@@ -950,7 +944,7 @@ impl AcmeManager {
     fn rebuild_with(
         &self,
         tracked: &mut TrackedClientCas,
-        ca_files: &ClientCaFiles,
+        ca_files: &ClientCaFiles<'_>,
     ) -> Option<Arc<PerHostTlsConfig>> {
         if !self.cfg.tls_enabled {
             return None;
@@ -1118,15 +1112,10 @@ impl AcmeManager {
                 build_rejecting_tls_acceptor(&tls_opts)
             }
         };
-        // Before the new generation is visible: TCP routes read the files themselves from then on, and
-        // a change after this point must still be noticed.
         for (path, loaded) in tracked.iter_mut() {
             *loaded = ca_files.contents(path);
         }
         self.sni_resolver.store(Arc::clone(&resolver));
-        self.live_tls_options.store(Arc::new(tls_opts.clone()));
-        self.tls_gen.fetch_add(1, Ordering::Release);
-        self.tls_holder.store(Arc::new(Some(acceptor)));
 
         let per_host = if !host_tls_guard.is_empty()
             || tls_opts.default_client_auth.is_some()
@@ -1147,6 +1136,13 @@ impl AcmeManager {
         if let Some(cb) = self.on_tls_updated.read().as_ref() {
             cb(per_host.clone());
         }
+        // Last, so that handshakes with these always find the policies that belong to them.
+        self.tls_generation.store(Arc::new(TlsGeneration {
+            number: self.tls_generation.load().number + 1,
+            options: Arc::new(tls_opts),
+            client_cas: ca_files.all(tracked.keys()),
+        }));
+        self.tls_holder.store(Arc::new(Some(acceptor)));
         per_host
     }
 
@@ -1750,6 +1746,28 @@ mod tests {
             actual <= expected && actual + tolerance >= expected,
             "{actual:?} instead of {expected:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn policies_are_set_before_what_belongs_to_them_is_used() {
+        let (manager, dir) = manager("order", 5 * HOUR, &[]);
+        let (holder, generation) = (Arc::clone(&manager.tls_holder), manager.tls_generation());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let see = Arc::clone(&seen);
+        let live = move || {
+            (
+                Arc::as_ptr(&holder.load_full()) as usize,
+                generation.load().number,
+            )
+        };
+        let before = live();
+        let live_then = live.clone();
+        manager.set_per_host_tls_callback(move |_| see.lock().push(live_then()));
+        manager.rebuild_tls_acceptor();
+        assert_eq!(*seen.lock(), [before]);
+        let after = live();
+        assert!(after.0 != before.0 && after.1 == before.1 + 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

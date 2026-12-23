@@ -21,6 +21,12 @@ impl ClientCa {
     fn new() -> Self {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        // CRLs are looked up by the name of the CA.
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!("CA {}", COUNT.fetch_add(1, Ordering::SeqCst));
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
         let key = rcgen::KeyPair::generate().unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
         let issuer = rcgen::Issuer::new(params, key);
@@ -58,6 +64,15 @@ impl Drop for Gateway {
 impl Gateway {
     /// The HTTPS host uses `tls.options.<https_option>`.
     async fn start(name: &str, https_option: &str, ca: &ClientCa) -> Self {
+        Self::start_polling_every(POLL, name, https_option, ca).await
+    }
+
+    async fn start_polling_every(
+        poll_interval: Duration,
+        name: &str,
+        https_option: &str,
+        ca: &ClientCa,
+    ) -> Self {
         let (http_backend, stop_http) = spawn_echo_backend("rotate").await;
         let (tcp_backend, stop_tcp) = spawn_plain_tcp_echo_backend("rotate").await;
         let polled = Arc::new(RwLock::new((StatusCode::OK, "{}".to_string())));
@@ -128,7 +143,7 @@ impl Gateway {
         let handles = spawn_pangolin_reconciler(
             PangolinControllerConfig {
                 endpoint: format!("http://{pangolin}/api/v1/traefik-config"),
-                poll_interval: POLL,
+                poll_interval,
                 config_token: None,
                 api_base_url: format!("http://{pangolin}/api/v1"),
                 dynamic_config_path: Some(dynamic_config.clone()),
@@ -256,10 +271,7 @@ impl Gateway {
     }
 
     fn tls_generation(&self) -> u64 {
-        self.handles
-            .acme_manager
-            .tls_generation()
-            .load(Ordering::SeqCst)
+        self.handles.acme_manager.tls_generation().load().number
     }
 }
 
@@ -726,7 +738,7 @@ impl Manager {
     }
 
     fn generation(&self) -> u64 {
-        self.manager.tls_generation().load(Ordering::SeqCst)
+        self.manager.tls_generation().load().number
     }
 
     /// Check the CA files several times and return what was logged.
@@ -902,7 +914,6 @@ async fn client_ca_rotation_does_not_wait_for_an_unresponsive_pangolin_server() 
     assert!(!gw.https_ok(&old).await && !gw.tcp_ok(&old).await);
 }
 
-/// A certificate and key that match, for a name that cannot be used for SNI.
 /// The limits of `inFlightConn` and `inFlightReq` hold over all generations of the configuration.
 #[tokio::test]
 async fn in_flight_limits_count_across_reloads() {
@@ -1045,6 +1056,7 @@ async fn in_flight_limits_count_across_reloads() {
     eventually!(status().await == "200", "the request has ended");
 }
 
+/// A certificate and key that match, for a name that cannot be used for SNI.
 fn unusable_identity() -> (String, String) {
     generate_self_signed_pem_pair("bad..name")
 }
@@ -1100,18 +1112,50 @@ enum Live {
     Http3(Box<H3Stream>),
 }
 
+/// Part of every endless response, and increased by every check for one, so that something buffered
+/// before does not count as a sign of life.
+static CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Live {
+    /// What the response goes on with.
+    async fn read(&mut self) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 1024];
+        match self {
+            Self::Tunnel(io) | Self::Http1(io) => {
+                let n = io.read(&mut buf).await.ok().filter(|n| *n > 0)?;
+                buf.truncate(n);
+                Some(buf)
+            }
+            Self::Http2(body) => Some(body.frame().await?.ok()?.into_data().ok()?.to_vec()),
+            Self::Http3(stream) => {
+                use bytes::Buf;
+                let mut data = stream.recv_data().await.ok()??;
+                Some(data.copy_to_bytes(data.remaining()).to_vec())
+            }
+        }
+    }
+
     async fn is_open(&mut self) -> bool {
         let next = async {
-            let mut buf = [0u8; 1024];
-            match self {
-                Self::Tunnel(io) => {
-                    let sent = io.write_all(b"x").await.is_ok() && io.flush().await.is_ok();
-                    sent && matches!(io.read(&mut buf).await, Ok(1..))
+            if let Self::Tunnel(io) = self {
+                let sent = io.write_all(b"x").await.is_ok() && io.flush().await.is_ok();
+                return sent && self.read().await.is_some();
+            }
+            let check = CHECKS.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut seen = Vec::new();
+            loop {
+                let Some(data) = self.read().await else {
+                    return false;
+                };
+                seen.extend(data);
+                let text = String::from_utf8_lossy(&seen);
+                let checks = text.split('<').filter_map(|part| part.split_once('>'));
+                if checks
+                    .filter_map(|(n, _)| n.parse().ok())
+                    .any(|n: u64| n >= check)
+                {
+                    return true;
                 }
-                Self::Http1(io) => matches!(io.read(&mut buf).await, Ok(1..)),
-                Self::Http2(body) => matches!(body.frame().await, Some(Ok(_))),
-                Self::Http3(stream) => matches!(stream.recv_data().await, Ok(Some(_))),
             }
         };
         tokio::time::timeout(Duration::from_secs(5), next)
@@ -1151,7 +1195,10 @@ async fn spawn_live_backend() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize
                 let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
                 stream.write_all(head.as_bytes()).await?;
                 loop {
-                    stream.write_all(b"5\r\nhello\r\n").await?;
+                    let check = format!("<{:06}>", CHECKS.load(Ordering::SeqCst));
+                    stream
+                        .write_all(format!("8\r\n{check}\r\n").as_bytes())
+                        .await?;
                     tokio::select! {
                         n = stream.read(&mut buf) => if n? == 0 { return Ok(()) },
                         _ = tokio::time::sleep(Duration::from_millis(20)) => {}
@@ -1376,6 +1423,80 @@ async fn open_connections_are_closed_once_their_client_certificate_is_not_accept
     );
 }
 
+/// The next regular check of client certificates is seconds away then.
+#[tokio::test]
+async fn a_reload_that_changes_client_cas_applies_to_connections_at_once() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let interval = Duration::from_secs(4);
+    let gw = Gateway::start_polling_every(interval, "at_once", "https", &old_ca).await;
+    let (old, new) = (gw.client(&old_ca, &[]), gw.client(&new_ca, &[]));
+    let new_path = gw.dir.join("new-ca.pem");
+    std::fs::write(&new_path, &new_ca.pem).unwrap();
+    gw.use_live_backend(&old).await;
+    let mut revoked = gw.open_live(&old_ca).await;
+
+    gw.edit_dynamic_config(|dynamic| {
+        for option in ["https", "tcp-only"] {
+            dynamic["tls"]["options"][option]["clientAuth"]["caFiles"] =
+                serde_json::json!([new_path]);
+        }
+        dynamic["http"]["routers"]["marker"] = dynamic["http"]["routers"]["r"].clone();
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let is_applied = || {
+        let snapshot = gw.handles.traefik_api_snapshot.load();
+        snapshot.http_routers.contains_key("marker@file")
+    };
+    while !is_applied() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let applied = tokio::time::Instant::now();
+    for _ in 0..3 {
+        connect_and_use(&new, gw.tcp_port).await.expect("TCP");
+        assert!(gw.https_ok(&new).await);
+    }
+    assert!(connect_and_use(&old, gw.tcp_port).await.is_err());
+    eventually!(all_closed(&mut revoked).await, "revoked ones are closed");
+    assert!(applied.elapsed() < interval / 2, "{:?}", applied.elapsed());
+}
+
+/// The certificate is not sent again when a TLS session is resumed.
+#[tokio::test]
+async fn resumed_sessions_are_revoked_as_well() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let gw = Gateway::start("resumed", "https", &old_ca).await;
+    let old = gw.client(&old_ca, &[]);
+    gw.use_live_backend(&old).await;
+    let open = async |port: u16, request: String| {
+        let mut stream = connect(&old, port).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        // The session tickets come with the first data.
+        assert!(stream.read_u8().await.is_ok());
+        let kind = stream.get_ref().1.handshake_kind().unwrap();
+        (kind, stream)
+    };
+    let request = format!("GET /stream HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    let mut revoked = Vec::new();
+    for (port, request) in [(gw.https_port, request), (gw.tcp_port, "x".to_string())] {
+        let _first = open(port, request.clone()).await;
+        let (kind, stream) = open(port, request.clone()).await;
+        assert_eq!(kind, rustls::HandshakeKind::Resumed);
+        revoked.push(match port == gw.tcp_port {
+            true => ("TCP tunnel", Live::Tunnel(Box::new(stream))),
+            false => ("HTTPS response", Live::Http1(Box::new(stream))),
+        });
+    }
+    assert!(all_open(&mut revoked).await);
+    gw.write_client_cas(&[&old_ca, &new_ca]);
+    let new = gw.client(&new_ca, &[]);
+    eventually!(gw.https_ok(&new).await, "another CA trusted for HTTPS");
+    eventually!(connect_and_use(&new, gw.tcp_port).await.is_ok(), "and TCP");
+    assert!(all_open(&mut revoked).await);
+    gw.write_client_cas(&[&new_ca]);
+    eventually!(all_closed(&mut revoked).await, "revoked ones are closed");
+}
+
 #[tokio::test]
 async fn connections_without_a_certificate_are_closed_once_one_is_required() {
     let ca = ClientCa::new();
@@ -1516,7 +1637,7 @@ server:
   tls:
     cert_path: "{}"
     key_path: "{}"
-    client_auth: {{ mode: required, ca_file: "{}" }}
+    client_auth: {{ mode: required, ca_file: "{}", crl_file: "{}" }}
 endpoints:
   - path: "/"
     path_type: prefix
@@ -1525,11 +1646,34 @@ endpoints:
 "#,
             path("server.crt"),
             path("server.key"),
-            path("ca.pem")
+            path("ca.pem"),
+            path("crl.pem")
         );
         axle::config::GatewayConfig::from_yaml_str(&yaml).unwrap()
     };
     std::fs::write(path("ca.pem"), format!("{}{}", old_ca.pem, new_ca.pem)).unwrap();
+    let write_crls = |revoked: Option<rcgen::SerialNumber>| {
+        let crl = |ca: &ClientCa, revoked: Option<rcgen::SerialNumber>| {
+            let revoked = revoked.map(|serial_number| rcgen::RevokedCertParams {
+                serial_number,
+                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            });
+            let params = rcgen::CertificateRevocationListParams {
+                this_update: rcgen::date_time_ymd(2020, 1, 1),
+                next_update: rcgen::date_time_ymd(4000, 1, 1),
+                crl_number: 1.into(),
+                issuing_distribution_point: None,
+                revoked_certs: revoked.into_iter().collect(),
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            };
+            params.signed_by(&ca.issuer).unwrap().pem().unwrap()
+        };
+        let crls = crl(&old_ca, None) + &crl(&new_ca, revoked);
+        std::fs::write(path("crl.pem"), crls).unwrap();
+    };
+    write_crls(None);
     let initial = config();
     let acceptor = axle::tls::build_tls_acceptor(initial.server.tls.as_ref().unwrap()).unwrap();
     let tls = Arc::new(ArcSwap::from_pointee(Some(acceptor)));
@@ -1549,9 +1693,10 @@ endpoints:
     );
     tokio::spawn(server);
 
-    let open = async |ca: &ClientCa| {
+    let open = async |ca: &ClientCa, serial: u64| {
         let key = rcgen::KeyPair::generate().unwrap();
-        let params = rcgen::CertificateParams::new(vec!["client.local".into()]).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["client.local".into()]).unwrap();
+        params.serial_number = Some(serial.into());
         let cert = params.signed_by(&key, &ca.issuer).unwrap().pem();
         let key = key.serialize_pem();
         let client = build_tls_connector_with_client_cert(&server_cert, &cert, &key, vec![]);
@@ -1560,13 +1705,19 @@ endpoints:
         stream.write_all(request.as_bytes()).await.unwrap();
         Live::Http1(Box::new(stream))
     };
-    let mut revoked = [("revoked", open(&old_ca).await)];
-    let mut kept = [("kept", open(&new_ca).await)];
+    let mut revoked = [("revoked", open(&old_ca, 1).await)];
+    let mut listed = [("listed in the CRL", open(&new_ca, 2).await)];
+    let mut kept = [("kept", open(&new_ca, 3).await)];
     assert!(all_open(&mut revoked).await && all_open(&mut kept).await);
 
     std::fs::write(path("ca.pem"), &new_ca.pem).unwrap();
     axle::server::reload_state_from_config_with_tls(&state, Some(&tls), &config()).unwrap();
     eventually!(all_closed(&mut revoked).await, "revoked ones are closed");
+    assert!(all_open(&mut listed).await && all_open(&mut kept).await);
+
+    write_crls(Some(2.into()));
+    axle::server::reload_state_from_config_with_tls(&state, Some(&tls), &config()).unwrap();
+    eventually!(all_closed(&mut listed).await, "so are those in the CRL");
     assert!(all_open(&mut kept).await);
     let _ = std::fs::remove_dir_all(dir);
 }

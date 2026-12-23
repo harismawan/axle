@@ -1,6 +1,6 @@
 use crate::config::{GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
-use crate::net::client_auth::{AcceptedClient, ClientSocket, ConnectionGuard, ConnectionHandle};
+use crate::net::client_auth::{AcceptedClient, ClientSocket, ConnectionHandle};
 use crate::proxy::l7::{handle_admin_request, ip_to_header_value, GatewayState};
 use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
 pub use crate::tls::build_tls_acceptor;
@@ -1011,9 +1011,10 @@ pub fn reload_state_from_config_with_tls(
     if let (Some(th), Some(acceptor)) = (tls_holder, new_tls) {
         let client_auth = crate::tls::client_auth_for_config(acceptor.config());
         let policy = (reloaded_tls_mtls_hash.unwrap_or(0), client_auth);
-        th.store(Arc::new(Some(acceptor)));
         let connections = Arc::clone(&holder.load().client_connections);
+        // First, so that handshakes with the new acceptor always find the policy for it.
         connections.set_policies(move |_| policy.clone());
+        th.store(Arc::new(Some(acceptor)));
         if let Some(tls_cfg) = &cfg.server.tls {
             let cert_count =
                 usize::from(!tls_cfg.cert_path.trim().is_empty()) + tls_cfg.certificates.len();
@@ -2198,36 +2199,6 @@ where
     }
 }
 
-/// Remember a connection whose handshake asked for a client certificate, in case that is not accepted
-/// any more later. `None` if the connection must be closed right away.
-pub(crate) fn add_client_connection(
-    holder: &ArcSwap<GatewayState>,
-    handle: std::io::Result<ConnectionHandle>,
-    peer_addr: SocketAddr,
-    name: Option<Arc<str>>,
-    chain: Arc<[rustls::pki_types::CertificateDer<'static>]>,
-    policy: u64,
-) -> Option<ConnectionGuard> {
-    let handle = match handle {
-        Ok(handle) => handle,
-        Err(e) => {
-            warn!(
-                peer = %peer_addr,
-                error = %e,
-                "cannot keep track of a connection with client authentication; closing it"
-            );
-            return None;
-        }
-    };
-    let connections = Arc::clone(&holder.load().client_connections);
-    connections.add(AcceptedClient {
-        name,
-        chain,
-        policy,
-        handle,
-    })
-}
-
 async fn serve_stream_with_tls_inner<S>(
     stream: S,
     ctx: TlsStreamServeCtx,
@@ -2402,14 +2373,15 @@ async fn serve_stream_with_tls_inner<S>(
             };
             #[cfg(not(feature = "pangolin"))]
             let (name, policy) = (None, handshake_listener_mtls_policy);
-            let Some(guard) = add_client_connection(
-                &holder,
-                ConnectionHandle::tcp(stream.client_socket()),
-                peer_addr,
+            let client = AcceptedClient {
+                peer: peer_addr,
                 name,
-                tls.peer_certificates().unwrap_or_default().into(),
+                chain: tls.peer_certificates().unwrap_or_default().into(),
                 policy,
-            ) else {
+            };
+            let handle = ConnectionHandle::tcp(stream.client_socket());
+            let connections = Arc::clone(&holder.load().client_connections);
+            let Some(guard) = connections.add(client, handle) else {
                 return;
             };
             Some(guard)

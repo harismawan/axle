@@ -10,8 +10,6 @@ use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Once, OnceLock, Weak};
-#[cfg(feature = "pangolin")]
-use std::time::{Duration, Instant};
 use tokio_rustls::TlsAcceptor;
 
 pub(crate) use crate::util::ZeroizingBytes;
@@ -823,29 +821,35 @@ pub fn build_tls_acceptor_with_resolver(
     )
 }
 
+type CaFileContents = Result<Arc<Vec<u8>>, String>;
+
 /// Contents of local client CA files. Each file is read once, on first use, so a change check and
 /// the verifiers built after it always see the same contents.
 #[derive(Default)]
 #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
-pub(crate) struct ClientCaFiles {
+pub(crate) struct ClientCaFiles<'a> {
     read: std::cell::RefCell<HashMap<String, CaFileContents>>,
     /// Used for files whose storage does not answer.
     last_known: HashMap<String, Arc<Vec<u8>>>,
+    /// Used instead of reading any file.
+    loaded: Option<&'a HashMap<String, CaFileContents>>,
 }
 
-type CaFileContents = Result<Arc<Vec<u8>>, String>;
-
 #[cfg(feature = "pangolin")]
-impl ClientCaFiles {
+impl ClientCaFiles<'_> {
     /// Read the files again, but go on with `last_known` contents where the storage does not answer.
     pub(crate) fn with_last_known(last_known: HashMap<String, Arc<Vec<u8>>>) -> Self {
         Self {
-            read: Default::default(),
             last_known,
+            ..Default::default()
         }
     }
 
     fn read(&self, path: &str) -> CaFileContents {
+        if let Some(loaded) = self.loaded {
+            let unknown = || Err(format!("mTLS CA file '{path}' could not be read"));
+            return loaded.get(path).cloned().unwrap_or_else(unknown);
+        }
         if let Some(contents) = self.read.borrow().get(path) {
             return contents.clone();
         }
@@ -866,6 +870,30 @@ impl ClientCaFiles {
     pub(crate) fn contents(&self, path: &str) -> Option<Arc<Vec<u8>>> {
         self.read(path).ok()
     }
+
+    /// The contents of `paths` and, for routes that are about to be replaced, of the files that were
+    /// known before.
+    pub(crate) fn all<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p String>,
+    ) -> HashMap<String, CaFileContents> {
+        let known = self.last_known.iter();
+        let known = known.map(|(path, contents)| (path.clone(), Ok(Arc::clone(contents))));
+        known
+            .chain(paths.map(|path| (path.clone(), self.read(path))))
+            .collect()
+    }
+}
+
+/// One generation of the TLS state of a gateway. TCP routes build theirs from it when they get their
+/// first connection. The client CAs are part of it, so that they are the same as for HTTPS.
+#[cfg(feature = "pangolin")]
+#[derive(Default)]
+pub struct TlsGeneration {
+    pub number: u64,
+    /// `tls.options.default`.
+    pub options: Arc<TlsServerOptions>,
+    pub(crate) client_cas: HashMap<String, CaFileContents>,
 }
 
 /// Build a `TlsAcceptor` with explicit `TlsServerOptions` (`minVersion`, `maxVersion`,
@@ -884,7 +912,7 @@ pub(crate) fn build_tls_acceptor_with_client_cas(
     resolver: Arc<SniCertResolver>,
     client_auth: Option<&crate::config::ClientAuthConfig>,
     opts: &TlsServerOptions,
-    ca_files: &ClientCaFiles,
+    ca_files: &ClientCaFiles<'_>,
 ) -> io::Result<TlsAcceptor> {
     let effective_resolver: Arc<dyn ResolvesServerCert> = if opts.fail_closed {
         Arc::new(RejectAllCertResolver)
@@ -1330,7 +1358,7 @@ pub const DEFAULT_MTLS_POLICY_HASH: u64 = 0;
 
 /// Policy hash sentinel for `RejectAllClientCertVerifier` (fail-closed broken/missing CA).
 #[cfg(feature = "pangolin")]
-const REJECT_ALL_MTLS_POLICY_HASH: u64 = 1;
+pub(crate) const REJECT_ALL_MTLS_POLICY_HASH: u64 = 1;
 
 #[cfg(feature = "pangolin")]
 fn compute_mtls_policy_hash(cert_ders: &[Vec<u8>], require_cert: bool) -> u64 {
@@ -1376,7 +1404,7 @@ type SharedClientCertVerifier = Arc<dyn rustls::server::danger::ClientCertVerifi
 fn load_client_ca_verifier(
     ca_entries: &[String],
     require_cert: bool,
-    ca_files: &ClientCaFiles,
+    ca_files: &ClientCaFiles<'_>,
 ) -> Result<(SharedClientCertVerifier, u64), String> {
     let mut root_store = rustls::RootCertStore::empty();
     let mut cert_ders = Vec::new();
@@ -1425,7 +1453,7 @@ fn build_ca_entries_verifier(
     ca_entries: &[String],
     require_cert: bool,
     host_label: &str,
-    ca_files: &ClientCaFiles,
+    ca_files: &ClientCaFiles<'_>,
 ) -> (SharedClientCertVerifier, u64) {
     load_client_ca_verifier(ca_entries, require_cert, ca_files).unwrap_or_else(|e| {
         tracing::warn!(
@@ -1583,7 +1611,7 @@ impl PerHostTlsConfig {
         resolver: Arc<SniCertResolver>,
         host_entries: &[PerHostTlsEntry],
         default_opts: &TlsServerOptions,
-        ca_files: &ClientCaFiles,
+        ca_files: &ClientCaFiles<'_>,
     ) -> Self {
         ensure_crypto_provider();
 
@@ -1880,13 +1908,8 @@ impl ResolvesServerCert for DynamicSniCertResolver {
     }
 }
 
-/// How long TCP routes keep rejecting connections before a failed local CA file is read again.
-#[cfg(feature = "pangolin")]
-const CLIENT_CA_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Verifier parsed from one CA bundle, shared by the TCP routes that use the bundle and replaced
-/// when the TLS generation changes. A local file that cannot be loaded may be back in a moment, so
-/// it is tried again after [`CLIENT_CA_RETRY_INTERVAL`], but no more often.
+/// when the TLS generation changes.
 #[cfg(feature = "pangolin")]
 pub struct CaVerifierCell {
     loaded: parking_lot::Mutex<Option<LoadedClientCas>>,
@@ -1899,7 +1922,6 @@ struct LoadedClientCas {
     tls_gen: u64,
     verifier: SharedClientCertVerifier,
     policy_hash: u64,
-    retry_at: Option<Instant>,
 }
 
 #[cfg(feature = "pangolin")]
@@ -1916,24 +1938,21 @@ impl Default for CaVerifierCell {
 impl CaVerifierCell {
     fn get_or_load(
         &self,
-        tls_gen: u64,
+        tls: &TlsGeneration,
         ca_entries: &[String],
         require: bool,
         label: &str,
     ) -> LoadedClientCas {
         let mut loaded = self.loaded.lock();
-        if let Some(current) = loaded.as_ref().filter(|current| {
-            current.tls_gen == tls_gen && current.retry_at.is_none_or(|t| Instant::now() < t)
-        }) {
+        if let Some(current) = loaded.as_ref().filter(|c| c.tls_gen >= tls.number) {
             return current.clone();
         }
-        let ca_files = ClientCaFiles::default();
-        let (result, reads) = crate::core::storage::observe(|| {
-            load_client_ca_verifier(ca_entries, require, &ca_files)
-        });
-        let (verifier, policy_hash, retry_at): (SharedClientCertVerifier, _, _) = match result {
-            Ok((verifier, policy_hash)) => (verifier, policy_hash, None),
-            Err(e) => {
+        let ca_files = ClientCaFiles {
+            loaded: Some(&tls.client_cas),
+            ..Default::default()
+        };
+        let (verifier, policy_hash): (SharedClientCertVerifier, _) =
+            load_client_ca_verifier(ca_entries, require, &ca_files).unwrap_or_else(|e| {
                 if let Some(suppressed) = self.warn_throttle.should_log() {
                     tracing::warn!(
                         tls = label,
@@ -1942,29 +1961,14 @@ impl CaVerifierCell {
                         "mTLS CA bundle invalid; rejecting TLS handshakes"
                     );
                 }
-                let retry_at = ca_entries
-                    .iter()
-                    .any(|entry| !is_inline_pem(entry))
-                    .then(|| Instant::now() + CLIENT_CA_RETRY_INTERVAL);
-                match loaded.take() {
-                    // Says nothing about the file, so go on with what it was.
-                    Some(last) if !reads.blocked.is_empty() => {
-                        (last.verifier, last.policy_hash, retry_at)
-                    }
-                    _ => (
-                        Arc::new(RejectAllClientCertVerifier),
-                        REJECT_ALL_MTLS_POLICY_HASH,
-                        retry_at,
-                    ),
-                }
-            }
-        };
+                let reject_all = Arc::new(RejectAllClientCertVerifier);
+                (reject_all, REJECT_ALL_MTLS_POLICY_HASH)
+            });
         loaded
             .insert(LoadedClientCas {
-                tls_gen,
+                tls_gen: tls.number,
                 verifier,
                 policy_hash,
-                retry_at,
             })
             .clone()
     }
@@ -2046,22 +2050,21 @@ impl ResolvesServerCert for StrictDynamicSniCertResolver {
 /// Build a `TlsAcceptor` for L4 raw TCP TLS termination (`passthrough: false`).
 /// Uses `default_opts` (versions, cipher suites, curves, `sniStrict`, `fail_closed`) and fails
 /// closed if `default_opts.fail_closed` is set or building the TLS provider fails.
-/// `default_cas` holds the parsed `tls.options.default` CA bundle for generation `tls_gen`.
-/// Also returns what is wanted from client certificates, and when to build the acceptor again, if a
-/// local CA file could not be loaded.
+/// `default_cas` holds the parsed `tls.options.default` CA bundle.
+/// Also returns what is wanted from client certificates.
 #[cfg(feature = "pangolin")]
 pub(crate) fn build_raw_tcp_tls_acceptor(
     resolver: Arc<dyn ResolvesServerCert>,
     auth: &TcpRouteTlsAuth,
     default_opts: &TlsServerOptions,
     default_cas: &CaVerifierCell,
-    tls_gen: u64,
-) -> (TlsAcceptor, ClientAuthPolicy, Option<Instant>) {
+    tls: &TlsGeneration,
+) -> (TlsAcceptor, ClientAuthPolicy) {
     ensure_crypto_provider();
     let reject_all = || {
         let config = build_reject_all_server_config(Vec::new());
         let policy = (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable);
-        (TlsAcceptor::from(Arc::new(config)), policy, None)
+        (TlsAcceptor::from(Arc::new(config)), policy)
     };
     let builder = if default_opts.fail_closed {
         tracing::warn!(
@@ -2080,12 +2083,11 @@ pub(crate) fn build_raw_tcp_tls_acceptor(
             }
         }
     };
-    let (loaded, client_auth) = load_tcp_client_auth(auth, default_opts, default_cas, tls_gen);
+    let (loaded, client_auth) = load_tcp_client_auth(auth, default_opts, default_cas, tls);
     let resolver: Arc<dyn ResolvesServerCert> = match auth {
         TcpRouteTlsAuth::FailClosed => Arc::new(RejectAllCertResolver),
         _ => resolver,
     };
-    let retry_at = loaded.as_ref().and_then(|loaded| loaded.retry_at);
     let mut cfg = match (loaded, &client_auth.1) {
         (Some(loaded), _) => builder.with_client_cert_verifier(loaded.verifier),
         (None, ClientAuth::None) => builder.with_no_client_auth(),
@@ -2099,17 +2101,16 @@ pub(crate) fn build_raw_tcp_tls_acceptor(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("acme-tls/1"))
         .map(|s| s.as_bytes().to_vec())
         .collect();
-    (TlsAcceptor::from(Arc::new(cfg)), client_auth, retry_at)
+    (TlsAcceptor::from(Arc::new(cfg)), client_auth)
 }
 
-/// The client authentication of a TCP route for generation `tls_gen`, with the loaded CAs if it has
-/// any. Reads local CA files if no other route has done so yet.
+/// The client authentication of a TCP route, with the loaded CAs if it has any.
 #[cfg(feature = "pangolin")]
 fn load_tcp_client_auth(
     auth: &TcpRouteTlsAuth,
     options: &TlsServerOptions,
     default_cas: &CaVerifierCell,
-    tls_gen: u64,
+    tls: &TlsGeneration,
 ) -> (Option<LoadedClientCas>, ClientAuthPolicy) {
     let (cell, ca_entries, require, label) = match auth {
         TcpRouteTlsAuth::NoClientAuth => return (None, (0, ClientAuth::None)),
@@ -2132,7 +2133,7 @@ fn load_tcp_client_auth(
     if !require && ca_entries.is_empty() {
         return (None, (0, ClientAuth::None));
     }
-    let loaded = cell.get_or_load(tls_gen, ca_entries, require, label);
+    let loaded = cell.get_or_load(tls, ca_entries, require, label);
     let policy = (
         loaded.policy_hash,
         client_auth_of(&loaded.verifier, loaded.policy_hash),
@@ -2140,19 +2141,18 @@ fn load_tcp_client_auth(
     (Some(loaded), policy)
 }
 
-/// What a TCP route wants from client certificates. Reads local CA files like
-/// [`build_raw_tcp_tls_acceptor`].
+/// What a TCP route wants from client certificates.
 #[cfg(feature = "pangolin")]
 pub(crate) fn tcp_client_auth_policy(
     auth: &TcpRouteTlsAuth,
     options: &TlsServerOptions,
     default_cas: &CaVerifierCell,
-    tls_gen: u64,
+    tls: &TlsGeneration,
 ) -> ClientAuthPolicy {
     if options.fail_closed {
         return (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable);
     }
-    load_tcp_client_auth(auth, options, default_cas, tls_gen).1
+    load_tcp_client_auth(auth, options, default_cas, tls).1
 }
 
 #[cfg(test)]
@@ -2394,7 +2394,7 @@ mod tests {
             &TcpRouteTlsAuth::NoClientAuth,
             &alpn_opts,
             &CaVerifierCell::default(),
-            0,
+            &TlsGeneration::default(),
         );
         assert_eq!(
             tcp_acc.config().alpn_protocols,
@@ -2623,40 +2623,36 @@ mod tests {
     #[test]
     fn tcp_client_ca_bundle_is_parsed_once_per_tls_generation() {
         let cell = CaVerifierCell::default();
-        let load = |cell: &CaVerifierCell, tls_gen, cas: &[String]| {
-            cell.get_or_load(tls_gen, cas, true, "test")
+        let load = |cell: &CaVerifierCell, number, cas: &[String], files: &[(&str, &str)]| {
+            let contents = |(path, pem): &(&str, &str)| {
+                (path.to_string(), Ok(Arc::new(pem.as_bytes().to_vec())))
+            };
+            let tls = TlsGeneration {
+                number,
+                client_cas: files.iter().map(contents).collect(),
+                ..Default::default()
+            };
+            cell.get_or_load(&tls, cas, true, "test")
         };
         let same = |a: &LoadedClientCas, b: &LoadedClientCas| Arc::ptr_eq(&a.verifier, &b.verifier);
         let valid = [String::from_utf8(make_self_signed("ca.example.com").0).unwrap()];
-        let first = load(&cell, 1, &valid);
-        assert!(first.retry_at.is_none());
-        assert!(same(&first, &load(&cell, 1, &valid)));
-        assert!(!same(&first, &load(&cell, 2, &valid)));
+        let first = load(&cell, 1, &valid, &[]);
+        assert!(same(&first, &load(&cell, 1, &valid, &[])));
+        let second = load(&cell, 2, &valid, &[]);
+        assert!(!same(&first, &second));
+        assert!(same(&second, &load(&cell, 1, &valid, &[])), "outdated");
 
-        let broken = [valid[0].replace('M', "!")];
         let cell = CaVerifierCell::default();
-        let failed = load(&cell, 1, &broken);
-        assert!(
-            failed.retry_at.is_none(),
-            "an inline bundle cannot become valid"
-        );
-        assert!(same(&failed, &load(&cell, 1, &broken)));
-
-        let path = std::env::temp_dir().join(format!("axle_ca_cell_{}.pem", std::process::id()));
-        let file = [path.to_str().unwrap().to_string()];
-        let cell = CaVerifierCell::default();
-        let failed = load(&cell, 1, &file);
-        let wait = failed.retry_at.expect("a file may become readable") - Instant::now();
-        assert!(wait <= CLIENT_CA_RETRY_INTERVAL);
-        std::fs::write(&path, &valid[0]).unwrap();
-        assert!(
-            same(&failed, &load(&cell, 1, &file)),
-            "the file must not be read again for every connection"
-        );
-        std::thread::sleep(wait);
-        let loaded = load(&cell, 1, &file);
-        assert!(loaded.retry_at.is_none() && !loaded.verifier.root_hint_subjects().is_empty());
-        let _ = std::fs::remove_file(&path);
+        let entry = ["/ca.pem".to_string()];
+        let rejects = |loaded: &LoadedClientCas| loaded.policy_hash == REJECT_ALL_MTLS_POLICY_HASH;
+        let failed = load(&cell, 1, &entry, &[("/other.pem", &valid[0])]);
+        assert!(rejects(&failed));
+        assert!(same(
+            &failed,
+            &load(&cell, 1, &entry, &[("/ca.pem", &valid[0])])
+        ));
+        assert!(!rejects(&load(&cell, 2, &entry, &[("/ca.pem", &valid[0])])));
+        assert!(rejects(&load(&cell, 3, &entry, &[("/ca.pem", "broken")])));
     }
 
     #[cfg(feature = "pangolin")]
@@ -2675,6 +2671,36 @@ mod tests {
         std::fs::write(&path, make_self_signed("ca.example.com").0).unwrap();
         assert!(load_client_ca_verifier(std::slice::from_ref(&entry), true, &files).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn client_auth_of_a_host_is_that_of_the_most_specific_match() {
+        let ca = |name| String::from_utf8(make_self_signed(name).0).unwrap();
+        let options = |ca: String| TlsServerOptions {
+            default_client_auth: Some((vec![ca], true)),
+            ..Default::default()
+        };
+        let (exact, wildcard, default) = (ca("exact"), ca("wildcard"), ca("default"));
+        let policy = |hosts: &[(&str, &String)], host: &str| {
+            let entry = |(host, ca): &(&str, &String)| PerHostTlsEntry {
+                host: host.to_string(),
+                options: Arc::new(options(ca.to_string())),
+            };
+            let entries: Vec<_> = hosts.iter().map(entry).collect();
+            let tls = PerHostTlsConfig::build_with_per_host_options(
+                Arc::new(SniCertResolver::empty()),
+                &entries,
+                &options(default.clone()),
+            );
+            tls.client_auth_policy(Some(host)).0
+        };
+        let all = [("a.example.com", &exact), ("*.example.com", &wildcard)];
+        let hashes = ["a.example.com", "b.example.com", "example.org"].map(|h| policy(&all, h));
+        assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2] && hashes[0] != hashes[2]);
+        // A host that is removed gets the policy of what matches then.
+        assert_eq!(policy(&all[1..], "a.example.com"), hashes[1]);
+        assert_eq!(policy(&[], "a.example.com"), hashes[2]);
     }
 
     #[cfg(feature = "pangolin")]

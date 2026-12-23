@@ -6,9 +6,9 @@
 //! L7 routing, auth, middleware, streaming passthrough, caching, and metrics pipeline.
 
 use crate::middleware::auth::ClientCertIdentity;
-use crate::net::client_auth::ConnectionHandle;
+use crate::net::client_auth::{AcceptedClient, ConnectionHandle};
 use crate::proxy::l7::{handle_h3_request, ip_to_header_value, GatewayState, IncomingReqBody};
-use crate::server::{add_client_connection, TlsAcceptorHolder};
+use crate::server::TlsAcceptorHolder;
 use crate::tls::{
     build_quinn_server_config_with_token_key, generate_quic_token_key, QuicTransportSettings,
 };
@@ -490,10 +490,14 @@ async fn serve_h3_connection(
         #[cfg(not(feature = "pangolin"))]
         let policy = handshake_listener_mtls_policy;
         let handle = Ok(ConnectionHandle::Quic(conn.clone()));
-        let chain = client_chain;
-        let Some(guard) =
-            add_client_connection(&state_holder, handle, peer_addr, None, chain, policy)
-        else {
+        let client = AcceptedClient {
+            peer: peer_addr,
+            name: None,
+            chain: client_chain,
+            policy,
+        };
+        let connections = Arc::clone(&state_holder.load().client_connections);
+        let Some(guard) = connections.add(client, handle) else {
             conn.close(0u32.into(), b"client certificate no longer accepted");
             return;
         };
