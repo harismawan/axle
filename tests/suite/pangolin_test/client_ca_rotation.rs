@@ -361,7 +361,7 @@ async fn server_certificate_under_a_new_path_is_served_once_it_loads() {
     });
     let endpoints = || gw.handles.state_holder.load().config.endpoints.len();
     let before = endpoints();
-    std::fs::write(&gw.dynamic_config, dynamic.to_string()).unwrap();
+    gw.replace_dynamic_config(&dynamic);
     eventually!(endpoints() == before + 1, "reload applied");
     for _ in 0..5 {
         assert!(
@@ -462,7 +462,7 @@ async fn tcp_tunnels_survive_while_an_upstream_ca_file_is_missing() {
     tcp["services"]["fallback"] = serde_json::json!({ "loadBalancer": {
         "servers": [{ "address": fallback.to_string() }]
     } });
-    std::fs::write(&gw.dynamic_config, dynamic.to_string()).unwrap();
+    gw.replace_dynamic_config(&dynamic);
 
     let open = async || TcpStream::connect(("127.0.0.1", port)).await;
     let works = async || match open().await {
@@ -527,7 +527,7 @@ async fn mismatched_upstream_client_certificate_does_not_block_reloads() {
     } });
     http["services"]["plain"] =
         serde_json::json!({ "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:1" }] } });
-    std::fs::write(&gw.dynamic_config, dynamic.to_string()).unwrap();
+    gw.replace_dynamic_config(&dynamic);
 
     let status = |name: &str| {
         let state = gw.handles.state_holder.load();
@@ -1212,7 +1212,14 @@ impl Gateway {
         let mut dynamic: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&self.dynamic_config).unwrap()).unwrap();
         edit(&mut dynamic);
-        std::fs::write(&self.dynamic_config, dynamic.to_string()).unwrap();
+        self.replace_dynamic_config(&dynamic);
+    }
+
+    /// Replace it at once: a file that is just being written may be read as an empty configuration.
+    fn replace_dynamic_config(&self, dynamic: &serde_json::Value) {
+        let new = self.dir.join("dynamic.new");
+        std::fs::write(&new, dynamic.to_string()).unwrap();
+        std::fs::rename(&new, &self.dynamic_config).unwrap();
     }
 
     /// Use a backend of `spawn_live_backend` for everything.
@@ -1331,7 +1338,10 @@ async fn open_connections_are_closed_once_their_client_certificate_is_not_accept
 
     gw.write_client_cas(&[&old_ca, &new_ca]);
     eventually!(gw.https_ok(&new).await, "another CA trusted for HTTPS");
-    eventually!(connect(&new, gw.tcp_port).await.is_ok(), "and for TCP");
+    eventually!(
+        connect_and_use(&new, gw.tcp_port).await.is_ok(),
+        "and for TCP"
+    );
     // Its certificate expires while the connections are open.
     let mut kept = {
         let lifetime = Duration::from_secs(4);
