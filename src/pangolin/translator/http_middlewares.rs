@@ -1331,11 +1331,17 @@ pub(super) fn is_forbidden_pangolin_header(lower: &str) -> bool {
 
 pub(super) fn precompile_in_flights(
     http: &TraefikHttpConfig,
+    scope: ProviderScope,
+    kept: &KeptState,
 ) -> HashMap<String, Result<Arc<CompiledInFlightReq>, String>> {
     let mut map = HashMap::new();
     for (name, mw) in &http.middlewares {
         if let Some(ifr) = &mw.in_flight_req {
-            match CompiledInFlightReq::compile(ifr) {
+            let counts = |new| {
+                let same = InFlightCounts::has_same_keys;
+                kept.http_in_flight.take_over(scope, name, new, same)
+            };
+            match CompiledInFlightReq::compile(ifr, counts) {
                 Ok(compiled) => {
                     map.insert(name.clone(), Ok(Arc::new(compiled)));
                 }

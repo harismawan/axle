@@ -46,7 +46,7 @@ use crate::middleware::traefik_http::basic_auth::CompiledBasicAuth;
 use crate::middleware::traefik_http::digest_auth::CompiledDigestAuth;
 use crate::middleware::traefik_http::errors::CompiledErrors;
 use crate::middleware::traefik_http::forward_auth::CompiledForwardAuth;
-use crate::middleware::traefik_http::in_flight::CompiledInFlightReq;
+use crate::middleware::traefik_http::in_flight::{CompiledInFlightReq, InFlightCounts};
 use crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList;
 use crate::middleware::traefik_http::secure_headers::{CompiledSecureHeaders, SecureHeadersSpec};
 use crate::middleware::traefik_http::{
@@ -64,7 +64,8 @@ use crate::pangolin::traefik_types::{
 };
 use crate::proxy::l4::proxy_protocol::ProxyProtocolOutVersion;
 use crate::proxy::l4::tcp::{
-    CompiledTcpMiddleware, TcpInFlightLimiter, TcpRoute, TcpTargetSet, TcpTlsMode,
+    CompiledTcpMiddleware, TcpInFlightCounts, TcpInFlightLimiter, TcpRoute, TcpTargetSet,
+    TcpTlsMode,
 };
 use crate::proxy::l4::udp::UdpTargetSet;
 use crate::proxy::l4::L4DesiredState;
@@ -72,9 +73,10 @@ use crate::tls::TcpRouteTlsAuth;
 use crate::util::canonicalize_ip_net;
 use crate::util::IpSet;
 use ipnet::IpNet;
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::{debug, warn};
 
@@ -409,6 +411,51 @@ pub fn translate_pangolin_configs_with_caches(
 #[derive(Default)]
 pub struct KeptState {
     pub(crate) identities: ClientIdentities,
+    http_in_flight: KeptCounts<InFlightCounts>,
+    tcp_in_flight: KeptCounts<TcpInFlightCounts>,
+}
+
+/// Counts of open connections and requests by provider and middleware name, for as long as a
+/// configuration or something that is counted uses them.
+struct KeptCounts<T>(Mutex<HashMap<CountsKey, Vec<Weak<T>>>>);
+
+type CountsKey = (&'static str, String);
+
+impl<T> Default for KeptCounts<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> KeptCounts<T> {
+    /// The counts of a middleware so far if they are `same` as the `new` ones, apart from the numbers.
+    fn take_over(
+        &self,
+        scope: ProviderScope,
+        name: &str,
+        new: T,
+        same: impl Fn(&T, &T) -> bool,
+    ) -> Arc<T> {
+        let mut kept = self.0.lock();
+        let of_name = kept.entry((scope.tag(), name.to_string())).or_default();
+        if let Some(counts) = of_name
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|counts| same(counts, &new))
+        {
+            return counts;
+        }
+        let new = Arc::new(new);
+        of_name.push(Arc::downgrade(&new));
+        new
+    }
+
+    fn drop_unused(&self) {
+        self.0.lock().retain(|_, of_name| {
+            of_name.retain(|counts| counts.strong_count() > 0);
+            !of_name.is_empty()
+        });
+    }
 }
 
 /// Same as `translate_pangolin_configs_with_caches`, with the state of earlier translations. Reads
@@ -492,6 +539,8 @@ pub fn translate_pangolin_configs_with_state(
         .chain(tcp_transports)
         .map(|pair| (pair.cert_file.trim(), pair.key_file.trim()));
     kept.identities.retain(&named.collect());
+    kept.http_in_flight.drop_unused();
+    kept.tcp_in_flight.drop_unused();
 
     let mtls_hosts: Vec<(String, Arc<[String]>, bool)> = acc
         .mtls_host_map

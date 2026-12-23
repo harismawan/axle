@@ -204,6 +204,7 @@ impl SharedParts {
 mod tests {
     use super::*;
     use crate::core::util::captured_logs;
+    use crate::proxy::l4::tcp::enforce_tcp_middlewares;
     use crate::tls::PerHostTlsEntry;
     use serde_json::{json, Value};
 
@@ -597,6 +598,72 @@ mod tests {
             assert_eq!(**mws(port), [CompiledTcpMiddleware::RejectAll]);
         }
         assert_eq!(out.api_snapshot.tcp_routers["over@http"].error.len(), 1);
+    }
+
+    #[test]
+    fn in_flight_counts_belong_to_a_middleware_and_what_it_counts() {
+        let kept = KeptState::default();
+        let limiters = |header: &str, name: &str, amount: usize| {
+            let cfg = serde_json::from_value(json!({
+                "http": {
+                    "middlewares": { name: { "inFlightReq": {
+                        "amount": amount, "sourceCriterion": { "requestHeaderName": header }
+                    } } },
+                    "routers": { "r": {
+                        "rule": "Host(`a.example.com`)", "service": "s", "middlewares": [name]
+                    } },
+                    "services": { "s": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:1" }] } } }
+                },
+                "tcp": {
+                    "middlewares": { name: { "inFlightConn": { "amount": amount } } },
+                    "routers": { "r": {
+                        "rule": "HostSNI(`*`)", "service": "s", "middlewares": [name],
+                        "entryPoints": ["tcp-7001"]
+                    } },
+                    "services": { "s": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } } }
+                }
+            }))
+            .unwrap();
+            let empty = TraefikDynamicConfig::default();
+            let opts = opts();
+            let out = translate_pangolin_configs_with_state(&empty, &cfg, &opts, None, None, &kept);
+            let http = out.pangolin_extras.iter().flatten();
+            let http = http.flat_map(|extras| extras.in_flight_reqs.first().cloned());
+            let http = http.last().unwrap();
+            let tcp = out.l4_state.tcp_ports[&7001].routes[0].middlewares[0].clone();
+            (http, tcp)
+        };
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let headers = http::HeaderMap::new();
+        let http = |l: &CompiledInFlightReq| l.try_acquire(ip, ip, false, &headers, None);
+        let tcp = |l: &CompiledTcpMiddleware| enforce_tcp_middlewares(std::slice::from_ref(l), ip);
+
+        let live = limiters("x-a", "limit", 1);
+        let held = (http(&live.0).unwrap(), tcp(&live.1).unwrap());
+        let other = limiters("x-a", "other", 1);
+        assert!(http(&other.0).is_some() && tcp(&other.1).is_some());
+        assert!(
+            live.1 != other.1,
+            "the route has to take over the other limiter"
+        );
+        // Another key is counted anew, and this configuration is given up again.
+        assert!(http(&limiters("x-b", "limit", 1).0).is_some());
+        let next = limiters("x-a", "limit", 2);
+        let second = (http(&next.0).unwrap(), tcp(&next.1).unwrap());
+        assert!(http(&next.0).is_none() && tcp(&next.1).is_none());
+        assert_eq!(limiters("x-a", "limit", 2).1, next.1);
+
+        // The middleware is removed and comes back while something is still open.
+        drop((live, next, second));
+        let back = limiters("x-a", "limit", 1);
+        assert!(http(&back.0).is_none() && tcp(&back.1).is_none());
+        drop(held);
+        assert!(http(&back.0).is_some() && tcp(&back.1).is_some());
+
+        drop((back, other));
+        limiters("x-a", "last", 1);
+        assert_eq!(kept.http_in_flight.0.lock().len(), 1);
+        assert_eq!(kept.tcp_in_flight.0.lock().len(), 1);
     }
 
     #[test]

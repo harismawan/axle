@@ -161,12 +161,12 @@ impl<'a> ScopedRegistry<'a> {
         let file_in_flights = file
             .http
             .as_ref()
-            .map(precompile_in_flights)
+            .map(|h| precompile_in_flights(h, ProviderScope::File, kept))
             .unwrap_or_default();
         let http_in_flights = http
             .http
             .as_ref()
-            .map(precompile_in_flights)
+            .map(|h| precompile_in_flights(h, ProviderScope::Http, kept))
             .unwrap_or_default();
         let file_geoblocks = file
             .http

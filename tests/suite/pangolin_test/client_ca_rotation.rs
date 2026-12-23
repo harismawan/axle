@@ -903,6 +903,148 @@ async fn client_ca_rotation_does_not_wait_for_an_unresponsive_pangolin_server() 
 }
 
 /// A certificate and key that match, for a name that cannot be used for SNI.
+/// The limits of `inFlightConn` and `inFlightReq` hold over all generations of the configuration.
+#[tokio::test]
+async fn in_flight_limits_count_across_reloads() {
+    let gw = Gateway::start("in_flight", "https", &ClientCa::new()).await;
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = sock.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let http_backend = spawn_mock_http(move |request| {
+        let held = held_tx.clone();
+        async move {
+            if request.uri().path() == "/hold" {
+                let _ = held.send(());
+                std::future::pending::<()>().await;
+            }
+            Response::new(full_body("ok"))
+        }
+    })
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let state = Arc::clone(&gw.handles.state_holder);
+    tokio::spawn(serve_with_listener(
+        listener,
+        state,
+        None,
+        std::future::pending(),
+    ));
+
+    let ports = [find_free_tcp_port(), find_free_tcp_port()];
+    // `generation` changes the second TCP route, but not the first one.
+    let reload = async |tcp_amount: usize, http_amount: usize, generation: usize| {
+        let tcp_router = |port: u16, priority: usize| {
+            serde_json::json!({
+                "rule": "HostSNI(`*`)", "service": "s", "priority": priority,
+                "middlewares": ["limit"], "entryPoints": [format!("tcp-{port}")]
+            })
+        };
+        let marker = format!("marker{generation}");
+        let http_router = |host: &str| {
+            serde_json::json!({
+                "rule": format!("Host(`{host}.example.com`)"), "service": "s",
+                "middlewares": ["limit"], "entryPoints": ["web"]
+            })
+        };
+        let cfg = serde_json::json!({
+            "tcp": {
+                "middlewares": { "limit": { "inFlightConn": { "amount": tcp_amount } } },
+                "routers": { "a": tcp_router(ports[0], 1), "b": tcp_router(ports[1], generation) },
+                "services": { "s": { "loadBalancer": {
+                    "servers": [{ "address": echo_addr.to_string() }]
+                } } }
+            },
+            "http": {
+                "middlewares": { "limit": { "inFlightReq": { "amount": http_amount } } },
+                "routers": { "app": http_router("app"), &marker: http_router(&marker) },
+                "services": { "s": { "loadBalancer": {
+                    "servers": [{ "url": format!("http://{http_backend}") }]
+                } } }
+            }
+        });
+        gw.polled.write().1 = cfg.to_string();
+        let marker = format!("{marker}@http");
+        let is_applied = || {
+            let snapshot = gw.handles.traefik_api_snapshot.load();
+            snapshot.http_routers.contains_key(&marker)
+        };
+        eventually!(is_applied(), "reload applied");
+    };
+    let open = async |port: u16| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        echoes(&mut stream, b"ping").await.then_some(stream)
+    };
+    let request = async |path: &str| {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n");
+        let mut stream = TcpStream::connect(http_addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    };
+    let status = async || {
+        let mut answer = String::new();
+        let mut stream = request("/").await;
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer.split(' ').nth(1).unwrap_or_default().to_string()
+    };
+
+    reload(2, 1, 1).await;
+    eventually!(open(ports[0]).await.is_some(), "the first port is bound");
+    eventually!(open(ports[1]).await.is_some(), "the second port is bound");
+    assert_eq!(status().await, "200");
+    let mut tunnels = Vec::new();
+    eventually!(
+        {
+            tunnels.extend(open(ports[0]).await);
+            !tunnels.is_empty()
+        },
+        "a slot is free again"
+    );
+    let held_request = request("/hold").await;
+    held.recv().await.unwrap();
+
+    reload(2, 1, 2).await;
+    eventually!(
+        {
+            tunnels.extend(open(ports[1]).await);
+            tunnels.len() == 2
+        },
+        "a second connection is allowed"
+    );
+    for port in ports {
+        assert!(open(port).await.is_none(), "both ports share the limit");
+    }
+    assert_eq!(status().await, "429", "the old request still counts");
+
+    reload(3, 2, 3).await;
+    tunnels.push(open(ports[0]).await.expect("the limit is higher"));
+    assert!(open(ports[1]).await.is_none());
+    assert_eq!(status().await, "200");
+
+    reload(1, 1, 4).await;
+    for tunnel in &mut tunnels {
+        assert!(echoes(tunnel, b"still open").await);
+    }
+    assert!(open(ports[0]).await.is_none());
+    assert_eq!(status().await, "429");
+    tunnels.truncate(1);
+    for port in ports {
+        assert!(open(port).await.is_none(), "one connection is left");
+    }
+    drop((tunnels, held_request));
+    eventually!(open(ports[1]).await.is_some(), "all slots are released");
+    eventually!(status().await == "200", "the request has ended");
+}
+
 fn unusable_identity() -> (String, String) {
     generate_self_signed_pem_pair("bad..name")
 }

@@ -95,10 +95,11 @@ pub(super) fn compile_tcp_middlewares(
             if ifc.amount == 0 {
                 out.push(reject(mw_ref, "inFlightConn", "amount is 0"));
             } else {
-                let key = (mw_scope.tag().to_string(), mw_name);
+                let kept = &reg.kept.tcp_in_flight;
+                let counts = kept.take_over(mw_scope, &mw_name, Default::default(), |_, _| true);
                 let limiter = inflight_cache
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(TcpInFlightLimiter::new(ifc.amount)));
+                    .entry((mw_scope.tag().to_string(), mw_name))
+                    .or_insert_with(|| Arc::new(TcpInFlightLimiter::new(ifc.amount, counts)));
                 out.push(CompiledTcpMiddleware::InFlightConn(Arc::clone(limiter)));
             }
         }

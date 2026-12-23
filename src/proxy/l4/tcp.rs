@@ -253,22 +253,27 @@ pub enum TcpTlsMode {
     Terminate,
 }
 
-/// Bounded per-client-IP concurrent TCP connection limiter with RAII release on drop.
+/// Open connections by client IP.
+#[derive(Debug, Default)]
+pub struct TcpInFlightCounts(Mutex<HashMap<IpAddr, usize>>);
+
+/// Bounded per-client-IP concurrent TCP connection limiter with RAII release on drop. The counts are
+/// shared with the limiters that other generations of the configuration built for the same middleware.
 #[derive(Debug)]
 pub struct TcpInFlightLimiter {
     max_per_ip: usize,
-    counts: Mutex<HashMap<IpAddr, usize>>,
+    counts: Arc<TcpInFlightCounts>,
 }
 
 /// RAII guard decrementing an IP's active connection count when the TCP tunnel finishes.
 pub struct TcpInFlightGuard {
-    limiter: Arc<TcpInFlightLimiter>,
+    counts: Arc<TcpInFlightCounts>,
     ip: IpAddr,
 }
 
 impl Drop for TcpInFlightGuard {
     fn drop(&mut self) {
-        let mut map = self.limiter.counts.lock();
+        let mut map = self.counts.0.lock();
         if let Some(c) = map.get_mut(&self.ip) {
             *c = c.saturating_sub(1);
             if *c == 0 {
@@ -279,24 +284,20 @@ impl Drop for TcpInFlightGuard {
 }
 
 impl TcpInFlightLimiter {
-    pub fn new(max_per_ip: usize) -> Self {
-        Self {
-            max_per_ip,
-            counts: Mutex::new(HashMap::new()),
-        }
+    pub fn new(max_per_ip: usize, counts: Arc<TcpInFlightCounts>) -> Self {
+        Self { max_per_ip, counts }
     }
 
-    #[inline]
-    pub fn max_per_ip(&self) -> usize {
-        self.max_per_ip
+    fn is_same(&self, other: &Self) -> bool {
+        self.max_per_ip == other.max_per_ip && Arc::ptr_eq(&self.counts, &other.counts)
     }
 
-    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<TcpInFlightGuard> {
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<TcpInFlightGuard> {
         if self.max_per_ip == 0 {
             return None;
         }
         let canonical = ip.to_canonical();
-        let mut map = self.counts.lock();
+        let mut map = self.counts.0.lock();
         let cur = map.get(&canonical).copied().unwrap_or(0);
         if cur >= self.max_per_ip {
             return None;
@@ -306,7 +307,7 @@ impl TcpInFlightLimiter {
         }
         map.insert(canonical, cur + 1);
         Some(TcpInFlightGuard {
-            limiter: Arc::clone(self),
+            counts: Arc::clone(&self.counts),
             ip: canonical,
         })
     }
@@ -327,7 +328,7 @@ impl PartialEq for CompiledTcpMiddleware {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::IpAllowList(a), Self::IpAllowList(b)) => a == b,
-            (Self::InFlightConn(a), Self::InFlightConn(b)) => a.max_per_ip() == b.max_per_ip(),
+            (Self::InFlightConn(a), Self::InFlightConn(b)) => a.is_same(b),
             (Self::RejectAll, Self::RejectAll) => true,
             _ => false,
         }
@@ -2057,8 +2058,11 @@ mod tests {
                 fingerprint: fingerprint.into(),
             }))
         };
-        let limit =
-            |amount| CompiledTcpMiddleware::InFlightConn(Arc::new(TcpInFlightLimiter::new(amount)));
+        let counts = Arc::<TcpInFlightCounts>::default();
+        let limit = |amount| {
+            let limiter = TcpInFlightLimiter::new(amount, Arc::clone(&counts));
+            CompiledTcpMiddleware::InFlightConn(Arc::new(limiter))
+        };
         // Built anew each time, so that equal values are not one allocation.
         let route = || {
             TcpRoute::new(TcpRouteSpec {

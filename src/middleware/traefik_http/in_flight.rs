@@ -15,7 +15,7 @@ use std::sync::Arc;
 const NUM_SHARDS: usize = 64;
 const MAX_KEYS_PER_SHARD: usize = 1024; // 65,536 active distinct keys max across all shards
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum KeyExtractor {
     Global,
     Ip(CompiledIpStrategy),
@@ -47,8 +47,15 @@ impl InFlightKey {
     }
 }
 
+/// The limit, with counts that are shared with the limiters other generations of the configuration
+/// built for the same middleware.
 pub struct CompiledInFlightReq {
     amount: usize,
+    counts: Arc<InFlightCounts>,
+}
+
+/// Requests in progress by what `extractor` finds in them.
+pub struct InFlightCounts {
     extractor: KeyExtractor,
     global_count: AtomicUsize,
     shards: Vec<Mutex<HashMap<InFlightKey, usize>>>,
@@ -58,25 +65,29 @@ impl std::fmt::Debug for CompiledInFlightReq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledInFlightReq")
             .field("amount", &self.amount)
-            .field("extractor", &self.extractor)
+            .field("extractor", &self.counts.extractor)
             .finish()
     }
 }
 
 /// RAII permit guard that releases the in-flight slot automatically on Drop.
 pub struct InFlightGuard {
-    limiter: Arc<CompiledInFlightReq>,
+    counts: Arc<InFlightCounts>,
     key: InFlightKey,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.limiter.release(self.key);
+        self.counts.release(self.key);
     }
 }
 
 impl CompiledInFlightReq {
-    pub fn compile(cfg: &TraefikInFlightReq) -> Result<Self, String> {
+    /// `counts` finds counts to go on with among those of earlier generations, or takes new ones.
+    pub fn compile(
+        cfg: &TraefikInFlightReq,
+        counts: impl FnOnce(InFlightCounts) -> Arc<InFlightCounts>,
+    ) -> Result<Self, String> {
         if cfg.amount <= 0 {
             return Err("inFlightReq.amount must be > 0".to_string());
         }
@@ -104,17 +115,39 @@ impl CompiledInFlightReq {
             }
         };
 
-        let mut shards = Vec::with_capacity(NUM_SHARDS);
-        for _ in 0..NUM_SHARDS {
-            shards.push(Mutex::new(HashMap::new()));
-        }
-
         Ok(Self {
             amount,
-            extractor,
-            global_count: AtomicUsize::new(0),
-            shards,
+            counts: counts(InFlightCounts {
+                extractor,
+                global_count: AtomicUsize::new(0),
+                shards: (0..NUM_SHARDS).map(|_| Mutex::default()).collect(),
+            }),
         })
+    }
+
+    /// Try to acquire an in-flight slot; returns `Some(InFlightGuard)` on success or `None` when
+    /// `amount` is already reached (caller returns `429 Too Many Requests`).
+    pub fn try_acquire(
+        &self,
+        peer_ip: IpAddr,
+        client_ip: IpAddr,
+        is_l7_trusted: bool,
+        headers: &HeaderMap,
+        host: Option<&str>,
+    ) -> Option<InFlightGuard> {
+        let counts = &self.counts;
+        let key = counts.resolve_key(peer_ip, client_ip, is_l7_trusted, headers, host);
+        counts.acquire(key, self.amount).then(|| InFlightGuard {
+            counts: Arc::clone(counts),
+            key,
+        })
+    }
+}
+
+impl InFlightCounts {
+    /// Whether both count the same things.
+    pub(crate) fn has_same_keys(&self, other: &Self) -> bool {
+        self.extractor == other.extractor
     }
 
     fn resolve_key(
@@ -153,22 +186,12 @@ impl CompiledInFlightReq {
         }
     }
 
-    /// Try to acquire an in-flight slot; returns `Some(InFlightGuard)` on success or `None` when
-    /// `amount` is already reached (caller returns `429 Too Many Requests`).
-    pub fn try_acquire(
-        self: &Arc<Self>,
-        peer_ip: IpAddr,
-        client_ip: IpAddr,
-        is_l7_trusted: bool,
-        headers: &HeaderMap,
-        host: Option<&str>,
-    ) -> Option<InFlightGuard> {
-        let key = self.resolve_key(peer_ip, client_ip, is_l7_trusted, headers, host);
+    fn acquire(&self, key: InFlightKey, amount: usize) -> bool {
         if matches!(key, InFlightKey::Global) {
             let mut cur = self.global_count.load(Ordering::Acquire);
             loop {
-                if cur >= self.amount {
-                    return None;
+                if cur >= amount {
+                    return false;
                 }
                 match self.global_count.compare_exchange_weak(
                     cur,
@@ -176,12 +199,7 @@ impl CompiledInFlightReq {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => {
-                        return Some(InFlightGuard {
-                            limiter: Arc::clone(self),
-                            key,
-                        });
-                    }
+                    Ok(_) => return true,
                     Err(actual) => cur = actual,
                 }
             }
@@ -190,20 +208,17 @@ impl CompiledInFlightReq {
         let shard = &self.shards[key.shard_index()];
         let mut map = shard.lock();
         if let Some(count) = map.get_mut(&key) {
-            if *count >= self.amount {
-                return None;
+            if *count >= amount {
+                return false;
             }
             *count += 1;
         } else {
             if map.len() >= MAX_KEYS_PER_SHARD {
-                return None;
+                return false;
             }
             map.insert(key, 1);
         }
-        Some(InFlightGuard {
-            limiter: Arc::clone(self),
-            key,
-        })
+        true
     }
 
     fn release(&self, key: InFlightKey) {
@@ -230,15 +245,16 @@ mod tests {
     use http::header::HeaderValue;
     use std::net::Ipv4Addr;
 
+    fn compile(cfg: TraefikInFlightReq) -> CompiledInFlightReq {
+        CompiledInFlightReq::compile(&cfg, Arc::new).unwrap()
+    }
+
     #[test]
     fn enforces_limit_and_releases_on_drop() {
-        let lim = Arc::new(
-            CompiledInFlightReq::compile(&TraefikInFlightReq {
-                amount: 2,
-                source_criterion: None,
-            })
-            .unwrap(),
-        );
+        let lim = compile(TraefikInFlightReq {
+            amount: 2,
+            source_criterion: None,
+        });
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let h = HeaderMap::new();
         let g1 = lim.try_acquire(ip, ip, false, &h, None).expect("slot 1");
@@ -253,21 +269,18 @@ mod tests {
             .expect("reclaimed slot");
         drop(g2);
         drop(g3);
-        assert_eq!(lim.global_count.load(Ordering::Acquire), 0);
+        assert_eq!(lim.counts.global_count.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn isolates_per_header_and_per_host_keys() {
-        let lim = Arc::new(
-            CompiledInFlightReq::compile(&TraefikInFlightReq {
-                amount: 1,
-                source_criterion: Some(TraefikSourceCriterion {
-                    request_header_name: Some("X-Tenant".into()),
-                    ..Default::default()
-                }),
-            })
-            .unwrap(),
-        );
+        let lim = compile(TraefikInFlightReq {
+            amount: 1,
+            source_criterion: Some(TraefikSourceCriterion {
+                request_header_name: Some("X-Tenant".into()),
+                ..Default::default()
+            }),
+        });
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut h1 = HeaderMap::new();
         h1.insert("x-tenant", HeaderValue::from_static("a"));
@@ -279,19 +292,16 @@ mod tests {
         let g2 = lim.try_acquire(ip, ip, false, &h2, None).expect("tenant b");
         drop(g1);
         drop(g2);
-        assert!(lim.shards.iter().all(|s| s.lock().is_empty()));
+        assert!(lim.counts.shards.iter().all(|s| s.lock().is_empty()));
 
         // Per-host keying must normalize case, strip :port, and RFC 5952-canonicalize IPv6
-        let host_lim = Arc::new(
-            CompiledInFlightReq::compile(&TraefikInFlightReq {
-                amount: 1,
-                source_criterion: Some(TraefikSourceCriterion {
-                    request_host: Some(true),
-                    ..Default::default()
-                }),
-            })
-            .unwrap(),
-        );
+        let host_lim = compile(TraefikInFlightReq {
+            amount: 1,
+            source_criterion: Some(TraefikSourceCriterion {
+                request_host: Some(true),
+                ..Default::default()
+            }),
+        });
         let empty = HeaderMap::new();
         let gh = host_lim
             .try_acquire(ip, ip, false, &empty, Some("Example.COM.:443"))
@@ -311,6 +321,6 @@ mod tests {
             "IPv6 variants must map to the same inFlightReq host bucket"
         );
         drop(gv6);
-        assert!(host_lim.shards.iter().all(|s| s.lock().is_empty()));
+        assert!(host_lim.counts.shards.iter().all(|s| s.lock().is_empty()));
     }
 }
