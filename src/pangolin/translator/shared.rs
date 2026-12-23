@@ -1610,6 +1610,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn the_last_usable_client_certificate_is_kept_while_its_files_are_replaced() {
+        let dir = std::env::temp_dir().join(format!("axle_kept_identity_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let write = |cert: &str, key: &str| {
+            std::fs::write(path("cert.pem"), cert).unwrap();
+            std::fs::write(path("key.pem"), key).unwrap();
+        };
+        let identity = || {
+            let id = rcgen::generate_simple_self_signed(vec!["up.example.com".to_string()]);
+            let id = id.unwrap();
+            (id.cert.pem(), id.signing_key.serialize_pem())
+        };
+        let (old, new) = (identity(), identity());
+        write(&old.0, &old.1);
+        std::fs::write(path("ca.pem"), &old.0).unwrap();
+
+        let config = |cert: &str| {
+            let transport = json!({
+                "rootCAs": [path("ca.pem")],
+                "certificates": [{ "certFile": path(cert), "keyFile": path("key.pem") }]
+            });
+            let mut routers = http_routers(&[], &["mtls"]);
+            routers["errors"] = http_routers(&["errors"], &["errors"])["errors"].clone();
+            json!({
+                "http": {
+                    "serversTransports": { "mtls": transport },
+                    "middlewares": { "errors": { "errors": {
+                        "status": ["500"], "service": "app", "query": "/"
+                    } } },
+                    "routers": routers,
+                    "services": { "app": { "loadBalancer": {
+                        "serversTransport": "mtls",
+                        "servers": [{ "url": "https://127.0.0.1:1" }],
+                        "healthCheck": { "path": "/" }
+                    } } }
+                },
+                "tcp": {
+                    "serversTransports": { "mtls": { "tls": transport } },
+                    "routers": { "mtls": {
+                        "rule": "HostSNI(`*`)", "service": "mtls", "entryPoints": ["tcp-7001"]
+                    } },
+                    "services": { "mtls": { "loadBalancer": {
+                        "serversTransport": "mtls",
+                        "servers": [{ "address": "127.0.0.1:1", "tls": true }]
+                    } } }
+                }
+            })
+        };
+        let kept = KeptState::default();
+        // Digests of what the HTTP and TCP services use, `None` if they fail.
+        let reload = |config: Value| {
+            let file = serde_json::from_value(config).unwrap();
+            let (http, opts) = (TraefikDynamicConfig::default(), opts());
+            let tr = translate_pangolin_configs_with_state(&file, &http, &opts, None, None, &kept);
+            let route = &tr.l4_state.tcp_ports[&7001].routes[0];
+            let tcp = route.transport.as_ref().map(|t| t.fingerprint.clone());
+            let http = tr.gateway_config.endpoints[0]
+                .backends
+                .first()
+                .map(|backend| {
+                    let tls = backend.tls.as_ref().unwrap();
+                    *tls.client_identity.as_ref().unwrap().digest()
+                });
+            // Building the clients, also of `errors` and the health check, reads no key any more.
+            let state = compile_gateway(tr);
+            let ok = |i: usize| state.config.endpoints[i].static_status.is_none();
+            assert_eq!((ok(0), ok(1)), (http.is_some(), http.is_some()));
+            (http, tcp)
+        };
+        let first = reload(config("cert.pem"));
+        assert!(first.0.is_some() && first.1.is_some());
+
+        let logs = captured_logs(|| {
+            write(&new.0, &old.1);
+            assert_eq!(reload(config("cert.pem")), first, "do not belong together");
+            assert_eq!(reload(config("cert.pem")), first);
+        });
+        assert_eq!(logs.matches("cannot load an upstream client").count(), 1);
+        assert!(!logs.contains("PRIVATE KEY"));
+        write("-----BEGIN CERT", &new.1);
+        assert_eq!(reload(config("cert.pem")), first, "still being written");
+        std::fs::remove_file(path("key.pem")).unwrap();
+        assert_eq!(reload(config("cert.pem")), first, "missing");
+
+        // Another CA is not covered by this.
+        std::fs::rename(path("ca.pem"), path("ca.bak")).unwrap();
+        assert_eq!(reload(config("cert.pem")), (None, None));
+        std::fs::rename(path("ca.bak"), path("ca.pem")).unwrap();
+        // The certificate was not in use in between, but still belongs to the configuration.
+        assert_eq!(reload(config("cert.pem")), first);
+
+        assert_eq!(reload(config("other.pem")), (None, None), "other paths");
+        assert_eq!(reload(config("cert.pem")), (None, None), "forgotten since");
+        write(&new.0, &new.1);
+        let second = reload(config("cert.pem"));
+        assert!(second.0.is_some() && second.0 != first.0 && second.1 != first.1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn tcp_routers_with_unloadable_files_keep_their_place_and_reject() {
         let dir = std::env::temp_dir().join(format!("axle_unloadable_tcp_{}", std::process::id()));

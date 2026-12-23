@@ -379,6 +379,7 @@ pub(super) struct TransportTls {
     ca_pems: crate::config::PemBundles,
     client_cert_file: Option<String>,
     client_key_file: Option<String>,
+    client_identity: Option<Arc<ClientIdentity>>,
     /// Why the client certificate cannot be used. Plain-HTTP servers never load it, so this only
     /// fails services that connect with TLS.
     client_cert_error: Option<String>,
@@ -388,6 +389,7 @@ fn compile_transport_tls(
     t: &TraefikHttpServersTransport,
     t_scope: ProviderScope,
     budget: &ResolutionBudget<'_>,
+    identities: &ClientIdentities,
 ) -> Result<Arc<TransportTls>, String> {
     let ca_bytes = t.root_cas.iter().map(String::len).sum();
     if !budget.charge(t.root_cas.len(), ca_bytes) {
@@ -428,13 +430,16 @@ fn compile_transport_tls(
         if cf.is_empty() || kf.is_empty() {
             return Err("certificates entry missing certFile or keyFile".into());
         }
-        let (cert_pem, key_pem) = read_transport_client_cert_pair(cf, kf)?;
+        let identity = match identities.load(cf, kf) {
+            Err(IdentityError::Unloadable(error)) => return Err(error),
+            identity => identity,
+        };
         if tls.client_cert_file.is_none() {
-            // The backend's TLS client would refuse a mismatch, and with it the whole reload.
-            tls.client_cert_error =
-                crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, cf)
-                    .err()
-                    .map(|e| e.to_string());
+            match identity {
+                Ok(identity) => tls.client_identity = Some(identity),
+                // The backend's TLS client would refuse it, and with it the whole reload.
+                Err(error) => tls.client_cert_error = Some(error.message().to_string()),
+            }
             tls.client_cert_file = Some(cf.to_string());
             tls.client_key_file = Some(kf.to_string());
         } else {
@@ -445,39 +450,6 @@ fn compile_transport_tls(
         }
     }
     Ok(Arc::new(tls))
-}
-
-/// Read and validate a client certificate/key file pair, returning the raw PEM bytes.
-pub(super) fn read_transport_client_cert_pair(
-    cert_path: &str,
-    key_path: &str,
-) -> Result<(Vec<u8>, crate::util::ZeroizingBytes), String> {
-    // Inline PEM would otherwise be echoed as a "path" by file errors.
-    if cert_path.contains("-----BEGIN") || key_path.contains("-----BEGIN") {
-        return Err("serversTransport certFile/keyFile must be file paths, not inline PEM".into());
-    }
-    let cert_bytes = crate::tls::read_bounded_tls_file(
-        cert_path,
-        "serversTransport.certificates.certFile",
-        crate::tls::MAX_TLS_FILE_BYTES,
-    )
-    .map_err(|e| e.to_string())?;
-    let certs: Vec<_> = CertificateDer::pem_slice_iter(&cert_bytes)
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("failed to parse PEM cert '{cert_path}': {e}"))?;
-    if certs.is_empty() {
-        return Err(format!("no certificates found in '{cert_path}'"));
-    }
-
-    let key_bytes = crate::tls::read_bounded_private_key_file(
-        key_path,
-        "serversTransport.certificates.keyFile",
-        crate::tls::MAX_TLS_FILE_BYTES,
-    )
-    .map_err(|e| e.to_string())?;
-    PrivateKeyDer::from_pem_slice(&key_bytes)
-        .map_err(|e| format!("failed to parse PEM private key '{key_path}': {e}"))?;
-    Ok((cert_bytes, key_bytes))
 }
 
 use crate::util::{gcd_u128, lcm_u128};
@@ -841,7 +813,12 @@ fn build_load_balancer_plan(
         // Parsed once for all routers, so charged to the provider and not to the router that
         // happens to come first.
         let tls = reg.shared.transport_tls.compile(t, || {
-            compile_transport_tls(t, t_scope, &reg.service_budget(t_scope))
+            compile_transport_tls(
+                t,
+                t_scope,
+                &reg.service_budget(t_scope),
+                &reg.kept.identities,
+            )
         });
         match tls {
             Ok(tls) => transport_tls = tls,
@@ -971,6 +948,7 @@ fn build_load_balancer_plan(
         ca_pems,
         client_cert_file,
         client_key_file,
+        client_identity,
         client_cert_error,
     } = &*transport_tls;
     if let Some(error) = client_cert_error.as_ref().filter(|_| any_https) {
@@ -1000,6 +978,7 @@ fn build_load_balancer_plan(
                 ca_pems: ca_pems.clone(),
                 client_cert_file: client_cert_file.clone(),
                 client_key_file: client_key_file.clone(),
+                client_identity: client_identity.clone(),
                 server_name,
                 insecure_skip_verify: insecure,
             })

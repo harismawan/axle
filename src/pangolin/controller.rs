@@ -12,8 +12,8 @@ use crate::pangolin::access_log::format_rfc3339_utc_nanos;
 use crate::pangolin::traefik_api::{TraefikApiRuntimeMeta, TraefikApiSnapshot};
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
 use crate::pangolin::translator::{
-    synthesize_dashboard_config, translate_pangolin_configs,
-    translate_pangolin_configs_with_caches, TranslatorOptions,
+    synthesize_dashboard_config, translate_pangolin_configs_with_state, KeptState,
+    TranslatorOptions,
 };
 use crate::proxy::l4::tcp::{same_tcp_routes, L4RuntimeContext};
 use crate::proxy::l4::L4Manager;
@@ -332,8 +332,15 @@ pub fn spawn_pangolin_reconciler(
         }
     };
     let empty_http_cfg = TraefikDynamicConfig::default();
-    let mut initial_translated =
-        translate_pangolin_configs(&initial_file_cfg, &empty_http_cfg, &translator_opts);
+    let kept_state = Arc::<KeptState>::default();
+    let mut initial_translated = translate_pangolin_configs_with_state(
+        &initial_file_cfg,
+        &empty_http_cfg,
+        &translator_opts,
+        None,
+        None,
+        &kept_state,
+    );
     initial_translated.gateway_config.tracing = cfg.tracing.clone();
 
     let api_runtime_meta = TraefikApiRuntimeMeta {
@@ -679,13 +686,15 @@ pub fn spawn_pangolin_reconciler(
             let prev_cs_clone = last_crowdsecs.clone();
             let prev_gb_clone = last_geoblocks.clone();
             let opts_clone = translator_opts.clone();
+            let kept_state = Arc::clone(&kept_state);
             let translated = match tokio::task::spawn_blocking(move || {
-                translate_pangolin_configs_with_caches(
+                translate_pangolin_configs_with_state(
                     &file_cfg,
                     &http_cfg,
                     &opts_clone,
                     Some(&prev_cs_clone),
                     Some(&prev_gb_clone),
+                    &kept_state,
                 )
             })
             .await

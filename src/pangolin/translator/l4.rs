@@ -569,6 +569,7 @@ pub(super) fn compile_tcp_upstream_transport(
     t_scope: ProviderScope,
     servers_use_tls: bool,
     opts: &TranslatorOptions,
+    identities: &ClientIdentities,
 ) -> CompiledTcpTransport {
     use sha2::{Digest as _, Sha256};
     if !t.extra.is_empty() {
@@ -665,7 +666,7 @@ pub(super) fn compile_tcp_upstream_transport(
                 ca_files.push(entry.to_string());
             }
         }
-        let (client_cert_file, client_key_file) = match tcfg.certificates.first() {
+        let client_identity = match tcfg.certificates.first() {
             Some(_) if t_scope == ProviderScope::Http => {
                 return Err(
                     "remote @http serversTransport.tls.certificates is disallowed"
@@ -678,16 +679,14 @@ pub(super) fn compile_tcp_upstream_transport(
                 let are_paths = [cf, kf]
                     .iter()
                     .all(|p| !p.is_empty() && !p.contains("-----BEGIN"));
-                let (cert_pem, key_pem) = super::services::read_transport_client_cert_pair(cf, kf)
-                    .map_err(|message| TcpTransportError {
-                        message,
-                        local_files: are_paths,
-                    })?;
-                fp.update(&cert_pem);
-                fp.update(&*key_pem);
-                (Some(cf.to_string()), Some(kf.to_string()))
+                let identity = identities.load(cf, kf).map_err(|e| TcpTransportError {
+                    message: e.message().to_string(),
+                    local_files: are_paths,
+                })?;
+                fp.update(identity.digest());
+                Some(identity)
             }
-            None => (None, None),
+            None => None,
         };
         let server_name = match tcfg
             .server_name
@@ -706,19 +705,17 @@ pub(super) fn compile_tcp_upstream_transport(
             None => None,
         };
         let has_custom_cas = !ca_files.is_empty() || !ca_pems.is_empty();
-        let uses_files = !ca_files.is_empty() || client_cert_file.is_some();
+        let uses_files = !ca_files.is_empty() || client_identity.is_some();
         let insecure = tcfg
             .insecure_skip_verify
             .unwrap_or(!has_custom_cas && opts.insecure_skip_verify);
         fp.update(format!("tls|{server_name:?}|{insecure}").as_bytes());
         let client_cfg = crate::proxy::l7::client::build_custom_tls_config(&BackendTlsConfig {
-            ca_file: None,
             ca_files,
             ca_pems: ca_pems.into(),
-            client_cert_file,
-            client_key_file,
-            server_name: None,
+            client_identity,
             insecure_skip_verify: insecure,
+            ..Default::default()
         })
         .map_err(|e| TcpTransportError {
             message: e.to_string(),
@@ -906,14 +903,26 @@ pub(super) fn translate_l4_state(
                         transport_cache
                             .entry(key)
                             .or_insert_with(|| {
-                                compile_tcp_upstream_transport(t, t_scope, resolved.tls, opts)
+                                compile_tcp_upstream_transport(
+                                    t,
+                                    t_scope,
+                                    resolved.tls,
+                                    opts,
+                                    &reg.kept.identities,
+                                )
                             })
                             .clone()
                     }
                     None if resolved.tls => default_tls_transport
                         .get_or_init(|| {
                             let settings = TraefikTcpServersTransport::default();
-                            compile_tcp_upstream_transport(&settings, svc_scope, true, opts)
+                            compile_tcp_upstream_transport(
+                                &settings,
+                                svc_scope,
+                                true,
+                                opts,
+                                &reg.kept.identities,
+                            )
                         })
                         .clone(),
                     None => Ok(None),

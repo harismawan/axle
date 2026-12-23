@@ -99,6 +99,7 @@ pub(super) struct ScopedRegistry<'a> {
     file_default_tls: Option<&'a TraefikTlsOption>,
     http_default_tls: Option<&'a TraefikTlsOption>,
     pub(super) shared: SharedParts,
+    pub(super) kept: &'a KeptState,
 }
 
 fn find_default_tls_option(cfg: &TraefikDynamicConfig) -> Option<&TraefikTlsOption> {
@@ -131,6 +132,7 @@ impl<'a> ScopedRegistry<'a> {
         opts: &TranslatorOptions,
         prev_crowdsecs: Option<&CrowdSecStateCache>,
         prev_geoblocks: Option<&GeoBlockStateCache>,
+        kept: &'a KeptState,
     ) -> Self {
         let file_badgers = file
             .http
@@ -177,6 +179,7 @@ impl<'a> ScopedRegistry<'a> {
             .map(|h| precompile_geoblocks(h, ProviderScope::Http, prev_geoblocks))
             .unwrap_or_default();
         Self {
+            kept,
             file,
             http,
             file_badgers,

@@ -1418,3 +1418,132 @@ endpoints:
     assert!(all_open(&mut kept).await);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Accepts only clients with a certificate from `ca`. Answers one HTTP request or TCP message per
+/// connection with the common name in it.
+async fn spawn_mtls_upstream(cert: &str, key: &str, ca: &ClientCa) -> SocketAddr {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let mut roots = rustls::RootCertStore::empty();
+    let ca = CertificateDer::from_pem_slice(ca.pem.as_bytes()).unwrap();
+    roots.add(ca).unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots));
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier.build().unwrap())
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let mut stream = acceptor.accept(stream).await.ok()?;
+                let der = stream.get_ref().1.peer_certificates()?[0].to_vec();
+                let name = ["old", "new"].into_iter().find(|name| {
+                    let name = format!("client-{name}");
+                    der.windows(name.len()).any(|part| part == name.as_bytes())
+                })?;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.ok()?;
+                let answer = if buf[..n].starts_with(b"GET ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\n{name}"
+                    )
+                } else {
+                    name.to_string()
+                };
+                stream.write_all(answer.as_bytes()).await.ok()?;
+                stream.shutdown().await.ok()
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn upstream_client_certificates_stay_in_use_while_their_files_are_replaced() {
+    let (client_ca, upstream_ca) = (ClientCa::new(), ClientCa::new());
+    let gw = Gateway::start("kept_identity", "https", &client_ca).await;
+    let client = gw.client(&client_ca, &[]);
+    let identity = |name: &str| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec![format!("client-{name}")]).unwrap();
+        let cert = params.signed_by(&key, &upstream_ca.issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (old, new) = (identity("old"), identity("new"));
+    let paths = [gw.dir.join("up.crt"), gw.dir.join("up.key")];
+    std::fs::write(&paths[0], &old.0).unwrap();
+    std::fs::write(&paths[1], &old.1).unwrap();
+    let (cert, key) = generate_self_signed_pem_pair("up.example.com");
+    let root = gw.dir.join("up-root.pem");
+    std::fs::write(&root, &cert).unwrap();
+    let upstream = spawn_mtls_upstream(&cert, &key, &upstream_ca).await;
+    gw.edit_dynamic_config(|dynamic| {
+        let tls = serde_json::json!({
+            "serverName": "up.example.com",
+            "rootCAs": [root],
+            "certificates": [{ "certFile": paths[0], "keyFile": paths[1] }]
+        });
+        dynamic["http"]["serversTransports"] = serde_json::json!({ "up": tls });
+        dynamic["tcp"]["serversTransports"] = serde_json::json!({ "up": { "tls": tls } });
+        dynamic["http"]["services"]["s"]["loadBalancer"] = serde_json::json!({
+            "serversTransport": "up",
+            "servers": [{ "url": format!("https://{upstream}") }]
+        });
+        dynamic["tcp"]["services"]["s"]["loadBalancer"] = serde_json::json!({
+            "serversTransport": "up",
+            "servers": [{ "address": upstream.to_string(), "tls": true }]
+        });
+    });
+    // Which certificate the upstream server sees, over HTTP and TCP.
+    let used = async || {
+        let mut answers = Vec::new();
+        for (port, request) in [
+            (
+                gw.https_port,
+                format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"),
+            ),
+            (gw.tcp_port, "x".to_string()),
+        ] {
+            let mut stream = connect(&client, port).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer).await;
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            let name = ["old", "new"]
+                .into_iter()
+                .find(|name| answer.ends_with(name));
+            answers.push(name);
+        }
+        answers
+    };
+    eventually!(used().await == [Some("old"); 2], "certificate in use");
+
+    // The marker shows when a reload has read the files.
+    let endpoints = || gw.handles.state_holder.load().config.endpoints.len();
+    for (step, contents) in [("other key", Some(&new.1)), ("missing key", None)] {
+        match contents {
+            Some(contents) => std::fs::write(&paths[1], contents).unwrap(),
+            None => std::fs::remove_file(&paths[1]).unwrap(),
+        }
+        let before = endpoints();
+        gw.edit_dynamic_config(|dynamic| {
+            dynamic["http"]["routers"][step] = serde_json::json!({
+                "rule": "Host(`marker.example.com`)", "service": "s", "entryPoints": ["web"]
+            });
+        });
+        eventually!(endpoints() == before + 1, "reload applied");
+        assert_eq!(used().await, [Some("old"); 2], "{step}");
+    }
+
+    // No reload besides the one for these files is needed.
+    std::fs::write(&paths[0], &new.0).unwrap();
+    std::fs::write(&paths[1], &new.1).unwrap();
+    eventually!(used().await == [Some("new"); 2], "new certificate in use");
+}

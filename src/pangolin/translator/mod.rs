@@ -52,6 +52,7 @@ use crate::middleware::traefik_http::secure_headers::{CompiledSecureHeaders, Sec
 use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };
+use crate::net::client_identity::{ClientIdentities, ClientIdentity, IdentityError};
 use crate::pangolin::regex::{RegexReplacer, SimpleRegex};
 use crate::pangolin::rule::{DomainSet, RuleSyntax, TraefikRule};
 use crate::pangolin::tcp_rule::TraefikTcpRule;
@@ -71,8 +72,6 @@ use crate::tls::TcpRouteTlsAuth;
 use crate::util::canonicalize_ip_net;
 use crate::util::IpSet;
 use ipnet::IpNet;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -395,7 +394,41 @@ pub fn translate_pangolin_configs_with_caches(
     prev_crowdsecs: Option<&CrowdSecStateCache>,
     prev_geoblocks: Option<&GeoBlockStateCache>,
 ) -> TranslatedPangolin {
-    let reg = ScopedRegistry::new(file_cfg, http_cfg, opts, prev_crowdsecs, prev_geoblocks);
+    let kept = KeptState::default();
+    translate_pangolin_configs_with_state(
+        file_cfg,
+        http_cfg,
+        opts,
+        prev_crowdsecs,
+        prev_geoblocks,
+        &kept,
+    )
+}
+
+/// What one translation leaves for the next.
+#[derive(Default)]
+pub struct KeptState {
+    pub(crate) identities: ClientIdentities,
+}
+
+/// Same as `translate_pangolin_configs_with_caches`, with the state of earlier translations. Reads
+/// local files.
+pub fn translate_pangolin_configs_with_state(
+    file_cfg: &TraefikDynamicConfig,
+    http_cfg: &TraefikDynamicConfig,
+    opts: &TranslatorOptions,
+    prev_crowdsecs: Option<&CrowdSecStateCache>,
+    prev_geoblocks: Option<&GeoBlockStateCache>,
+    kept: &KeptState,
+) -> TranslatedPangolin {
+    let reg = ScopedRegistry::new(
+        file_cfg,
+        http_cfg,
+        opts,
+        prev_crowdsecs,
+        prev_geoblocks,
+        kept,
+    );
     let default_tls_options = extract_default_tls_options(file_cfg, http_cfg);
     let mut acc = HttpRouterTranslateAcc::default();
     let file_tls_certs =
@@ -446,6 +479,19 @@ pub fn translate_pangolin_configs_with_caches(
         }
         (L4DesiredState::default(), Vec::new())
     };
+    let http_transports = file_cfg.http.iter().flat_map(|http| {
+        let transports = http.servers_transports.values();
+        transports.flat_map(|transport| &transport.certificates)
+    });
+    let tcp_transports = file_cfg.tcp.iter().flat_map(|tcp| {
+        let transports = tcp.servers_transports.values();
+        let tls = transports.filter_map(|transport| transport.tls.as_ref());
+        tls.flat_map(|tls| &tls.certificates)
+    });
+    let named = http_transports
+        .chain(tcp_transports)
+        .map(|pair| (pair.cert_file.trim(), pair.key_file.trim()));
+    kept.identities.retain(&named.collect());
 
     let mtls_hosts: Vec<(String, Arc<[String]>, bool)> = acc
         .mtls_host_map

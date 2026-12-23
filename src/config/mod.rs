@@ -1976,6 +1976,9 @@ pub struct BackendTlsConfig {
     /// Path to a PEM client private key for upstream mTLS
     #[serde(default)]
     pub client_key_file: Option<String>,
+    /// Loaded from these files before, and used instead of reading them again.
+    #[serde(skip)]
+    pub(crate) client_identity: Option<std::sync::Arc<crate::net::client_identity::ClientIdentity>>,
     /// Override TLS SNI and server certificate verification hostname
     #[serde(default)]
     pub server_name: Option<String>,
