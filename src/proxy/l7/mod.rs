@@ -56,6 +56,7 @@ use crate::proxy::l7::passthrough::{
     WsUpgradeMode,
 };
 use crate::proxy::l7::upstream::{UpstreamRequestCtx, UpstreamRuntime};
+use crate::regex_engine::RegexBudget;
 use crate::router::{RouteMatch, RoutingLimit};
 use bytes::Bytes;
 use http::header::{
@@ -731,6 +732,7 @@ async fn handle_request_parts(
     // Handle CORS preflight honoring per-endpoint CORS & rate_limit overrides (including `cors.disabled: true`).
     // Only intercept OPTIONS requests carrying an `Origin` header (and either `Access-Control-Request-Method`
     // or no explicit OPTIONS endpoint), so non-CORS OPTIONS requests route normally.
+    let regex_budget = RegexBudget::default();
     if parts.method == Method::OPTIONS && parts.headers.contains_key(ORIGIN) {
         let req_host = if state.router.has_host_routes() {
             validated_host
@@ -773,7 +775,7 @@ async fn handle_request_parts(
                         query: parts.uri.query(),
                         client_ip,
                     };
-                    match state.router.find_traefik_route(&query) {
+                    match state.router.find_traefik_route(&query, &regex_budget) {
                         Ok(found) => found.map(|m| m.endpoint),
                         Err(limit) => {
                             let resp =
@@ -897,9 +899,8 @@ async fn handle_request_parts(
         let pre_matched = {
             #[cfg(feature = "pangolin")]
             if state.router.has_traefik_routes() {
-                state
-                    .router
-                    .find_traefik_route(&crate::router::TraefikRouteQuery {
+                state.router.find_traefik_route(
+                    &crate::router::TraefikRouteQuery {
                         is_tls,
                         host: req_host,
                         method: routing_method,
@@ -907,7 +908,9 @@ async fn handle_request_parts(
                         headers: &parts.headers,
                         query: parts.uri.query(),
                         client_ip,
-                    })
+                    },
+                    &regex_budget,
+                )
             } else {
                 Ok(state.router.find_for_request(
                     is_tls,
@@ -1039,7 +1042,7 @@ async fn handle_request_parts(
     } else {
         dispatch_request(
             state,
-            PreMatch::Unresolved,
+            PreMatch::Unresolved(regex_budget),
             &parts,
             body,
             &dispatch_ctx,
@@ -1325,7 +1328,8 @@ async fn reject_unroutable(
 }
 
 enum PreMatch<'a> {
-    Unresolved,
+    /// With what is left for finding the route.
+    Unresolved(RegexBudget),
     /// An error if matching the rules takes too much work, so that the route is unknown.
     Resolved(Result<Option<RouteMatch<'a>>, RoutingLimit>),
 }
@@ -1531,7 +1535,7 @@ async fn dispatch_request<'a>(
     };
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
-        PreMatch::Unresolved => {
+        PreMatch::Unresolved(regex_budget) => {
             let req_host = if state.router.has_host_routes() {
                 ctx.validated_host
             } else {
@@ -1539,9 +1543,8 @@ async fn dispatch_request<'a>(
             };
             #[cfg(feature = "pangolin")]
             if state.router.has_traefik_routes() {
-                state
-                    .router
-                    .find_traefik_route(&crate::router::TraefikRouteQuery {
+                state.router.find_traefik_route(
+                    &crate::router::TraefikRouteQuery {
                         is_tls: ctx.is_tls,
                         host: req_host,
                         method: routing_method,
@@ -1549,7 +1552,9 @@ async fn dispatch_request<'a>(
                         headers: &parts.headers,
                         query: parts.uri.query(),
                         client_ip: ctx.client_ip,
-                    })
+                    },
+                    &regex_budget,
+                )
             } else {
                 Ok(state.router.find_for_request(
                     ctx.is_tls,

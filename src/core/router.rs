@@ -1519,7 +1519,8 @@ impl Router {
     /// Match an incoming request against Traefik v3 dynamic rules (honoring priority, listener
     /// protocol, Host/HostRegexp, Path/PathPrefix/PathRegexp, ClientIP, Headers, Method, Query).
     ///
-    /// An error if that takes too much work, so that the route is unknown.
+    /// An error if that takes more work than `budget` allows, so that the route is unknown. Use the
+    /// same one if a request is matched twice.
     ///
     /// Uses O(1) exact-host indexing merged in priority order with fallback rules, and decodes
     /// `%2F` / strips `:port` / canonicalizes `client_ip` once per request.
@@ -1527,6 +1528,7 @@ impl Router {
     pub fn find_traefik_route<'a>(
         &'a self,
         q: &TraefikRouteQuery<'a>,
+        budget: &RegexBudget,
     ) -> Result<Option<RouteMatch<'a>>, RoutingLimit> {
         let index = if q.is_tls {
             &self.traefik_https_idx
@@ -1540,7 +1542,6 @@ impl Router {
             return Ok(None);
         }
         let effective_path = crate::pangolin::rule::decode_encoded_slashes(q.path);
-        let budget = RegexBudget::default();
         let input = crate::pangolin::rule::RuleInput {
             host: clean_host,
             method: q.method,
@@ -1548,15 +1549,13 @@ impl Router {
             headers: q.headers,
             query: q.query,
             client_ip: q.client_ip.to_canonical(),
-            budget: &budget,
-            header_steps: Default::default(),
+            budget,
         };
         let try_route = |route_idx: usize| {
             let r = &self.traefik_routes[route_idx];
             let is_match = r.rule.matches_prepared(&input);
             if budget.is_exhausted() {
-                let is_headers = input.header_steps.get() > budget.spent() / 2;
-                return Err(routing_limit(&r.name, is_headers));
+                return Err(routing_limit(&r.name, budget.is_spent_on_headers()));
             }
             Ok(is_match.then(|| RouteMatch {
                 endpoint: &r.endpoint,

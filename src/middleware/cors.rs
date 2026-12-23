@@ -128,7 +128,7 @@ impl CompiledCors {
         let allowed_origin_val = if self.allow_any_origin {
             Some(HeaderValue::from_static("*"))
         } else if let Some(orig) = origin {
-            let budget = crate::regex_engine::RegexBudget::default();
+            let budget = crate::regex_engine::RegexBudget::small();
             if self.allowed_origins.contains(orig)
                 || self
                     .allowed_origin_regexes
@@ -230,6 +230,27 @@ mod tests {
             "X-Request-Id"
         );
         assert_eq!(resp_ok.get_all(VARY).iter().count(), 1);
+    }
+
+    #[test]
+    fn origins_that_take_too_much_work_for_many_simple_regexes_are_not_allowed() {
+        let mut patterns: Vec<String> = (0..100).map(|i| format!("x{i}!")).collect();
+        patterns.push("ok$".into());
+        let cors = CompiledCors::compile(&CorsConfig {
+            allow_origins: vec![],
+            allow_origin_regexes: patterns,
+            ..Default::default()
+        })
+        .unwrap();
+        let is_allowed = |origin: String| {
+            let request = HeaderMap::from_iter([(ORIGIN, origin.parse().unwrap())]);
+            let mut response = HeaderMap::new();
+            cors.apply_headers(&request, &mut response, false);
+            response.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN)
+        };
+        assert!(is_allowed("https://ok".into()));
+        // About six million steps, which would be fine for finding a route.
+        assert!(!is_allowed(format!("{}ok", "a".repeat(20_000))));
     }
 
     #[test]

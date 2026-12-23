@@ -52,6 +52,15 @@ async fn serve(
     config: Value,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> (SocketAddr, watch::Sender<bool>) {
+    let (addr, stop, _) = serve_with_metrics(server, config, tls).await;
+    (addr, stop)
+}
+
+async fn serve_with_metrics(
+    server: ServerConfig,
+    config: Value,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> (SocketAddr, watch::Sender<bool>, Arc<axle::metrics::Metrics>) {
     let tr = translate(server, config);
     let mut state = GatewayState::from_pangolin(
         &tr.gateway_config,
@@ -63,6 +72,7 @@ async fn serve(
     )
     .unwrap();
     state.https_tcp_passthrough = Arc::new(tr.https_tcp_passthrough);
+    let metrics = Arc::clone(&state.metrics);
     let state = Arc::new(ArcSwap::from_pointee(state));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -79,7 +89,7 @@ async fn serve(
             None => serve_with_listener(listener, state, None, stopped).await,
         };
     });
-    (addr, stop)
+    (addr, stop, metrics)
 }
 
 async fn send(
@@ -152,6 +162,91 @@ async fn no_other_http_router_is_used_after_the_limit() {
     assert_eq!(resp.headers()["access-control-allow-origin"], origin.1);
     let resp = send(addr, "OPTIONS", "/aaa", &preflight).await;
     assert_eq!(resp.status(), 204);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// `count` routers that do not match, each with a simple regex.
+fn simple_routers(
+    count: usize,
+    matcher: impl Fn(usize) -> String,
+) -> serde_json::Map<String, Value> {
+    let rule = |i| format!("Host(`r.example.com`) && {}", matcher(i));
+    (0..count)
+        .map(|i| (format!("simple{i}"), router(&rule(i), &[])))
+        .collect()
+}
+
+/// A router that is tried after all others.
+fn last_router(rule: &str) -> Value {
+    let mut last = router(rule, &[]);
+    last["priority"] = json!(1);
+    last
+}
+
+#[tokio::test]
+async fn the_status_names_the_part_of_the_request_that_used_up_the_limit() {
+    let (service, _hits, _stop_backend) = spawn_counting_backend().await;
+    let path = format!("/{}", "a".repeat(8000));
+    // All simple ones together take twice as many steps as the heavy one, but none of its share.
+    let by_path = |i| format!("PathRegexp(`x{i}!`)");
+    let by_header = |i| format!("HeaderRegexp(`X-Big`, `x{i}!`)");
+    let heavy_path = format!("PathRegexp(`{HEAVY}`)");
+    let heavy_header = format!("HeaderRegexp(`X-Big`, `{HEAVY}`)");
+    for (mut routers, heavy, status) in [
+        (simple_routers(400, by_path), heavy_header, 431),
+        (simple_routers(400, by_header), heavy_path, 414),
+    ] {
+        let rule = format!("Host(`r.example.com`) && {heavy}");
+        routers.insert("heavy".into(), last_router(&rule));
+        let config = json!({ "http": { "routers": routers, "services": { "s": service } } });
+        let (addr, _stop) = serve(ServerConfig::default(), config, None).await;
+        let headers = [("host", "r.example.com"), ("x-big", &path[1..])];
+        let resp = send(addr, "GET", &path, &headers).await;
+        assert_eq!(resp.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn both_searches_for_the_route_of_a_preflight_share_the_limit() {
+    let (service, hits, _stop_backend) = spawn_counting_backend().await;
+    // More than half of what one request may take.
+    let mut routers = simple_routers(900, |i| format!("PathRegexp(`x{i}!`)"));
+    routers.insert("last".into(), last_router("Host(`r.example.com`)"));
+    let config = json!({ "http": { "routers": routers, "services": { "s": service } } });
+    let (addr, _stop) = serve(ServerConfig::default(), config, None).await;
+    let path = format!("/{}", "a".repeat(8191));
+    let headers = [
+        ("host", "r.example.com"),
+        ("origin", "https://ok.example"),
+        ("access-control-request-method", "GET"),
+    ];
+    assert_eq!(send(addr, "GET", &path, &headers).await.status(), 200);
+    assert_eq!(send(addr, "OPTIONS", "/a", &headers).await.status(), 200);
+    assert_eq!(send(addr, "OPTIONS", &path, &headers).await.status(), 414);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_request_with_an_origin_that_no_router_matches_is_not_found() {
+    let (service, hits, _stop_backend) = spawn_counting_backend().await;
+    let cors = json!({ "headers": { "accessControlAllowOriginList": ["https://ok.example"] } });
+    let config = json!({ "http": {
+        "middlewares": { "cors": cors },
+        "routers": { "r": router("Host(`r.example.com`) && Path(`/a`)", &["cors"]) },
+        "services": { "s": service }
+    } });
+    let (addr, _stop) = serve(ServerConfig::default(), config, None).await;
+    for (host, path, status) in [
+        ("other.example.com", "/a", 404),
+        ("r.example.com", "/b", 404),
+        ("r.example.com", "/a", 200),
+    ] {
+        let headers = [("host", host), ("origin", "https://ok.example")];
+        let resp = send(addr, "GET", path, &headers).await;
+        assert_eq!(resp.status(), status);
+        let allowed = resp.headers().get("access-control-allow-origin");
+        assert_eq!(allowed.is_some(), status == 200, "{host}{path}");
+    }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
@@ -234,6 +329,9 @@ async fn https_redirects_of_unknown_hosts_differ_from_those_that_take_too_much_w
     }
 }
 
+const ERRORS: &str = "axle_l4_errors_total{protocol=\"tcp\"}";
+const ONE_ERROR: &str = "axle_l4_errors_total{protocol=\"tcp\"} 1\n";
+
 /// Backends and certificates for TLS connections to `r.example.com` and [`long_host`]. A router with
 /// heavy regexes comes before one that takes everything.
 async fn tcp_routers(entry_point: &str) -> (Value, String, String, watch::Sender<bool>) {
@@ -277,7 +375,10 @@ async fn no_other_tcp_router_is_used_after_the_limit() {
     let port = find_free_tcp_port();
     let (config, cert, _key, _stop_backend) = tcp_routers(&format!("tcp-{port}")).await;
     let tr = translate(ServerConfig::default(), config);
-    let l4 = axle::proxy::l4::L4Manager::with_workers([127, 0, 0, 1].into(), 1);
+    let metrics = Arc::new(axle::metrics::Metrics::new());
+    let context = axle::proxy::l4::tcp::L4RuntimeContext::with_metrics(Arc::clone(&metrics));
+    let localhost = [127, 0, 0, 1].into();
+    let l4 = axle::proxy::l4::L4Manager::with_workers_and_context(localhost, 1, context);
     l4.reconcile(&tr.l4_state);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     for _ in 0..200 {
@@ -288,7 +389,16 @@ async fn no_other_tcp_router_is_used_after_the_limit() {
     }
     let known = tls_echo(addr, &cert, "r.example.com").await;
     assert_eq!(known.as_deref(), Some("lower:hello"));
+    let errors = || {
+        let text = metrics.render_prometheus();
+        let line = text.lines().find(|line| line.starts_with(ERRORS));
+        line.map_or(0, |line| {
+            line[ERRORS.len()..].trim().parse::<u64>().unwrap()
+        })
+    };
+    let before = errors();
     assert_eq!(tls_echo(addr, &cert, &long_host()).await, None);
+    assert_eq!(errors(), before + 1);
     tokio::task::spawn_blocking(move || l4.shutdown_all())
         .await
         .unwrap();
@@ -299,10 +409,13 @@ async fn no_other_https_passthrough_router_is_used_after_the_limit() {
     let (config, cert, key, _stop_backend) = tcp_routers("websecure").await;
     // Would also accept the connection if none of the TCP routers did.
     let tls = build_tls_acceptor_for_pem(&cert, &key);
-    let (addr, _stop) = serve(ServerConfig::default(), config, Some(tls)).await;
+    let (addr, _stop, metrics) =
+        serve_with_metrics(ServerConfig::default(), config, Some(tls)).await;
     let known = tls_echo(addr, &cert, "r.example.com").await;
     assert_eq!(known.as_deref(), Some("lower:hello"));
+    assert!(!metrics.render_prometheus().contains(ONE_ERROR));
     assert_eq!(tls_echo(addr, &cert, &long_host()).await, None);
+    assert!(metrics.render_prometheus().contains(ONE_ERROR));
 }
 
 #[tokio::test]

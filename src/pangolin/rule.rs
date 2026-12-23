@@ -2,7 +2,6 @@ use crate::pangolin::regex::{RegexBudget, RegexLimit, SimpleRegex};
 pub(crate) use crate::util::strip_host_port;
 use crate::util::IpSet;
 use http::{HeaderMap, Method};
-use std::cell::Cell;
 use std::net::IpAddr;
 
 /// Traefik router `ruleSyntax` (`v3` default; `v2` enables Go `gorilla/mux` templates such as
@@ -137,7 +136,6 @@ impl TraefikRule {
             query,
             client_ip: client_ip.to_canonical(),
             budget: &budget,
-            header_steps: Cell::new(0),
         });
         match budget.is_exhausted() {
             true => Err(RegexLimit::TooMuchWork),
@@ -489,8 +487,6 @@ pub(crate) struct RuleInput<'a> {
     pub client_ip: IpAddr,
     /// Shared by all rules tried for the request.
     pub budget: &'a RegexBudget,
-    /// The part of the work that went into header values.
-    pub header_steps: Cell<usize>,
 }
 
 fn eval_expr(expr: &RuleExpr, input: &RuleInput<'_>) -> bool {
@@ -528,12 +524,10 @@ fn eval_expr(expr: &RuleExpr, input: &RuleInput<'_>) -> bool {
             .iter()
             .filter_map(|v| v.to_str().ok())
             .any(|v| {
-                let before = budget.spent();
-                budget.spend_on(v.len() / 8, v.len());
-                let is_match = pattern.is_match_within(v, budget);
-                let steps = budget.spent() - before;
-                input.header_steps.set(input.header_steps.get() + steps);
-                is_match
+                budget.count_for_headers(|| {
+                    budget.spend_on(v.len() / 8, v.len());
+                    pattern.is_match_within(v, budget)
+                })
             }),
         RuleExpr::Query { key, value } => match query_within(input) {
             Some(q) => q.split('&').any(|pair| {
@@ -561,10 +555,10 @@ fn eval_expr(expr: &RuleExpr, input: &RuleInput<'_>) -> bool {
 
 /// The query, if there is one and the budget allows to go through it. Rules can do so many times.
 fn query_within<'a>(input: &RuleInput<'a>) -> Option<&'a str> {
-    let query = input.query?;
+    let query = input.query.filter(|_| !input.budget.is_exhausted())?;
     let is_encoded = query.bytes().any(|b| matches!(b, b'%' | b'+'));
     let pairs = 1 + query.bytes().filter(|b| *b == b'&').count();
-    // As measured, in steps of about 2 ns. Decoding allocates.
+    // As measured with many short pairs. Decoding allocates.
     let steps = pairs * 6
         + if is_encoded {
             query.len() * 4

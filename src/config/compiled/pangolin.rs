@@ -244,7 +244,7 @@ impl CompiledPangolinEndpoint {
         }
         let mut cur = path.to_string();
         let mut changed = false;
-        let budget = RegexBudget::default();
+        let budget = RegexBudget::small();
         let decode = |cur: &str| {
             if !allow_encoded_slash {
                 return None;

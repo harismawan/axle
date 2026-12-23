@@ -645,7 +645,7 @@ pub(super) async fn execute_pangolin_chain(
                 _ => std::borrow::Cow::Borrowed(path),
             };
             let full_url = format!("{incoming_scheme}://{req_host}{pq}");
-            let budget = RegexBudget::default();
+            let budget = RegexBudget::small();
             for rr in &pg.redirect_regexes {
                 let redirect = match rr.evaluate(&full_url, pq.as_ref(), &budget) {
                     Ok(redirect) => redirect,

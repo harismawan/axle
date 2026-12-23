@@ -30,8 +30,10 @@ const FREE_STEPS_PER_BYTE: usize = 10;
 /// Steps that all searches of a [`RegexBudget`] may take beyond that, so that a few heavy patterns
 /// cannot use as much as many simple ones. For rewrites, all steps count.
 const MAX_EXTRA_STEPS: usize = 4_000_000;
-/// Steps that all searches of a [`RegexBudget`] may take in total. One step takes about 2 ns.
+/// Steps that all searches of a [`RegexBudget`] may take in total. One step takes 2 to 3 ns.
 const MAX_STEPS: usize = 40_000_000;
+/// What starting a search costs, however short the input is.
+const STEPS_PER_SEARCH: usize = 5;
 
 /// Why a rewrite or a decision about a request was given up. This is not the same as no match:
 /// treating it so would let a client skip a rewrite or a rule by sending a long input.
@@ -50,6 +52,9 @@ pub enum RegexLimit {
 pub struct RegexBudget {
     total: Cell<usize>,
     extra: Cell<usize>,
+    /// What `count_for_headers` has taken from `total` and `extra`.
+    #[cfg(feature = "pangolin")]
+    headers: Cell<(usize, usize)>,
 }
 
 impl Default for RegexBudget {
@@ -57,11 +62,21 @@ impl Default for RegexBudget {
         Self {
             total: Cell::new(MAX_STEPS),
             extra: Cell::new(MAX_EXTRA_STEPS),
+            #[cfg(feature = "pangolin")]
+            headers: Cell::new((0, 0)),
         }
     }
 }
 
 impl RegexBudget {
+    /// For anything but finding the route, where there are no hundreds of routers to go through.
+    pub fn small() -> Self {
+        Self {
+            total: Cell::new(MAX_EXTRA_STEPS),
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub fn is_exhausted(&self) -> bool {
         self.total.get() == 0 || self.extra.get() == 0
@@ -75,7 +90,11 @@ impl RegexBudget {
     /// Spend `steps` on going through `len` bytes for one of many rules.
     #[inline]
     pub fn spend_on(&self, steps: usize, len: usize) {
-        self.spend_beyond(steps, len.saturating_mul(FREE_STEPS_PER_BYTE));
+        self.spend_beyond(steps, Self::free_for(len));
+    }
+
+    fn free_for(len: usize) -> usize {
+        len.saturating_mul(FREE_STEPS_PER_BYTE) + STEPS_PER_SEARCH
     }
 
     #[inline]
@@ -87,14 +106,32 @@ impl RegexBudget {
 
     /// Steps that one search in `len` bytes may take.
     fn available_for(&self, len: usize) -> usize {
-        let free = len.saturating_mul(FREE_STEPS_PER_BYTE);
-        self.total.get().min(self.extra.get().saturating_add(free))
+        let extra = self.extra.get().saturating_add(Self::free_for(len));
+        self.total.get().min(extra)
     }
 
-    /// Steps spent so far.
+    /// Remember what `f` spends as work on header values.
     #[cfg(feature = "pangolin")]
-    pub(crate) fn spent(&self) -> usize {
-        MAX_STEPS - self.total.get()
+    pub(crate) fn count_for_headers<R>(&self, f: impl FnOnce() -> R) -> R {
+        let before = (self.total.get(), self.extra.get());
+        let result = f();
+        let (total, extra) = self.headers.get();
+        self.headers.set((
+            total + before.0 - self.total.get(),
+            extra + before.1 - self.extra.get(),
+        ));
+        result
+    }
+
+    /// Whether header values, and not the URI, took most of the part of this budget for routing that
+    /// has run out.
+    #[cfg(feature = "pangolin")]
+    pub(crate) fn is_spent_on_headers(&self) -> bool {
+        let (total, extra) = self.headers.get();
+        match self.extra.get() {
+            0 => extra > MAX_EXTRA_STEPS / 2,
+            _ => total > (MAX_STEPS - self.total.get()) / 2,
+        }
     }
 }
 
@@ -935,7 +972,7 @@ impl SimpleRegex {
         if budget.is_exhausted() {
             return false;
         }
-        let mut steps = 0;
+        let mut steps = STEPS_PER_SEARCH;
         let available = budget.available_for(haystack.len());
         let is_match = self.is_match_counting(haystack, available, &mut steps);
         budget.spend_on(steps, haystack.len());
@@ -1032,7 +1069,9 @@ impl SimpleRegex {
             }
 
             while let Some(ch) = chars.next() {
-                *steps += curr.len() + 1;
+                // Classes look up other characters than ASCII in a list.
+                let steps_per_inst = if ch.is_ascii() { 1 } else { 4 };
+                *steps += 1 + steps_per_inst * curr.len();
                 if *steps > max_steps {
                     return false;
                 }
@@ -1405,7 +1444,7 @@ mod tests {
     #[test]
     #[rustfmt::skip]
     fn replacement_templates_follow_the_rules_of_go() {
-        for (pattern, template, text, expected) in [
+        let cases = [
             (r"(a)(b)", r"$1$2", r"ab", r"ab"),
             (r"(a)(b)", r"$1x", r"ab", r""),
             (r"(a)(b)", r"${1}x", r"ab", r"ax"),
@@ -1471,9 +1510,23 @@ mod tests {
             (r"(ab?){2,}", r"[$1]", r"abaab", r"[ab]"),
             (r"a{0}b", r"[$0]", r"ab", r"a[b]"),
             (r"(a{2,}?)a*", r"[$1]", r"aaaa", r"[aa]"),
-        ] {
+        ];
+        for (pattern, template, text, expected) in cases {
             assert_eq!(replace(pattern, template, text), expected, "{pattern} {template}");
         }
+        // Rules use the first, and rewrites the second. Every pattern here matches its own text.
+        let mut results = [0; 2];
+        for (pattern, _, own_text, _) in cases {
+            let regex = SimpleRegex::new(pattern).unwrap();
+            for (_, _, text, _) in cases {
+                let is_match = regex.is_match(text);
+                let found = regex.find(text, &RegexBudget::default()).unwrap();
+                assert_eq!(is_match, found.is_some(), "{pattern} in {text}");
+                assert!(is_match || text != own_text, "{pattern} in {text}");
+                results[usize::from(is_match)] += 1;
+            }
+        }
+        assert!(results.iter().all(|n| *n > 100), "{results:?}");
     }
 
     #[test]
@@ -1649,6 +1702,12 @@ mod tests {
             }
             assert!(searches * path.len() <= MAX_STEPS, "{pattern}");
         }
+        // Even an empty input is not free.
+        let empty = SimpleRegex::new("^$").unwrap();
+        let budget = RegexBudget::small();
+        let searches = (0..MAX_EXTRA_STEPS).take_while(|_| empty.is_match_within("", &budget));
+        assert!(searches.count() <= MAX_EXTRA_STEPS / STEPS_PER_SEARCH);
+
         let heavy = SimpleRegex::new(HEAVY).unwrap();
         let budget = RegexBudget::default();
         assert!(!heavy.is_match_within(path, &budget));
@@ -1675,7 +1734,7 @@ mod tests {
                 let budget = RegexBudget::default();
                 replacer.regex.is_match_within(uri, &budget);
                 assert!(budget.extra.get() > MAX_EXTRA_STEPS / 2, "{pattern}");
-                let budget = RegexBudget::default();
+                let budget = RegexBudget::small();
                 let _ = replacer.replace_all(uri, &budget);
                 assert!(budget.extra.get() > MAX_EXTRA_STEPS / 2, "{pattern}");
             }

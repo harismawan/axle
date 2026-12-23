@@ -284,7 +284,7 @@ impl CompiledForwardAuth {
     ) -> Result<Vec<HeaderName>, RegexLimit> {
         let mut out = self.auth_response_headers.to_vec();
         if let Some(re) = &self.auth_response_headers_regex {
-            let budget = RegexBudget::default();
+            let budget = RegexBudget::small();
             for name in incoming.keys() {
                 if !is_hop_by_hop_or_framing(name.as_str())
                     && re.is_match_within(name.as_str(), &budget)
@@ -490,7 +490,7 @@ impl CompiledForwardAuth {
             };
 
             let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
-            let budget = RegexBudget::default();
+            let budget = RegexBudget::small();
             for (name, val) in resp_parts.headers.iter() {
                 if is_hop_by_hop_or_framing(name.as_str())
                     || resp_conn_nominated.iter().any(|c| c == name)
