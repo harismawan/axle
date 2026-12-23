@@ -1167,6 +1167,27 @@ impl AcmeManager {
         until?.into_iter().min()
     }
 
+    /// Whether each host of `order` has a certificate that has not expired.
+    fn has_valid_certificates(&self, order: &DesiredCertOrder) -> bool {
+        let certs = self.certs.read();
+        let file_certs = self.file_certs.read();
+        let has_one = |needed: &String| {
+            let mut loaded = certs
+                .values()
+                .chain(file_certs.served.iter().map(|f| &f.cert));
+            loaded.any(|c| !c.is_expired() && san_list_covers_domain(&c.sans, needed))
+        };
+        order.all_domains().iter().all(has_one)
+    }
+
+    async fn rebuild_after_issuance(self: &Arc<Self>) {
+        let manager = Arc::clone(self);
+        let rebuild = tokio::task::spawn_blocking(move || manager.rebuild_tls_acceptor());
+        if let Err(e) = rebuild.await {
+            warn!(error = %e, "ACME TLS acceptor rebuild task failed");
+        }
+    }
+
     /// How long the worker may sleep. `backoff` holds when to retry orders that failed. While there is
     /// no ACME client, for which `init_retry` is set, orders that are due wait for that alone.
     fn sleep_time(
@@ -1266,6 +1287,13 @@ impl AcmeManager {
                 pending.extend(due_soon.map(|order| (order, true)));
             }
 
+            // Hosts that cannot be served yet come first, and do not wait for the others.
+            let (mut pending, renewals): (Vec<_>, Vec<_>) = pending
+                .into_iter()
+                .partition(|(order, _)| !self.has_valid_certificates(order));
+            let first_renewal = pending.len();
+            pending.extend(renewals);
+
             let had_pending = !pending.is_empty();
             if had_pending {
                 if client.is_none()
@@ -1359,13 +1387,21 @@ impl AcmeManager {
                 let mut account_missing = false;
                 if let Some(ref acme) = client {
                     let mut issued_any = false;
-                    for (order, in_batch) in pending {
+                    // Whether there is a certificate that is not served yet, and one for a host that
+                    // had none.
+                    let mut rebuild_due = false;
+                    let mut new_hosts_wait = false;
+                    for (index, (order, in_batch)) in pending.into_iter().enumerate() {
                         if *shutdown.borrow() {
                             return;
                         }
                         // For example by the wildcard certificate that was issued just before.
                         if self.covered_until(&order, in_batch).is_some() {
                             continue;
+                        }
+                        if index >= first_renewal && std::mem::take(&mut new_hosts_wait) {
+                            self.rebuild_after_issuance().await;
+                            rebuild_due = false;
                         }
                         let domains = order.all_domains();
                         let storage_key = order_storage_key(&order);
@@ -1437,7 +1473,9 @@ impl AcmeManager {
                                             // For example issued for so short a time that it is due
                                             // for renewal at once. The next one will hardly differ,
                                             // and CAs limit the number of identical certificates.
-                                            let next_delay = FAILURE_BACKOFF_MAX;
+                                            let left = Duration::from_secs(new_not_after)
+                                                .saturating_sub(unix_now());
+                                            let next_delay = delay_if_due_when_issued(left);
                                             warn!(
                                                 domains = ?domains,
                                                 retry_in_secs = next_delay.as_secs(),
@@ -1450,6 +1488,8 @@ impl AcmeManager {
                                         }
                                         self.orders_ok.fetch_add(1, Ordering::Relaxed);
                                         issued_any = true;
+                                        rebuild_due = true;
+                                        new_hosts_wait |= index < first_renewal;
                                     }
                                     Err(e) => {
                                         self.orders_err.fetch_add(1, Ordering::Relaxed);
@@ -1514,12 +1554,8 @@ impl AcmeManager {
                     }
                     if issued_any {
                         account_reset_backoff = None;
-                        let mgr_rebuild = Arc::clone(&self);
-                        if let Err(e) =
-                            tokio::task::spawn_blocking(move || mgr_rebuild.rebuild_tls_acceptor())
-                                .await
-                        {
-                            warn!(error = %e, "ACME TLS acceptor rebuild task failed");
+                        if rebuild_due {
+                            self.rebuild_after_issuance().await;
                         }
                         self.sync_and_export_traefik_acme_async(Some(
                             acme.account_kid().to_string(),
@@ -1552,6 +1588,12 @@ impl AcmeManager {
             }
         }
     }
+}
+
+/// When to order a certificate again that is already due when it is issued and has `left` until it
+/// expires.
+fn delay_if_due_when_issued(left: Duration) -> Duration {
+    (left / 2).clamp(FAILURE_BACKOFF_INITIAL, FAILURE_BACKOFF_MAX)
 }
 
 /// Build a collision-free storage filename stem for a `DesiredCertOrder`: keeps `<main>` for
@@ -1703,6 +1745,14 @@ mod tests {
         manager.refresh_client_cas();
         assert!(!is_woken().await, "only once");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_certificate_due_when_issued_is_replaced_before_it_expires() {
+        let minutes = |n: u64| Duration::from_secs(60 * n);
+        for (left, delay) in [(0, 1), (1, 1), (30, 15), (90, 45), (120, 60), (10_000, 60)] {
+            assert_eq!(delay_if_due_when_issued(minutes(left)), minutes(delay));
+        }
     }
 
     #[tokio::test]

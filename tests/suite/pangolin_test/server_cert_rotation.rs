@@ -884,7 +884,11 @@ async fn a_certificate_that_is_due_when_issued_is_not_ordered_over_and_over() {
     assert!(c.served(A).is_some(), "it is used nevertheless");
     assert_eq!(issued.load(Ordering::SeqCst), 1);
     let logs = String::from_utf8(logs.0.read().clone()).unwrap();
-    assert!(logs.contains("retry_in_secs=3600"), "{logs}");
+    // Half of the hour that it is still valid for.
+    let retry = logs.split_once("retry_in_secs=").unwrap().1;
+    let end = retry.find(|c: char| !c.is_ascii_digit()).unwrap();
+    let retry: u64 = retry[..end].parse().unwrap();
+    assert!((1700..=1800).contains(&retry), "{logs}");
 }
 
 #[tokio::test]
@@ -914,6 +918,45 @@ async fn certificates_that_are_due_soon_are_renewed_in_the_same_round() {
     assert_eq!(issued.load(Ordering::SeqCst), 2);
     assert_eq!(c.generation(), generation + 1, "one rebuild for both");
     assert_eq!(c.served("c.example.com"), last);
+}
+
+#[tokio::test]
+async fn a_host_without_a_certificate_does_not_wait_for_renewals() {
+    const NEW: &str = "new.example.com";
+    type IsServed = Box<dyn Fn() -> bool + Send + Sync>;
+    let is_served: Arc<std::sync::OnceLock<IsServed>> = Arc::default();
+    let orders = Arc::new(RwLock::new(Vec::new()));
+    let (check, seen) = (Arc::clone(&is_served), Arc::clone(&orders));
+    let (directory, issued, _stop_directory) = spawn_acme_ca(move |_, host| {
+        let is_served = check.get().unwrap();
+        seen.write().push((host.to_string(), is_served()));
+        validity(host, Duration::ZERO, 24 * HOUR)
+    })
+    .await;
+    let c = Certs::with("new_host", |config, _| {
+        config.enabled = true;
+        config.directory_url = directory;
+        // The first is due, the second soon.
+        for (host, left) in [(A, 47 * HOUR), (B, 48 * HOUR + HOUR / 2)] {
+            store_acme_cert_as(config, host, &pair_valid(host, 144 * HOUR - left, left));
+        }
+    });
+    let resolver = c.manager.sni_resolver_holder();
+    let _ = is_served.set(Box::new(move || {
+        resolver.load().resolve_name_strict(Some(NEW)).is_some()
+    }));
+    c.configure_with_orders(&[], &[A, B, NEW]);
+    let generation = c.generation();
+    let _stop = start_worker(&c);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while issued.load(Ordering::SeqCst) < 3 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let expected = [(NEW, false), (A, true), (B, true)].map(|(host, is)| (host.to_string(), is));
+    assert_eq!(*orders.read(), expected);
+    assert_eq!(c.generation(), generation + 2, "one more than for renewals");
 }
 
 #[tokio::test]
