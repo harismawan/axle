@@ -1190,6 +1190,13 @@ impl AcmeManager {
         order.all_domains().iter().all(has_one)
     }
 
+    /// Whether there are orders for hosts without a certificate that are not among the `known` ones.
+    fn has_new_hosts_besides(&self, known: &BTreeSet<DesiredCertOrder>) -> bool {
+        let orders = self.desired_orders.read();
+        let mut added = orders.difference(known);
+        added.any(|order| !self.has_valid_certificates(order))
+    }
+
     async fn rebuild_after_issuance(self: &Arc<Self>) {
         let manager = Arc::clone(self);
         let rebuild = tokio::task::spawn_blocking(move || manager.rebuild_tls_acceptor());
@@ -1265,8 +1272,8 @@ impl AcmeManager {
         renewal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            let orders: Vec<DesiredCertOrder> =
-                self.desired_orders.read().iter().cloned().collect();
+            let orders = self.desired_orders.read().clone();
+            let known = orders.clone();
             // Certificates issued together are due one shortly after the other. Order them in one go,
             // since every round rebuilds the TLS state, but only once the first is really due.
             let (due, others): (Vec<_>, Vec<_>) = orders
@@ -1415,6 +1422,11 @@ impl AcmeManager {
                     for (turn, order, in_batch) in pending {
                         if *shutdown.borrow() {
                             return;
+                        }
+                        // Hosts that were added meanwhile come before retries and renewals, so
+                        // start over with them.
+                        if turn != OrderTurn::NewHost && self.has_new_hosts_besides(&known) {
+                            break;
                         }
                         // For example by the wildcard certificate that was issued just before.
                         if self.covered_until(&order, in_batch).is_some() {
