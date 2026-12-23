@@ -502,7 +502,7 @@ pub struct TcpRoute {
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
-    pub tls_options: Option<Arc<crate::tls::TlsServerOptions>>,
+    pub tls_options: Arc<crate::tls::TlsServerOptions>,
     pub middlewares: Arc<[CompiledTcpMiddleware]>,
     pub transport: Option<Arc<TcpUpstreamTransport>>,
     pub weights: Option<Arc<L4Weights>>,
@@ -558,18 +558,11 @@ pub struct TcpRouteSpec {
 
 #[cfg(feature = "pangolin")]
 impl TcpRoute {
-    fn effective_tls_options(
-        &self,
-        tls: &crate::tls::TlsGeneration,
-    ) -> Arc<crate::tls::TlsServerOptions> {
-        Arc::clone(self.tls_options.as_ref().unwrap_or(&tls.options))
-    }
-
     /// The hash of [`Self::client_auth_policy`], or `None` if the CAs have to be parsed first.
     pub(crate) fn client_auth_hash(&self, tls: &crate::tls::TlsGeneration) -> Option<u64> {
         crate::tls::tcp_client_auth_hash(
             &self.tls_auth,
-            &self.effective_tls_options(tls),
+            &self.tls_options,
             &self.default_client_cas,
             tls,
         )
@@ -579,7 +572,7 @@ impl TcpRoute {
     pub(crate) fn client_auth_policy(&self, tls: &crate::tls::TlsGeneration) -> ClientAuthPolicy {
         crate::tls::tcp_client_auth_policy(
             &self.tls_auth,
-            &self.effective_tls_options(tls),
+            &self.tls_options,
             &self.default_client_cas,
             tls,
         )
@@ -596,7 +589,7 @@ impl TcpRoute {
             sticky_ip: spec.sticky_ip,
             tls_mode: spec.tls_mode,
             tls_auth: spec.tls_auth,
-            tls_options: None,
+            tls_options: Arc::default(),
             middlewares: spec.middlewares,
             transport: spec.transport,
             weights: spec.weights,
@@ -607,7 +600,7 @@ impl TcpRoute {
         }
     }
 
-    pub fn with_tls_options(mut self, opts: Option<Arc<crate::tls::TlsServerOptions>>) -> Self {
+    pub fn with_tls_options(mut self, opts: Arc<crate::tls::TlsServerOptions>) -> Self {
         self.tls_options = opts;
         self
     }
@@ -687,7 +680,7 @@ impl TcpRoute {
             && *sticky_ip == other.sticky_ip
             && *tls_mode == other.tls_mode
             && tls_auth.same_policy(&other.tls_auth, shared)
-            && shared.eq_option(tls_options, &other.tls_options)
+            && shared.eq(tls_options, &other.tls_options)
             && shared.eq_with(middlewares, &other.middlewares, same_tcp_middlewares)
             && shared.eq_option(transport, &other.transport)
             && shared.eq_option(weights, &other.weights)
@@ -1161,7 +1154,7 @@ where
         None => {
             let resolver_clone = Arc::clone(resolver_swap);
             let auth_clone = route.tls_auth.clone();
-            let effective_opts = route.effective_tls_options(&generation);
+            let effective_opts = Arc::clone(&route.tls_options);
             let default_cas = Arc::clone(&route.default_client_cas);
             let tls_gen = generation.number;
             let (built, client_auth) = tokio::select! {
@@ -2059,7 +2052,7 @@ mod tests {
                 transport: transport("a"),
                 weights: weights(1),
             })
-            .with_tls_options(Some(Arc::default()))
+            .with_tls_options(Arc::default())
         };
         let mut changed: Vec<(&str, TcpRoute)> = Vec::new();
         let mut with = |field, change: &dyn Fn(&mut TcpRoute)| {
@@ -2083,12 +2076,11 @@ mod tests {
             r.tls_auth = TcpRouteTlsAuth::FailClosed
         });
         with("tls_options", &|r| {
-            r.tls_options = Some(Arc::new(TlsServerOptions {
+            r.tls_options = Arc::new(TlsServerOptions {
                 min_tls13: true,
                 ..Default::default()
-            }))
+            })
         });
-        with("no tls_options", &|r| r.tls_options = None);
         with("middlewares", &|r| {
             r.middlewares = [allow("10.0.0.0/9"), limit(1)].into()
         });
@@ -2168,7 +2160,7 @@ mod tests {
             transport: None,
             weights: None,
         })
-        .with_tls_options(Some(Arc::default()));
+        .with_tls_options(Arc::default());
         let resolver = crate::tls::SniCertResolver::from_pem_entries(&[crate::tls::PemCertEntry {
             hosts: vec!["db.example.com".into()],
             cert_pem: cert_pem.clone().into_bytes(),
@@ -2216,7 +2208,6 @@ mod tests {
         let next = crate::tls::TlsGeneration {
             number: 1,
             client_cas: HashMap::from([(CA_FILE.to_string(), contents)]),
-            ..Default::default()
         };
         runtime
             .tls_generation

@@ -891,8 +891,6 @@ impl ClientCaFiles<'_> {
 #[derive(Default)]
 pub struct TlsGeneration {
     pub number: u64,
-    /// `tls.options.default`.
-    pub options: Arc<TlsServerOptions>,
     /// Contents of the client CA files, or why they could not be read.
     pub(crate) client_cas: HashMap<String, CaFileContents>,
 }
@@ -2678,7 +2676,6 @@ mod tests {
             let tls = TlsGeneration {
                 number,
                 client_cas: files.iter().map(contents).collect(),
-                ..Default::default()
             };
             cell.get_or_load(&tls, cas, true, "test")
         };

@@ -287,10 +287,7 @@ mod tests {
 
         let route = |port: u16| &out.l4_state.tcp_ports[&port].routes[0];
         let (a, b) = (route(7001), route(7002));
-        assert!(Arc::ptr_eq(
-            a.tls_options.as_ref().unwrap(),
-            b.tls_options.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&a.tls_options, &b.tls_options));
         let (
             TcpRouteTlsAuth::ClientAuth {
                 ca_entries: a_cas,
@@ -310,7 +307,7 @@ mod tests {
 
         assert_eq!(out.host_tls_entries.len(), 2);
         for (entry, (_, cas, required)) in out.host_tls_entries.iter().zip(&out.mtls_hosts) {
-            assert!(Arc::ptr_eq(&entry.options, a.tls_options.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&entry.options, &a.tls_options));
             assert!(Arc::ptr_eq(cas, a_cas) && *required);
         }
     }
@@ -334,8 +331,6 @@ mod tests {
         let min_tls13 = |port: u16| {
             out.l4_state.tcp_ports[&port].routes[0]
                 .tls_options
-                .as_ref()
-                .unwrap()
                 .min_tls13
         };
         assert!(min_tls13(7001));

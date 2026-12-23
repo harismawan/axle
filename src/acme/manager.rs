@@ -1174,7 +1174,6 @@ impl AcmeManager {
         // Last, so that handshakes with these always find the policies that belong to them.
         self.tls_generation.store(Arc::new(TlsGeneration {
             number: self.tls_generation.load().number + 1,
-            options: Arc::new(tls_opts),
             client_cas: ca_files.all(client_cas.iter()),
         }));
         self.tls_holder.store(Arc::new(Some(acceptor)));

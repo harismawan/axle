@@ -516,10 +516,9 @@ pub fn translate_pangolin_configs_with_state(
     let mut udp_router_errors: HashMap<String, Vec<String>> = HashMap::new();
     let (l4_state, https_tcp_passthrough) = if opts.allow_raw_resources {
         translate_l4_state(
-            file_cfg,
-            http_cfg,
             &reg,
             opts,
+            &Arc::new(default_tls_options.clone()),
             &mut acc.cert_orders,
             &mut tcp_router_errors,
             &mut udp_router_errors,

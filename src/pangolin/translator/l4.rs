@@ -1,5 +1,6 @@
 use super::*;
 use crate::proxy::l4::L4Weights;
+use crate::tls::TlsServerOptions;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -116,11 +117,13 @@ fn resolve_tcp_route_tls(
     owner: ProviderScope,
     reg: &ScopedRegistry<'_>,
     router_name: &str,
-) -> (TcpRouteTlsAuth, Option<Arc<crate::tls::TlsServerOptions>>) {
+    default_options: &Arc<TlsServerOptions>,
+) -> (TcpRouteTlsAuth, Arc<TlsServerOptions>) {
+    let default = || (TcpRouteTlsAuth::InheritDefault, Arc::clone(default_options));
     let trimmed = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
     match trimmed {
-        None => (TcpRouteTlsAuth::InheritDefault, None),
-        Some(raw) if raw.eq_ignore_ascii_case("default") => (TcpRouteTlsAuth::InheritDefault, None),
+        None => default(),
+        Some(raw) if raw.eq_ignore_ascii_case("default") => default(),
         Some(raw) => {
             let Some((opt, opt_scope)) = reg.resolve_tls_option(raw, owner) else {
                 warn!(
@@ -129,13 +132,10 @@ fn resolve_tcp_route_tls(
                     provider = owner.tag(),
                     "TCP router references unknown tls.options; failing closed"
                 );
-                return (TcpRouteTlsAuth::FailClosed, None);
+                return (TcpRouteTlsAuth::FailClosed, Arc::default());
             };
             let compiled = shared_tls_option(opt, opt_scope, raw, reg);
-            (
-                compiled.tcp_auth.clone(),
-                Some(Arc::clone(&compiled.options)),
-            )
+            (compiled.tcp_auth.clone(), Arc::clone(&compiled.options))
         }
     }
 }
@@ -763,14 +763,14 @@ fn warn_unbound_entrypoints(protocol: &str, router_name: &str, unbound: &BTreeSe
 }
 
 pub(super) fn translate_l4_state(
-    file_cfg: &TraefikDynamicConfig,
-    http_cfg: &TraefikDynamicConfig,
     reg: &ScopedRegistry<'_>,
     opts: &TranslatorOptions,
+    default_tls_options: &Arc<TlsServerOptions>,
     cert_orders: &mut BTreeSet<DesiredCertOrder>,
     tcp_router_errors: &mut HashMap<String, Vec<String>>,
     udp_router_errors: &mut HashMap<String, Vec<String>>,
 ) -> (L4DesiredState, Vec<TcpRoute>) {
+    let (file_cfg, http_cfg) = (reg.file, reg.http);
     let mut state = L4DesiredState::default();
     let mut tcp_routes_by_port: BTreeMap<u16, Vec<TcpRoute>> = BTreeMap::new();
     let mut https_passthrough_routes: Vec<TcpRoute> = Vec::new();
@@ -962,9 +962,10 @@ pub(super) fn translate_l4_state(
                         scope,
                         reg,
                         router_name,
+                        default_tls_options,
                     )
                 } else {
-                    (TcpRouteTlsAuth::InheritDefault, None)
+                    (TcpRouteTlsAuth::InheritDefault, Arc::default())
                 };
                 if matches!(tls_auth, TcpRouteTlsAuth::FailClosed) {
                     tcp_router_errors
@@ -1079,7 +1080,7 @@ pub(super) fn translate_l4_state(
                                 transport: transport.clone(),
                                 weights: resolved.weights.clone(),
                             })
-                            .with_tls_options(tcp_tls_opts.clone())
+                            .with_tls_options(Arc::clone(&tcp_tls_opts))
                             .with_default_client_cas(Arc::clone(
                                 &reg.shared.default_tcp_client_cas,
                             )),

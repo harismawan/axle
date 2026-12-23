@@ -2234,6 +2234,51 @@ mod tests {
         assert_eq!(*seen.lock(), [[old.0.to_string()], [old.1]]);
     }
 
+    /// The TLS state changes a moment before the routes do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_routes_keep_the_default_options_they_were_made_with() {
+        let files = Files::new("default_options");
+        for name in ["a.pem", "b.pem"] {
+            files.write(name, new_ca());
+        }
+        let dynamic = json!({
+            "tls": { "options": { "default": { "clientAuth": {
+                "clientAuthType": "RequireAndVerifyClientCert", "caFiles": [files.path("a.pem")]
+            } } } },
+            "tcp": {
+                "routers": { "r": {
+                    "rule": "HostSNI(`*`)", "service": "s",
+                    "entryPoints": [format!("tcp-{}", free_port())], "tls": {}
+                } },
+                "services": { "s": { "loadBalancer": {
+                    "servers": [{ "address": "127.0.0.1:9" }]
+                } } }
+            }
+        });
+        files.write("dynamic.yml", dynamic.to_string());
+        let next = crate::tls::TlsServerOptions {
+            default_client_auth: Some((vec![files.path("b.pem").to_str().unwrap().into()], true)),
+            ..Default::default()
+        };
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+        let policy = || gw.handles.l4_manager.client_auth_policy("r@file");
+        let before = policy();
+        assert!(![None, Some(crate::tls::REJECT_ALL_MTLS_POLICY_HASH)].contains(&before));
+
+        let manager = Arc::clone(&gw.handles.acme_manager);
+        let generation = manager.tls_generation();
+        let number = generation.load().number;
+        let update = move || {
+            let cas = crate::tls::local_client_ca_files(&next).cloned().collect();
+            let orders = Default::default();
+            manager.update_desired_full(orders, Vec::new(), Some(next), Vec::new(), cas);
+        };
+        tokio::task::spawn_blocking(update).await.unwrap();
+        assert_ne!(generation.load().number, number);
+        assert_eq!(policy(), before);
+    }
+
     /// The contents of a client CA file are only good for as long as it is configured.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deleted_client_ca_is_not_trusted_when_it_is_configured_again() {

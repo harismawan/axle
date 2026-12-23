@@ -84,8 +84,8 @@ impl ResolutionBudget<'_> {
 }
 
 pub(super) struct ScopedRegistry<'a> {
-    file: &'a TraefikDynamicConfig,
-    http: &'a TraefikDynamicConfig,
+    pub(super) file: &'a TraefikDynamicConfig,
+    pub(super) http: &'a TraefikDynamicConfig,
     file_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
     http_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
     default_http_badger: Result<Arc<CompiledBadger>, String>,
