@@ -127,7 +127,7 @@ impl AcmeStorage {
             let certs_dir = certs_dir.clone();
             move |_: &Progress| fs::create_dir_all(certs_dir)
         };
-        storage::with_timeout(&certs_dir, create).flatten()?;
+        storage::with_timeout(&certs_dir, create)?;
         Ok(Self { dir })
     }
 
@@ -301,26 +301,30 @@ impl AcmeStorage {
     /// bundles and legacy `*.crt` + `*.key` pairs). Fails if the storage does not answer: the
     /// certificates that are missing then would be ordered again, or replaced by older ones.
     pub fn load_all_certs(&self) -> std::io::Result<Vec<StoredCert>> {
-        let read = |path: &Path, label| match crate::util::read_bounded_regular_file(
-            path,
-            label,
-            MAX_TLS_FILE_BYTES as u64,
-            true,
-        ) {
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(e),
-            result => Ok(result.ok()),
+        fn unless_blocked<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(e),
+                result => Ok(result.ok()),
+            }
+        }
+        let read = |path: &Path, label| {
+            let limit = MAX_TLS_FILE_BYTES as u64;
+            unless_blocked(crate::util::read_bounded_regular_file(
+                path, label, limit, true,
+            ))
         };
         let mut out = Vec::new();
         let certs_dir = self.dir.join("certs");
         let list = {
             let certs_dir = certs_dir.clone();
             move |progress: &Progress| {
-                let entries = fs::read_dir(certs_dir).into_iter().flatten().flatten();
+                let entries = fs::read_dir(certs_dir)?.flatten();
                 let paths = entries.inspect(|_| progress.step()).map(|e| e.path());
-                paths.collect::<Vec<_>>()
+                Ok(paths.collect::<Vec<_>>())
             }
         };
-        for path in storage::with_timeout(&certs_dir, list)? {
+        let paths = unless_blocked(storage::with_timeout(&certs_dir, list))?;
+        for path in paths.unwrap_or_default() {
             match path.extension().and_then(|e| e.to_str()) {
                 Some("pem") => {
                     let Some(raw_bundle) = read(&path, "ACME cert bundle")? else {

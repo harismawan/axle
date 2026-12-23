@@ -31,12 +31,12 @@ use arc_swap::ArcSwap;
 use http::header::{HeaderValue, AUTHORIZATION};
 use http::{Method, Request};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{watch, Notify};
 use tracing::{error, info, warn};
 
@@ -528,8 +528,8 @@ pub fn spawn_pangolin_reconciler(
         let mut last_l4_state = initial_l4_state;
         let mut last_crowdsecs = initial_crowdsecs;
         let mut last_geoblocks = initial_geoblocks;
-        // Files that could be read, but not when they were loaded.
-        let mut last_failed = BTreeSet::new();
+        // Files that were there, but could not be read when they were loaded.
+        let mut last_failed = BTreeMap::new();
         // A configuration that needs files whose storage does not answer, with these files.
         let mut held: Option<(Fingerprint, Vec<PathBuf>)> = None;
         let mut interval = tokio::time::interval(poll_interval);
@@ -629,6 +629,7 @@ pub fn spawn_pangolin_reconciler(
                 }
             }
             // The files the configuration refers to are part of it, so that replacing them reloads it.
+            let mut failed = std::mem::take(&mut last_failed);
             let digest_all = move || {
                 for (file, digest) in &mut watched {
                     let (current, reads) = storage::observe(|| file.digest());
@@ -637,11 +638,21 @@ pub fn spawn_pangolin_reconciler(
                         *digest = current;
                     }
                 }
-                watched
+                let recovered = recovered_databases(&mut failed, &watched);
+                (watched, failed, recovered)
             };
             let digests = tokio::task::spawn_blocking(|| storage::pass(digest_all));
             let files = match digests.await {
-                Ok(watched) => watched,
+                Ok((watched, failed, recovered)) => {
+                    last_failed = failed;
+                    // Load them again, although they are the same as before.
+                    for file in recovered {
+                        if let Some(last) = &mut last {
+                            last.files.insert(file, None);
+                        }
+                    }
+                    watched
+                }
                 Err(e) => {
                     keep_running(&format!("reading local files failed: {e}"));
                     continue;
@@ -803,7 +814,7 @@ pub fn spawn_pangolin_reconciler(
                     }
                     metrics_ref.record_controller_reconcile("pangolin", true);
                     metrics_ref.set_ready(true);
-                    let mut failed = BTreeSet::new();
+                    let mut failed = BTreeMap::new();
                     for (file, digest) in &mut current.files {
                         match (file.contents_read(&reads), *digest) {
                             (Some(Some(read)), _) => *digest = Some(read),
@@ -811,10 +822,12 @@ pub fn spawn_pangolin_reconciler(
                                 // Perhaps only while it was replaced, so it is loaded again at the next
                                 // poll, but only once as long as it stays the same.
                                 let failure = (file.clone(), found);
-                                if !last_failed.contains(&failure) {
+                                let known = last_failed.get(&failure).copied();
+                                if known.is_none() {
                                     *digest = None;
                                 }
-                                failed.insert(failure);
+                                let first = (Instant::now() + FIRST_RETRY, FIRST_RETRY);
+                                failed.insert(failure, known.unwrap_or(first));
                             }
                             _ => {}
                         }
@@ -947,18 +960,23 @@ pub fn read_dynamic_config_source(
 ) -> Result<Vec<(String, ZeroizingBytes)>, String> {
     let owned_path = path.to_path_buf();
     let list = move |progress: &storage::Progress| {
+        let failed = std::io::Error::other::<String>;
         let path = &*owned_path;
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("failed to stat dynamic config '{}': {e}", path.display()))?;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            failed(format!(
+                "failed to stat dynamic config '{}': {e}",
+                path.display()
+            ))
+        })?;
         if !meta.is_dir() {
             return Ok(None);
         }
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        collect_yaml_files_recursive(path, "", 0, &mut entries, progress)?;
+        collect_yaml_files_recursive(path, "", 0, &mut entries, progress).map_err(failed)?;
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok::<_, String>(Some(entries))
+        Ok(Some(entries))
     };
-    if let Some(entries) = storage::with_timeout(path, list).map_err(|e| e.to_string())?? {
+    if let Some(entries) = storage::with_timeout(path, list).map_err(|e| e.to_string())? {
         let mut total_bytes = 0usize;
         let mut out = Vec::with_capacity(entries.len());
         for (rel_path, full_path) in entries {
@@ -1146,6 +1164,35 @@ async fn fetch_pangolin_config(
 /// Local files that the configuration refers to, with a digest of what is in use of each, or `None`
 /// if that could not be read.
 type WatchedFiles = BTreeMap<WatchedLocalFile, Option<[u8; 32]>>;
+
+/// Files with the digest they had when they could not be loaded, when to try to read them again, and the
+/// interval of that.
+type FailedFiles = BTreeMap<(WatchedLocalFile, [u8; 32]), (Instant, Duration)>;
+
+const FIRST_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
+
+/// Of the databases that could not be read, those that can be now. The others look the same at every
+/// poll, since that does not read them. They are tried by themselves, at growing intervals, because
+/// loading the configuration again would reset the state of middlewares.
+fn recovered_databases(failed: &mut FailedFiles, current: &WatchedFiles) -> Vec<WatchedLocalFile> {
+    let mut recovered = Vec::new();
+    for ((file, digest), (retry_at, interval)) in failed {
+        let WatchedLocalFile::MetadataStamp(path) = file else {
+            continue;
+        };
+        if current.get(file) != Some(&Some(*digest)) || Instant::now() < *retry_at {
+            continue;
+        }
+        *interval = (*interval * 2).min(LAST_RETRY);
+        *retry_at = Instant::now() + *interval;
+        let limit = crate::middleware::geoblock::MAX_MMDB_FILE_BYTES;
+        if crate::util::read_bounded_regular_file(path, "databaseFilePath", limit, true).is_ok() {
+            recovered.push(file.clone());
+        }
+    }
+    recovered
+}
 
 /// Shows whether a configuration is another one than before.
 #[derive(PartialEq, Eq)]
@@ -1704,7 +1751,8 @@ mod tests {
             gw.files.write("dynamic.yml", &unused);
             gw.gets_router("uses-@file").await;
             assert!(gw.has_router(&format!("{change}@http")), "{kind}");
-            assert_eq!(gw.files.blocked_threads(), 1, "{kind}");
+            // Contents and metadata are read separately.
+            assert!((1..=2).contains(&gw.files.blocked_threads()), "{kind}");
             drop(held);
             let blocked = format!("{kind} is free again");
             eventually(&blocked, || gw.files.blocked_threads() == 0).await;
@@ -1961,14 +2009,15 @@ mod tests {
                 let file = std::fs::File::create(path).unwrap();
                 file.set_len(200 * 1024 * 1024).unwrap();
             }),
-            ("not readable", |path| {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::write(path, "x").unwrap();
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
-            }),
+            // Reading them fails, see below. Permissions would not stop root.
+            ("not readable", |path| std::fs::write(path, "x").unwrap()),
         ];
-        for (condition, spoil) in conditions {
-            let files = Files::new("unchanged");
+        let check = async |(condition, spoil): (&str, Spoil)| {
+            let files = Files::new(&format!("unchanged_{}", condition.replace(" ", "_")));
+            let _failing: Vec<_> = match condition {
+                "not readable" => FILES.iter().map(|f| hold::fail(&files.path(f))).collect(),
+                _ => Vec::new(),
+            };
             for name in FILES {
                 files.write(name, "");
                 std::fs::remove_file(files.path(name)).unwrap();
@@ -2062,11 +2111,61 @@ mod tests {
             let watched = collect_watched_local_files(&cfg, &TraefikDynamicConfig::default());
             assert_eq!(watched.len(), FILES.len());
             gw.polls_again().await;
-            let applied = gw.handles.traefik_api_snapshot.load_full();
+            let in_use = || {
+                let tls = gw.handles.acme_manager.tls_generation();
+                let number = tls.load().number;
+                (gw.handles.traefik_api_snapshot.load_full(), number)
+            };
+            let before = in_use();
             gw.polls_again().await;
-            let later = gw.handles.traefik_api_snapshot.load_full();
-            assert!(Arc::ptr_eq(&applied, &later), "{condition}");
-        }
+            // The same while none of them answers.
+            let held = FILES.map(|name| gw.files.hold(name));
+            let all_blocked = || gw.files.blocked_threads() >= FILES.len();
+            eventually("all are blocked", all_blocked).await;
+            gw.polls_again().await;
+            drop(held);
+            eventually("no thread is left", || gw.files.blocked_threads() == 0).await;
+            gw.polls_again().await;
+            let after = in_use();
+            assert!(Arc::ptr_eq(&before.0, &after.0), "{condition}");
+            assert_eq!(before.1, after.1, "{condition}");
+        };
+        futures_util::future::join_all(conditions.map(check)).await;
+    }
+
+    /// A database is only looked at from outside, so nothing shows that it can be read again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_database_that_cannot_be_read_for_a_while_is_loaded_later() {
+        let files = Files::new("database");
+        files.write("geo", "x");
+        let dynamic = json!({ "http": {
+            "routers": { "geo": {
+                "rule": "Host(`a.example.com`)", "service": "s", "middlewares": ["geo"],
+                "entryPoints": ["websecure"]
+            } },
+            "middlewares": { "geo": { "plugin": { "geoblock": {
+                "enabled": true, "countries": ["DE"], "databaseFilePath": files.path("geo")
+            } } } },
+            "services": services()
+        } });
+        files.write("dynamic.yml", dynamic.to_string());
+        let failing = hold::fail(&files.path("geo"));
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+        let error = || {
+            let snapshot = gw.handles.traefik_api_snapshot.load();
+            snapshot.http_middlewares["geo@file"].error.join(" ")
+        };
+        gw.polls_again().await;
+        let before = gw.handles.traefik_api_snapshot.load_full();
+        // Long enough for more than one attempt.
+        tokio::time::sleep(FIRST_RETRY * 3).await;
+        let after = gw.handles.traefik_api_snapshot.load_full();
+        assert!(Arc::ptr_eq(&before, &after), "it still fails");
+        let failure = error();
+        assert!(failure.contains("made to fail"), "{failure}");
+        drop(failing);
+        eventually("it is loaded", || error() != failure).await;
     }
 
     /// Handshakes use the new configuration as soon as it is there, and their policy is looked up then.

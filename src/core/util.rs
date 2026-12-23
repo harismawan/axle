@@ -91,7 +91,7 @@ pub(crate) fn read_bounded_regular_file(
         )
         .map(ZeroizingBytes::new)
     };
-    let contents = storage::with_timeout(path, read).flatten();
+    let contents = storage::with_timeout(path, read);
     storage::record_contents(path, contents.as_deref().ok());
     contents.map(|mut contents| std::mem::take(&mut contents.0))
 }
