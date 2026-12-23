@@ -893,7 +893,15 @@ pub struct TlsGeneration {
     pub number: u64,
     /// `tls.options.default`.
     pub options: Arc<TlsServerOptions>,
+    /// Contents of the client CA files, or why they could not be read.
     pub(crate) client_cas: HashMap<String, CaFileContents>,
+}
+
+#[cfg(feature = "pangolin")]
+impl TlsGeneration {
+    pub(crate) fn client_ca(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.client_cas.get(path)?.as_ref().ok().cloned()
+    }
 }
 
 /// Build a `TlsAcceptor` with explicit `TlsServerOptions` (`minVersion`, `maxVersion`,

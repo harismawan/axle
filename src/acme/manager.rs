@@ -10,6 +10,7 @@ use crate::acme::storage::{
     export_traefik_acme_json, parse_cert_metadata, san_list_covers_domain, unix_now, AcmeStorage,
     StoredAccountMeta, StoredCert, RENEWAL_WINDOW,
 };
+use crate::core::storage;
 use crate::proxy::l7::client::UpstreamClient;
 use crate::server::TlsAcceptorHolder;
 use crate::tls::{
@@ -310,21 +311,21 @@ impl FileCerts {
     }
 }
 
-/// Client CA files and the contents the live TLS state was built from (`None` when a file could not be
-/// read).
-type TrackedClientCas = BTreeMap<String, Option<Arc<Vec<u8>>>>;
-
-/// Read the files again, or go on with what is loaded if the storage does not answer.
-fn read_client_cas(tracked: &TrackedClientCas) -> ClientCaFiles<'static> {
-    let loaded = tracked.iter();
-    let loaded = loaded.filter_map(|(path, loaded)| Some((path.clone(), loaded.clone()?)));
-    ClientCaFiles::with_last_known(loaded.collect())
+/// Read the client CA files again, or go on with what is in use of `configured` ones if the storage does
+/// not answer. What is left of others may be outdated.
+fn read_client_cas(configured: &BTreeSet<String>, live: &TlsGeneration) -> ClientCaFiles<'static> {
+    let in_use = configured.iter();
+    let in_use = in_use.filter_map(|path| Some((path.clone(), live.client_ca(path)?)));
+    ClientCaFiles::with_last_known(in_use.collect())
 }
 
-fn client_cas_changed(tracked: &TrackedClientCas, files: &ClientCaFiles<'_>) -> bool {
-    tracked
-        .iter()
-        .any(|(path, loaded)| files.contents(path) != *loaded)
+fn client_cas_changed(
+    configured: &BTreeSet<String>,
+    live: &TlsGeneration,
+    files: &ClientCaFiles<'_>,
+) -> bool {
+    let has_changed = |path: &String| files.contents(path) != live.client_ca(path);
+    configured.iter().any(has_changed)
 }
 
 type PerHostTlsCallback = Arc<dyn Fn(Option<Arc<PerHostTlsConfig>>) + Send + Sync>;
@@ -346,10 +347,10 @@ pub struct AcmeManager {
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
     host_tls_entries: RwLock<Vec<PerHostTlsEntry>>,
     tls_options: RwLock<TlsServerOptions>,
-    /// The local client CA files in use. Held while rebuilding the TLS state, so a slower rebuild
+    /// The configured local client CA files. Held while rebuilding the TLS state, so a slower rebuild
     /// cannot bring back CAs that a later one has dropped, and while replacing the settings a rebuild
     /// reads, so it never sees half of them. Always locked before the locks of those settings.
-    client_cas: Mutex<TrackedClientCas>,
+    client_cas: Mutex<BTreeSet<String>>,
     notify: Notify,
     on_tls_updated: RwLock<Option<PerHostTlsCallback>>,
     orders_ok: AtomicU64,
@@ -357,11 +358,11 @@ pub struct AcmeManager {
 }
 
 impl AcmeManager {
-    pub fn new(
-        cfg: AcmeManagerConfig,
-        challenge_store: Arc<AcmeChallengeStore>,
-        tls_holder: TlsAcceptorHolder,
-    ) -> std::io::Result<Arc<Self>> {
+    /// The ACME storage, after importing from Traefik, and the certificates in it along with the static
+    /// one. Fails if the storage of any of these does not answer.
+    fn load_stored_certs(
+        cfg: &AcmeManagerConfig,
+    ) -> std::io::Result<(Option<AcmeStorage>, BTreeMap<String, StoredCert>)> {
         let storage = if cfg.tls_enabled && cfg.enabled {
             let st = AcmeStorage::new(cfg.storage_dir.clone())?;
             let traefik_path = cfg
@@ -419,7 +420,6 @@ impl AcmeManager {
                         Err(e) => warn!(error = %e, "failed to parse static TLS certificate"),
                     },
                     (Err(e), _) | (_, Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                        // It is not read again later.
                         return Err(e);
                     }
                     (Err(e), _) | (_, Err(e)) => {
@@ -428,6 +428,21 @@ impl AcmeManager {
                 }
             }
         }
+        Ok((storage, initial_certs))
+    }
+
+    pub fn new(
+        cfg: AcmeManagerConfig,
+        challenge_store: Arc<AcmeChallengeStore>,
+        tls_holder: TlsAcceptorHolder,
+    ) -> std::io::Result<Arc<Self>> {
+        // None of this is read again later, so wait for storage that is slow to come up.
+        const PATIENCE: Duration = match cfg!(test) {
+            true => Duration::from_secs(1),
+            false => Duration::from_secs(60),
+        };
+        let (storage, initial_certs) =
+            storage::retry_for(PATIENCE, || Self::load_stored_certs(&cfg))?;
 
         let mgr = Arc::new(Self {
             cfg,
@@ -772,10 +787,29 @@ impl AcmeManager {
         file_tls_certs: Vec<FileTlsCertRef>,
         client_ca_files: BTreeSet<String>,
     ) {
+        storage::pass(|| {
+            self.update_desired_in_pass(
+                orders,
+                host_tls_entries,
+                tls_options,
+                file_tls_certs,
+                client_ca_files,
+            );
+        });
+    }
+
+    fn update_desired_in_pass(
+        &self,
+        orders: BTreeSet<DesiredCertOrder>,
+        host_tls_entries: Vec<PerHostTlsEntry>,
+        tls_options: Option<TlsServerOptions>,
+        file_tls_certs: Vec<FileTlsCertRef>,
+        client_ca_files: BTreeSet<String>,
+    ) {
         if !self.cfg.tls_enabled {
             return;
         }
-        let (mut tracked, loaded) = self.load_and_lock(&file_tls_certs);
+        let (mut client_cas, loaded) = self.load_and_lock(&file_tls_certs);
         let file_certs_changed = self.replace_file_certs(loaded);
         let host_tls_changed = {
             let mut guard = self.host_tls_entries.write();
@@ -806,22 +840,17 @@ impl AcmeManager {
                 false
             }
         };
-        let files = read_client_cas(&tracked);
-        *tracked = client_ca_files
-            .into_iter()
-            .map(|path| {
-                let loaded = tracked.get(&path).cloned().flatten();
-                (path, loaded)
-            })
-            .collect();
+        let live = self.tls_generation.load_full();
+        let files = read_client_cas(&client_cas, &live);
+        *client_cas = client_ca_files;
         if file_certs_changed
             || host_tls_changed
             || opts_changed
-            || client_cas_changed(&tracked, &files)
+            || client_cas_changed(&client_cas, &live, &files)
         {
-            self.rebuild_with(&mut tracked, &files);
+            self.rebuild_with(&client_cas, &files);
         }
-        drop(tracked);
+        drop(client_cas);
         self.wake_worker(orders_changed, file_certs_changed);
     }
 
@@ -838,14 +867,14 @@ impl AcmeManager {
     fn load_and_lock(
         &self,
         configured: &[FileTlsCertRef],
-    ) -> (MutexGuard<'_, TrackedClientCas>, Vec<LoadedCert>) {
+    ) -> (MutexGuard<'_, BTreeSet<String>>, Vec<LoadedCert>) {
         let mut revision = self.file_certs.read().revision;
         loop {
             let loaded = load_file_certs(configured);
-            let tracked = self.client_cas.lock();
+            let client_cas = self.client_cas.lock();
             let current = self.file_certs.read().revision;
             if current == revision {
-                return (tracked, loaded);
+                return (client_cas, loaded);
             }
             // Files may have been replaced and used since they were read here.
             revision = current;
@@ -866,18 +895,23 @@ impl AcmeManager {
     /// configuration reloads and of certificate files, so that a CA can be revoked while those fail.
     /// Performs blocking file I/O.
     pub fn refresh_client_cas(&self) {
-        let mut tracked = self.client_cas.lock();
-        let files = read_client_cas(&tracked);
-        let cas_changed = client_cas_changed(&tracked, &files);
+        storage::pass(|| self.refresh_client_cas_in_pass());
+    }
+
+    fn refresh_client_cas_in_pass(&self) {
+        let client_cas = self.client_cas.lock();
+        let live = self.tls_generation.load_full();
+        let files = read_client_cas(&client_cas, &live);
+        let cas_changed = client_cas_changed(&client_cas, &live, &files);
         let certificate_expired = self.live_certificate_expired();
         if cas_changed || certificate_expired {
             info!(
                 cas_changed,
                 certificate_expired, "client CAs or certificates changed; rebuilding TLS state"
             );
-            self.rebuild_with(&mut tracked, &files);
+            self.rebuild_with(&client_cas, &files);
         }
-        drop(tracked);
+        drop(client_cas);
         self.wake_worker_if_due();
     }
 
@@ -899,6 +933,10 @@ impl AcmeManager {
     /// Use configured certificate files that could not be loaded before, as soon as they can be.
     /// Independent of configuration reloads. Performs blocking file I/O.
     pub fn refresh_certificates(&self) {
+        storage::pass(|| self.refresh_certificates_in_pass());
+    }
+
+    fn refresh_certificates_in_pass(&self) {
         let (configured, failing, revision) = {
             let certs = self.file_certs.read();
             let is_failing = |r: &&FileTlsCertRef| certs.failing.contains_key(&r.paths());
@@ -917,17 +955,17 @@ impl AcmeManager {
             return;
         }
         let loaded = load_file_certs(&configured);
-        let mut tracked = self.client_cas.lock();
+        let client_cas = self.client_cas.lock();
         if self.file_certs.read().revision != revision {
             // A reload has read the files meanwhile, perhaps later than this did.
             return;
         }
         let changed = self.replace_file_certs(loaded);
         if changed {
-            let files = read_client_cas(&tracked);
-            self.rebuild_with(&mut tracked, &files);
+            let files = read_client_cas(&client_cas, &self.tls_generation.load());
+            self.rebuild_with(&client_cas, &files);
         }
-        drop(tracked);
+        drop(client_cas);
         self.wake_worker(false, changed);
     }
 
@@ -936,14 +974,14 @@ impl AcmeManager {
     /// accepts none of them, the live ones are kept; if none were loaded or all have expired, the
     /// resolver becomes empty and handshakes fail. Isolates per-host TLS option failures fail-closed.
     pub fn rebuild_tls_acceptor(&self) -> Option<Arc<PerHostTlsConfig>> {
-        let mut tracked = self.client_cas.lock();
-        let files = read_client_cas(&tracked);
-        self.rebuild_with(&mut tracked, &files)
+        let client_cas = self.client_cas.lock();
+        let files = read_client_cas(&client_cas, &self.tls_generation.load());
+        storage::pass(|| self.rebuild_with(&client_cas, &files))
     }
 
     fn rebuild_with(
         &self,
-        tracked: &mut TrackedClientCas,
+        client_cas: &BTreeSet<String>,
         ca_files: &ClientCaFiles<'_>,
     ) -> Option<Arc<PerHostTlsConfig>> {
         if !self.cfg.tls_enabled {
@@ -1112,9 +1150,6 @@ impl AcmeManager {
                 build_rejecting_tls_acceptor(&tls_opts)
             }
         };
-        for (path, loaded) in tracked.iter_mut() {
-            *loaded = ca_files.contents(path);
-        }
         self.sni_resolver.store(Arc::clone(&resolver));
 
         let per_host = if !host_tls_guard.is_empty()
@@ -1140,7 +1175,7 @@ impl AcmeManager {
         self.tls_generation.store(Arc::new(TlsGeneration {
             number: self.tls_generation.load().number + 1,
             options: Arc::new(tls_opts),
-            client_cas: ca_files.all(tracked.keys()),
+            client_cas: ca_files.all(client_cas.iter()),
         }));
         self.tls_holder.store(Arc::new(Some(acceptor)));
         per_host
@@ -1680,7 +1715,7 @@ fn order_storage_key(order: &DesiredCertOrder) -> String {
 }
 
 fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {
-    if let Ok(canon) = crate::core::storage::canonicalize(path) {
+    if let Ok(canon) = storage::canonicalize(path) {
         return canon;
     }
     let abs = if path.is_absolute() {
@@ -1837,6 +1872,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        // It waits for a while.
+        let held = crate::core::storage::hold::hold(&bundle);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        assert!(start().is_ok());
+        release.join().unwrap();
         // Without anything to import, only loading reads the stored one.
         std::fs::remove_file(dir.join("acme.json")).unwrap();
         let held = crate::core::storage::hold::hold(&bundle);

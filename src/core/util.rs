@@ -149,7 +149,11 @@ fn read_regular_file(
         ));
     }
     progress.step();
-    let contents = read_clearing(progress.reader(file), meta.len(), max_bytes).map_err(|e| {
+    let contents = match meta.len() <= max_bytes {
+        true => read_clearing(progress.reader(file), meta.len(), max_bytes),
+        false => Ok(None),
+    };
+    let contents = contents.map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("failed to read {label} '{}': {e}", path.display()),

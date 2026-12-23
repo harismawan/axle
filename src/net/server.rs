@@ -922,8 +922,10 @@ pub fn reload_state_from_file_with_tls(
     tls_holder: Option<&ArcSwap<Option<TlsAcceptor>>>,
     path: &Path,
 ) -> Result<Vec<&'static str>, crate::config::ConfigError> {
-    let new_cfg = GatewayConfig::from_file(path)?;
-    reload_state_from_config_with_tls(holder, tls_holder, &new_cfg)
+    crate::core::storage::pass(|| {
+        let new_cfg = GatewayConfig::from_file(path)?;
+        reload_state_from_config_with_tls(holder, tls_holder, &new_cfg)
+    })
 }
 
 /// Reload a parsed `GatewayConfig` into an existing `ArcSwap<GatewayState>`, preserving metrics.

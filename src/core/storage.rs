@@ -2,7 +2,9 @@
 //! kernel blocks a thread in such a call for as long as that takes, and nothing can interrupt it. So
 //! the call is made on a thread of its own, which is left behind if nothing happens for too long.
 
+use crate::util::LogThrottle;
 use parking_lot::Mutex;
+use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
@@ -15,23 +17,31 @@ use tracing::{info, warn};
 
 static STORAGE: LazyLock<Storage> = LazyLock::new(|| Storage {
     patience: Duration::from_secs(10),
-    patience_beside_blocked: Duration::from_millis(500),
-    max_patience: Duration::from_secs(60),
+    short_patience: Duration::from_millis(250),
+    patience_per_pass: Duration::from_secs(60),
+    first_retry: Duration::from_secs(60),
+    last_retry: Duration::from_secs(60 * 60),
     state: Mutex::default(),
     #[cfg(test)]
     pause_giving_up: Duration::ZERO,
 });
 
-/// So many blocked files in one directory mean that the whole directory does not answer.
-const DEAD_DIRECTORY: usize = 2;
+/// Limits for threads that are blocked. Those of retries stop earlier, so that they never keep a file
+/// from being read for the first time.
+const MAX_BLOCKED_PER_FILE: usize = 16;
+const MAX_BLOCKED_AFTER_RETRY: usize = 128;
+const MAX_BLOCKED: usize = 256;
 
 struct Storage {
     /// How long an access may go on without any progress.
     patience: Duration,
-    /// The same while another file in the same directory is blocked. That is often on the same storage.
-    patience_beside_blocked: Duration,
-    /// The limit for files that are known to take longer.
-    max_patience: Duration,
+    /// The same after one was given up in the same pass, and for retries.
+    short_patience: Duration,
+    /// How long one pass may wait in total for files that are given up.
+    patience_per_pass: Duration,
+    /// When to try a blocked file again. The time doubles with each retry, up to `last_retry`.
+    first_retry: Duration,
+    last_retry: Duration,
     state: Mutex<State>,
     /// Makes races while a thread is given up likely.
     #[cfg(test)]
@@ -40,28 +50,121 @@ struct Storage {
 
 #[derive(Default)]
 struct State {
-    /// Threads that were given up, but are still blocked, by path.
-    blocked: HashMap<PathBuf, usize>,
-    /// How long files needed that were slow, but did answer.
-    slow: HashMap<PathBuf, Duration>,
+    /// Files with threads that were given up, but still hang.
+    blocked: HashMap<PathBuf, BlockedFile>,
+    /// How long files needed that were slow, but did answer, by the type of what was read of them.
+    slow: HashMap<(PathBuf, TypeId), Duration>,
+}
+
+struct BlockedFile {
+    threads: usize,
+    /// `None` if the file has answered since these threads were given up.
+    retry: Option<Retry>,
+}
+
+#[derive(Clone, Copy)]
+struct Retry {
+    at: Instant,
+    interval: Duration,
+}
+
+/// What to do about a file.
+#[derive(PartialEq, Eq)]
+enum Turn {
+    Read,
+    Retry,
+    Skip,
 }
 
 impl State {
-    fn blocked_beside(&self, path: &Path) -> usize {
-        let beside = self.blocked.keys();
-        beside.filter(|b| b.parent() == path.parent()).count()
+    fn threads(&self) -> usize {
+        self.blocked.values().map(|file| file.threads).sum()
     }
 
     fn is_blocked(&self, path: &Path) -> bool {
-        self.blocked.contains_key(path) || self.blocked_beside(path) >= DEAD_DIRECTORY
+        self.blocked.get(path).is_some_and(|b| b.retry.is_some())
     }
 
-    fn give_back(&mut self, path: &Path) {
-        if let Some(count) = self.blocked.get_mut(path) {
-            *count -= 1;
-            if *count == 0 {
+    /// The blocked files in the directory of `path`. They often are on the same storage, so when it is
+    /// time to try them again, one goes first.
+    fn siblings<'a>(&'a mut self, path: &'a Path) -> impl Iterator<Item = (usize, &'a mut Retry)> {
+        let in_directory = |other: &Path| other.parent() == path.parent();
+        self.blocked.iter_mut().filter_map(move |(other, file)| {
+            let retry = file.retry.as_mut().filter(|_| in_directory(other))?;
+            Some((file.threads, retry))
+        })
+    }
+
+    fn turn_of(&mut self, path: &Path, max_retry: Duration) -> Turn {
+        let threads = self.threads();
+        let Some(file) = self.blocked.get(path) else {
+            return if threads < MAX_BLOCKED {
+                Turn::Read
+            } else {
+                Turn::Skip
+            };
+        };
+        let own_threads = file.threads;
+        let Some(retry) = file.retry else {
+            return if threads < MAX_BLOCKED {
+                Turn::Read
+            } else {
+                Turn::Skip
+            };
+        };
+        let now = Instant::now();
+        let is_next = self
+            .siblings(path)
+            .all(|(threads, _)| threads >= own_threads);
+        let may_block = own_threads < MAX_BLOCKED_PER_FILE && threads < MAX_BLOCKED_AFTER_RETRY;
+        // The one whose turn it is may not be read any more.
+        let is_overdue = now >= retry.at + retry.interval;
+        if now < retry.at || !(is_next || is_overdue) || !may_block {
+            return Turn::Skip;
+        }
+        for (_, retry) in self.siblings(path) {
+            retry.interval = (retry.interval * 2).min(max_retry);
+            retry.at = now + retry.interval;
+        }
+        Turn::Retry
+    }
+
+    /// Something was read at `path`, or failed for another reason.
+    fn answered(&mut self, path: &Path) {
+        if !self.is_blocked(path) {
+            return;
+        }
+        info!(path = %path.display(), "storage answers again");
+        let now = Instant::now();
+        for (_, retry) in self.siblings(path) {
+            retry.at = now;
+        }
+        if let Some(file) = self.blocked.get_mut(path) {
+            file.retry = None;
+        }
+    }
+
+    /// Tells whether this is news.
+    fn give_up(&mut self, path: &Path, first_retry: Duration) -> bool {
+        let file = self.blocked.entry(path.to_path_buf());
+        let file = file.or_insert(BlockedFile {
+            threads: 0,
+            retry: None,
+        });
+        file.threads += 1;
+        let is_first = file.retry.is_none();
+        file.retry.get_or_insert_with(|| Retry {
+            at: Instant::now() + first_retry,
+            interval: first_retry,
+        });
+        is_first
+    }
+
+    fn thread_ended(&mut self, path: &Path) {
+        if let Some(file) = self.blocked.get_mut(path) {
+            file.threads -= 1;
+            if file.threads == 0 {
                 self.blocked.remove(path);
-                info!(path = %path.display(), "storage answers again");
             }
         }
     }
@@ -100,14 +203,37 @@ impl<R: io::Read> io::Read for ProgressReader<'_, R> {
 }
 
 /// Run `access`, which reads something at `path`. Fails with `TimedOut` if that makes no progress for
-/// too long, and at once if an earlier call for the same path is still blocked, so there is only one
-/// blocked thread for each path. The result of a call that was given up is dropped, but a later call
-/// gets more time if this one did finish after all.
+/// too long, and at once while an earlier call for the same path is still blocked, apart from retries at
+/// growing intervals. The result of a call that was given up is dropped, but a later call of the same
+/// kind gets more time if this one did finish after all.
 pub(crate) fn with_timeout<T: Send + 'static>(
     path: &Path,
     access: impl FnOnce(&Progress) -> T + Send + 'static,
 ) -> io::Result<T> {
     STORAGE.with_timeout(path, access)
+}
+
+thread_local! {
+    /// How long the current pass has waited for files that were given up.
+    static WAITED: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Run `f`, which reads several files. The usual patience is for the first of them that is given up in
+/// it. The others get less from then on, so that many files on storage that is gone do not add up.
+pub(crate) fn pass<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAITED.set(self.0);
+        }
+    }
+    let outer = WAITED.get();
+    // Part of the outer pass, if there is one.
+    let _restore = outer.is_none().then(|| {
+        WAITED.set(Some(Duration::ZERO));
+        Restore(None)
+    });
+    f()
 }
 
 pub(crate) fn metadata(path: &Path) -> io::Result<std::fs::Metadata> {
@@ -120,7 +246,21 @@ pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     with_timeout(path, move |_| std::fs::canonicalize(owned_path)).flatten()
 }
 
-/// Whether nothing would be read at `path` at the moment.
+/// Repeat `f` for as long as `limit` while it fails because storage does not answer.
+#[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
+pub(crate) fn retry_for<T>(limit: Duration, f: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let started = Instant::now();
+    loop {
+        match pass(&f) {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut && started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether `path` was given up and has not answered since.
 #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
 pub(crate) fn is_blocked(path: &Path) -> bool {
     STORAGE.state.lock().is_blocked(path)
@@ -132,24 +272,42 @@ impl Storage {
         path: &Path,
         access: impl FnOnce(&Progress) -> T + Send + 'static,
     ) -> io::Result<T> {
-        let give_up = |message: String| {
+        let failed = |message: String| {
             record(|reads| reads.add_blocked(path));
             io::Error::new(io::ErrorKind::TimedOut, message)
         };
-        let blocked = || give_up(format!("storage does not answer for '{}'", path.display()));
+        let blocked = || failed(format!("storage does not answer for '{}'", path.display()));
+        let kind = (path.to_path_buf(), TypeId::of::<T>());
+        let waited = WAITED.get().unwrap_or_default();
         let patience = {
-            let state = self.state.lock();
-            if state.is_blocked(path) {
-                drop(state);
-                return Err(blocked());
-            }
-            let usual = match state.blocked_beside(path) {
-                0 => self.patience,
-                _ => self.patience_beside_blocked,
+            let mut state = self.state.lock();
+            let usual = match state.turn_of(path, self.last_retry) {
+                Turn::Skip => {
+                    let is_new = !state.is_blocked(path);
+                    drop(state);
+                    if is_new {
+                        static WARN_THROTTLE: LogThrottle = LogThrottle::new(60);
+                        if let Some(suppressed) = WARN_THROTTLE.should_log() {
+                            warn!(path = %path.display(), suppressed, "not reading this file, because too many others do not answer");
+                        }
+                    }
+                    return Err(blocked());
+                }
+                Turn::Retry => self.short_patience,
+                Turn::Read => {
+                    let slow = state.slow.get(&kind).copied().unwrap_or_default();
+                    let usual = match waited.is_zero() {
+                        true => self.patience,
+                        false => self.short_patience,
+                    };
+                    usual.max(slow * 2)
+                }
             };
-            let slow = state.slow.get(path).copied().unwrap_or_default();
-            usual.max((slow * 2).min(self.max_patience))
+            usual.min(self.patience_per_pass.saturating_sub(waited))
         };
+        if patience.is_zero() {
+            return Err(blocked());
+        }
         #[cfg(test)]
         let patience = hold::patience(path).unwrap_or(patience);
         let (done, result) = mpsc::channel();
@@ -159,30 +317,33 @@ impl Storage {
             last: Cell::new(Instant::now()),
             longest_step: Cell::default(),
         };
-        let owned_path = path.to_path_buf();
+        let started = Instant::now();
         std::thread::Builder::new()
             .name("axle-storage".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 #[cfg(test)]
-                hold::wait(&owned_path);
+                hold::wait(&kind.0);
                 let result = catch_unwind(AssertUnwindSafe(|| access(&progress)));
                 progress.step();
                 let needed = progress.longest_step.get();
                 // Locked while sending, so that the caller either gets the result or has counted this
                 // thread as blocked before.
                 let mut state = self.state.lock();
-                if needed > self.patience_beside_blocked / 2 {
-                    state.slow.insert(owned_path.clone(), needed);
-                } else {
-                    state.slow.remove(&owned_path);
+                state.answered(&kind.0);
+                let was_given_up = done.send(result).is_err();
+                if was_given_up {
+                    state.thread_ended(&kind.0);
                 }
-                if done.send(result).is_err() {
-                    state.give_back(&owned_path);
+                if needed > self.short_patience / 2 {
+                    state.slow.insert(kind, needed);
+                } else {
+                    state.slow.remove(&kind);
                 }
             })
             .map_err(|e| {
                 warn!(path = %path.display(), error = %e, "cannot start a thread to read this file");
-                give_up(format!(
+                failed(format!(
                     "cannot start a thread to read '{}': {e}",
                     path.display()
                 ))
@@ -206,10 +367,11 @@ impl Storage {
         #[cfg(test)]
         std::thread::sleep(self.pause_giving_up);
         drop(result);
-        let count = state.blocked.entry(path.to_path_buf()).or_default();
-        *count += 1;
-        let is_first = *count == 1;
+        let is_first = state.give_up(path, self.first_retry);
         drop(state);
+        if WAITED.get().is_some() {
+            WAITED.set(Some(waited + started.elapsed()));
+        }
         if is_first {
             warn!(
                 path = %path.display(),
@@ -242,7 +404,8 @@ fn record(what: impl FnOnce(&mut Reads)) {
     });
 }
 
-/// Run `f` and tell what it read on this thread. Nothing of that shows up in an outer call.
+/// Run `f` as a [`pass`] and tell what it read on this thread. Nothing of that shows up in an outer
+/// call.
 #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
 pub(crate) fn observe<R>(f: impl FnOnce() -> R) -> (R, Reads) {
     struct Pop;
@@ -253,7 +416,7 @@ pub(crate) fn observe<R>(f: impl FnOnce() -> R) -> (R, Reads) {
     }
     OBSERVED.with_borrow_mut(|observed| observed.push(Reads::default()));
     let _pop = Pop;
-    let result = f();
+    let result = pass(f);
     let reads = OBSERVED.with_borrow_mut(|observed| observed.last_mut().map(std::mem::take));
     (result, reads.unwrap_or_default())
 }
@@ -364,7 +527,7 @@ pub(crate) mod hold {
     pub(crate) fn blocked_threads(path: &Path) -> usize {
         let state = STORAGE.state.lock();
         let below = state.blocked.iter().filter(|(b, _)| b.starts_with(path));
-        below.map(|(_, count)| count).sum()
+        below.map(|(_, file)| file.threads).sum()
     }
 }
 
@@ -374,14 +537,20 @@ mod tests {
     use crate::core::util::captured_logs;
     use std::sync::atomic::AtomicUsize;
 
-    fn storage(patience_ms: u64, beside_ms: u64) -> &'static Storage {
-        Box::leak(Box::new(Storage {
+    fn storage(patience_ms: u64, short_ms: u64) -> Storage {
+        Storage {
             patience: Duration::from_millis(patience_ms),
-            patience_beside_blocked: Duration::from_millis(beside_ms),
-            max_patience: Duration::from_secs(60),
+            short_patience: Duration::from_millis(short_ms),
+            patience_per_pass: Duration::from_secs(60),
+            first_retry: Duration::from_secs(60),
+            last_retry: Duration::from_secs(60 * 60),
             state: Mutex::default(),
             pause_giving_up: Duration::from_millis(1),
-        }))
+        }
+    }
+
+    fn leak(storage: Storage) -> &'static Storage {
+        Box::leak(Box::new(storage))
     }
 
     fn wait_until_free(storage: &Storage) {
@@ -392,84 +561,191 @@ mod tests {
         }
     }
 
-    /// Accesses that block until the returned sender is dropped, and a count of them.
-    struct Blocking(
-        mpsc::Sender<()>,
-        Arc<Mutex<mpsc::Receiver<()>>>,
-        Arc<AtomicUsize>,
-    );
+    /// Accesses that hang until this is dropped, and a count of them.
+    struct Dead {
+        _release: mpsc::Sender<()>,
+        released: Arc<Mutex<mpsc::Receiver<()>>>,
+        count: Arc<AtomicUsize>,
+    }
 
-    impl Blocking {
+    impl Dead {
         fn new() -> Self {
             let (release, released) = mpsc::channel();
-            Self(release, Arc::new(Mutex::new(released)), Arc::default())
+            Self {
+                _release: release,
+                released: Arc::new(Mutex::new(released)),
+                count: Arc::default(),
+            }
         }
 
         fn read(&self, storage: &'static Storage, path: &str) -> io::Result<()> {
-            let (released, calls) = (Arc::clone(&self.1), Arc::clone(&self.2));
+            let (released, count) = (Arc::clone(&self.released), Arc::clone(&self.count));
             storage.with_timeout(Path::new(path), move |_| {
-                calls.fetch_add(1, Ordering::SeqCst);
+                count.fetch_add(1, Ordering::SeqCst);
                 let _ = released.lock().recv();
             })
         }
+
+        fn count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+    }
+
+    fn read(storage: &'static Storage, path: &str) -> io::Result<()> {
+        storage.with_timeout(Path::new(path), |_| ())
     }
 
     #[test]
-    fn blocked_storage_costs_few_threads_and_little_time() {
-        let storage = storage(400, 50);
-        let blocking = Blocking::new();
+    fn dead_files_cost_one_thread_and_little_time_and_do_not_affect_others() {
+        let storage = leak(storage(500, 20));
+        let dead = Dead::new();
         let start = Instant::now();
         let logs = captured_logs(|| {
-            for _ in 0..20 {
-                let error = blocking.read(storage, "/mnt/a/1").unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            }
-            let first = start.elapsed();
-            assert!(first >= Duration::from_millis(400), "{first:?}");
-            // One more file shows that it is not only the first one.
-            for file in 2..50 {
-                assert!(blocking.read(storage, &format!("/mnt/a/{file}")).is_err());
-            }
-            let all = start.elapsed();
-            assert!(all < Duration::from_millis(1600), "{all:?}");
+            pass(|| {
+                for file in 0..30 {
+                    let error = dead.read(storage, &format!("/mnt/{file}")).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    assert!(read(storage, &format!("/mnt/healthy-{file}")).is_ok());
+                }
+            });
         });
-        assert_eq!(blocking.2.load(Ordering::SeqCst), 2);
-        assert_eq!(logs.matches("storage does not answer").count(), 2, "{logs}");
-        let elsewhere = |path: &str| storage.with_timeout(Path::new(path), |_| 7);
-        assert!(elsewhere("/mnt/a/99").is_err());
-        assert_eq!(elsewhere("/mnt/b/1").unwrap(), 7);
+        let first = start.elapsed();
+        assert!(first >= Duration::from_millis(500 + 29 * 20), "{first:?}");
+        assert!(first < Duration::from_millis(5000), "{first:?}");
+        assert_eq!(logs.matches("storage does not answer").count(), 30);
+        assert_eq!(dead.count(), 30);
 
-        drop(blocking.0);
+        let start = Instant::now();
+        let logs = captured_logs(|| {
+            for file in 0..30 {
+                assert!(dead.read(storage, &format!("/mnt/{file}")).is_err());
+            }
+        });
+        assert!(start.elapsed() < Duration::from_millis(400));
+        assert_eq!((dead.count(), &*logs), (30, ""));
+        drop(dead);
         wait_until_free(storage);
-        assert_eq!(elsewhere("/mnt/a/1").unwrap(), 7);
-        assert_eq!(elsewhere("/mnt/a/99").unwrap(), 7);
+        assert!(read(storage, "/mnt/7").is_ok());
     }
 
     #[test]
-    fn a_blocked_file_shortens_the_wait_only_in_its_directory() {
-        let storage = storage(1500, 100);
-        let blocking = Blocking::new();
-        assert!(blocking.read(storage, "/mnt/a/1").is_err());
-        let slow = |path: &str| {
-            let sleep = |_: &Progress| std::thread::sleep(Duration::from_millis(300));
-            storage.with_timeout(Path::new(path), sleep)
+    fn a_pass_waits_only_so_long() {
+        let storage = leak(Storage {
+            patience_per_pass: Duration::from_millis(300),
+            ..storage(100, 50)
+        });
+        let dead = Dead::new();
+        let read_all = || {
+            pass(|| {
+                for file in 0..12 {
+                    assert!(dead.read(storage, &format!("/mnt/{file}")).is_err());
+                }
+            });
+            dead.count()
         };
-        assert!(slow("/mnt/b/1").is_ok(), "other storage has the usual time");
-        assert!(slow("/mnt/a/2").is_err());
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while storage.state.lock().blocked.len() > 1 {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
+        // 100 ms and four times 50 ms, or less often if it takes longer.
+        let first = read_all();
+        assert!((2..=5).contains(&first), "{first}");
+        // The next pass goes on with those that were left out.
+        assert!(read_all() > first);
+        for _ in 0..12 {
+            read_all();
         }
+        assert_eq!(read_all(), 12);
+        // Another pass inside belongs to the outer one.
+        pass(|| {
+            assert!(dead.read(storage, "/mnt/a").is_err());
+            let start = Instant::now();
+            pass(|| assert!(dead.read(storage, "/mnt/b").is_err()));
+            assert!(start.elapsed() >= Duration::from_millis(50));
+            assert!(WAITED.get().unwrap() >= Duration::from_millis(150));
+        });
+        assert!(WAITED.get().is_none());
+    }
+
+    #[test]
+    fn repaired_storage_is_used_although_old_threads_still_hang() {
+        let retry = Duration::from_millis(250);
+        let storage = leak(Storage {
+            first_retry: retry,
+            ..storage(50, 20)
+        });
+        let dead = Dead::new();
+        let files = ["/mnt/1", "/mnt/2", "/mnt/3"];
+        for file in files {
+            assert!(dead.read(storage, file).is_err());
+        }
+        assert_eq!(dead.count(), 3);
+        // One of them tries it for all, each time another one.
+        for round in 1..=3 {
+            std::thread::sleep(retry * 2u32.pow(round - 1));
+            for file in files {
+                assert!(dead.read(storage, file).is_err());
+            }
+            assert_eq!(dead.count(), 3 + round as usize);
+        }
+        let threads = |file: &str| storage.state.lock().blocked[Path::new(file)].threads;
+        assert_eq!(files.map(threads), [2, 2, 2]);
+
+        assert!(read(storage, "/mnt/1").is_err(), "not yet");
+        std::thread::sleep(retry * 8);
+        assert!(read(storage, "/mnt/1").is_ok());
+        assert!(files.iter().all(|file| read(storage, file).is_ok()));
+        assert!(files.iter().all(|file| read(storage, file).is_ok()));
+        assert_eq!(files.map(threads), [2, 2, 2], "these are still counted");
+
+        // One that is not read any more does not hold up another one.
+        let gone = "/other/gone";
+        assert!(dead.read(storage, gone).is_err() && dead.read(storage, "/other/file").is_err());
+        std::thread::sleep(retry);
+        assert!(dead.read(storage, "/other/file").is_err());
+        assert_eq!((threads(gone), threads("/other/file")), (1, 2));
+        std::thread::sleep(retry * 2);
         assert!(
-            slow("/mnt/a/2").is_ok(),
-            "it has shown that it only is slow"
+            read(storage, "/other/file").is_err(),
+            "the other one is next"
         );
+        std::thread::sleep(retry * 2);
+        assert!(read(storage, "/other/file").is_ok());
+        drop(dead);
+        wait_until_free(storage);
+    }
+
+    #[test]
+    fn retries_and_blocked_threads_are_limited() {
+        let storage = leak(Storage {
+            first_retry: Duration::ZERO,
+            last_retry: Duration::ZERO,
+            pause_giving_up: Duration::ZERO,
+            ..storage(3, 1)
+        });
+        let dead = Dead::new();
+        for _ in 0..30 {
+            assert!(dead.read(storage, "/one/file").is_err());
+        }
+        let threads = || storage.state.lock().threads();
+        assert_eq!(threads(), MAX_BLOCKED_PER_FILE);
+        for i in 0..400 {
+            assert!(dead.read(storage, &format!("/{}/file", i % 20)).is_err());
+        }
+        assert_eq!(threads(), MAX_BLOCKED_AFTER_RETRY);
+        assert!(read(storage, "/healthy").is_ok());
+        let logs = captured_logs(|| {
+            for i in 0..200 {
+                assert!(dead.read(storage, &format!("/more/{i}")).is_err());
+            }
+            assert!(read(storage, "/healthy").is_err());
+        });
+        assert_eq!(threads(), MAX_BLOCKED);
+        assert_eq!(logs.matches("too many others").count(), 1, "{logs}");
+        drop(dead);
+        wait_until_free(storage);
+        assert!(read(storage, "/healthy").is_ok());
     }
 
     #[test]
     fn slow_files_are_read_in_the_end() {
-        let storage = storage(600, 100);
+        let storage = leak(storage(600, 100));
         let path = Path::new("/mnt/slow");
         let in_steps = |progress: &Progress| {
             for _ in 0..8 {
@@ -481,7 +757,10 @@ mod tests {
         let at_once = |_: &Progress| std::thread::sleep(Duration::from_millis(900));
         assert!(storage.with_timeout(path, at_once).is_err());
         wait_until_free(storage);
+        // Another kind of access that is fast says nothing about this one.
+        assert!(storage.with_timeout(path, |_| "metadata").is_ok());
         assert!(storage.with_timeout(path, at_once).is_ok());
+        assert!(storage.with_timeout(path, |_| "metadata").is_ok());
         assert!(
             storage.with_timeout(path, at_once).is_ok(),
             "and remains so"
@@ -492,7 +771,7 @@ mod tests {
 
     #[test]
     fn results_at_the_last_moment_do_not_leave_a_file_blocked() {
-        let storage = storage(2, 2);
+        let storage = leak(storage(2, 2));
         for i in 0..200 {
             let path = PathBuf::from(format!("/mnt/{i}/file"));
             let nap = Duration::from_micros(1900 + i % 20 * 50);
@@ -503,7 +782,7 @@ mod tests {
 
     #[test]
     fn a_panic_reaches_the_caller() {
-        let storage = storage(10_000, 500);
+        let storage = leak(storage(10_000, 500));
         for _ in 0..2 {
             let read =
                 || storage.with_timeout(Path::new("/panics"), |_| panic!("expected by the test"));
