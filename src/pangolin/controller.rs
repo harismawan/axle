@@ -1782,10 +1782,12 @@ mod tests {
 
         // Nothing is checked again without a change.
         gw.polls_again().await;
-        let routes = gw.handles.l4_manager.tls_routes();
+        let connections = &gw.handles.l4_manager.runtime().client_connections;
+        let checks = connections.checks.load(Ordering::SeqCst);
         gw.poll("p2");
         gw.gets_router("p2@http").await;
-        assert!(Arc::ptr_eq(&routes, &gw.handles.l4_manager.tls_routes()));
+        gw.polls_again().await;
+        assert_eq!(connections.checks.load(Ordering::SeqCst), checks);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2065,6 +2067,72 @@ mod tests {
             let later = gw.handles.traefik_api_snapshot.load_full();
             assert!(Arc::ptr_eq(&applied, &later), "{condition}");
         }
+    }
+
+    /// Handshakes use the new configuration as soon as it is there, and their policy is looked up then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn policies_are_set_before_hosts_and_routes_use_them() {
+        let files = Files::new("order");
+        for name in ["a.pem", "b.pem"] {
+            files.write(name, new_ca());
+        }
+        let tcp_port = free_port();
+        let dynamic = |ca: &str| {
+            json!({
+                "tls": { "options": { "mtls": { "clientAuth": {
+                    "clientAuthType": "RequireAndVerifyClientCert", "caFiles": [files.path(ca)]
+                } } } },
+                "http": {
+                    "routers": { "r": {
+                        "rule": "Host(`a.example.com`)", "service": "s",
+                        "entryPoints": ["websecure"], "tls": { "options": "mtls" }
+                    } },
+                    "services": services()
+                },
+                "tcp": {
+                    "routers": { "r": {
+                        "rule": "HostSNI(`*`)", "service": "s",
+                        "entryPoints": [format!("tcp-{tcp_port}")], "tls": { "options": "mtls" }
+                    } },
+                    "services": { "s": { "loadBalancer": {
+                        "servers": [{ "address": "127.0.0.1:9" }]
+                    } } }
+                }
+            })
+            .to_string()
+        };
+        let next = dynamic("b.pem");
+        files.write("dynamic.yml", dynamic("a.pem"));
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+
+        // What new connections use at the moment policies are set.
+        let seen = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
+        let state = gw.handles.state_holder.load_full();
+        let hosts = Arc::clone(state.per_host_tls.as_ref().unwrap());
+        let host_in_use = move || {
+            let hosts = hosts.load_full();
+            (*hosts)
+                .as_ref()
+                .unwrap()
+                .policy_hash_for_host(Some("a.example.com"))
+        };
+        let routes = gw.handles.l4_manager.routes_of_port(tcp_port);
+        let route_in_use = move || format!("{:?}", routes.load().routes[0].tls_auth);
+        let old = (host_in_use(), route_in_use());
+        *state.client_connections.on_set.lock() = Some(Box::new({
+            let (seen, host_in_use) = (Arc::clone(&seen), host_in_use.clone());
+            move || seen.lock()[0].push(host_in_use().to_string())
+        }));
+        let tcp = &gw.handles.l4_manager.runtime().client_connections;
+        *tcp.on_set.lock() = Some(Box::new({
+            let (seen, route_in_use) = (Arc::clone(&seen), route_in_use.clone());
+            move || seen.lock()[1].push(route_in_use())
+        }));
+        gw.files.write("dynamic.yml", next);
+        eventually("the change is applied", || route_in_use() != old.1).await;
+        assert_ne!(host_in_use(), old.0);
+        assert_eq!(*seen.lock(), [[old.0.to_string()], [old.1]]);
     }
 
     /// The contents of a client CA file are only good for as long as it is configured.

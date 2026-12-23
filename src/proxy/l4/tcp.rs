@@ -565,6 +565,16 @@ impl TcpRoute {
         Arc::clone(self.tls_options.as_ref().unwrap_or(&tls.options))
     }
 
+    /// The hash of [`Self::client_auth_policy`], or `None` if the CAs have to be parsed first.
+    pub(crate) fn client_auth_hash(&self, tls: &crate::tls::TlsGeneration) -> Option<u64> {
+        crate::tls::tcp_client_auth_hash(
+            &self.tls_auth,
+            &self.effective_tls_options(tls),
+            &self.default_client_cas,
+            tls,
+        )
+    }
+
     /// What this route wants from client certificates.
     pub(crate) fn client_auth_policy(&self, tls: &crate::tls::TlsGeneration) -> ClientAuthPolicy {
         crate::tls::tcp_client_auth_policy(
@@ -1231,7 +1241,7 @@ where
         chain: chain.unwrap_or_default().into(),
         policy,
     };
-    let guard = runtime.client_connections.add(client, handle)?;
+    let guard = runtime.client_connections.add(client, handle).await?;
     Some((stream, Some(guard)))
 }
 

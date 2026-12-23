@@ -2383,7 +2383,7 @@ async fn serve_stream_with_tls_inner<S>(
             };
             let handle = ConnectionHandle::tcp(stream.client_socket());
             let connections = Arc::clone(&holder.load().client_connections);
-            let Some(guard) = connections.add(client, handle) else {
+            let Some(guard) = connections.add(client, handle).await else {
                 return;
             };
             Some(guard)
@@ -2707,6 +2707,51 @@ pub(crate) fn resolve_worker_count(env_val: Option<&str>, available: usize) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloads_set_the_policy_before_the_acceptor_that_belongs_to_it() {
+        let dir = std::env::temp_dir().join(format!("axle_policy_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let new_pair = || rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
+        let pair = new_pair();
+        std::fs::write(path("server.crt"), pair.cert.pem()).unwrap();
+        std::fs::write(path("server.key"), pair.signing_key.serialize_pem()).unwrap();
+        std::fs::write(path("ca.pem"), pair.cert.pem()).unwrap();
+        let config = serde_json::json!({
+            "version": 1,
+            "server": {
+                "listen": "127.0.0.1:0",
+                "tls": {
+                    "cert_path": path("server.crt"), "key_path": path("server.key"),
+                    "client_auth": { "mode": "required", "ca_file": path("ca.pem") }
+                }
+            },
+            "endpoints": [{ "path": "/", "static_status": 404 }]
+        });
+        let config = crate::config::GatewayConfig::from_yaml_str(&config.to_string()).unwrap();
+        let acceptor = build_tls_acceptor(config.server.tls.as_ref().unwrap()).unwrap();
+        let hash =
+            |tls: &TlsAcceptor| crate::tls::listener_mtls_policy_hash_for_config(tls.config());
+        let old = hash(&acceptor);
+        let tls = Arc::new(ArcSwap::from_pointee(Some(acceptor)));
+        let state = ArcSwap::from_pointee(GatewayState::from_config(&config).unwrap());
+        let in_use = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let connections = Arc::clone(&state.load().client_connections);
+        *connections.on_set.lock() = Some(Box::new({
+            let (tls, in_use) = (Arc::clone(&tls), Arc::clone(&in_use));
+            move || {
+                in_use
+                    .lock()
+                    .push(hash((*tls.load_full()).as_ref().unwrap()))
+            }
+        }));
+        std::fs::write(path("ca.pem"), new_pair().cert.pem()).unwrap();
+        reload_state_from_config_with_tls(&state, Some(&tls), &config).unwrap();
+        assert_eq!(*in_use.lock(), [old]);
+        assert_ne!(hash((*tls.load_full()).as_ref().unwrap()), old);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn reloads_fail_if_their_files_do_not_answer() {

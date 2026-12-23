@@ -7,6 +7,8 @@ use crate::config::{
     L4Config, L4ProxyProtocolVersion, DEFAULT_L4_MAX_TCP_CONNECTIONS, DEFAULT_L4_MAX_UDP_SESSIONS,
     DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT, DEFAULT_L4_TCP_DRAIN_TIMEOUT,
 };
+#[cfg(feature = "pangolin")]
+use crate::net::client_auth::{ClientAuthPolicy, Policies};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use proxy_protocol::ProxyProtocolOutVersion;
@@ -392,16 +394,41 @@ pub struct L4Manager {
     udp_unverified_sem: Arc<Semaphore>,
     tcp: Mutex<HashMap<SocketAddr, RunningTcpPort>>,
     udp: Mutex<HashMap<SocketAddr, RunningUdpPort>>,
-    /// The routes that terminate TLS, by router name.
+    /// The TLS generation for which client certificates have been checked.
     #[cfg(feature = "pangolin")]
-    tls_routes: Arc<ArcSwap<HashMap<String, tcp::TcpRoute>>>,
-    /// The TLS generation and `tls_routes` for which client certificates have been checked.
-    #[cfg(feature = "pangolin")]
-    checked_client_auth: Mutex<Option<CheckedClientAuth>>,
+    checked_generation: AtomicU64,
+}
+
+/// The client authentication of TCP routes, by router name. The client CAs are those in use at that
+/// moment, so they are never older than those of a handshake. A tunnel of a router that is gone stays
+/// open, whatever its TLS options were.
+#[cfg(feature = "pangolin")]
+struct TcpPolicies {
+    routes: HashMap<String, tcp::TcpRoute>,
+    tls: Arc<ArcSwap<crate::tls::TlsGeneration>>,
 }
 
 #[cfg(feature = "pangolin")]
-type CheckedClientAuth = (u64, Arc<HashMap<String, tcp::TcpRoute>>);
+impl TcpPolicies {
+    fn route(&self, router: Option<&str>) -> Option<&tcp::TcpRoute> {
+        self.routes.get(router?)
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl Policies for TcpPolicies {
+    fn policy(&self, router: Option<&str>) -> ClientAuthPolicy {
+        let policy = |route: &tcp::TcpRoute| route.client_auth_policy(&self.tls.load());
+        self.route(router).map(policy).unwrap_or_default()
+    }
+
+    fn known_hash(&self, router: Option<&str>) -> Option<u64> {
+        match self.route(router) {
+            Some(route) => route.client_auth_hash(&self.tls.load()),
+            None => Some(0),
+        }
+    }
+}
 
 /// Many ports may share one long server list, so only its start is logged for each of them.
 fn log_swapped_servers(protocol: &str, addr: SocketAddr, servers: &[String]) {
@@ -472,20 +499,6 @@ impl L4Manager {
         let max_tcp = limits.max_tcp_connections.max(1);
         let max_udp = limits.max_udp_sessions.max(1);
         let per_port = limits.max_udp_sessions_per_port.min(max_udp).max(1);
-        #[cfg(feature = "pangolin")]
-        let tls_routes = Arc::<ArcSwap<HashMap<String, tcp::TcpRoute>>>::default();
-        // Looked up in what is in use at that moment, so it is never older than a handshake. A tunnel
-        // of a router that is gone stays open, whatever its TLS options were.
-        #[cfg(feature = "pangolin")]
-        runtime.client_connections.set_policies({
-            let (routes, tls) = (Arc::clone(&tls_routes), runtime.tls_generation.clone());
-            move |router| {
-                let routes = routes.load();
-                let route = router.and_then(|router| routes.get(router));
-                let tls = tls.as_ref().map(|tls| tls.load_full()).unwrap_or_default();
-                route.map_or_else(Default::default, |route| route.client_auth_policy(&tls))
-            }
-        });
         Self {
             bind_ip,
             runtime,
@@ -510,26 +523,16 @@ impl L4Manager {
             tcp: Mutex::new(HashMap::new()),
             udp: Mutex::new(HashMap::new()),
             #[cfg(feature = "pangolin")]
-            tls_routes,
-            #[cfg(feature = "pangolin")]
-            checked_client_auth: Mutex::new(None),
+            checked_generation: AtomicU64::new(0),
         }
     }
 
-    /// Close TCP tunnels whose client certificate is no longer accepted, if the client CAs or the
-    /// routes have changed since the last call.
+    /// Close TCP tunnels whose client certificate is no longer accepted, if the client CAs have changed
+    /// since the last call. Changed routes are taken care of when they are reconciled.
     #[cfg(feature = "pangolin")]
     pub fn check_client_certificates(&self) {
-        let current = (
-            self.runtime.tls_generation().number,
-            self.tls_routes.load_full(),
-        );
-        let mut checked = self.checked_client_auth.lock();
-        let is_checked = checked.as_ref().is_some_and(|(number, routes)| {
-            *number == current.0 && Arc::ptr_eq(routes, &current.1)
-        });
-        if !is_checked {
-            *checked = Some(current);
+        let generation = self.runtime.tls_generation().number;
+        if self.checked_generation.swap(generation, Ordering::AcqRel) != generation {
             self.runtime.client_connections.check_all();
         }
     }
@@ -540,16 +543,19 @@ impl L4Manager {
     }
 
     #[cfg(all(test, feature = "pangolin"))]
-    pub(crate) fn tls_routes(&self) -> Arc<HashMap<String, tcp::TcpRoute>> {
-        self.tls_routes.load_full()
+    pub(crate) fn routes_of_port(&self, port: u16) -> Arc<ArcSwap<TcpTargetSet>> {
+        let running = self.tcp.lock();
+        let mut ports = running.iter();
+        let port = ports.find(|(addr, _)| addr.port() == port);
+        Arc::clone(&port.unwrap().1.targets)
     }
 
-    /// The hash of what a router that terminates TLS wants from client certificates.
+    /// The hash of what a router that terminates TLS wants from client certificates, if anything.
     #[cfg(all(test, feature = "pangolin"))]
     pub(crate) fn client_auth_policy(&self, router: &str) -> Option<u64> {
-        let routes = self.tls_routes.load();
-        let route = routes.get(router)?;
-        Some(route.client_auth_policy(&self.runtime.tls_generation()).0)
+        let policies = self.runtime.client_connections.policies();
+        let (hash, _) = policies.policy(Some(router));
+        Some(hash).filter(|hash| *hash != 0)
     }
 
     /// Attach to pre-existing thread-per-core worker runtimes (e.g. `run_server_thread_per_core`'s
@@ -759,7 +765,11 @@ impl L4Manager {
                 });
                 let routes = routes.filter(|route| route.tls_mode == tcp::TcpTlsMode::Terminate);
                 let routes = routes.map(|route| (route.router_name.clone(), route.clone()));
-                self.tls_routes.store(Arc::new(routes.collect()));
+                let policies = TcpPolicies {
+                    routes: routes.collect(),
+                    tls: self.runtime.tls_generation.clone().unwrap_or_default(),
+                };
+                self.runtime.client_connections.set_policies_from(policies);
             }
             let to_remove: Vec<SocketAddr> = map
                 .keys()

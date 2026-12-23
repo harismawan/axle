@@ -1541,6 +1541,268 @@ async fn connections_without_a_certificate_are_closed_once_one_is_required() {
     assert!(all_open(&mut with).await);
 }
 
+/// Forwards to a server, but stops what the client sends in the middle of its handshake: after the
+/// server has answered for the first time.
+struct Pause {
+    addr: SocketAddr,
+    paused: watch::Receiver<bool>,
+    release: watch::Sender<bool>,
+}
+
+impl Pause {
+    async fn until_released(
+        answered: bool,
+        paused: &watch::Sender<bool>,
+        released: &mut watch::Receiver<bool>,
+    ) {
+        if answered && !*released.borrow() {
+            let _ = paused.send(true);
+            let _ = released.wait_for(|released| *released).await;
+        }
+    }
+
+    async fn tcp(port: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (paused_tx, paused) = watch::channel(false);
+        let (release, mut released) = watch::channel(false);
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            let (answered_tx, answered) = watch::channel(false);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+                    let _ = answered_tx.send(true);
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut buf = vec![0u8; 16 * 1024];
+            while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+                let is_answered = *answered.borrow();
+                Self::until_released(is_answered, &paused_tx, &mut released).await;
+                if to_server.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            addr,
+            paused,
+            release,
+        }
+    }
+
+    async fn udp(server: SocketAddr) -> Self {
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(server).await.unwrap();
+        let (paused_tx, paused) = watch::channel(false);
+        let (release, mut released) = watch::channel(false);
+        tokio::spawn(async move {
+            let (mut to_server, mut to_client) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+            let mut client = None;
+            let mut answered = false;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut to_server) => {
+                        client = Some(from);
+                        Self::until_released(answered, &paused_tx, &mut released).await;
+                        let _ = back.send(&to_server[..n]).await;
+                    }
+                    Ok(n) = back.recv(&mut to_client) => {
+                        answered = true;
+                        let _ = front.send_to(&to_client[..n], client.unwrap()).await;
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            paused,
+            release,
+        }
+    }
+
+    async fn is_paused(&mut self) {
+        let paused = self.paused.wait_for(|paused| *paused);
+        let paused = tokio::time::timeout(Duration::from_secs(10), paused).await;
+        paused.expect("the client gets an answer").unwrap();
+    }
+}
+
+/// Start a handshake with each client, call `reload`, and let them finish. Tells whether each of the
+/// connections can be used then.
+async fn finish_after(
+    port: u16,
+    clients: [&TlsConnector; 2],
+    is_http: bool,
+    reload: impl AsyncFnOnce(),
+) -> [bool; 2] {
+    let mut started = Vec::new();
+    for client in clients {
+        let mut pause = Pause::tcp(port).await;
+        let (client, port) = (client.clone(), pause.addr.port());
+        let connection = tokio::spawn(async move { connect(&client, port).await });
+        pause.is_paused().await;
+        started.push((pause, connection));
+    }
+    reload().await;
+    let mut results = [false; 2];
+    for ((pause, connection), is_usable) in started.into_iter().zip(&mut results) {
+        let _ = pause.release.send(true);
+        let Ok(mut stream) = connection.await.unwrap() else {
+            continue;
+        };
+        *is_usable = match is_http {
+            // Perhaps with 421, since the policy has changed.
+            true => get(&mut stream).await.is_some(),
+            false => {
+                let sent = stream.write_all(b"x").await;
+                sent.is_ok() && stream.read_u8().await.is_ok()
+            }
+        };
+    }
+    results
+}
+
+#[tokio::test]
+async fn certificates_revoked_during_the_handshake_are_not_accepted() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let both = format!("{}{}", old_ca.pem, new_ca.pem);
+    let gw = Gateway::start("handshake", "https", &old_ca).await;
+    let (old, new) = (gw.client(&old_ca, &[]), gw.client(&new_ca, &[]));
+    for (ca, port, is_http) in [
+        (&gw.http_ca, gw.https_port, true),
+        (&gw.tcp_ca, gw.tcp_port, false),
+    ] {
+        let is_accepted = async |client: &TlsConnector| match is_http {
+            true => gw.https_ok(client).await,
+            false => connect_and_use(client, port).await.is_ok(),
+        };
+        std::fs::write(ca, &both).unwrap();
+        eventually!(is_accepted(&new).await, "both are trusted");
+        let usable = finish_after(port, [&old, &new], is_http, async || {
+            std::fs::write(ca, &new_ca.pem).unwrap();
+            eventually!(!is_accepted(&old).await, "one is revoked");
+        });
+        assert_eq!(usable.await, [false, true], "HTTP: {is_http}");
+    }
+}
+
+#[tokio::test]
+async fn certificates_revoked_during_the_http3_handshake_are_not_accepted() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let gw = Gateway::start("handshake_h3", "default", &old_ca).await;
+    let (old, new) = (gw.client(&old_ca, &[]), gw.client(&new_ca, &[]));
+    let addr = gw.serve_http3();
+    let is_accepted = async |client: &TlsConnector| match Http3Client::connect(client, addr).await {
+        Some(mut h3) => h3.get("/x").await.is_some(),
+        None => false,
+    };
+    std::fs::write(&gw.http_ca, format!("{}{}", old_ca.pem, new_ca.pem)).unwrap();
+    eventually!(is_accepted(&new).await, "both are trusted");
+    let mut started = Vec::new();
+    for client in [&old, &new] {
+        let mut pause = Pause::udp(addr).await;
+        let (client, addr) = (client.clone(), pause.addr);
+        let connection = tokio::spawn(async move { Http3Client::connect(&client, addr).await });
+        pause.is_paused().await;
+        started.push((pause, connection));
+    }
+    std::fs::write(&gw.http_ca, &new_ca.pem).unwrap();
+    eventually!(!is_accepted(&old).await, "one is revoked");
+    let mut usable = Vec::new();
+    for (pause, connection) in started {
+        let _ = pause.release.send(true);
+        usable.push(match connection.await.unwrap() {
+            Some(mut h3) => h3.get("/x").await.is_some(),
+            None => false,
+        });
+    }
+    assert_eq!(usable, [false, true]);
+}
+
+/// A host uses its own options if it has any, or else those of the wildcard that matches it.
+#[tokio::test]
+async fn exact_and_wildcard_hosts_are_revoked_separately() {
+    let (exact_ca, wildcard_ca) = (ClientCa::new(), ClientCa::new());
+    let gw = Gateway::start("wildcard", "https", &exact_ca).await;
+    let wildcard_path = gw.dir.join("wildcard-ca.pem");
+    std::fs::write(&wildcard_path, &wildcard_ca.pem).unwrap();
+    gw.edit_dynamic_config(|dynamic| {
+        dynamic["tls"]["options"]["wildcard"] = dynamic["tls"]["options"]["https"].clone();
+        dynamic["tls"]["options"]["wildcard"]["clientAuth"]["caFiles"] =
+            serde_json::json!([wildcard_path]);
+        dynamic["http"]["routers"]["wildcard"] = serde_json::json!({
+            "rule": "HostRegexp(`^[^.]+\\.example\\.com$`)", "service": "s", "priority": 1,
+            "entryPoints": ["websecure"], "tls": { "options": "wildcard" }
+        });
+    });
+    let (exact, wildcard) = (gw.client(&exact_ca, &[]), gw.client(&wildcard_ca, &[]));
+    let open = async |client: &TlsConnector, host: &str| {
+        let tcp = TcpStream::connect(("127.0.0.1", gw.https_port))
+            .await
+            .ok()?;
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+        // The certificate of the server is only for the exact host.
+        let mut config = (**client.config()).clone();
+        let any = Arc::new(crate::common::NoVerifyCertVerifier);
+        config.dangerous().set_certificate_verifier(any);
+        let mut stream = TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .ok()?;
+        let request = format!("GET /x HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        stream.read_u8().await.ok()?;
+        Some(stream)
+    };
+    const OTHER: &str = "other.example.com";
+    // Hosts without options accept everyone.
+    eventually!(open(&exact, OTHER).await.is_none(), "the wildcard applies");
+    assert!(open(&wildcard, OTHER).await.is_some() && open(&wildcard, HOST).await.is_none());
+    let is_closed = async |stream: &mut TlsStream<TcpStream>| {
+        let mut buf = [0u8; 4096];
+        loop {
+            let read = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf));
+            match read.await {
+                Ok(Ok(1..)) => {}
+                Ok(_) => return true,
+                Err(_) => return false,
+            }
+        }
+    };
+    let mut at_exact = open(&exact, HOST).await.unwrap();
+    let mut at_wildcard = open(&wildcard, OTHER).await.unwrap();
+
+    let new_ca = ClientCa::new();
+    std::fs::write(&wildcard_path, &new_ca.pem).unwrap();
+    eventually!(
+        is_closed(&mut at_wildcard).await,
+        "only this one is revoked"
+    );
+    assert!(!is_closed(&mut at_exact).await);
+
+    // Without the exact host, the wildcard applies to it.
+    gw.edit_dynamic_config(|dynamic| {
+        dynamic["http"]["routers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("r");
+    });
+    eventually!(
+        is_closed(&mut at_exact).await,
+        "it does not accept this one"
+    );
+    assert!(open(&gw.client(&new_ca, &[]), HOST).await.is_some());
+}
+
 struct Http3Client {
     requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     _endpoint: quinn::Endpoint,
@@ -1715,7 +1977,20 @@ endpoints:
     eventually!(all_closed(&mut revoked).await, "revoked ones are closed");
     assert!(all_open(&mut listed).await && all_open(&mut kept).await);
 
-    write_crls(Some(2.into()));
+    // The same for one that is revoked during the handshake.
+    let connector = |ca: &ClientCa, serial: u64| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["client.local".into()]).unwrap();
+        params.serial_number = Some(serial.into());
+        let cert = params.signed_by(&key, &ca.issuer).unwrap().pem();
+        build_tls_connector_with_client_cert(&server_cert, &cert, &key.serialize_pem(), vec![])
+    };
+    let clients = [&connector(&new_ca, 2), &connector(&new_ca, 3)];
+    let usable = finish_after(port, clients, true, async || {
+        write_crls(Some(2.into()));
+        axle::server::reload_state_from_config_with_tls(&state, Some(&tls), &config()).unwrap();
+    });
+    assert_eq!(usable.await, [false, true]);
     axle::server::reload_state_from_config_with_tls(&state, Some(&tls), &config()).unwrap();
     eventually!(all_closed(&mut listed).await, "so are those in the CRL");
     assert!(all_open(&mut kept).await);

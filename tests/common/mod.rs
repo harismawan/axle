@@ -108,7 +108,7 @@ pub async fn start_gateway_with_holder(
 }
 
 #[derive(Debug)]
-struct NoVerifyCertVerifier;
+pub struct NoVerifyCertVerifier;
 
 impl rustls::client::danger::ServerCertVerifier for NoVerifyCertVerifier {
     fn verify_server_cert(

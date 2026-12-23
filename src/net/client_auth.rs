@@ -46,8 +46,22 @@ impl ClientAuth {
 /// The client authentication of a host or route, with a hash that changes along with it.
 pub(crate) type ClientAuthPolicy = (u64, ClientAuth);
 
-/// Looks up the policy for the SNI host name or the TCP router of a connection.
-type CurrentPolicies = Arc<dyn Fn(Option<&str>) -> ClientAuthPolicy + Send + Sync>;
+/// The policies for the SNI host names or the TCP routers of connections.
+pub(crate) trait Policies: Send + Sync {
+    /// May take a moment to parse CA certificates.
+    fn policy(&self, name: Option<&str>) -> ClientAuthPolicy;
+
+    /// The hash of the policy, or `None` if that takes a moment.
+    fn known_hash(&self, name: Option<&str>) -> Option<u64> {
+        Some(self.policy(name).0)
+    }
+}
+
+impl<F: Fn(Option<&str>) -> ClientAuthPolicy + Send + Sync> Policies for F {
+    fn policy(&self, name: Option<&str>) -> ClientAuthPolicy {
+        self(name)
+    }
+}
 
 /// Closes a connection from outside of the task that serves it.
 pub(crate) enum ConnectionHandle {
@@ -105,7 +119,7 @@ struct OpenConnection {
 
 #[derive(Default)]
 struct Connections {
-    policies: Option<CurrentPolicies>,
+    policies: Option<Arc<dyn Policies>>,
     open: HashMap<u64, Arc<OpenConnection>>,
     next_id: u64,
 }
@@ -116,6 +130,11 @@ pub(crate) struct ClientConnections {
     connections: Mutex<Connections>,
     /// Held while checking certificates, so that an older policy never decides after a newer one.
     checking: Mutex<()>,
+    /// Called when policies are set.
+    #[cfg(test)]
+    pub(crate) on_set: Mutex<Option<Box<dyn Fn() + Send>>>,
+    #[cfg(test)]
+    pub(crate) checks: std::sync::atomic::AtomicUsize,
 }
 
 /// Removes a connection when it has ended.
@@ -140,7 +159,7 @@ impl ClientConnections {
     /// The current policies must never be older than those of the handshake, or connections that only
     /// the new ones accept would be closed. So policies are set before the TLS configuration that
     /// belongs to them is used.
-    pub(crate) fn add(
+    pub(crate) async fn add(
         self: &Arc<Self>,
         client: AcceptedClient,
         handle: std::io::Result<ConnectionHandle>,
@@ -177,15 +196,26 @@ impl ClientConnections {
             (guard, connections.policies.clone())
         };
         // Policies that are set from now on find it among the open connections.
-        if policies.is_some_and(|policies| !connection.is_accepted_by(&policies)) {
-            tracing::debug!(
-                peer = %connection.client.peer,
-                name = connection.client.name.as_deref(),
-                "closing a connection whose client certificate was revoked during the handshake"
-            );
-            return None;
+        let Some(policies) = policies else {
+            return Some(guard);
+        };
+        let client = &connection.client;
+        if policies.known_hash(client.name.as_deref()) == Some(client.policy) {
+            return Some(guard);
         }
-        Some(guard)
+        let check = {
+            let connection = Arc::clone(&connection);
+            move || connection.is_accepted_by(&*policies)
+        };
+        if tokio::task::spawn_blocking(check).await.unwrap_or(false) {
+            return Some(guard);
+        }
+        tracing::debug!(
+            peer = %client.peer,
+            name = client.name.as_deref(),
+            "closing a connection whose client certificate was revoked during the handshake"
+        );
+        None
     }
 
     /// Use other policies from now on, and close the connections that they do not accept.
@@ -193,13 +223,24 @@ impl ClientConnections {
         self: &Arc<Self>,
         policies: impl Fn(Option<&str>) -> ClientAuthPolicy + Send + Sync + 'static,
     ) {
+        self.set_policies_from(policies);
+    }
+
+    pub(crate) fn set_policies_from(self: &Arc<Self>, policies: impl Policies + 'static) {
         self.connections.lock().policies = Some(Arc::new(policies));
+        #[cfg(test)]
+        if let Some(hook) = &*self.on_set.lock() {
+            hook();
+        }
         self.check_all();
     }
 
     /// Close the connections that the current policies do not accept. Checking many certificates takes
     /// a while, so that is left to a blocking thread if there is a runtime.
     pub(crate) fn check_all(self: &Arc<Self>) {
+        #[cfg(test)]
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.connections.lock().open.is_empty() {
             return;
         }
@@ -214,6 +255,12 @@ impl ClientConnections {
     #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.connections.lock().open.len()
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
+    pub(crate) fn policies(&self) -> Arc<dyn Policies> {
+        self.connections.lock().policies.clone().unwrap()
     }
 
     fn close_rejected(&self) {
@@ -232,7 +279,7 @@ impl ClientConnections {
             let Some(connection) = connection.upgrade() else {
                 continue;
             };
-            if !connection.is_accepted_by(&policies) {
+            if !connection.is_accepted_by(&*policies) {
                 connection.handle.close();
                 closed += 1;
             }
@@ -247,8 +294,8 @@ impl ClientConnections {
 }
 
 impl OpenConnection {
-    fn is_accepted_by(&self, policies: &CurrentPolicies) -> bool {
-        let (policy, client_auth) = policies(self.client.name.as_deref());
+    fn is_accepted_by(&self, policies: &dyn Policies) -> bool {
+        let (policy, client_auth) = policies.policy(self.client.name.as_deref());
         policy == self.client.policy || client_auth.accepts(&self.client.chain, self.at)
     }
 }
@@ -256,6 +303,7 @@ impl OpenConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt as _;
     use rustls::server::WebPkiClientVerifier;
     use tokio::io::AsyncReadExt as _;
 
@@ -318,8 +366,8 @@ mod tests {
             Self(client, handle, ours.unwrap())
         }
 
-        fn add_to(self, connections: &Arc<ClientConnections>) -> Option<ConnectionGuard> {
-            connections.add(self.0, Ok(self.1))
+        async fn add_to(self, connections: &Arc<ClientConnections>) -> Option<ConnectionGuard> {
+            connections.add(self.0, Ok(self.1)).await
         }
     }
 
@@ -333,13 +381,37 @@ mod tests {
     async fn a_connection_added_after_its_ca_was_revoked_is_refused() {
         let (old, new) = (Ca::new(), Ca::new());
         let connections = Arc::<ClientConnections>::default();
-        let _first = old.client().await.add_to(&connections).unwrap();
+        let _first = old.client().await.add_to(&connections).await.unwrap();
         let revoked = new.verifier();
         connections.set_policies(move |_| (2, revoked.clone()));
         // Its handshake was still done with the old CA.
-        assert!(old.client().await.add_to(&connections).is_none());
+        assert!(old.client().await.add_to(&connections).await.is_none());
         assert_eq!(connections.connections.lock().open.len(), 1);
-        assert!(new.client().await.add_to(&connections).is_some());
+        assert!(new.client().await.add_to(&connections).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn policies_that_are_not_ready_are_not_waited_for_on_an_async_worker() {
+        struct Slow(ClientAuth, u64, std::thread::ThreadId);
+        impl Policies for Slow {
+            fn policy(&self, _: Option<&str>) -> ClientAuthPolicy {
+                assert_ne!(std::thread::current().id(), self.2);
+                (self.1, self.0.clone())
+            }
+
+            fn known_hash(&self, _: Option<&str>) -> Option<u64> {
+                None
+            }
+        }
+        let (ca, other) = (Ca::new(), Ca::new());
+        let worker = std::thread::current().id();
+        // The same policy, another one that accepts the client, and one that does not.
+        for (policy, hash, is_accepted) in [(&other, 1, true), (&ca, 2, true), (&other, 2, false)] {
+            let connections = Arc::<ClientConnections>::default();
+            connections.set_policies_from(Slow(policy.verifier(), hash, worker));
+            let guard = ca.client().await.add_to(&connections).await;
+            assert_eq!(guard.is_some(), is_accepted);
+        }
     }
 
     #[tokio::test]
@@ -359,7 +431,10 @@ mod tests {
             let connections = accepting(trusted.verifier());
             let mut chain = vec![leaf.clone()];
             chain.extend(with_intermediate.then(|| intermediate_der.clone()));
-            let guard = Client::with_chain(chain.into()).await.add_to(&connections);
+            let guard = Client::with_chain(chain.into())
+                .await
+                .add_to(&connections)
+                .await;
             assert_eq!(guard.is_some(), is_accepted);
         }
     }
@@ -377,7 +452,7 @@ mod tests {
             issuer: old.issuer,
             der,
         };
-        assert!(client.add_to(&accepting(new.verifier())).is_some());
+        assert!(client.add_to(&accepting(new.verifier())).await.is_some());
     }
 
     #[tokio::test]
@@ -385,7 +460,7 @@ mod tests {
         let ca = Ca::new();
         let connections = Arc::<ClientConnections>::default();
         let is_empty = || connections.connections.lock().open.is_empty();
-        let guard = ca.client().await.add_to(&connections);
+        let guard = ca.client().await.add_to(&connections).await;
         assert!(!is_empty());
         drop(guard);
         assert!(is_empty());
@@ -402,7 +477,8 @@ mod tests {
         let logs = crate::core::util::captured_logs(|| {
             for client in clients {
                 let error = std::io::Error::other("too many open files");
-                assert!(connections.add(client, Err(error)).is_none());
+                let added = connections.add(client, Err(error)).now_or_never();
+                assert!(added.unwrap().is_none());
             }
         });
         assert_eq!(logs.matches("cannot keep track").count(), 1, "{logs}");
@@ -414,7 +490,7 @@ mod tests {
         let (old, new) = (Ca::new(), Ca::new());
         let connections = Arc::<ClientConnections>::default();
         let Client(client, handle, mut stream) = old.client().await;
-        let _guard = connections.add(client, Ok(handle)).unwrap();
+        let _guard = connections.add(client, Ok(handle)).await.unwrap();
         connections.set_policies(|_| (3, ClientAuth::Unavailable));
         let mut buf = [0u8; 1];
         let wait = std::time::Duration::from_millis(100);

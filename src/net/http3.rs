@@ -497,7 +497,7 @@ async fn serve_h3_connection(
             policy,
         };
         let connections = Arc::clone(&state_holder.load().client_connections);
-        let Some(guard) = connections.add(client, handle) else {
+        let Some(guard) = connections.add(client, handle).await else {
             conn.close(0u32.into(), b"client certificate no longer accepted");
             return;
         };

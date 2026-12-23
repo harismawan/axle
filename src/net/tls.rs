@@ -2112,19 +2112,22 @@ pub(crate) fn build_raw_tcp_tls_acceptor(
     (TlsAcceptor::from(Arc::new(cfg)), client_auth)
 }
 
-/// The client authentication of a TCP route, with the loaded CAs if it has any.
+/// Where the CAs of a TCP route are, with their entries, whether a certificate is required, and a label.
 #[cfg(feature = "pangolin")]
-fn load_tcp_client_auth(
-    auth: &TcpRouteTlsAuth,
-    options: &TlsServerOptions,
-    default_cas: &CaVerifierCell,
-    tls: &TlsGeneration,
-) -> (Option<LoadedClientCas>, ClientAuthPolicy) {
+type TcpClientCas<'a> = (&'a CaVerifierCell, &'a [String], bool, &'static str);
+
+/// The client CAs of a TCP route, or its policy if that does not need any.
+#[cfg(feature = "pangolin")]
+fn tcp_client_cas<'a>(
+    auth: &'a TcpRouteTlsAuth,
+    options: &'a TlsServerOptions,
+    default_cas: &'a CaVerifierCell,
+) -> Result<TcpClientCas<'a>, ClientAuthPolicy> {
+    let none = Err((0, ClientAuth::None));
     let (cell, ca_entries, require, label) = match auth {
-        TcpRouteTlsAuth::NoClientAuth => return (None, (0, ClientAuth::None)),
+        TcpRouteTlsAuth::NoClientAuth => return none,
         TcpRouteTlsAuth::FailClosed => {
-            let policy = (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable);
-            return (None, policy);
+            return Err((REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable));
         }
         TcpRouteTlsAuth::ClientAuth {
             ca_entries,
@@ -2135,12 +2138,27 @@ fn load_tcp_client_auth(
             Some((ca_entries, require)) => {
                 (default_cas, ca_entries.as_slice(), *require, "tcp-default")
             }
-            None => return (None, (0, ClientAuth::None)),
+            None => return none,
         },
     };
     if !require && ca_entries.is_empty() {
-        return (None, (0, ClientAuth::None));
+        return none;
     }
+    Ok((cell, ca_entries, require, label))
+}
+
+/// The client authentication of a TCP route, with the loaded CAs if it has any.
+#[cfg(feature = "pangolin")]
+fn load_tcp_client_auth(
+    auth: &TcpRouteTlsAuth,
+    options: &TlsServerOptions,
+    default_cas: &CaVerifierCell,
+    tls: &TlsGeneration,
+) -> (Option<LoadedClientCas>, ClientAuthPolicy) {
+    let (cell, ca_entries, require, label) = match tcp_client_cas(auth, options, default_cas) {
+        Ok(cas) => cas,
+        Err(policy) => return (None, policy),
+    };
     let loaded = cell.get_or_load(tls, ca_entries, require, label);
     let policy = (
         loaded.policy_hash,
@@ -2161,6 +2179,28 @@ pub(crate) fn tcp_client_auth_policy(
         return (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable);
     }
     load_tcp_client_auth(auth, options, default_cas, tls).1
+}
+
+/// The hash of [`tcp_client_auth_policy`], or `None` if the CAs have not been parsed yet.
+#[cfg(feature = "pangolin")]
+pub(crate) fn tcp_client_auth_hash(
+    auth: &TcpRouteTlsAuth,
+    options: &TlsServerOptions,
+    default_cas: &CaVerifierCell,
+    tls: &TlsGeneration,
+) -> Option<u64> {
+    if options.fail_closed {
+        return Some(REJECT_ALL_MTLS_POLICY_HASH);
+    }
+    match tcp_client_cas(auth, options, default_cas) {
+        Ok((cell, ..)) => {
+            // Another thread may be parsing them right now.
+            let loaded = cell.loaded.try_lock()?;
+            let loaded = loaded.as_ref().filter(|c| c.tls_gen >= tls.number)?;
+            Some(loaded.policy_hash)
+        }
+        Err((hash, _)) => Some(hash),
+    }
 }
 
 #[cfg(test)]
@@ -2661,6 +2701,36 @@ mod tests {
         ));
         assert!(!rejects(&load(&cell, 2, &entry, &[("/ca.pem", &valid[0])])));
         assert!(rejects(&load(&cell, 3, &entry, &[("/ca.pem", "broken")])));
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn the_client_auth_hash_of_a_tcp_route_is_known_once_its_cas_are_parsed() {
+        let auth = TcpRouteTlsAuth::ClientAuth {
+            ca_entries: [String::from_utf8(make_self_signed("ca.example.com").0).unwrap()].into(),
+            require: true,
+            verifier: Arc::default(),
+        };
+        let (options, default_cas) = (TlsServerOptions::default(), CaVerifierCell::default());
+        for number in 1..=2 {
+            let tls = TlsGeneration {
+                number,
+                ..Default::default()
+            };
+            let hash = || tcp_client_auth_hash(&auth, &options, &default_cas, &tls);
+            assert_eq!(hash(), None);
+            let (expected, _) = tcp_client_auth_policy(&auth, &options, &default_cas, &tls);
+            assert_eq!(hash(), Some(expected));
+        }
+        let tls = TlsGeneration::default();
+        for (auth, hash) in [
+            (TcpRouteTlsAuth::NoClientAuth, 0),
+            (TcpRouteTlsAuth::InheritDefault, 0),
+            (TcpRouteTlsAuth::FailClosed, REJECT_ALL_MTLS_POLICY_HASH),
+        ] {
+            let known = tcp_client_auth_hash(&auth, &options, &default_cas, &tls);
+            assert_eq!(known, Some(hash));
+        }
     }
 
     #[cfg(feature = "pangolin")]
