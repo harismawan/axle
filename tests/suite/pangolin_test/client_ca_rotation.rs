@@ -991,7 +991,8 @@ async fn in_flight_limits_count_across_reloads() {
         eventually!(is_applied(), "reload applied");
     };
     let open = async |port: u16| {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // It is bound a moment after the first reload.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
         echoes(&mut stream, b"ping").await.then_some(stream)
     };
     let request = async |path: &str| {
