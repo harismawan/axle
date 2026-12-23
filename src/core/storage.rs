@@ -213,7 +213,7 @@ impl Storage {
         if is_first {
             warn!(
                 path = %path.display(),
-                "storage does not answer; going on without this file until it does"
+                "storage does not answer; not reading this file until it does"
             );
         }
         Err(blocked())
