@@ -625,7 +625,6 @@ pub(crate) mod hold {
 mod tests {
     use super::*;
     use crate::core::util::captured_logs;
-    use std::sync::atomic::AtomicUsize;
 
     fn storage(patience_ms: u64, short_ms: u64) -> Storage {
         Storage {
@@ -670,7 +669,7 @@ mod tests {
     struct Dead {
         _release: mpsc::Sender<()>,
         released: Arc<Mutex<mpsc::Receiver<()>>>,
-        count: Arc<AtomicUsize>,
+        count: Cell<u64>,
     }
 
     impl Dead {
@@ -679,21 +678,25 @@ mod tests {
             Self {
                 _release: release,
                 released: Arc::new(Mutex::new(released)),
-                count: Arc::default(),
+                count: Cell::default(),
             }
         }
 
         fn read(&self, storage: &'static Storage, path: &str) -> io::Result<()> {
-            let (released, count) = (Arc::clone(&self.released), Arc::clone(&self.count));
-            storage.with_timeout(Path::new(path), move |_| {
-                count.fetch_add(1, Ordering::SeqCst);
+            let released = Arc::clone(&self.released);
+            // The thread may only start after it has been given up.
+            let attempts = || storage.state.lock().attempts;
+            let before = attempts();
+            let result = storage.with_timeout(Path::new(path), move |_| {
                 let _ = released.lock().recv();
                 Ok(())
-            })
+            });
+            self.count.set(self.count.get() + attempts() - before);
+            result
         }
 
         fn count(&self) -> usize {
-            self.count.load(Ordering::SeqCst)
+            self.count.get() as usize
         }
     }
 
