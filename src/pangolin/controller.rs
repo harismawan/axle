@@ -31,7 +31,7 @@ use arc_swap::ArcSwap;
 use http::header::{HeaderValue, AUTHORIZATION};
 use http::{Method, Request};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -326,12 +326,16 @@ pub fn spawn_pangolin_reconciler(
                 None
             }
         });
-    let initial_file_digest = digest_of_files(initial_files.as_deref());
-    let mut has_file_cfg = initial_files.is_some();
+    let mut initial_file = match (&cfg.dynamic_config_path, &initial_files) {
+        (Some(_), None) => None,
+        _ => Some(FileConfig::describe(
+            initial_files.as_deref().unwrap_or_default(),
+        )),
+    };
     let initial_file_cfg = match build_file_provider_config(&cfg, initial_files.as_deref()) {
         Ok(c) => c,
         Err(e) => {
-            has_file_cfg = false;
+            initial_file = None;
             warn!(error = %e, "initial static dynamic_config invalid; starting with synthesized defaults only");
             build_file_provider_config(&cfg, None).unwrap_or_default()
         }
@@ -390,7 +394,6 @@ pub fn spawn_pangolin_reconciler(
     let initial_l4_state = initial_translated.l4_state;
     let initial_crowdsecs = initial_translated.compiled_crowdsecs;
     let initial_geoblocks = initial_translated.compiled_geoblocks;
-    let initial_watched_files = collect_watched_local_files(&initial_file_cfg, &empty_http_cfg);
 
     let mut initial_state = GatewayState::from_pangolin(
         &initial_translated.gateway_config,
@@ -513,15 +516,19 @@ pub fn spawn_pangolin_reconciler(
     let mut worker_shutdown = shutdown;
 
     tokio::spawn(async move {
-        let mut last_hash: Option<[u8; 32]> = None;
+        // `None` if it could not be read or is invalid, and the defaults are in use.
+        let mut last_file = initial_file.map(|file| {
+            Arc::new(FileConfig {
+                cfg: initial_file_cfg,
+                ..file
+            })
+        });
+        let mut last: Option<Fingerprint> = None;
         let mut last_l4_state = initial_l4_state;
         let mut last_crowdsecs = initial_crowdsecs;
         let mut last_geoblocks = initial_geoblocks;
-        let mut last_watched_files = initial_watched_files;
-        let mut last_digests: HashMap<WatchedLocalFile, Option<[u8; 32]>> = HashMap::new();
-        // The `@file` configuration in use and the digest of its files, for when their storage does
-        // not answer. `None` if they were never read.
-        let mut last_file_cfg = has_file_cfg.then_some((initial_file_cfg, initial_file_digest));
+        // A configuration that needs files whose storage does not answer, with these files.
+        let mut held: Option<(Fingerprint, Vec<PathBuf>)> = None;
         let mut interval = tokio::time::interval(poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -567,197 +574,119 @@ pub fn spawn_pangolin_reconciler(
                 }
             };
 
-            // Read dynamic_config file OR directory once off the event loop (no TOCTOU double-read).
-            // On transient read errors of any file (e.g. non-atomic editor save), keep the previous
-            // live snapshot instead of wiping `@file` dashboard/mTLS/L4/middleware state. If the
-            // storage does not answer, the polled configuration is applied with the `@file` one in use.
-            let mut file_cfg_in_use = None;
-            let static_files: Option<Vec<(String, ZeroizingBytes)>> = match &cfg.dynamic_config_path
-            {
-                Some(path) => {
-                    let p = path.clone();
-                    let read = move || {
-                        let stalls = storage::stalls();
-                        let files = read_dynamic_config_source(&p);
-                        (files, storage::stalls() != stalls)
-                    };
-                    match tokio::task::spawn_blocking(read).await {
-                        Ok((Ok(files), _)) => Some(files),
-                        Ok((Err(_), true)) if last_file_cfg.is_some() => {
-                            file_cfg_in_use = last_file_cfg.clone();
-                            None
-                        }
-                        Ok((Err(e), _)) => {
-                            worker_state
-                                .load()
-                                .metrics
-                                .record_controller_reconcile("pangolin", false);
-                            warn!(
-                                path = %path.display(),
-                                error = %e,
-                                "failed to read static dynamic_config source; keeping previous snapshot"
-                            );
-                            worker_l4.reconcile(&last_l4_state);
-                            continue;
-                        }
-                        Err(e) => {
-                            worker_state
-                                .load()
-                                .metrics
-                                .record_controller_reconcile("pangolin", false);
-                            warn!(
-                                path = %path.display(),
-                                error = %e,
-                                "blocking read of static dynamic_config source failed; keeping previous snapshot"
-                            );
-                            worker_l4.reconcile(&last_l4_state);
-                            continue;
-                        }
-                    }
-                }
-                None => None,
-            };
-
-            // Hash any local `@file`-referenced files (CrowdSec API key/templates/CA, htpasswd
-            // usersFile, TLS cert/key files) via bounded regular-file reads and GeoBlock `.mmdb`
-            // file stamps into the config digest so rotations hot-reload without `/dev/zero` hangs or OOM.
-            let entries = last_watched_files.clone();
-            let digest_all = move || {
-                let digest = |file: WatchedLocalFile| {
-                    let stalls = storage::stalls();
-                    let digest = file.digest();
-                    let is_stalled = storage::stalls() != stalls;
-                    (file, digest, is_stalled)
-                };
-                entries.into_iter().map(digest).collect::<Vec<_>>()
-            };
-            let Ok(mut watched_files) = tokio::task::spawn_blocking(digest_all).await else {
-                continue;
-            };
-            let mut can_reload = true;
-            for (file, digest, is_stalled) in &mut watched_files {
-                if *is_stalled {
-                    *digest = last_digests.get(file).copied().flatten();
-                    // These have their own way to go on without the file.
-                    can_reload &= matches!(file, WatchedLocalFile::ServerTls(_));
-                }
-            }
-            if !can_reload {
-                // Translating the configuration would read these files, and log at every poll that
-                // whatever needs them fails. So everything stays as it is, until the storage answers.
+            let keep_running = |error: &str| {
                 worker_state
                     .load()
                     .metrics
                     .record_controller_reconcile("pangolin", false);
+                if !error.is_empty() {
+                    warn!(error, "keeping the running Pangolin configuration");
+                }
+                // Keep dead L4 listener recovery active.
                 worker_l4.reconcile(&last_l4_state);
-                continue;
-            }
-            last_digests = watched_files
-                .into_iter()
-                .map(|(file, digest, _)| (file, digest))
-                .collect();
-
-            let file_digest = match &file_cfg_in_use {
-                Some((_, digest)) => *digest,
-                None => digest_of_files(static_files.as_deref()),
             };
-            let mut hasher = Sha256::new();
-            hasher.update(file_digest);
-            hasher.update(&polled_bytes);
-            for file in &last_watched_files {
-                hasher.update(b"\x00");
-                if let Some(digest) = last_digests.get(file).copied().flatten() {
-                    hasher.update(digest);
+            let file = match load_file_config(&cfg, last_file.as_ref()).await {
+                Ok(file) => file,
+                Err(e) => {
+                    keep_running(&e);
+                    continue;
+                }
+            };
+            let polled_bytes = Arc::new(polled_bytes);
+            let config: [u8; 32] = Sha256::new()
+                .chain_update(file.digest)
+                .chain_update(&*polled_bytes)
+                .finalize()
+                .into();
+            let mut http_cfg = None;
+            let last_config = last.as_ref().map(|last| last.config);
+            let mut watched = last
+                .as_ref()
+                .map_or_else(Default::default, |last| last.files.clone());
+            if last_config != Some(config) {
+                match parse_polled_config(&polled_bytes).await {
+                    Ok(polled) => {
+                        let known = std::mem::take(&mut watched);
+                        let files = collect_watched_local_files(&file.cfg, &polled).into_iter();
+                        let with_digest = |file: WatchedLocalFile| {
+                            let digest = known.get(&file).copied().flatten();
+                            (file, digest)
+                        };
+                        watched = files.map(with_digest).collect();
+                        http_cfg = Some(polled);
+                    }
+                    Err(e) => {
+                        keep_running(&e);
+                        continue;
+                    }
                 }
             }
-            let digest: [u8; 32] = hasher.finalize().into();
-
-            if last_hash == Some(digest) {
+            // The files the configuration refers to are part of it, so that replacing them reloads it.
+            let digests = tokio::task::spawn_blocking(move || {
+                for (file, digest) in &mut watched {
+                    let (current, reads) = storage::observe(|| file.digest());
+                    // A file that is not answered counts as unchanged.
+                    if reads.blocked.is_empty() {
+                        *digest = current;
+                    }
+                }
+                watched
+            });
+            let files = match digests.await {
+                Ok(watched) => watched,
+                Err(e) => {
+                    keep_running(&format!("reading local files failed: {e}"));
+                    continue;
+                }
+            };
+            let mut current = Fingerprint { config, files };
+            if last.as_ref() == Some(&current) {
                 worker_state
                     .load()
                     .metrics
                     .record_controller_reconcile("pangolin", true);
-                // Keep dead L4 listener recovery active even when config digest is unchanged.
+                // Keep dead L4 listener recovery active even when nothing has changed.
                 worker_l4.reconcile(&last_l4_state);
                 continue;
             }
-
-            let http_cfg: TraefikDynamicConfig = if polled_bytes.is_empty() {
-                TraefikDynamicConfig::default()
-            } else {
-                let parsed = tokio::task::spawn_blocking(move || {
-                    crate::pangolin::remote_config::parse_remote_config(&polled_bytes)
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-                match parsed {
-                    Ok(c) => c,
-                    Err(e) => {
-                        worker_state
-                            .load()
-                            .metrics
-                            .record_controller_reconcile("pangolin", false);
-                        warn!(error = %e, "failed to parse Pangolin traefik-config JSON");
-                        worker_l4.reconcile(&last_l4_state);
-                        continue;
-                    }
+            if let Some((held, waits_for)) = &held {
+                if *held == current && waits_for.iter().any(|path| storage::is_blocked(path)) {
+                    keep_running("");
+                    continue;
                 }
+            }
+            let http_cfg = match http_cfg {
+                Some(http_cfg) => Ok(http_cfg),
+                None => parse_polled_config(&polled_bytes).await,
             };
-
-            let file_cfg = match file_cfg_in_use {
-                Some((in_use, _)) => Ok(in_use),
-                None => build_file_provider_config(&cfg, static_files.as_deref()),
-            };
-            let file_cfg = match file_cfg {
-                Ok(c) => c,
+            let http_cfg = match http_cfg {
+                Ok(http_cfg) => http_cfg,
                 Err(e) => {
-                    worker_state
-                        .load()
-                        .metrics
-                        .record_controller_reconcile("pangolin", false);
-                    warn!(
-                        error = %e,
-                        "failed to parse static dynamic_config; keeping previous snapshot"
-                    );
-                    worker_l4.reconcile(&last_l4_state);
+                    keep_running(&e);
                     continue;
                 }
             };
-            let next_watched_files = collect_watched_local_files(&file_cfg, &http_cfg);
             let prev_cs_clone = last_crowdsecs.clone();
             let prev_gb_clone = last_geoblocks.clone();
             let opts_clone = translator_opts.clone();
-            let kept_state = Arc::clone(&kept_state);
+            let kept = Arc::clone(&kept_state);
+            let translated_file = Arc::clone(&file);
             let translate = move || {
-                let stalls = storage::stalls();
-                let translated = translate_pangolin_configs_with_state(
-                    &file_cfg,
-                    &http_cfg,
-                    &opts_clone,
-                    Some(&prev_cs_clone),
-                    Some(&prev_gb_clone),
-                    &kept_state,
-                );
-                (translated, file_cfg, storage::stalls() != stalls)
+                storage::observe(|| {
+                    translate_pangolin_configs_with_state(
+                        &translated_file.cfg,
+                        &http_cfg,
+                        &opts_clone,
+                        Some(&prev_cs_clone),
+                        Some(&prev_gb_clone),
+                        &kept,
+                    )
+                })
             };
-            let (translated, file_cfg) = match tokio::task::spawn_blocking(translate).await {
-                Ok((_, _, true)) => {
-                    // Something in it failed only because of the storage.
-                    worker_state
-                        .load()
-                        .metrics
-                        .record_controller_reconcile("pangolin", false);
-                    worker_l4.reconcile(&last_l4_state);
-                    continue;
-                }
-                Ok((translated, file_cfg, false)) => (translated, file_cfg),
+            let (translated, mut reads) = match tokio::task::spawn_blocking(translate).await {
+                Ok(translated) => translated,
                 Err(e) => {
-                    worker_state
-                        .load()
-                        .metrics
-                        .record_controller_reconcile("pangolin", false);
-                    warn!(error = %e, "blocking Pangolin config translation failed; keeping previous snapshot");
-                    worker_l4.reconcile(&last_l4_state);
+                    keep_running(&format!("translating it failed: {e}"));
                     continue;
                 }
             };
@@ -776,38 +705,38 @@ pub fn spawn_pangolin_reconciler(
             let route_specs = translated.route_specs;
             let challenges_bg = Arc::clone(&worker_challenges);
             let per_host_bg = Arc::clone(&per_host_tls_holder);
-            let compile_res = tokio::task::spawn_blocking(move || {
-                let stalls = storage::stalls();
-                let state = GatewayState::from_pangolin(
-                    &gateway_config,
-                    pangolin_extras,
-                    route_specs,
-                    Some(&prev),
-                    Some(challenges_bg),
-                    Some(per_host_bg),
-                );
-                (state, storage::stalls() != stalls)
-            })
-            .await;
-            let compile_res = match compile_res {
-                Ok((_, true)) => {
-                    worker_state
-                        .load()
-                        .metrics
-                        .record_controller_reconcile("pangolin", false);
-                    worker_l4.reconcile(&last_l4_state);
-                    continue;
-                }
-                Ok((state, false)) => state,
+            let compile = move || {
+                storage::observe(|| {
+                    GatewayState::from_pangolin(
+                        &gateway_config,
+                        pangolin_extras,
+                        route_specs,
+                        Some(&prev),
+                        Some(challenges_bg),
+                        Some(per_host_bg),
+                    )
+                })
+            };
+            let (compile_res, compile_reads) = match tokio::task::spawn_blocking(compile).await {
+                Ok(compiled) => compiled,
                 Err(join_err) => {
-                    worker_state
-                        .load()
-                        .metrics
-                        .record_controller_reconcile("pangolin", false);
-                    error!(error = %join_err, "Pangolin GatewayState compilation task panicked; keeping previous snapshot");
+                    error!(error = %join_err, "Pangolin GatewayState compilation task panicked");
+                    keep_running("compiling it failed");
                     continue;
                 }
             };
+            reads.add(&compile_reads);
+            if !reads.blocked.is_empty() {
+                // Routers that need these files would fail. Files that no router uses are not read
+                // here, and neither are server certificates and client CAs.
+                warn!(
+                    files = ?reads.blocked,
+                    "keeping the running Pangolin configuration until the storage of these files answers"
+                );
+                held = Some((current, reads.blocked));
+                keep_running("");
+                continue;
+            }
             match compile_res {
                 Ok(mut next_state) => {
                     next_state.config.startup_tls_enabled = tls_mode;
@@ -854,8 +783,9 @@ pub fn spawn_pangolin_reconciler(
                     last_l4_state = translated.l4_state;
                     last_crowdsecs = translated.compiled_crowdsecs;
                     last_geoblocks = translated.compiled_geoblocks;
-                    last_watched_files = next_watched_files;
-                    last_file_cfg = Some((file_cfg, file_digest));
+                    kept_state.retain_for(&file.cfg);
+                    last_file = Some(file);
+                    held = None;
                     worker_state.store(Arc::new(next_state));
                     worker_api_snapshot.store(Arc::new(next_api_snapshot));
                     if metrics_ref.has_traefik_metrics() {
@@ -864,7 +794,10 @@ pub fn spawn_pangolin_reconciler(
                     }
                     metrics_ref.record_controller_reconcile("pangolin", true);
                     metrics_ref.set_ready(true);
-                    last_hash = Some(digest);
+                    for (file, digest) in &mut current.files {
+                        file.note_contents_read(&reads, digest);
+                    }
+                    last = Some(current);
                     worker_reconciled.notify_waiters();
                     info!(
                         http_routes = route_count,
@@ -874,14 +807,7 @@ pub fn spawn_pangolin_reconciler(
                         "reconciled Pangolin dynamic configuration"
                     );
                 }
-                Err(e) => {
-                    worker_state
-                        .load()
-                        .metrics
-                        .record_controller_reconcile("pangolin", false);
-                    warn!(error = %e, "failed to compile reconciled Pangolin GatewayState; keeping previous snapshot");
-                    worker_l4.reconcile(&last_l4_state);
-                }
+                Err(e) => keep_running(&format!("compiling it failed: {e}")),
             }
         }
     });
@@ -897,15 +823,92 @@ pub fn spawn_pangolin_reconciler(
     })
 }
 
-fn digest_of_files(files: Option<&[(String, ZeroizingBytes)]>) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for (rel_path, contents) in files.unwrap_or_default() {
-        hasher.update((rel_path.len() as u64).to_be_bytes());
-        hasher.update(rel_path.as_bytes());
-        hasher.update((contents.len() as u64).to_be_bytes());
-        hasher.update(contents);
+/// The `@file` configuration with what identifies the files it was read from.
+#[derive(Default)]
+struct FileConfig {
+    cfg: TraefikDynamicConfig,
+    digest: [u8; 32],
+    /// Files that were not empty.
+    filled: HashSet<String>,
+}
+
+impl FileConfig {
+    /// Without the parsed configuration.
+    fn describe(files: &[(String, ZeroizingBytes)]) -> Self {
+        let mut hasher = Sha256::new();
+        for (rel_path, contents) in files {
+            hasher.update((rel_path.len() as u64).to_be_bytes());
+            hasher.update(rel_path.as_bytes());
+            hasher.update((contents.len() as u64).to_be_bytes());
+            hasher.update(&**contents);
+        }
+        let filled = files.iter().filter(|(_, contents)| !is_blank(contents));
+        Self {
+            cfg: TraefikDynamicConfig::default(),
+            digest: hasher.finalize().into(),
+            filled: filled.map(|(name, _)| name.clone()).collect(),
+        }
     }
-    hasher.finalize().into()
+}
+
+fn is_blank(contents: &[u8]) -> bool {
+    contents.iter().all(u8::is_ascii_whitespace)
+}
+
+/// Read the `@file` configuration, or return the `running` one if that has not changed or its storage
+/// does not answer. An error also stands for files that are just being written.
+async fn load_file_config(
+    cfg: &PangolinControllerConfig,
+    running: Option<&Arc<FileConfig>>,
+) -> Result<Arc<FileConfig>, String> {
+    let Some(path) = cfg.dynamic_config_path.clone() else {
+        if let Some(running) = running {
+            return Ok(Arc::clone(running));
+        }
+        let cfg = build_file_provider_config(cfg, None)?;
+        return Ok(Arc::new(FileConfig {
+            cfg,
+            ..FileConfig::describe(&[])
+        }));
+    };
+    let read = move || storage::observe(|| read_dynamic_config_source(&path));
+    let files = match (tokio::task::spawn_blocking(read).await, running) {
+        (Ok((Err(_), reads)), Some(running)) if !reads.blocked.is_empty() => {
+            return Ok(Arc::clone(running));
+        }
+        (Ok((files, _)), _) => files?,
+        (Err(e), _) => return Err(format!("reading the dynamic configuration failed: {e}")),
+    };
+    let read = FileConfig::describe(&files);
+    if let Some(running) = running {
+        if running.digest == read.digest {
+            return Ok(Arc::clone(running));
+        }
+        // Editors and `cp` empty a file before they write it.
+        let emptied = files
+            .iter()
+            .find(|(name, contents)| is_blank(contents) && running.filled.contains(name));
+        if let Some((name, _)) = emptied {
+            return Err(format!(
+                "dynamic config file '{name}' is empty now; write '{{}}' to it if that is intended"
+            ));
+        }
+    }
+    let cfg = build_file_provider_config(cfg, Some(&files))
+        .map_err(|e| format!("failed to parse static dynamic_config: {e}"))?;
+    Ok(Arc::new(FileConfig { cfg, ..read }))
+}
+
+async fn parse_polled_config(polled: &Arc<Vec<u8>>) -> Result<TraefikDynamicConfig, String> {
+    if polled.is_empty() {
+        return Ok(TraefikDynamicConfig::default());
+    }
+    let polled = Arc::clone(polled);
+    let parse = move || crate::pangolin::remote_config::parse_remote_config(&polled);
+    let parsed = tokio::task::spawn_blocking(parse).await;
+    parsed
+        .unwrap_or_else(|e| Err(e.to_string()))
+        .map_err(|e| format!("failed to parse Pangolin traefik-config JSON: {e}"))
 }
 
 /// Read `--dynamic-config` whether it points to a single YAML file or a directory of
@@ -915,7 +918,7 @@ pub fn read_dynamic_config_source(
     path: &std::path::Path,
 ) -> Result<Vec<(String, ZeroizingBytes)>, String> {
     let owned_path = path.to_path_buf();
-    let list = move || {
+    let list = move |progress: &storage::Progress| {
         let path = &*owned_path;
         let meta = std::fs::metadata(path)
             .map_err(|e| format!("failed to stat dynamic config '{}': {e}", path.display()))?;
@@ -923,7 +926,7 @@ pub fn read_dynamic_config_source(
             return Ok(None);
         }
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        collect_yaml_files_recursive(path, "", 0, &mut entries)?;
+        collect_yaml_files_recursive(path, "", 0, &mut entries, progress)?;
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok::<_, String>(Some(entries))
     };
@@ -971,6 +974,7 @@ fn collect_yaml_files_recursive(
     rel_prefix: &str,
     depth: usize,
     out: &mut Vec<(String, PathBuf)>,
+    progress: &storage::Progress,
 ) -> Result<(), String> {
     if depth > MAX_DYNAMIC_DIR_DEPTH {
         return Err(format!(
@@ -984,6 +988,7 @@ fn collect_yaml_files_recursive(
         let entry = entry_res
             .map_err(|e| format!("failed to read directory entry in '{}': {e}", dir.display()))?;
         children.push(entry);
+        progress.step();
     }
     children.sort_by_key(|e| e.file_name());
 
@@ -1006,7 +1011,7 @@ fn collect_yaml_files_recursive(
             .map_err(|e| format!("failed to inspect entry '{}': {e}", entry.path().display()))?;
         if ft.is_dir() {
             // Only recurse into real directories (not symlink directories) to avoid symlink cycles.
-            collect_yaml_files_recursive(&entry.path(), &rel, depth + 1, out)?;
+            collect_yaml_files_recursive(&entry.path(), &rel, depth + 1, out, progress)?;
         } else if is_yaml_filename(name) {
             if out.len() >= MAX_DYNAMIC_DIR_FILES {
                 return Err(format!(
@@ -1110,10 +1115,20 @@ async fn fetch_pangolin_config(
     Ok(body.to_vec())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Local files that the configuration refers to, with a digest of what is in use of each, or `None`
+/// if that could not be read.
+type WatchedFiles = BTreeMap<WatchedLocalFile, Option<[u8; 32]>>;
+
+/// Shows whether a configuration is another one than before.
+#[derive(PartialEq, Eq)]
+struct Fingerprint {
+    /// Digest of the `@file` and the polled configuration.
+    config: [u8; 32],
+    files: WatchedFiles,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum WatchedLocalFile {
-    /// Server certificates and keys, and client CAs, which `AcmeManager` reads.
-    ServerTls(PathBuf),
     BoundedContent(PathBuf, u64),
     MetadataStamp(PathBuf),
 }
@@ -1124,7 +1139,6 @@ impl WatchedLocalFile {
     fn digest(&self) -> Option<[u8; 32]> {
         let (path, max_bytes) = match self {
             Self::BoundedContent(path, max_bytes) => (path, *max_bytes),
-            Self::ServerTls(path) => (path, crate::tls::MAX_TLS_FILE_BYTES as u64),
             Self::MetadataStamp(path) => {
                 let stamp = crate::middleware::geoblock::current_file_stamp(path)?;
                 return Some(Sha256::digest(format!("{stamp:?}")).into());
@@ -1134,6 +1148,23 @@ impl WatchedLocalFile {
         let contents = crate::util::read_bounded_regular_file(path, label, max_bytes, true);
         let contents = contents.map(ZeroizingBytes::new).ok()?;
         Some(Sha256::digest(&*contents).into())
+    }
+
+    /// Set `digest` to that of the contents which were used, if this file is among `reads`. They may
+    /// be others than those found just before, and the next check has to notice that.
+    fn note_contents_read(&self, reads: &storage::Reads, digest: &mut Option<[u8; 32]>) {
+        match self {
+            Self::BoundedContent(path, _) => {
+                if let Some(read) = reads.contents.get(path) {
+                    *digest = *read;
+                }
+            }
+            Self::MetadataStamp(path) => {
+                if reads.contents.get(path) == Some(&None) {
+                    *digest = None;
+                }
+            }
+        }
     }
 }
 
@@ -1217,10 +1248,16 @@ fn collect_watched_local_files(
             let cf = cf.trim();
             let kf = kf.trim();
             if !cf.is_empty() {
-                set.insert(WatchedLocalFile::ServerTls(PathBuf::from(cf)));
+                set.insert(WatchedLocalFile::BoundedContent(
+                    PathBuf::from(cf),
+                    crate::tls::MAX_TLS_FILE_BYTES as u64,
+                ));
             }
             if !kf.is_empty() {
-                set.insert(WatchedLocalFile::ServerTls(PathBuf::from(kf)));
+                set.insert(WatchedLocalFile::BoundedContent(
+                    PathBuf::from(kf),
+                    crate::tls::MAX_TLS_FILE_BYTES as u64,
+                ));
             }
         };
         for cert in &tls.certificates {
@@ -1236,7 +1273,10 @@ fn collect_watched_local_files(
                 for entry in &ca.ca_files {
                     let trimmed = entry.trim();
                     if !trimmed.is_empty() && !trimmed.contains("-----BEGIN ") {
-                        set.insert(WatchedLocalFile::ServerTls(PathBuf::from(trimmed)));
+                        set.insert(WatchedLocalFile::BoundedContent(
+                            PathBuf::from(trimmed),
+                            crate::tls::MAX_TLS_FILE_BYTES as u64,
+                        ));
                     }
                 }
             }
@@ -1274,13 +1314,13 @@ fn collect_watched_local_files(
 mod tests {
     use super::*;
     use crate::core::storage::hold;
+    use parking_lot::Mutex;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     /// Answers every request with the current body and counts them.
-    async fn pangolin_mock(
-        body: Arc<parking_lot::Mutex<String>>,
-        polls: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> SocketAddr {
+    async fn pangolin_mock(body: Arc<Mutex<String>>, polls: Arc<AtomicUsize>) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1291,7 +1331,7 @@ mod tests {
                         break;
                     }
                 }
-                polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                polls.fetch_add(1, Ordering::SeqCst);
                 let body = body.lock().clone();
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
@@ -1311,84 +1351,85 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn storage_that_does_not_answer_only_holds_back_what_needs_it() {
-        let dir = std::env::temp_dir().join(format!("axle_hold_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str| dir.join(name);
-        let ca = || {
-            let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
-            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            let key = rcgen::KeyPair::generate().unwrap();
-            params.self_signed(&key).unwrap().pem()
-        };
-        for name in ["a.pem", "b.pem"] {
-            std::fs::write(file(name), ca()).unwrap();
-        }
+    fn new_ca() -> String {
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let key = rcgen::KeyPair::generate().unwrap();
-        let params = rcgen::CertificateParams::new(vec!["a.example.com".into()]).unwrap();
-        std::fs::write(file("server.crt"), params.self_signed(&key).unwrap().pem()).unwrap();
-        std::fs::write(file("server.key"), key.serialize_pem()).unwrap();
-        let hash = "$2y$05$abcdefghijklmnopqrstuuW3XxQeXtJ8nTL3Y5hBZ2QGq2dVY5m6C";
-        std::fs::write(file("users"), format!("user:{hash}")).unwrap();
+        params.self_signed(&key).unwrap().pem()
+    }
 
-        let service = serde_json::json!({
-            "s": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9" }] } }
+    /// Files of a gateway, each in a directory of its own, since a blocked file affects the others in
+    /// the same directory.
+    struct Files(PathBuf);
+
+    impl Files {
+        fn new(test: &str) -> Self {
+            let name = format!("axle_reconciler_{test}_{}", std::process::id());
+            Self(std::env::temp_dir().join(name))
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name.replace('.', "-")).join(name)
+        }
+
+        fn write(&self, name: &str, contents: impl AsRef<[u8]>) {
+            let path = self.path(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            // At once, so that nothing is read half.
+            let new = path.with_extension("new");
+            std::fs::write(&new, contents).unwrap();
+            std::fs::rename(new, path).unwrap();
+        }
+
+        fn hold(&self, name: &str) -> hold::Held {
+            hold::hold(&self.path(name))
+        }
+
+        fn blocked_threads(&self) -> usize {
+            hold::blocked_threads(&self.0)
+        }
+    }
+
+    struct Gateway {
+        files: Files,
+        polled: Arc<Mutex<String>>,
+        polls: Arc<AtomicUsize>,
+        handles: PangolinControllerHandles,
+        _stop: ShutdownOnDrop,
+    }
+
+    impl Drop for Gateway {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.files.0);
+        }
+    }
+
+    fn services() -> serde_json::Value {
+        json!({ "s": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9" }] } } })
+    }
+
+    fn polled_config(router: &str) -> String {
+        let router_config = json!({
+            "rule": format!("Host(`{router}.example.com`)"), "service": "s",
+            "entryPoints": ["websecure"]
         });
-        let write_dynamic = |extra: &str| {
-            let router = |host: &str, options: &str| {
-                serde_json::json!({
-                    "rule": format!("Host(`{host}`)"), "service": "s", "middlewares": ["auth"],
-                    "entryPoints": ["websecure"], "tls": { "options": options }
-                })
-            };
-            let options = |ca: &str| {
-                serde_json::json!({ "clientAuth": {
-                    "clientAuthType": "RequireAndVerifyClientCert", "caFiles": [file(ca)]
-                } })
-            };
-            let cfg = serde_json::json!({
-                "tls": {
-                    "options": { "a": options("a.pem"), "b": options("b.pem") },
-                    "certificates": [{
-                        "certFile": file("server.crt"), "keyFile": file("server.key")
-                    }]
-                },
-                "http": {
-                    "routers": {
-                        "a": router("a.example.com", "a"),
-                        "b": router("b.example.com", "b"),
-                        extra: router("extra.example.com", "a")
-                    },
-                    "middlewares": { "auth": { "basicAuth": { "usersFile": file("users") } } },
-                    "services": service.clone()
-                }
-            });
-            std::fs::write(file("dynamic.yml"), cfg.to_string()).unwrap();
-        };
-        write_dynamic("extra1");
+        json!({ "http": { "routers": { router: router_config }, "services": services() } })
+            .to_string()
+    }
 
-        let polled = Arc::new(parking_lot::Mutex::new(String::new()));
-        let poll = |router: &str| {
-            let rule = format!("Host(`{router}.example.com`)");
-            let body = serde_json::json!({ "http": {
-                "routers": { router: { "rule": rule, "service": "s", "entryPoints": ["websecure"] } },
-                "services": service.clone()
-            } });
-            *polled.lock() = body.to_string();
-        };
-        poll("p1");
-        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let addr = pangolin_mock(Arc::clone(&polled), Arc::clone(&polls)).await;
-
-        let (stop, shutdown) = watch::channel(false);
-        let handles = spawn_pangolin_reconciler(
-            PangolinControllerConfig {
+    impl Gateway {
+        /// Uses `dynamic.yml`, and polls the router `p1` at first.
+        async fn start(files: Files) -> Self {
+            let polled = Arc::new(Mutex::new(polled_config("p1")));
+            let polls = Arc::<AtomicUsize>::default();
+            let addr = pangolin_mock(Arc::clone(&polled), Arc::clone(&polls)).await;
+            let (stop, shutdown) = watch::channel(false);
+            let cfg = PangolinControllerConfig {
                 endpoint: format!("http://{addr}/config"),
                 poll_interval: Duration::from_millis(200),
                 config_token: None,
                 api_base_url: format!("http://{addr}"),
-                dynamic_config_path: Some(file("dynamic.yml")),
+                dynamic_config_path: Some(files.path("dynamic.yml")),
                 dashboard_domain: None,
                 dashboard_next_url: "http://127.0.0.1:3002".into(),
                 dashboard_api_url: "http://127.0.0.1:3000".into(),
@@ -1405,7 +1446,7 @@ mod tests {
                 insecure_skip_verify: false,
                 trust_ips: Vec::new(),
                 disable_default_cf_ips: false,
-                allow_raw_resources: false,
+                allow_raw_resources: true,
                 l4_bind_ip: "127.0.0.1".parse().unwrap(),
                 tcp_entrypoints: Default::default(),
                 udp_entrypoints: Default::default(),
@@ -1413,83 +1454,343 @@ mod tests {
                 tracing: Default::default(),
                 tls_enabled: true,
                 acme: AcmeManagerConfig {
-                    storage_dir: file("acme"),
+                    storage_dir: files.0.join("acme"),
                     ..Default::default()
                 },
                 default_rule_syntax: Default::default(),
                 access_log_options: Default::default(),
                 metrics_export: Default::default(),
-            },
-            shutdown,
-        )
-        .unwrap();
-        let has_router = |name: &str| {
-            let (routers, _) = handles.traefik_api_snapshot.load().active_http_names();
-            routers.contains(name)
-        };
-        let policy = |host: &str| {
-            let state = handles.state_holder.load();
+            };
+            Self {
+                files,
+                polled,
+                polls,
+                handles: spawn_pangolin_reconciler(cfg, shutdown).unwrap(),
+                _stop: ShutdownOnDrop(stop),
+            }
+        }
+
+        fn poll(&self, router: &str) {
+            *self.polled.lock() = polled_config(router);
+        }
+
+        fn has_router(&self, name: &str) -> bool {
+            let snapshot = self.handles.traefik_api_snapshot.load();
+            snapshot.active_http_names().0.contains(name)
+        }
+
+        async fn gets_router(&self, name: &str) {
+            eventually(name, || self.has_router(name)).await;
+        }
+
+        /// Until changes made before have been noticed, and there was time to do so again.
+        async fn polls_again(&self) {
+            let seen = self.polls.load(Ordering::SeqCst);
+            let has_polled = || self.polls.load(Ordering::SeqCst) >= seen + 4;
+            eventually("the poller goes on", has_polled).await;
+        }
+
+        fn client_auth_policy(&self, host: &str) -> u64 {
+            let state = self.handles.state_holder.load();
             let per_host = state.per_host_tls.as_ref().unwrap().load_full();
-            per_host
-                .as_ref()
-                .as_ref()
-                .unwrap()
-                .policy_hash_for_host(Some(host))
+            let per_host = (*per_host).as_ref().unwrap();
+            per_host.policy_hash_for_host(Some(host))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn storage_that_does_not_answer_only_holds_back_what_needs_it() {
+        let files = Files::new("held");
+        for name in ["a.pem", "b.pem"] {
+            files.write(name, new_ca());
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["a.example.com".into()]).unwrap();
+        files.write("server.crt", params.self_signed(&key).unwrap().pem());
+        files.write("server.key", key.serialize_pem());
+        let dynamic = |extra: &str| {
+            let router = |host: &str, options: &str| {
+                json!({
+                    "rule": format!("Host(`{host}`)"), "service": "s",
+                    "entryPoints": ["websecure"], "tls": { "options": options }
+                })
+            };
+            let options = |ca: PathBuf| {
+                json!({ "clientAuth": {
+                    "clientAuthType": "RequireAndVerifyClientCert", "caFiles": [ca]
+                } })
+            };
+            let (cert, key) = (files.path("server.crt"), files.path("server.key"));
+            json!({
+                "tls": {
+                    "options": {
+                        "a": options(files.path("a.pem")), "b": options(files.path("b.pem"))
+                    },
+                    "certificates": [{ "certFile": cert, "keyFile": key }]
+                },
+                "http": {
+                    "routers": {
+                        "a": router("a.example.com", "a"),
+                        "b": router("b.example.com", "b"),
+                        extra: router("extra.example.com", "a")
+                    },
+                    "services": services()
+                }
+            })
+            .to_string()
         };
-        let polled_again = || async {
-            let seen = polls.load(std::sync::atomic::Ordering::SeqCst);
-            let done = || polls.load(std::sync::atomic::Ordering::SeqCst) >= seen + 4;
-            eventually("the poller goes on", done).await;
-        };
-        eventually("first poll", || has_router("p1@http")).await;
-        assert!(has_router("extra1@file"));
+        files.write("dynamic.yml", dynamic("extra1"));
+        let extra2 = dynamic("extra2");
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+        assert!(gw.has_router("extra1@file"));
 
         // Only the `@file` configuration stays as it is.
-        let held = hold::hold(&file("dynamic.yml"));
-        write_dynamic("extra2");
-        poll("p2");
-        eventually("polled routers are applied", || has_router("p2@http")).await;
-        polled_again().await;
-        assert!(has_router("extra1@file") && !has_router("extra2@file"));
-        assert_eq!(hold::blocked_threads(&dir), 1);
+        let held = gw.files.hold("dynamic.yml");
+        gw.files.write("dynamic.yml", extra2);
+        gw.poll("p2");
+        gw.gets_router("p2@http").await;
+        gw.polls_again().await;
+        assert!(gw.has_router("extra1@file") && !gw.has_router("extra2@file"));
+        assert_eq!(gw.files.blocked_threads(), 1);
         drop(held);
-        eventually("the file is read again", || has_router("extra2@file")).await;
-
-        // Routers that need this file would fail, so nothing changes, except for client CAs.
-        let held = hold::hold(&file("users"));
-        eventually("the read is given up", || hold::blocked_threads(&dir) == 1).await;
-        poll("p3");
-        let (a, b) = (policy("a.example.com"), policy("b.example.com"));
-        std::fs::write(file("b.pem"), ca()).unwrap();
-        eventually("client CAs are checked", || policy("b.example.com") != b).await;
-        polled_again().await;
-        assert!(has_router("p2@http") && !has_router("p3@http"));
-        assert_eq!(hold::blocked_threads(&dir), 1);
-        drop(held);
-        eventually("the change is applied late", || has_router("p3@http")).await;
+        gw.gets_router("extra2@file").await;
 
         // Files that TLS goes on without.
-        let held = ["a.pem", "server.crt"].map(|name| hold::hold(&file(name)));
-        poll("p4");
-        let b = policy("b.example.com");
-        std::fs::write(file("a.pem"), ca()).unwrap();
-        std::fs::write(file("b.pem"), ca()).unwrap();
-        eventually("other client CAs are checked", || {
-            policy("b.example.com") != b
-        })
-        .await;
-        eventually("polled routers are applied", || has_router("p4@http")).await;
-        polled_again().await;
-        assert_eq!(policy("a.example.com"), a);
-        assert!(handles.tls_holder.load().is_some());
+        let held = ["a.pem", "server.crt"].map(|name| gw.files.hold(name));
+        gw.poll("p3");
+        let policies = || ["a", "b"].map(|h| gw.client_auth_policy(&format!("{h}.example.com")));
+        let [a, b] = policies();
+        gw.files.write("a.pem", new_ca());
+        gw.files.write("b.pem", new_ca());
+        eventually("other client CAs are checked", || policies()[1] != b).await;
+        gw.gets_router("p3@http").await;
+        gw.polls_again().await;
+        assert_eq!(policies()[0], a);
+        assert!(gw.handles.tls_holder.load().is_some());
         // The poller and a refresh task may each have started a read of the same file.
-        assert!((2..=4).contains(&hold::blocked_threads(&dir)));
+        assert!((2..=4).contains(&gw.files.blocked_threads()));
         drop(held);
-        eventually("the CA is read again", || policy("a.example.com") != a).await;
-        eventually("no thread is left", || hold::blocked_threads(&dir) == 0).await;
+        eventually("the CA is read again", || policies()[0] != a).await;
+        eventually("no thread is left", || gw.files.blocked_threads() == 0).await;
+    }
 
-        let _ = stop.send(true);
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_that_do_not_answer_matter_only_while_a_router_uses_them() {
+        let files = Files::new("used");
+        for name in [
+            "users",
+            "digest",
+            "lapi-key",
+            "geo.mmdb",
+            "http-ca.pem",
+            "tcp-ca.pem",
+        ] {
+            files.write(name, "x");
+        }
+        files.write("http-ca.pem", new_ca());
+        files.write("tcp-ca.pem", new_ca());
+        // Everything is defined, but only `used` is what a router refers to.
+        let dynamic = |used: &str| {
+            let mut services = services();
+            services["ca"] = json!({ "loadBalancer": {
+                "serversTransport": "ca", "servers": [{ "url": "https://127.0.0.1:9" }]
+            } });
+            let (service, middlewares) = match used {
+                "" | "tcp-ca.pem" => ("s", vec![]),
+                "http-ca.pem" => ("ca", vec![]),
+                middleware => ("s", vec![middleware.replace('.', "-")]),
+            };
+            let tcp_routers = match used {
+                "tcp-ca.pem" => json!({ "r": {
+                    "rule": "HostSNI(`*`)", "service": "s", "entryPoints": ["tcp-0"]
+                } }),
+                _ => json!({}),
+            };
+            json!({
+                "http": {
+                    "routers": { format!("uses-{used}"): {
+                        "rule": "Host(`a.example.com`)", "service": service,
+                        "middlewares": middlewares, "entryPoints": ["websecure"]
+                    } },
+                    "middlewares": {
+                        "users": { "basicAuth": { "usersFile": files.path("users") } },
+                        "digest": { "digestAuth": { "usersFile": files.path("digest") } },
+                        "lapi-key": { "plugin": { "crowdsec": {
+                            "enabled": true, "crowdsecLapiHost": "127.0.0.1:9",
+                            "crowdsecLapiKeyFile": files.path("lapi-key")
+                        } } },
+                        "geo-mmdb": { "plugin": { "geoblock": {
+                            "enabled": true, "countries": ["DE"],
+                            "databaseFilePath": files.path("geo.mmdb")
+                        } } }
+                    },
+                    "serversTransports": { "ca": { "rootCAs": [files.path("http-ca.pem")] } },
+                    "services": services
+                },
+                "tcp": {
+                    "routers": tcp_routers,
+                    "serversTransports": { "ca": { "tls": {
+                        "rootCAs": [files.path("tcp-ca.pem")]
+                    } } },
+                    "services": { "s": { "loadBalancer": {
+                        "serversTransport": "ca",
+                        "servers": [{ "address": "127.0.0.1:9", "tls": true }]
+                    } } }
+                }
+            })
+            .to_string()
+        };
+        let kinds = [
+            "users",
+            "digest",
+            "lapi-key",
+            "geo.mmdb",
+            "http-ca.pem",
+            "tcp-ca.pem",
+        ];
+        let configs = kinds.map(dynamic);
+        let unused = dynamic("");
+        files.write("dynamic.yml", &unused);
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+
+        for (kind, config) in kinds.into_iter().zip(configs) {
+            gw.files.write("dynamic.yml", config);
+            gw.gets_router(&format!("uses-{kind}@file")).await;
+
+            let held = gw.files.hold(kind);
+            let blocked = format!("{kind} is blocked");
+            eventually(&blocked, || gw.files.blocked_threads() > 0).await;
+            let change = format!("after-{}", kind.replace('.', "-"));
+            gw.poll(&change);
+            gw.polls_again().await;
+            assert!(!gw.has_router(&format!("{change}@http")), "{kind}");
+            // Once nothing uses the file any more, it does not matter that it is still blocked.
+            gw.files.write("dynamic.yml", &unused);
+            gw.gets_router("uses-@file").await;
+            assert!(gw.has_router(&format!("{change}@http")), "{kind}");
+            assert_eq!(gw.files.blocked_threads(), 1, "{kind}");
+            drop(held);
+            let blocked = format!("{kind} is free again");
+            eventually(&blocked, || gw.files.blocked_threads() == 0).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_without_answering_storage_is_made_up_for() {
+        let files = Files::new("start");
+        files.write("users", "user:x");
+        let router = json!({
+            "rule": "Host(`a.example.com`)", "service": "s", "middlewares": ["auth"],
+            "entryPoints": ["websecure"]
+        });
+        let dynamic = json!({ "http": {
+            "routers": { "f": router },
+            "middlewares": { "auth": { "basicAuth": { "usersFile": files.path("users") } } },
+            "services": services()
+        } });
+        files.write("dynamic.yml", dynamic.to_string());
+        let held = ["dynamic.yml", "users"].map(|name| files.hold(name));
+        let gw = Gateway::start(files).await;
+        gw.polls_again().await;
+        assert!(!gw.has_router("p1@http"), "it may rely on what is missing");
+        let [dynamic, users] = held;
+        drop(dynamic);
+        eventually("the users are read", || gw.files.blocked_threads() == 1).await;
+        gw.polls_again().await;
+        assert!(!gw.has_router("p1@http"));
+        drop(users);
+        gw.gets_router("p1@http").await;
+        assert!(gw.has_router("f@file"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_fails_only_while_it_is_loaded_is_tried_again() {
+        let files = Files::new("retry");
+        const USER: &str = "user:$2y$05$abcdefghijklmnopqrstuuW3XxQeXtJ8nTL3Y5hBZ2QGq2dVY5m6C";
+        files.write("users", USER);
+        let dynamic = |name: &str| {
+            let router = json!({
+                "rule": "Host(`a.example.com`)", "service": "s", "middlewares": ["auth"],
+                "entryPoints": ["websecure"]
+            });
+            let users = files.path("users");
+            json!({ "http": {
+                "routers": { name: router },
+                "middlewares": { "auth": { "basicAuth": { "usersFile": users } } },
+                "services": services()
+            } })
+            .to_string()
+        };
+        let second = dynamic("second");
+        files.write("dynamic.yml", dynamic("first"));
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+        let errors = || {
+            let snapshot = gw.handles.traefik_api_snapshot.load();
+            let router = snapshot.http_routers.get("second@file");
+            router.map(|router| router.error.len())
+        };
+
+        // The poller reads it to see whether it has changed, and then to use it.
+        let path = gw.files.path("users");
+        let _hook = hold::on_access(&path.clone(), move |count| match count {
+            2 => std::fs::remove_file(&path).unwrap(),
+            3 => std::fs::write(&path, USER).unwrap(),
+            _ => {}
+        });
+        gw.files.write("dynamic.yml", second);
+        eventually("the failure is noticed", || errors() == Some(1)).await;
+        eventually("and made up for", || errors() == Some(0)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_emptied_dynamic_configuration_is_not_used() {
+        let router = |name: &str| {
+            let router = json!({
+                "rule": "Host(`a.example.com`)", "service": "s", "entryPoints": ["websecure"]
+            });
+            json!({ "http": { "routers": { name: router }, "services": services() } }).to_string()
+        };
+        for directory in [false, true] {
+            let files = Files::new(if directory { "emptied_dir" } else { "emptied" });
+            let one = match directory {
+                false => files.path("dynamic.yml"),
+                true => files.path("dynamic.yml").join("one.yml"),
+            };
+            std::fs::create_dir_all(one.parent().unwrap()).unwrap();
+            std::fs::write(&one, router("f")).unwrap();
+            if directory {
+                // One that has always been empty does no harm.
+                std::fs::write(one.with_file_name("two.yml"), "").unwrap();
+            }
+            let gw = Gateway::start(files).await;
+            gw.gets_router("p1@http").await;
+            for (blank, next) in [("", "p2"), (" \n\t\r\n", "p3")] {
+                std::fs::write(&one, blank).unwrap();
+                gw.poll(next);
+                gw.polls_again().await;
+                assert!(gw.has_router("f@file") && !gw.has_router(&format!("{next}@http")));
+                std::fs::write(&one, router("f")).unwrap();
+                gw.gets_router(&format!("{next}@http")).await;
+            }
+            std::fs::write(&one, "{}").unwrap();
+            eventually("it is emptied on purpose", || !gw.has_router("f@file")).await;
+
+            if directory {
+                // A directory that does not answer is like a file that does not.
+                std::fs::write(&one, router("g")).unwrap();
+                gw.gets_router("g@file").await;
+                let held = hold::hold(&one);
+                std::fs::write(&one, router("h")).unwrap();
+                gw.poll("p4");
+                gw.gets_router("p4@http").await;
+                assert!(gw.has_router("g@file") && !gw.has_router("h@file"));
+                drop(held);
+                gw.gets_router("h@file").await;
+            }
+        }
     }
 
     #[test]

@@ -632,11 +632,7 @@ impl FileStamps {
 
 fn file_stamp(p: &str) -> Option<FileStamp> {
     use sha2::{Digest, Sha256};
-    let owned_path = std::path::PathBuf::from(p);
-    let metadata = move || std::fs::metadata(owned_path);
-    let meta = crate::core::storage::with_timeout(p.as_ref(), metadata)
-        .ok()?
-        .ok()?;
+    let meta = crate::core::storage::metadata(p.as_ref()).ok()?;
     if !meta.is_file() {
         return None;
     }

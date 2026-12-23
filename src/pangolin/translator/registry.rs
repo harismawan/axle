@@ -1,3 +1,4 @@
+use super::http_middlewares::PrecompiledPlugin;
 use super::*;
 use std::cell::Cell;
 
@@ -88,12 +89,12 @@ pub(super) struct ScopedRegistry<'a> {
     file_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
     http_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
     default_http_badger: Result<Arc<CompiledBadger>, String>,
-    file_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
-    http_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
+    file_crowdsecs: HashMap<String, PrecompiledPlugin<CompiledCrowdSec>>,
+    http_crowdsecs: HashMap<String, PrecompiledPlugin<CompiledCrowdSec>>,
     file_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
     http_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
-    file_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
-    http_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
+    file_geoblocks: HashMap<String, PrecompiledPlugin<CompiledGeoBlock>>,
+    http_geoblocks: HashMap<String, PrecompiledPlugin<CompiledGeoBlock>>,
     file_resolution_budget: Cell<usize>,
     http_resolution_budget: Cell<usize>,
     file_default_tls: Option<&'a TraefikTlsOption>,
@@ -242,13 +243,13 @@ impl<'a> ScopedRegistry<'a> {
 
     pub(super) fn export_crowdsec_cache(&self) -> CrowdSecStateCache {
         let mut out = CrowdSecStateCache::new();
-        for (name, res) in &self.file_crowdsecs {
-            if let Ok(Some(cs)) = res {
+        for (name, plugin) in &self.file_crowdsecs {
+            if let Ok(Some(cs)) = &plugin.result {
                 out.insert(("file".to_string(), name.clone()), Arc::clone(cs));
             }
         }
-        for (name, res) in &self.http_crowdsecs {
-            if let Ok(Some(cs)) = res {
+        for (name, plugin) in &self.http_crowdsecs {
+            if let Ok(Some(cs)) = &plugin.result {
                 out.insert(("http".to_string(), name.clone()), Arc::clone(cs));
             }
         }
@@ -257,13 +258,13 @@ impl<'a> ScopedRegistry<'a> {
 
     pub(super) fn export_geoblock_cache(&self) -> GeoBlockStateCache {
         let mut out = GeoBlockStateCache::new();
-        for (name, res) in &self.file_geoblocks {
-            if let Ok(Some(gb)) = res {
+        for (name, plugin) in &self.file_geoblocks {
+            if let Ok(Some(gb)) = &plugin.result {
                 out.insert(("file".to_string(), name.clone()), Arc::clone(gb));
             }
         }
-        for (name, res) in &self.http_geoblocks {
-            if let Ok(Some(gb)) = res {
+        for (name, plugin) in &self.http_geoblocks {
+            if let Ok(Some(gb)) = &plugin.result {
                 out.insert(("http".to_string(), name.clone()), Arc::clone(gb));
             }
         }
@@ -329,17 +330,20 @@ impl<'a> ScopedRegistry<'a> {
         owner: ProviderScope,
         canonical_name: &str,
         label: &str,
-        file_map: &HashMap<String, Result<Option<Arc<T>>, String>>,
-        http_map: &HashMap<String, Result<Option<Arc<T>>, String>>,
+        file_map: &HashMap<String, PrecompiledPlugin<T>>,
+        http_map: &HashMap<String, PrecompiledPlugin<T>>,
     ) -> PluginResolution<T> {
         let lookup = |scope: ProviderScope, name: &str| match scope {
             ProviderScope::File => file_map.get(name),
             ProviderScope::Http => http_map.get(name),
         };
-        let to_res = |entry: &Result<Option<Arc<T>>, String>| match entry {
-            Ok(Some(v)) => PluginResolution::Compiled(Arc::clone(v)),
-            Ok(None) => PluginResolution::Disabled,
-            Err(e) => PluginResolution::Failed(clip(e, 512).to_string()),
+        let to_res = |entry: &PrecompiledPlugin<T>| {
+            entry.reads.repeat();
+            match &entry.result {
+                Ok(Some(v)) => PluginResolution::Compiled(Arc::clone(v)),
+                Ok(None) => PluginResolution::Disabled,
+                Err(e) => PluginResolution::Failed(clip(e, 512).to_string()),
+            }
         };
         match split_provider_ref(raw_ref) {
             ProviderRef::External(n, _) => {
@@ -410,12 +414,12 @@ impl<'a> ScopedRegistry<'a> {
     }
 
     pub(super) fn export_middleware_errors(&self) -> HashMap<String, Vec<String>> {
-        fn collect_errors<T>(
+        fn collect_errors<'a, T: 'a>(
             errs: &mut HashMap<String, Vec<String>>,
             scope: &str,
-            map: &HashMap<String, Result<T, String>>,
+            compiled: impl IntoIterator<Item = (&'a String, &'a Result<T, String>)>,
         ) {
-            for (k, v) in map {
+            for (k, v) in compiled {
                 if let Err(e) = v {
                     errs.entry(format!("{k}@{scope}"))
                         .or_default()
@@ -423,13 +427,18 @@ impl<'a> ScopedRegistry<'a> {
                 }
             }
         }
+        fn results<T>(
+            plugins: &HashMap<String, PrecompiledPlugin<T>>,
+        ) -> impl Iterator<Item = (&String, &Result<Option<Arc<T>>, String>)> {
+            plugins.iter().map(|(name, plugin)| (name, &plugin.result))
+        }
         let mut errs: HashMap<String, Vec<String>> = HashMap::new();
         collect_errors(&mut errs, "file", &self.file_badgers);
         collect_errors(&mut errs, "http", &self.http_badgers);
-        collect_errors(&mut errs, "file", &self.file_crowdsecs);
-        collect_errors(&mut errs, "http", &self.http_crowdsecs);
-        collect_errors(&mut errs, "file", &self.file_geoblocks);
-        collect_errors(&mut errs, "http", &self.http_geoblocks);
+        collect_errors(&mut errs, "file", results(&self.file_crowdsecs));
+        collect_errors(&mut errs, "http", results(&self.http_crowdsecs));
+        collect_errors(&mut errs, "file", results(&self.file_geoblocks));
+        collect_errors(&mut errs, "http", results(&self.http_geoblocks));
         collect_errors(&mut errs, "file", &self.file_in_flights);
         collect_errors(&mut errs, "http", &self.http_in_flights);
         errs

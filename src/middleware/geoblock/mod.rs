@@ -123,11 +123,7 @@ pub struct FileStamp {
 }
 
 pub(crate) fn current_file_stamp(path: &Path) -> Option<FileStamp> {
-    let owned_path = path.to_path_buf();
-    let metadata = move || std::fs::metadata(owned_path);
-    let meta = crate::core::storage::with_timeout(path, metadata)
-        .ok()?
-        .ok()?;
+    let meta = crate::core::storage::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }

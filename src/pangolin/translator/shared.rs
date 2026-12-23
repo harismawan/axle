@@ -662,8 +662,9 @@ mod tests {
 
         drop((back, other));
         limiters("x-a", "last", 1);
-        assert_eq!(kept.http_in_flight.0.lock().len(), 1);
-        assert_eq!(kept.tcp_in_flight.0.lock().len(), 1);
+        kept.retain_for(&TraefikDynamicConfig::default());
+        assert!(kept.http_in_flight.0.lock().is_empty());
+        assert!(kept.tcp_in_flight.0.lock().is_empty());
     }
 
     #[test]
@@ -1771,6 +1772,8 @@ mod tests {
         assert_eq!(reload(config("cert.pem")), first);
 
         assert_eq!(reload(config("other.pem")), (None, None), "other paths");
+        assert_eq!(reload(config("cert.pem")), first, "that was given up");
+        kept.retain_for(&serde_json::from_value(config("other.pem")).unwrap());
         assert_eq!(reload(config("cert.pem")), (None, None), "forgotten since");
         write(&new.0, &new.1);
         let second = reload(config("cert.pem"));

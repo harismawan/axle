@@ -1,5 +1,6 @@
 //! Shared low-level utilities used across gateway, TLS, ACME, and middleware modules.
 
+use crate::core::storage::{self, Progress};
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -72,7 +73,7 @@ pub(crate) fn safe_yaml_options() -> serde_saphyr::Options {
 /// on FIFOs or device nodes like `/dev/zero`). When `follow_symlinks` is `false`, `O_NOFOLLOW`
 /// is also set on Unix so symlink targets are rejected immediately.
 ///
-/// Fails if the storage does not answer, see [`with_timeout`](crate::core::storage::with_timeout).
+/// Fails if the storage does not answer, see [`storage::with_timeout`].
 pub(crate) fn read_bounded_regular_file(
     path: &Path,
     label: &str,
@@ -80,12 +81,19 @@ pub(crate) fn read_bounded_regular_file(
     follow_symlinks: bool,
 ) -> io::Result<Vec<u8>> {
     let (owned_path, owned_label) = (path.to_path_buf(), label.to_string());
-    let read = move || {
-        read_regular_file(&owned_path, &owned_label, max_bytes, follow_symlinks)
-            .map(ZeroizingBytes::new)
+    let read = move |progress: &Progress| {
+        read_regular_file(
+            &owned_path,
+            &owned_label,
+            max_bytes,
+            follow_symlinks,
+            progress,
+        )
+        .map(ZeroizingBytes::new)
     };
-    let mut contents = crate::core::storage::with_timeout(path, read)??;
-    Ok(std::mem::take(&mut contents.0))
+    let contents = storage::with_timeout(path, read).flatten();
+    storage::record_contents(path, contents.as_deref().ok());
+    contents.map(|mut contents| std::mem::take(&mut contents.0))
 }
 
 fn read_regular_file(
@@ -93,6 +101,7 @@ fn read_regular_file(
     label: &str,
     max_bytes: u64,
     follow_symlinks: bool,
+    progress: &Progress,
 ) -> io::Result<Vec<u8>> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -139,7 +148,8 @@ fn read_regular_file(
             format!("{label} '{}' must be a regular file", path.display()),
         ));
     }
-    let contents = read_clearing(file, meta.len(), max_bytes).map_err(|e| {
+    progress.step();
+    let contents = read_clearing(progress.reader(file), meta.len(), max_bytes).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("failed to read {label} '{}': {e}", path.display()),

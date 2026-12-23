@@ -2735,6 +2735,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reloads_fail_if_their_files_do_not_answer() {
+        use crate::core::storage::hold;
+        let dir = std::env::temp_dir().join(format!("axle_reload_stall_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        std::fs::create_dir_all(path("site")).unwrap();
+        std::fs::create_dir_all(path("tls")).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
+        std::fs::write(path("tls/server.crt"), pair.cert.pem()).unwrap();
+        std::fs::write(path("tls/server.key"), pair.signing_key.serialize_pem()).unwrap();
+        std::fs::write(path("tls/ca.pem"), pair.cert.pem()).unwrap();
+        let config = serde_json::json!({
+            "version": 1,
+            "server": {
+                "listen": "127.0.0.1:0",
+                "tls": {
+                    "cert_path": path("tls/server.crt"), "key_path": path("tls/server.key"),
+                    "client_auth": { "mode": "required", "ca_file": path("tls/ca.pem") }
+                }
+            },
+            "endpoints": [{
+                "path": "/", "path_type": "prefix", "method": "GET",
+                "static_files": { "root": path("site") }
+            }]
+        });
+        let config_path = path("axle.yaml");
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let initial = crate::config::GatewayConfig::from_file(&config_path).unwrap();
+        let acceptor = build_tls_acceptor(initial.server.tls.as_ref().unwrap()).unwrap();
+        let tls = ArcSwap::from_pointee(Some(acceptor));
+        let state = ArcSwap::from_pointee(GatewayState::from_config(&initial).unwrap());
+        let reload =
+            || reload_state_from_file_with_tls(&state, Some(&tls), config_path.as_ref()).is_ok();
+        assert!(reload());
+        for name in [
+            "axle.yaml",
+            "site",
+            "tls/server.crt",
+            "tls/server.key",
+            "tls/ca.pem",
+        ] {
+            let running = state.load_full();
+            let held = hold::hold(path(name).as_ref());
+            assert!(!reload(), "{name}");
+            assert!(Arc::ptr_eq(&running, &state.load_full()), "{name}");
+            drop(held);
+            while hold::blocked_threads(&dir) > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(reload(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn h2_pairing_degrades_permanently_on_leftover_tracker() {
         static TEST_DISABLED_A: AtomicBool = AtomicBool::new(false);
         let activity = Arc::new(ConnActivity::new_with_disable_flag(&TEST_DISABLED_A));

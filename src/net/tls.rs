@@ -66,9 +66,7 @@ pub(crate) fn read_bounded_private_key_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let owned_path = path.to_path_buf();
-        let metadata = move || std::fs::metadata(owned_path);
-        if let Ok(Ok(meta)) = crate::core::storage::with_timeout(path, metadata) {
+        if let Ok(meta) = crate::core::storage::metadata(path) {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 tracing::warn!(
@@ -1930,36 +1928,37 @@ impl CaVerifierCell {
             return current.clone();
         }
         let ca_files = ClientCaFiles::default();
-        let stalls = crate::core::storage::stalls();
-        let (verifier, policy_hash, retry_at): (SharedClientCertVerifier, _, _) =
-            match load_client_ca_verifier(ca_entries, require, &ca_files) {
-                Ok((verifier, policy_hash)) => (verifier, policy_hash, None),
-                Err(e) => {
-                    if let Some(suppressed) = self.warn_throttle.should_log() {
-                        tracing::warn!(
-                            tls = label,
-                            error = %&e[..e.floor_char_boundary(256)],
-                            suppressed,
-                            "mTLS CA bundle invalid; rejecting TLS handshakes"
-                        );
-                    }
-                    let retry_at = ca_entries
-                        .iter()
-                        .any(|entry| !is_inline_pem(entry))
-                        .then(|| Instant::now() + CLIENT_CA_RETRY_INTERVAL);
-                    match loaded.take() {
-                        // Says nothing about the file, so go on with what it was.
-                        Some(last) if crate::core::storage::stalls() != stalls => {
-                            (last.verifier, last.policy_hash, retry_at)
-                        }
-                        _ => (
-                            Arc::new(RejectAllClientCertVerifier),
-                            REJECT_ALL_MTLS_POLICY_HASH,
-                            retry_at,
-                        ),
-                    }
+        let (result, reads) = crate::core::storage::observe(|| {
+            load_client_ca_verifier(ca_entries, require, &ca_files)
+        });
+        let (verifier, policy_hash, retry_at): (SharedClientCertVerifier, _, _) = match result {
+            Ok((verifier, policy_hash)) => (verifier, policy_hash, None),
+            Err(e) => {
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    tracing::warn!(
+                        tls = label,
+                        error = %&e[..e.floor_char_boundary(256)],
+                        suppressed,
+                        "mTLS CA bundle invalid; rejecting TLS handshakes"
+                    );
                 }
-            };
+                let retry_at = ca_entries
+                    .iter()
+                    .any(|entry| !is_inline_pem(entry))
+                    .then(|| Instant::now() + CLIENT_CA_RETRY_INTERVAL);
+                match loaded.take() {
+                    // Says nothing about the file, so go on with what it was.
+                    Some(last) if !reads.blocked.is_empty() => {
+                        (last.verifier, last.policy_hash, retry_at)
+                    }
+                    _ => (
+                        Arc::new(RejectAllClientCertVerifier),
+                        REJECT_ALL_MTLS_POLICY_HASH,
+                        retry_at,
+                    ),
+                }
+            }
+        };
         loaded
             .insert(LoadedClientCas {
                 tls_gen,

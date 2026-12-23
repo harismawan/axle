@@ -415,6 +415,28 @@ pub struct KeptState {
     tcp_in_flight: KeptCounts<TcpInFlightCounts>,
 }
 
+impl KeptState {
+    /// Forget what is not needed any more now that `file_cfg` is in use. Translations that were given
+    /// up must not get here, because the running configuration still needs what they do not mention.
+    pub fn retain_for(&self, file_cfg: &TraefikDynamicConfig) {
+        let http_transports = file_cfg.http.iter().flat_map(|http| {
+            let transports = http.servers_transports.values();
+            transports.flat_map(|transport| &transport.certificates)
+        });
+        let tcp_transports = file_cfg.tcp.iter().flat_map(|tcp| {
+            let transports = tcp.servers_transports.values();
+            let tls = transports.filter_map(|transport| transport.tls.as_ref());
+            tls.flat_map(|tls| &tls.certificates)
+        });
+        let named = http_transports
+            .chain(tcp_transports)
+            .map(|pair| (pair.cert_file.trim(), pair.key_file.trim()));
+        self.identities.retain(&named.collect());
+        self.http_in_flight.drop_unused();
+        self.tcp_in_flight.drop_unused();
+    }
+}
+
 /// Counts of open connections and requests by provider and middleware name, for as long as a
 /// configuration or something that is counted uses them.
 struct KeptCounts<T>(Mutex<HashMap<CountsKey, Vec<Weak<T>>>>);
@@ -526,21 +548,6 @@ pub fn translate_pangolin_configs_with_state(
         }
         (L4DesiredState::default(), Vec::new())
     };
-    let http_transports = file_cfg.http.iter().flat_map(|http| {
-        let transports = http.servers_transports.values();
-        transports.flat_map(|transport| &transport.certificates)
-    });
-    let tcp_transports = file_cfg.tcp.iter().flat_map(|tcp| {
-        let transports = tcp.servers_transports.values();
-        let tls = transports.filter_map(|transport| transport.tls.as_ref());
-        tls.flat_map(|tls| &tls.certificates)
-    });
-    let named = http_transports
-        .chain(tcp_transports)
-        .map(|pair| (pair.cert_file.trim(), pair.key_file.trim()));
-    kept.identities.retain(&named.collect());
-    kept.http_in_flight.drop_unused();
-    kept.tcp_in_flight.drop_unused();
 
     let mtls_hosts: Vec<(String, Arc<[String]>, bool)> = acc
         .mtls_host_map
