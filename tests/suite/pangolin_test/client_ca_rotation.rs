@@ -1800,7 +1800,9 @@ async fn exact_and_wildcard_hosts_are_revoked_separately() {
         is_closed(&mut at_exact).await,
         "it does not accept this one"
     );
-    assert!(open(&gw.client(&new_ca, &[]), HOST).await.is_some());
+    // Policies are set a moment before new connections use the configuration that belongs to them.
+    let new = gw.client(&new_ca, &[]);
+    eventually!(open(&new, HOST).await.is_some(), "it accepts this one");
 }
 
 struct Http3Client {
