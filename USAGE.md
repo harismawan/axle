@@ -909,7 +909,7 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_l4_connections_total{protocol="tcp"}` | counter | Total L4 TCP proxy connections accepted (emitted when L4 traffic is observed). |
 | `axle_l4_active_connections{protocol="tcp"}` | gauge | Current active L4 TCP proxy connections. |
 | `axle_l4_udp_sessions_active` | gauge | Current active L4 UDP proxy sessions. |
-| `axle_l4_errors_total{protocol="tcp\|udp"}` | counter | Total L4 proxy connection, forwarding, or concurrency-cap errors. |
+| `axle_l4_errors_total{protocol="tcp\|udp"}` | counter | Total L4 proxy connection, forwarding, or concurrency-cap errors, including TCP connections that `axle pangolin` closes because matching them against the regexes of the routers takes too much work. |
 | `axle_tls_handshakes_total{result="ok\|error"}` | counter | Completed and failed TLS/QUIC handshakes (emitted when TLS/QUIC is active). |
 | `axle_tls_policy_rejections_total` | counter | Requests rejected with `421` due to stale mTLS policy or SNI/Host mismatch. |
 | `axle_acme_orders_total{result="ok\|error"}` | counter | ACME v2 certificate issuance outcomes (emitted when ACME manager is active). |

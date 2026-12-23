@@ -1174,6 +1174,10 @@ impl SimpleRegex {
             scratch.next_gen();
             let ch = haystack[pos..].chars().next();
             let next_pos = pos + ch.map_or(0, char::len_utf8);
+            if ch.is_some_and(|ch| !ch.is_ascii()) {
+                // Classes look up other characters than ASCII in a list.
+                scratch.steps += curr.pcs.len();
+            }
             for (i, &pc) in curr.pcs.iter().enumerate() {
                 let slots = &curr.slots[i * width..][..width];
                 let inst = &self.prog[pc];
@@ -1676,6 +1680,21 @@ mod tests {
             let result = replacer.replace_all(&longest_uri(), &RegexBudget::default());
             assert_eq!(result, Err(RegexLimit::TooMuchWork), "{pattern}");
         }
+    }
+
+    #[test]
+    fn other_characters_than_ascii_cost_more_in_both_searches() {
+        let regex = SimpleRegex::new("[a\u{4e00}]!").unwrap();
+        let spent = |text: &str| {
+            let (first, second) = (RegexBudget::default(), RegexBudget::default());
+            assert!(!regex.is_match_within(text, &first));
+            assert_eq!(regex.find(text, &second), Ok(None));
+            [first, second].map(|budget| MAX_STEPS - budget.total.get())
+        };
+        let ascii = spent(&"a".repeat(1000));
+        let other = spent(&"\u{4e00}".repeat(1000));
+        assert!(other[0] >= ascii[0] + 1000, "{other:?} {ascii:?}");
+        assert!(other[1] >= ascii[1] + 1000, "{other:?} {ascii:?}");
     }
 
     #[cfg(feature = "pangolin")]
