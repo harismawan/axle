@@ -5,7 +5,10 @@ mod cli;
 use arc_swap::ArcSwap;
 use axle::config::GatewayConfig;
 use axle::proxy::l7::GatewayState;
-use axle::server::{build_tls_acceptor, run_server_thread_per_core, wait_for_storage};
+use axle::server::{
+    build_tls_acceptor, run_server_thread_per_core, wait_for_storage,
+    wait_for_storage_before_logging,
+};
 #[cfg(unix)]
 use axle::server::{reload_state_from_file_with_tls, TlsAcceptorHolder};
 use axle::telemetry::init_logging_and_tracing;
@@ -147,7 +150,7 @@ async fn main() -> ExitCode {
             }
         },
         Commands::Run { config } => {
-            let cfg = match wait_for_storage(|| GatewayConfig::from_file(&config)) {
+            let cfg = match wait_for_storage_before_logging(|| GatewayConfig::from_file(&config)) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("ERROR: {e}");

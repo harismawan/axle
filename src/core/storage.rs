@@ -209,12 +209,25 @@ pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 /// Repeat `f` for as long as `limit` while it fails because of blocked files: as soon as they are not any
 /// more, since `f` may do a lot of work.
 pub(crate) fn retry_for<T, E>(limit: Duration, f: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    retry_for_and_tell(limit, |_| {}, f)
+}
+
+/// Like [`retry_for`]. Calls `tell` with the blocked files before it waits for them for the first time.
+pub(crate) fn retry_for_and_tell<T, E>(
+    limit: Duration,
+    tell: impl FnOnce(&[PathBuf]),
+    f: impl Fn() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut tell = Some(tell);
     let started = Instant::now();
     loop {
         let (result, reads) = observe(&f);
         if result.is_ok() || reads.blocked.is_empty() || started.elapsed() >= limit {
             reads.repeat();
             return result;
+        }
+        if let Some(tell) = tell.take() {
+            tell(&reads.blocked);
         }
         loop {
             std::thread::sleep(limit / 60);
@@ -1114,7 +1127,11 @@ mod tests {
             count.set(count.get() + 1);
             metadata(&path)
         };
-        assert!(retry_for(D::from_secs(20), work).is_ok());
+        let told = RefCell::new(Vec::new());
+        let tell = |blocked: &[PathBuf]| told.borrow_mut().push(blocked.to_vec());
+        assert!(retry_for_and_tell(D::from_secs(20), tell, work).is_ok());
+        assert_eq!(told.borrow().len(), 1);
+        assert!(!told.borrow()[0].is_empty());
         assert_eq!(count.get(), 2);
         release.join().unwrap();
         let _ = std::fs::remove_file(&path);

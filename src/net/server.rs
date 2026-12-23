@@ -935,6 +935,20 @@ pub fn wait_for_storage<T, E>(load: impl Fn() -> Result<T, E>) -> Result<T, E> {
     crate::core::storage::retry_for(crate::core::storage::PATIENCE_AT_STARTUP, load)
 }
 
+/// Like [`wait_for_storage`], for files that are read before logging is set up.
+pub fn wait_for_storage_before_logging<T, E>(load: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    let tell = |blocked: &[std::path::PathBuf]| {
+        for path in blocked {
+            eprintln!(
+                "warning: storage does not answer for '{}'; waiting for it",
+                path.display()
+            );
+        }
+    };
+    let limit = crate::core::storage::PATIENCE_AT_STARTUP;
+    crate::core::storage::retry_for_and_tell(limit, tell, load)
+}
+
 /// Reload a parsed `GatewayConfig` into an existing `ArcSwap<GatewayState>`, preserving metrics.
 pub fn reload_state_from_config(
     holder: &ArcSwap<GatewayState>,
