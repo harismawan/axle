@@ -1678,6 +1678,32 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn the_part_of_a_request_that_used_up_the_budget_is_known() {
+        // Steps in total and beyond the free ones, on header values and on the URI.
+        for (headers, uri, is_headers) in [
+            ((30_000_000, 0), (10_000_000, 0), true),
+            ((10_000_000, 0), (30_000_000, 0), false),
+            ((30_000_000, 1_000_000), (5_000_000, 3_000_000), false),
+            ((3_000_000, 3_000_000), (30_000_000, 1_000_000), true),
+        ] {
+            let budget = RegexBudget::default();
+            let spend = |(total, extra): (usize, usize)| {
+                budget.spend_beyond(total, total - extra);
+            };
+            budget.count_for_headers(|| spend(headers));
+            assert!(!budget.is_exhausted());
+            spend(uri);
+            assert!(budget.is_exhausted());
+            assert_eq!(
+                budget.is_spent_on_headers(),
+                is_headers,
+                "{headers:?} {uri:?}"
+            );
+        }
+    }
+
     #[test]
     fn many_simple_searches_may_take_more_than_a_few_heavy_ones() {
         let path = &longest_uri()[..8192];
