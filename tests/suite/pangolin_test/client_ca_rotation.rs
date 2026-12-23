@@ -1542,7 +1542,7 @@ async fn connections_without_a_certificate_are_closed_once_one_is_required() {
 }
 
 /// Forwards to a server, but stops what the client sends in the middle of its handshake: after the
-/// server has answered for the first time.
+/// server has answered to it.
 struct Pause {
     addr: SocketAddr,
     paused: watch::Receiver<bool>,
@@ -1607,16 +1607,17 @@ impl Pause {
         tokio::spawn(async move {
             let (mut to_server, mut to_client) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
             let mut client = None;
-            let mut answered = false;
+            // The first answer is a Retry, before the handshake starts for the server.
+            let mut answers = 0;
             loop {
                 tokio::select! {
                     Ok((n, from)) = front.recv_from(&mut to_server) => {
                         client = Some(from);
-                        Self::until_released(answered, &paused_tx, &mut released).await;
+                        Self::until_released(answers >= 2, &paused_tx, &mut released).await;
                         let _ = back.send(&to_server[..n]).await;
                     }
                     Ok(n) = back.recv(&mut to_client) => {
-                        answered = true;
+                        answers += 1;
                         let _ = front.send_to(&to_client[..n], client.unwrap()).await;
                     }
                 }
@@ -1636,9 +1637,19 @@ impl Pause {
     }
 }
 
+/// How many TLS handshakes were completed.
+fn handshakes(state: &ArcSwap<GatewayState>) -> u64 {
+    let metrics = state.load().metrics.render_prometheus();
+    let count = metrics
+        .lines()
+        .find_map(|line| line.strip_prefix("axle_tls_handshakes_total{result=\"ok\"} "));
+    count.unwrap().parse().unwrap()
+}
+
 /// Start a handshake with each client, call `reload`, and let them finish. Tells whether each of the
 /// connections can be used then.
 async fn finish_after(
+    state: &ArcSwap<GatewayState>,
     port: u16,
     clients: [&TlsConnector; 2],
     is_http: bool,
@@ -1653,6 +1664,7 @@ async fn finish_after(
         started.push((pause, connection));
     }
     reload().await;
+    let before = handshakes(state);
     let mut results = [false; 2];
     for ((pause, connection), is_usable) in started.into_iter().zip(&mut results) {
         let _ = pause.release.send(true);
@@ -1668,6 +1680,8 @@ async fn finish_after(
             }
         };
     }
+    let completed = handshakes(state) - before;
+    assert_eq!(completed, 2, "they were refused only after the handshake");
     results
 }
 
@@ -1687,7 +1701,8 @@ async fn certificates_revoked_during_the_handshake_are_not_accepted() {
         };
         std::fs::write(ca, &both).unwrap();
         eventually!(is_accepted(&new).await, "both are trusted");
-        let usable = finish_after(port, [&old, &new], is_http, async || {
+        let state = &gw.handles.state_holder;
+        let usable = finish_after(state, port, [&old, &new], is_http, async || {
             std::fs::write(ca, &new_ca.pem).unwrap();
             eventually!(!is_accepted(&old).await, "one is revoked");
         });
@@ -1717,6 +1732,7 @@ async fn certificates_revoked_during_the_http3_handshake_are_not_accepted() {
     }
     std::fs::write(&gw.http_ca, &new_ca.pem).unwrap();
     eventually!(!is_accepted(&old).await, "one is revoked");
+    let before = handshakes(&gw.handles.state_holder);
     let mut usable = Vec::new();
     for (pause, connection) in started {
         let _ = pause.release.send(true);
@@ -1726,6 +1742,8 @@ async fn certificates_revoked_during_the_http3_handshake_are_not_accepted() {
         });
     }
     assert_eq!(usable, [false, true]);
+    let completed = handshakes(&gw.handles.state_holder) - before;
+    assert_eq!(completed, 2, "it was refused only after the handshake");
 }
 
 /// A host uses its own options if it has any, or else those of the wildcard that matches it.
@@ -1988,7 +2006,7 @@ endpoints:
         build_tls_connector_with_client_cert(&server_cert, &cert, &key.serialize_pem(), vec![])
     };
     let clients = [&connector(&new_ca, 2), &connector(&new_ca, 3)];
-    let usable = finish_after(port, clients, true, async || {
+    let usable = finish_after(&state, port, clients, true, async || {
         write_crls(Some(2.into()));
         axle::server::reload_state_from_config_with_tls(&state, Some(&tls), &config()).unwrap();
     });
