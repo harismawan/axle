@@ -18,6 +18,8 @@ static STORAGE: LazyLock<Storage> = LazyLock::new(|| Storage {
     patience_beside_blocked: Duration::from_millis(500),
     max_patience: Duration::from_secs(60),
     state: Mutex::default(),
+    #[cfg(test)]
+    pause_giving_up: Duration::ZERO,
 });
 
 /// So many blocked files in one directory mean that the whole directory does not answer.
@@ -31,6 +33,9 @@ struct Storage {
     /// The limit for files that are known to take longer.
     max_patience: Duration,
     state: Mutex<State>,
+    /// Makes races while a thread is given up likely.
+    #[cfg(test)]
+    pause_giving_up: Duration,
 }
 
 #[derive(Default)]
@@ -198,6 +203,8 @@ impl Storage {
             drop(state);
             return Ok(unwrap(result));
         }
+        #[cfg(test)]
+        std::thread::sleep(self.pause_giving_up);
         drop(result);
         let count = state.blocked.entry(path.to_path_buf()).or_default();
         *count += 1;
@@ -373,6 +380,7 @@ mod tests {
             patience_beside_blocked: Duration::from_millis(beside_ms),
             max_patience: Duration::from_secs(60),
             state: Mutex::default(),
+            pause_giving_up: Duration::from_millis(1),
         }))
     }
 
@@ -485,9 +493,9 @@ mod tests {
     #[test]
     fn results_at_the_last_moment_do_not_leave_a_file_blocked() {
         let storage = storage(2, 2);
-        for i in 0..400 {
+        for i in 0..200 {
             let path = PathBuf::from(format!("/mnt/{i}/file"));
-            let nap = Duration::from_micros(1900 + i % 20 * 20);
+            let nap = Duration::from_micros(1900 + i % 20 * 50);
             let _ = storage.with_timeout(&path, move |_| std::thread::sleep(nap));
         }
         wait_until_free(storage);
