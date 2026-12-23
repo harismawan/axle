@@ -376,9 +376,9 @@ impl AcmeManager {
                     .export_traefik_acme
                     .as_ref()
                     .is_some_and(|exp| paths_equivalent(exp, &traefik_path))
-                && !st.load_all_certs().is_empty();
-            if !skip_default_import && traefik_path.exists() {
-                st.import_traefik_acme_json(&traefik_path);
+                && !st.load_all_certs()?.is_empty();
+            if !skip_default_import {
+                st.import_traefik_acme_json(&traefik_path)?;
             }
             Some(st)
         } else {
@@ -387,7 +387,7 @@ impl AcmeManager {
 
         let mut initial_certs = BTreeMap::new();
         if let Some(ref st) = storage {
-            for cert in st.load_all_certs() {
+            for cert in st.load_all_certs()? {
                 if !cert.is_expired() {
                     initial_certs.insert(cert.fingerprint.clone(), cert);
                 }
@@ -419,6 +419,10 @@ impl AcmeManager {
                         }
                         Err(e) => warn!(error = %e, "failed to parse static TLS certificate"),
                     },
+                    (Err(e), _) | (_, Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        // It is not read again later.
+                        return Err(e);
+                    }
                     (Err(e), _) | (_, Err(e)) => {
                         warn!(error = %e, "failed to read static TLS cert/key files");
                     }
@@ -1668,7 +1672,7 @@ fn order_storage_key(order: &DesiredCertOrder) -> String {
 }
 
 fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    if let Ok(canon) = crate::core::storage::canonicalize(path) {
         return canon;
     }
     let abs = if path.is_absolute() {
@@ -1746,6 +1750,73 @@ mod tests {
             actual <= expected && actual + tolerance >= expected,
             "{actual:?} instead of {expected:?}"
         );
+    }
+
+    #[test]
+    fn a_start_fails_if_stored_certificates_do_not_answer() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("axle_acme_stall_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The same host, stored with a later and imported with an earlier expiry.
+        let pem = |year| {
+            let mut params = rcgen::CertificateParams::new(vec!["a.example.com".into()]).unwrap();
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap().pem();
+            (cert, key.serialize_pem())
+        };
+        let (stored, imported) = (pem(4000), pem(3000));
+        let bundle = dir.join("certs/a.example.com.pem");
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::write(&bundle, format!("{}{}", stored.0, stored.1)).unwrap();
+        let base64 = |pem: &str| base64::engine::general_purpose::STANDARD.encode(pem);
+        let traefik = serde_json::json!({ "le": { "Certificates": [{
+            "domain": { "main": "a.example.com" },
+            "certificate": base64(&imported.0), "key": base64(&imported.1)
+        }] } });
+        std::fs::write(dir.join("acme.json"), traefik.to_string()).unwrap();
+        let (cert, key) = (dir.join("static.crt"), dir.join("static.key"));
+        std::fs::write(&cert, &imported.0).unwrap();
+        std::fs::write(&key, &imported.1).unwrap();
+
+        let start = || {
+            let config = AcmeManagerConfig {
+                tls_enabled: true,
+                enabled: true,
+                storage_dir: dir.clone(),
+                static_cert_path: Some(cert.clone()),
+                static_key_path: Some(key.clone()),
+                ..Default::default()
+            };
+            let holder = Arc::new(ArcSwap::from_pointee(None));
+            AcmeManager::new(config, Default::default(), holder)
+        };
+        let blocked = [
+            &bundle,
+            &dir.join("certs"),
+            &dir.join("acme.json"),
+            &cert,
+            &key,
+        ];
+        for path in blocked {
+            let held = crate::core::storage::hold::hold(path);
+            let error = start().err().expect("it must not go on without them");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{path:?}");
+            drop(held);
+            while crate::core::storage::hold::blocked_threads(&dir) > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let manager = start().unwrap();
+        let expiries: Vec<u64> = manager
+            .certs
+            .read()
+            .values()
+            .map(|cert| cert.not_after_unix)
+            .collect();
+        assert_eq!(expiries.len(), 2);
+        assert!(expiries[0] != expiries[1], "the later one was not replaced");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
