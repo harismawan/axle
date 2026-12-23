@@ -1,3 +1,8 @@
+#[cfg(feature = "pangolin")]
+use crate::net::client_auth::{
+    AcceptedClient, ClientAuthPolicy, ClientConnections, ClientSocket, ConnectionGuard,
+    ConnectionHandle,
+};
 use crate::proxy::l4::proxy_protocol::{encode_proxy_header, ProxyProtocolOutVersion};
 use crate::proxy::l4::L4Weights;
 use crate::util::IpSet;
@@ -168,6 +173,9 @@ pub struct L4RuntimeContext {
     pub access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
     pub tcp_drain_timeout_ms: Option<Arc<AtomicU64>>,
+    /// Tunnels whose TLS handshake asked for a client certificate.
+    #[cfg(feature = "pangolin")]
+    pub(crate) client_connections: Arc<ClientConnections>,
 }
 
 impl L4RuntimeContext {
@@ -175,6 +183,8 @@ impl L4RuntimeContext {
         Self {
             metrics: Some(metrics),
             tcp_drain_timeout_ms: None,
+            #[cfg(feature = "pangolin")]
+            client_connections: Default::default(),
             #[cfg(feature = "pangolin")]
             tcp_cert_resolver: None,
             #[cfg(feature = "pangolin")]
@@ -504,6 +514,7 @@ pub struct TcpRoute {
 struct CachedTlsAcceptor {
     tls_gen: u64,
     acceptor: tokio_rustls::TlsAcceptor,
+    client_auth: ClientAuthPolicy,
     /// Set when a client CA file could not be loaded: the acceptor rejects every handshake and is
     /// replaced after this time.
     retry_at: Option<Instant>,
@@ -547,6 +558,36 @@ pub struct TcpRouteSpec {
 
 #[cfg(feature = "pangolin")]
 impl TcpRoute {
+    fn effective_tls_options(
+        &self,
+        runtime: &L4RuntimeContext,
+    ) -> Arc<crate::tls::TlsServerOptions> {
+        match &self.tls_options {
+            Some(route_opts) => Arc::clone(route_opts),
+            None => runtime
+                .tls_options
+                .as_ref()
+                .map(|o| o.load_full())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// What this route wants from client certificates, if it terminates TLS. May read local files.
+    pub(crate) fn client_auth_policy(
+        &self,
+        runtime: &L4RuntimeContext,
+        tls_gen: u64,
+    ) -> Option<ClientAuthPolicy> {
+        (self.tls_mode == TcpTlsMode::Terminate).then(|| {
+            crate::tls::tcp_client_auth_policy(
+                &self.tls_auth,
+                &self.effective_tls_options(runtime),
+                &self.default_client_cas,
+                tls_gen,
+            )
+        })
+    }
+
     pub fn new(spec: TcpRouteSpec) -> Self {
         Self {
             router_name: spec.router_name,
@@ -1096,9 +1137,9 @@ async fn terminate_tcp_tls<S>(
     route: &TcpRoute,
     runtime: &L4RuntimeContext,
     conn_shutdown: &mut watch::Receiver<bool>,
-) -> Option<tokio_rustls::server::TlsStream<S>>
+) -> Option<(tokio_rustls::server::TlsStream<S>, Option<ConnectionGuard>)>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + ClientSocket + Unpin,
 {
     let Some(resolver_swap) = runtime.tcp_cert_resolver.as_ref() else {
         warn!(
@@ -1119,24 +1160,17 @@ where
         guard
             .as_ref()
             .filter(|c| c.tls_gen == cur_gen && c.retry_at.is_none_or(|t| Instant::now() < t))
-            .map(|c| c.acceptor.clone())
+            .map(|c| (c.acceptor.clone(), c.client_auth.clone()))
     };
 
-    let tls = match cached {
-        Some(acc) => acc,
+    let (tls, (policy, client_auth)) = match cached {
+        Some(cached) => cached,
         None => {
             let resolver_clone = Arc::clone(resolver_swap);
             let auth_clone = route.tls_auth.clone();
-            let effective_opts = match &route.tls_options {
-                Some(route_opts) => Arc::clone(route_opts),
-                None => runtime
-                    .tls_options
-                    .as_ref()
-                    .map(|o| o.load_full())
-                    .unwrap_or_default(),
-            };
+            let effective_opts = route.effective_tls_options(runtime);
             let default_cas = Arc::clone(&route.default_client_cas);
-            let (built, retry_at) = tokio::select! {
+            let (built, client_auth, retry_at) = tokio::select! {
                 _ = conn_shutdown.changed() => return None,
                 res = tokio::task::spawn_blocking(move || {
                     let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
@@ -1172,14 +1206,15 @@ where
                 *guard = Some(CachedTlsAcceptor {
                     tls_gen: cur_gen,
                     acceptor: built.clone(),
+                    client_auth: client_auth.clone(),
                     retry_at,
                 });
             }
-            built
+            (built, client_auth)
         }
     };
 
-    tokio::select! {
+    let stream = tokio::select! {
         _ = conn_shutdown.changed() => None,
         res = tokio::time::timeout(TCP_TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)) => match res {
             Ok(Ok(s)) => {
@@ -1203,7 +1238,30 @@ where
                 None
             }
         }
+    }?;
+    if !client_auth.asks_for_certificate() {
+        return Some((stream, None));
     }
+    let handle = match ConnectionHandle::tcp(stream.get_ref().0.client_socket()) {
+        Ok(handle) => handle,
+        Err(e) => {
+            warn!(
+                peer = %peer_addr,
+                router = %route.router_name,
+                error = %e,
+                "cannot keep track of a TCP tunnel with client authentication; closing it"
+            );
+            return None;
+        }
+    };
+    let chain = stream.get_ref().1.peer_certificates();
+    let guard = runtime.client_connections.add(AcceptedClient {
+        name: Some(route.router_name.as_str().into()),
+        chain: chain.unwrap_or_default().into(),
+        policy,
+        handle,
+    })?;
+    Some((stream, Some(guard)))
 }
 
 /// Borrowed connection metadata for `serve_matched_passthrough_stream`.
@@ -1432,7 +1490,7 @@ async fn serve_multi_router_tcp_conn(
             bytes::BytesMut::from(peeked_bytes.as_slice()),
             inbound,
         );
-        let Some(tls_stream) =
+        let Some((tls_stream, _open_connection)) =
             terminate_tcp_tls(prefixed, peer_addr, route, &runtime, &mut conn_shutdown).await
         else {
             if let Some(ref m) = runtime.metrics {
@@ -2151,7 +2209,10 @@ mod tests {
             .unwrap();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
         let accepts = || async {
-            let (client, server) = tokio::io::duplex(64 * 1024);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let connect = TcpStream::connect(listener.local_addr().unwrap());
+            let (client, accepted) = tokio::join!(connect, listener.accept());
+            let (client, server) = (client.unwrap(), accepted.unwrap().0);
             let (_stop_tx, mut stop_rx) = watch::channel(false);
             let name = rustls::pki_types::ServerName::try_from("db.example.com").unwrap();
             let (_client, accepted) = tokio::join!(

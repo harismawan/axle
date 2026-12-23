@@ -199,11 +199,16 @@ impl Gateway {
     }
 
     fn client(&self, ca: &ClientCa, alpn: &[&str]) -> TlsConnector {
+        self.client_until(ca, alpn, Duration::from_secs(24 * 60 * 60))
+    }
+
+    /// A client whose certificate expires after `lifetime`.
+    fn client_until(&self, ca: &ClientCa, alpn: &[&str], lifetime: Duration) -> TlsConnector {
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["client.local".into()])
-            .unwrap()
-            .signed_by(&key, &ca.issuer)
-            .unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["client.local".into()]).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        params.not_after = rcgen::date_time_ymd(1970, 1, 1) + now.unwrap() + lifetime;
+        let cert = params.signed_by(&key, &ca.issuer).unwrap();
         let alpn = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
         build_tls_connector_with_client_cert(
             &self.server_cert,
@@ -211,6 +216,27 @@ impl Gateway {
             &key.serialize_pem(),
             alpn,
         )
+    }
+
+    /// Serve HTTP/3 as well, which always uses `tls.options.default`.
+    fn serve_http3(&self) -> SocketAddr {
+        let state = Arc::clone(&self.handles.state_holder);
+        let tls = Arc::clone(&self.handles.tls_holder);
+        let settings =
+            axle::tls::QuicTransportSettings::from_server_config(&state.load().config.server);
+        let any = "127.0.0.1:0".parse().unwrap();
+        let (endpoint, shared) = axle::http3::bind_http3_endpoint(any, &tls, settings).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let mut stop = self.stops.last().unwrap().subscribe();
+        tokio::spawn(async move {
+            let stop = async move {
+                let _ = stop.changed().await;
+            };
+            let permits = Arc::new(tokio::sync::Semaphore::new(100));
+            axle::http3::serve_http3_listener(endpoint, shared, state, tls, false, permits, stop)
+                .await
+        });
+        addr
     }
 
     async fn https_ok(&self, client: &TlsConnector) -> bool {
@@ -241,6 +267,13 @@ async fn connect(client: &TlsConnector, port: u16) -> std::io::Result<TlsStream<
     let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
     let name = rustls::pki_types::ServerName::try_from(HOST).unwrap();
     client.connect(name, tcp).await
+}
+
+/// Connect and see something echoed, as TLS 1.3 clients learn late that they were rejected.
+async fn connect_and_use(client: &TlsConnector, port: u16) -> std::io::Result<()> {
+    let mut stream = connect(client, port).await?;
+    stream.write_all(b"x").await?;
+    stream.read_u8().await.map(drop)
 }
 
 /// Returns the status line, or `None` when the server refused the connection.
@@ -283,10 +316,7 @@ async fn rotated_client_ca_files_revoke_open_and_new_connections() {
         !gw.https_ok(&old).await,
         "the removed CA must not be trusted, not even through a resumed session"
     );
-    assert!(
-        get(&mut open).await.unwrap().contains("421"),
-        "an open connection must be forced to handshake again"
-    );
+    assert_eq!(get(&mut open).await, None, "an open connection is closed");
     assert!(gw.tcp_ok(&old).await, "the TCP route uses another CA file");
 
     std::fs::write(&gw.tcp_ca, &new_ca.pem).unwrap();
@@ -532,14 +562,17 @@ async fn rotated_default_client_ca_revokes_an_open_http2_connection() {
         let request = Request::get(format!("https://{HOST}/x"))
             .body(Full::new(Bytes::new()))
             .unwrap();
-        h2.send_request(request).await.unwrap().status()
+        let response = h2.send_request(request).await.ok()?;
+        // Requests in between do not get through either.
+        assert!([200, 421].contains(&response.status().as_u16()));
+        Some(response.status())
     };
-    assert_eq!(status().await, StatusCode::OK);
+    assert_eq!(status().await, Some(StatusCode::OK));
 
     std::fs::write(&gw.http_ca, &new_ca.pem).unwrap();
     let new = gw.client(&new_ca, &[]);
     eventually!(gw.https_ok(&new).await, "new default CA trusted");
-    assert_eq!(status().await, StatusCode::MISDIRECTED_REQUEST);
+    eventually!(status().await.is_none(), "the open connection is closed");
     assert!(!gw.https_ok(&gw.client(&old_ca, &[])).await);
 }
 
@@ -902,10 +935,486 @@ async fn client_ca_rotation_applies_while_no_server_certificate_is_usable() {
     eventually!(gw.https_ok(&new).await, "new CA trusted for HTTPS");
     eventually!(gw.tcp_ok(&new).await, "new CA trusted for TCP");
     assert!(!gw.https_ok(&old).await && !gw.tcp_ok(&old).await);
-    assert!(get(&mut open).await.unwrap().contains("421"));
+    assert_eq!(get(&mut open).await, None);
 
     tokio::time::sleep(POLL * 3).await;
     let generation = gw.tls_generation();
     tokio::time::sleep(POLL * 5).await;
     assert_eq!(gw.tls_generation(), generation, "nothing changed");
+}
+
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
+type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+/// Something in progress on an open connection.
+enum Live {
+    /// A tunnel to a backend that sends everything back.
+    Tunnel(Box<dyn Io>),
+    /// A response that goes on forever.
+    Http1(Box<dyn Io>),
+    Http2(Incoming),
+    Http3(Box<H3Stream>),
+}
+
+impl Live {
+    async fn is_open(&mut self) -> bool {
+        let next = async {
+            let mut buf = [0u8; 1024];
+            match self {
+                Self::Tunnel(io) => {
+                    let sent = io.write_all(b"x").await.is_ok() && io.flush().await.is_ok();
+                    sent && matches!(io.read(&mut buf).await, Ok(1..))
+                }
+                Self::Http1(io) => matches!(io.read(&mut buf).await, Ok(1..)),
+                Self::Http2(body) => matches!(body.frame().await, Some(Ok(_))),
+                Self::Http3(stream) => matches!(stream.recv_data().await, Ok(Some(_))),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap_or(false)
+    }
+}
+
+async fn all_open(connections: &mut [(&str, Live)]) -> bool {
+    for (name, connection) in connections {
+        if !connection.is_open().await {
+            println!("{name} is closed");
+            return false;
+        }
+    }
+    true
+}
+
+async fn all_closed(connections: &mut [(&str, Live)]) -> bool {
+    for (name, connection) in connections {
+        if connection.is_open().await {
+            println!("{name} is open");
+            return false;
+        }
+    }
+    true
+}
+
+/// Answers `/ws` with a WebSocket and `/stream` with an endless response. Anything that is not HTTP is
+/// echoed. Counts its open connections.
+async fn spawn_live_backend() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    async fn serve(mut stream: TcpStream) -> std::io::Result<()> {
+        let mut buf = [0u8; 8192];
+        let mut n = stream.read(&mut buf).await?;
+        if buf.starts_with(b"GET ") {
+            if buf.starts_with(b"GET /stream") {
+                let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                stream.write_all(head.as_bytes()).await?;
+                loop {
+                    stream.write_all(b"5\r\nhello\r\n").await?;
+                    tokio::select! {
+                        n = stream.read(&mut buf) => if n? == 0 { return Ok(()) },
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                }
+            }
+            if !buf.starts_with(b"GET /ws") {
+                let answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                return stream.write_all(answer.as_bytes()).await;
+            }
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let key = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            });
+            let accept = {
+                use base64::prelude::*;
+                let key = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key.unwrap());
+                let digest = aws_lc_rs::digest::digest(
+                    &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                    key.as_bytes(),
+                );
+                BASE64_STANDARD.encode(digest)
+            };
+            let answer = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(answer.as_bytes()).await?;
+            n = stream.read(&mut buf).await?;
+        }
+        while n > 0 {
+            stream.write_all(&buf[..n]).await?;
+            n = stream.read(&mut buf).await?;
+        }
+        Ok(())
+    }
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&open);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let count = Arc::clone(&count);
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = serve(stream).await;
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, open)
+}
+
+impl Gateway {
+    fn edit_dynamic_config(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut dynamic: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.dynamic_config).unwrap()).unwrap();
+        edit(&mut dynamic);
+        std::fs::write(&self.dynamic_config, dynamic.to_string()).unwrap();
+    }
+
+    /// Use a backend of `spawn_live_backend` for everything.
+    async fn use_live_backend(&self, probe: &TlsConnector) -> Arc<std::sync::atomic::AtomicUsize> {
+        let (addr, open) = spawn_live_backend().await;
+        self.edit_dynamic_config(|dynamic| {
+            for (protocol, server) in [
+                (
+                    "http",
+                    serde_json::json!({ "url": format!("http://{addr}") }),
+                ),
+                ("tcp", serde_json::json!({ "address": addr.to_string() })),
+            ] {
+                dynamic[protocol]["services"]["s"]["loadBalancer"]["servers"] =
+                    serde_json::json!([server]);
+            }
+        });
+        eventually!(
+            match connect(probe, self.tcp_port).await {
+                Ok(tunnel) => {
+                    let mut tunnel = Live::Tunnel(Box::new(tunnel));
+                    tunnel.is_open().await && tunnel.is_open().await
+                }
+                Err(_) => false,
+            },
+            "live backend in use"
+        );
+        eventually!(open.load(Ordering::SeqCst) == 0, "probes are done");
+        open
+    }
+
+    /// Open connections of every kind. HTTP/2 has several streams on one.
+    async fn open_live(&self, ca: &ClientCa) -> Vec<(&'static str, Live)> {
+        let http1 = self.client(ca, &["http/1.1"]);
+        self.open_live_with(&http1, &self.client(ca, &["h2"])).await
+    }
+
+    async fn open_live_with(
+        &self,
+        http1: &TlsConnector,
+        http2: &TlsConnector,
+    ) -> Vec<(&'static str, Live)> {
+        let request = |path: &str, headers: &str| {
+            format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n{headers}\r\n")
+        };
+        let mut stream = connect(http1, self.https_port).await.unwrap();
+        let head = request("/stream", "");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let response = Live::Http1(Box::new(stream));
+
+        let mut stream = connect(http1, self.https_port).await.unwrap();
+        let head = request(
+            "/ws",
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            answer.push(stream.read_u8().await.unwrap());
+        }
+        assert!(answer.starts_with(b"HTTP/1.1 101"));
+        let web_socket = Live::Tunnel(Box::new(stream));
+
+        let stream = connect(http2, self.https_port).await.unwrap();
+        let (mut h2, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        let get = Request::get(format!("https://{HOST}/stream"));
+        let get = get.body(Full::new(Bytes::new())).unwrap();
+        let http2_response = Live::Http2(h2.send_request(get).await.unwrap().into_body());
+        let mut upgrade = Request::connect(format!("https://{HOST}/ws"))
+            .header("sec-websocket-version", "13")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        upgrade
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        let mut answer = h2.send_request(upgrade).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let upgraded = hyper::upgrade::on(&mut answer).await.unwrap();
+        let http2_web_socket = Live::Tunnel(Box::new(TokioIo::new(upgraded)));
+
+        let tunnel = connect(http1, self.tcp_port).await.unwrap();
+        vec![
+            ("HTTP/1.1 response", response),
+            ("HTTP/1.1 WebSocket", web_socket),
+            ("HTTP/2 response", http2_response),
+            ("HTTP/2 WebSocket", http2_web_socket),
+            ("TCP tunnel", Live::Tunnel(Box::new(tunnel))),
+        ]
+    }
+
+    fn write_client_cas(&self, cas: &[&ClientCa]) {
+        let bundle: String = cas.iter().map(|ca| ca.pem.as_str()).collect();
+        for path in [&self.http_ca, &self.tcp_ca] {
+            std::fs::write(path, &bundle).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn open_connections_are_closed_once_their_client_certificate_is_not_accepted() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let gw = Gateway::start("live", "https", &old_ca).await;
+    let (old, new) = (gw.client(&old_ca, &[]), gw.client(&new_ca, &[]));
+    let upstream = gw.use_live_backend(&old).await;
+    let mut revoked = gw.open_live(&old_ca).await;
+    let mut idle = connect(&old, gw.https_port).await.unwrap();
+    assert!(get(&mut idle).await.unwrap().contains("200"));
+    assert!(all_open(&mut revoked).await);
+
+    gw.write_client_cas(&[&old_ca, &new_ca]);
+    eventually!(gw.https_ok(&new).await, "another CA trusted for HTTPS");
+    eventually!(connect(&new, gw.tcp_port).await.is_ok(), "and for TCP");
+    // Its certificate expires while the connections are open.
+    let mut kept = {
+        let lifetime = Duration::from_secs(4);
+        let expiring = |alpn| gw.client_until(&new_ca, &[alpn], lifetime);
+        gw.open_live_with(&expiring("http/1.1"), &expiring("h2"))
+            .await
+    };
+    let expired = tokio::time::Instant::now() + Duration::from_secs(5);
+    assert!(all_open(&mut revoked).await, "adding a CA changes nothing");
+
+    for path in [&gw.http_ca, &gw.tcp_ca] {
+        std::fs::remove_file(path).unwrap();
+    }
+    eventually!(!gw.https_ok(&new).await, "HTTPS rejects");
+    eventually!(
+        connect_and_use(&new, gw.tcp_port).await.is_err(),
+        "TCP rejects"
+    );
+    tokio::time::sleep(POLL * 3).await;
+    assert!(all_open(&mut revoked).await && all_open(&mut kept).await);
+
+    tokio::time::sleep_until(expired).await;
+    gw.write_client_cas(&[&new_ca]);
+    eventually!(gw.https_ok(&new).await, "HTTPS accepts the new CA");
+    eventually!(all_closed(&mut revoked).await, "revoked ones are closed");
+    assert!(all_open(&mut kept).await);
+    assert_eq!(get(&mut idle).await, None);
+    // HTTP/2 streams have their own upstream connections.
+    eventually!(
+        upstream.load(Ordering::SeqCst) == kept.len(),
+        "the backend connections of revoked ones are closed"
+    );
+}
+
+#[tokio::test]
+async fn connections_without_a_certificate_are_closed_once_one_is_required() {
+    let ca = ClientCa::new();
+    let gw = Gateway::start("required", "https", &ca).await;
+    let with_certificate = gw.client(&ca, &[]);
+    gw.use_live_backend(&with_certificate).await;
+    let set_type = |name: &str| {
+        gw.edit_dynamic_config(|dynamic| {
+            for option in ["https", "tcp-only"] {
+                dynamic["tls"]["options"][option]["clientAuth"]["clientAuthType"] = name.into();
+            }
+        });
+    };
+    let anonymous = build_tls_connector_trusting_pem(&gw.server_cert);
+    set_type("VerifyClientCertIfGiven");
+    eventually!(gw.https_ok(&anonymous).await, "HTTPS without certificate");
+    eventually!(
+        connect_and_use(&anonymous, gw.tcp_port).await.is_ok(),
+        "TCP without certificate"
+    );
+    let http2 = {
+        let mut config = (**anonymous.config()).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        TlsConnector::from(Arc::new(config))
+    };
+    let mut without = gw.open_live_with(&anonymous, &http2).await;
+    let mut with = gw.open_live(&ca).await;
+    assert!(all_open(&mut without).await && all_open(&mut with).await);
+
+    set_type("RequireAndVerifyClientCert");
+    eventually!(all_closed(&mut without).await, "those without are closed");
+    assert!(all_open(&mut with).await);
+
+    // Neither removing the host and route nor their client authentication revokes anything.
+    gw.edit_dynamic_config(|dynamic| {
+        dynamic["http"]["routers"] = serde_json::json!({});
+        dynamic["tcp"]["routers"]["r"]["tls"] = serde_json::json!({});
+    });
+    let endpoints = || gw.handles.state_holder.load().config.endpoints.len();
+    eventually!(endpoints() == 0, "router removed");
+    tokio::time::sleep(POLL * 3).await;
+    assert!(all_open(&mut with).await);
+}
+
+struct Http3Client {
+    requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _endpoint: quinn::Endpoint,
+}
+
+impl Http3Client {
+    async fn connect(client: &TlsConnector, addr: SocketAddr) -> Option<Self> {
+        let mut tls = (**client.config()).clone();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(tls)));
+        let connection = endpoint.connect(addr, HOST).unwrap().await.ok()?;
+        let connection = h3_quinn::Connection::new(connection);
+        let (mut driver, requests) = h3::client::new(connection).await.ok()?;
+        tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+        Some(Self {
+            requests,
+            _endpoint: endpoint,
+        })
+    }
+
+    async fn get(&mut self, path: &str) -> Option<(StatusCode, H3Stream)> {
+        let request = Request::get(format!("https://{HOST}{path}"));
+        let request = request.body(()).unwrap();
+        let mut stream = self.requests.send_request(request).await.ok()?;
+        stream.finish().await.ok()?;
+        let status = stream.recv_response().await.ok()?.status();
+        Some((status, stream))
+    }
+}
+
+#[tokio::test]
+async fn rotated_client_ca_files_revoke_http3_connections() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let gw = Gateway::start("http3", "default", &old_ca).await;
+    let (old, new) = (gw.client(&old_ca, &[]), gw.client(&new_ca, &[]));
+    gw.use_live_backend(&old).await;
+    let addr = gw.serve_http3();
+    let accepts = async |client: &TlsConnector| match Http3Client::connect(client, addr).await {
+        Some(mut h3) => {
+            let answer = h3.get("/x").await;
+            answer.is_some_and(|(status, _)| status == StatusCode::OK)
+        }
+        None => false,
+    };
+    let anonymous = build_tls_connector_trusting_pem(&gw.server_cert);
+    assert!(!accepts(&anonymous).await && !accepts(&new).await);
+
+    // Two streams on one connection, and one connection without anything in progress.
+    let mut busy = Http3Client::connect(&old, addr).await.unwrap();
+    let mut revoked = Vec::new();
+    for _ in 0..2 {
+        let (status, stream) = busy.get("/stream").await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        revoked.push(("HTTP/3 response", Live::Http3(Box::new(stream))));
+    }
+    let mut idle = Http3Client::connect(&old, addr).await.unwrap();
+    assert!(idle.get("/x").await.is_some());
+
+    gw.write_client_cas(&[&old_ca, &new_ca]);
+    eventually!(accepts(&new).await, "another CA is trusted");
+    assert!(accepts(&old).await);
+    let mut kept = Http3Client::connect(&new, addr).await.unwrap();
+    let (_, stream) = kept.get("/stream").await.unwrap();
+    let mut kept = [("kept HTTP/3 response", Live::Http3(Box::new(stream)))];
+    assert!(all_open(&mut revoked).await, "adding a CA changes nothing");
+
+    gw.write_client_cas(&[&new_ca]);
+    eventually!(!accepts(&old).await, "the removed CA is not trusted");
+    eventually!(all_closed(&mut revoked).await, "open connections end");
+    assert!(idle.get("/x").await.is_none());
+    assert!(accepts(&new).await);
+    assert!(all_open(&mut kept).await);
+}
+
+/// The same for `server.tls.client_auth` of a standalone gateway, which changes on `SIGHUP`.
+#[tokio::test]
+async fn standalone_reloads_close_connections_whose_client_certificate_is_not_accepted() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let dir = std::env::temp_dir().join(format!("axle_ca_standalone_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (server_cert, server_key) = generate_self_signed_pem_pair(HOST);
+    std::fs::write(path("server.crt"), &server_cert).unwrap();
+    std::fs::write(path("server.key"), server_key).unwrap();
+    let (backend, _open) = spawn_live_backend().await;
+    let config = || {
+        let yaml = format!(
+            r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    client_auth: {{ mode: required, ca_file: "{}" }}
+endpoints:
+  - path: "/"
+    path_type: prefix
+    output_encoding: no-op
+    backends: [{{ hosts: ["http://{backend}"] }}]
+"#,
+            path("server.crt"),
+            path("server.key"),
+            path("ca.pem")
+        );
+        axle::config::GatewayConfig::from_yaml_str(&yaml).unwrap()
+    };
+    std::fs::write(path("ca.pem"), format!("{}{}", old_ca.pem, new_ca.pem)).unwrap();
+    let initial = config();
+    let acceptor = axle::tls::build_tls_acceptor(initial.server.tls.as_ref().unwrap()).unwrap();
+    let tls = Arc::new(ArcSwap::from_pointee(Some(acceptor)));
+    let state = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&initial).unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_stop, mut stopped) = watch::channel(false);
+    let server = serve_with_listener_and_tls_holder(
+        listener,
+        Arc::clone(&state),
+        Arc::clone(&tls),
+        async move {
+            let _ = stopped.changed().await;
+        },
+    );
+    tokio::spawn(server);
+
+    let open = async |ca: &ClientCa| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["client.local".into()]).unwrap();
+        let cert = params.signed_by(&key, &ca.issuer).unwrap().pem();
+        let key = key.serialize_pem();
+        let client = build_tls_connector_with_client_cert(&server_cert, &cert, &key, vec![]);
+        let mut stream = connect(&client, port).await.unwrap();
+        let request = format!("GET /stream HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        Live::Http1(Box::new(stream))
+    };
+    let mut revoked = [("revoked", open(&old_ca).await)];
+    let mut kept = [("kept", open(&new_ca).await)];
+    assert!(all_open(&mut revoked).await && all_open(&mut kept).await);
+
+    std::fs::write(path("ca.pem"), &new_ca.pem).unwrap();
+    axle::server::reload_state_from_config_with_tls(&state, Some(&tls), &config()).unwrap();
+    eventually!(all_closed(&mut revoked).await, "revoked ones are closed");
+    assert!(all_open(&mut kept).await);
+    let _ = std::fs::remove_dir_all(dir);
 }

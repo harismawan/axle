@@ -7,6 +7,7 @@
 use crate::acme::challenge::AcmeChallengeStore;
 use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
 use crate::config::{ServerConfig, TracingConfig};
+use crate::net::client_auth::ClientConnections;
 use crate::pangolin::access_log::format_rfc3339_utc_nanos;
 use crate::pangolin::traefik_api::{TraefikApiRuntimeMeta, TraefikApiSnapshot};
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
@@ -22,6 +23,7 @@ use crate::proxy::l7::GatewayState;
 use crate::server::{
     run_server_thread_per_core, serve_traefik_api_with_listener, TlsAcceptorHolder,
 };
+use crate::tls::PerHostTlsConfig;
 use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
 use crate::util::ZeroizingBytes;
 use arc_swap::ArcSwap;
@@ -300,8 +302,14 @@ pub fn spawn_pangolin_reconciler(
 
     let per_host_tls_holder = Arc::new(ArcSwap::from_pointee(None));
     let per_host_cb = Arc::clone(&per_host_tls_holder);
-    acme_manager.set_per_host_tls_callback(move |new_per_host| {
-        per_host_cb.store(Arc::new(new_per_host));
+    let client_connections = Arc::<ClientConnections>::default();
+    let connections = Arc::clone(&client_connections);
+    acme_manager.set_per_host_tls_callback(move |new_per_host: Option<Arc<PerHostTlsConfig>>| {
+        per_host_cb.store(Arc::new(new_per_host.clone()));
+        connections.set_policies(move |host| {
+            let per_host = new_per_host.as_ref();
+            per_host.map_or_else(Default::default, |tls| tls.client_auth_policy(host))
+        });
     });
 
     // Build initial state from static dynamic_config.yml / directory / dashboard routes immediately
@@ -381,6 +389,7 @@ pub fn spawn_pangolin_reconciler(
         Some(Arc::clone(&per_host_tls_holder)),
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    initial_state.client_connections = client_connections;
     initial_state.config.startup_tls_enabled = tls_mode;
     initial_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
     if cfg.traefik_metrics || cfg.metrics_export.is_enabled() {
@@ -412,6 +421,7 @@ pub fn spawn_pangolin_reconciler(
         access_log: pangolin_access_log.clone(),
         metrics: Some(Arc::clone(&initial_state.metrics)),
         tcp_drain_timeout_ms: None,
+        client_connections: Default::default(),
     };
     let l4_manager = Arc::new(L4Manager::new_with_context(cfg.l4_bind_ip, l4_runtime));
     // Start any static L4 TCP/UDP listeners defined in `dynamic_config.yml` immediately on boot.
@@ -455,12 +465,16 @@ pub fn spawn_pangolin_reconciler(
     // is slow, failing, or sending configuration that cannot be applied. Separate from each other, so
     // that it does not wait for a file system with certificates that does not answer either.
     if tls_mode {
-        let refreshes: [fn(&AcmeManager); 2] = [
-            AcmeManager::refresh_client_cas,
-            AcmeManager::refresh_certificates,
+        let refreshes: [fn(&AcmeManager, &L4Manager); 2] = [
+            |manager, l4| {
+                manager.refresh_client_cas();
+                l4.check_client_certificates();
+            },
+            |manager, _| manager.refresh_certificates(),
         ];
         for refresh in refreshes {
             let manager = Arc::clone(&acme_manager);
+            let l4 = Arc::clone(&l4_manager);
             let mut stop = shutdown.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(poll_interval);
@@ -470,8 +484,8 @@ pub fn spawn_pangolin_reconciler(
                         _ = stop.changed() => break,
                         _ = interval.tick() => {}
                     }
-                    let manager = Arc::clone(&manager);
-                    let _ = tokio::task::spawn_blocking(move || refresh(&manager)).await;
+                    let (manager, l4) = (Arc::clone(&manager), Arc::clone(&l4));
+                    let _ = tokio::task::spawn_blocking(move || refresh(&manager, &l4)).await;
                 }
             });
         }

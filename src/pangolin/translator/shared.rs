@@ -1964,7 +1964,7 @@ mod tests {
         let logs = captured_logs(|| {
             // Every generation reads the file again, however recent the last attempt.
             for tls_gen in 0..100 {
-                let (_, retry_at) = crate::tls::build_raw_tcp_tls_acceptor(
+                let (_, _, retry_at) = crate::tls::build_raw_tcp_tls_acceptor(
                     Arc::new(crate::tls::SniCertResolver::empty()),
                     &auth,
                     &TlsServerOptions::default(),

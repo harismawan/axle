@@ -1,5 +1,6 @@
 use crate::config::{GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
+use crate::net::client_auth::{AcceptedClient, ClientSocket, ConnectionGuard, ConnectionHandle};
 use crate::proxy::l7::{handle_admin_request, ip_to_header_value, GatewayState};
 use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
 pub use crate::tls::build_tls_acceptor;
@@ -1008,7 +1009,11 @@ pub fn reload_state_from_config_with_tls(
     // with `421 Misdirected Request`.
     holder.store(Arc::new(new_state));
     if let (Some(th), Some(acceptor)) = (tls_holder, new_tls) {
+        let client_auth = crate::tls::client_auth_for_config(acceptor.config());
+        let policy = (reloaded_tls_mtls_hash.unwrap_or(0), client_auth);
         th.store(Arc::new(Some(acceptor)));
+        let connections = Arc::clone(&holder.load().client_connections);
+        connections.set_policies(move |_| policy.clone());
         if let Some(tls_cfg) = &cfg.server.tls {
             let cert_count =
                 usize::from(!tls_cfg.cert_path.trim().is_empty()) + tls_cfg.certificates.len();
@@ -2066,7 +2071,7 @@ async fn serve_stream_with_optional_tls<S>(
         bool,
     >,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + ClientSocket + Unpin + Send + 'static,
 {
     #[cfg(not(feature = "pangolin"))]
     let _ = ctx.local_addr;
@@ -2193,12 +2198,42 @@ where
     }
 }
 
+/// Remember a connection whose handshake asked for a client certificate, in case that is not accepted
+/// any more later. `None` if the connection must be closed right away.
+pub(crate) fn add_client_connection(
+    holder: &ArcSwap<GatewayState>,
+    handle: std::io::Result<ConnectionHandle>,
+    peer_addr: SocketAddr,
+    name: Option<Arc<str>>,
+    chain: Arc<[rustls::pki_types::CertificateDer<'static>]>,
+    policy: u64,
+) -> Option<ConnectionGuard> {
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(e) => {
+            warn!(
+                peer = %peer_addr,
+                error = %e,
+                "cannot keep track of a connection with client authentication; closing it"
+            );
+            return None;
+        }
+    };
+    let connections = Arc::clone(&holder.load().client_connections);
+    connections.add(AcceptedClient {
+        name,
+        chain,
+        policy,
+        handle,
+    })
+}
+
 async fn serve_stream_with_tls_inner<S>(
     stream: S,
     ctx: TlsStreamServeCtx,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + ClientSocket + Unpin + Send + 'static,
 {
     let TlsStreamServeCtx {
         holder,
@@ -2238,6 +2273,14 @@ async fn serve_stream_with_tls_inner<S>(
             crate::tls::default_mtls_policy_hash_for_config(tls.config());
         let handshake_listener_mtls_policy: u64 =
             crate::tls::listener_mtls_policy_hash_for_config(tls.config());
+        // Without either hash there is no client authentication, and nothing to look up.
+        let has_policy = handshake_listener_mtls_policy != 0;
+        #[cfg(feature = "pangolin")]
+        let has_policy =
+            has_policy || handshake_mtls_policy != crate::tls::DEFAULT_MTLS_POLICY_HASH;
+        #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))]
+        let mut asks_for_certificate =
+            has_policy && crate::tls::client_auth_for_config(tls.config()).asks_for_certificate();
 
         let tls_stream = {
             #[cfg(feature = "pangolin")]
@@ -2270,10 +2313,12 @@ async fn serve_stream_with_tls_inner<S>(
                         }
                     }
 
-                    let (cfg, policy_hash) = if let Some(ph) = per_host_tls {
-                        ph.resolve_server_config_with_policy(sni_owned.as_deref())
+                    let (cfg, policy_hash, is_asked) = if let Some(ph) = per_host_tls {
+                        let host = ph.lookup_ref(sni_owned.as_deref());
+                        let is_asked = host.client_auth.asks_for_certificate();
+                        (Arc::clone(&host.config), host.policy_hash, is_asked)
                     } else {
-                        (fallback_cfg, handshake_mtls_policy)
+                        (fallback_cfg, handshake_mtls_policy, asks_for_certificate)
                     };
                     let mut tls_s = start.into_stream(cfg).await?;
                     // Defense in depth: never route HTTP traffic if acme-tls/1 was ever negotiated.
@@ -2281,17 +2326,18 @@ async fn serve_stream_with_tls_inner<S>(
                         let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls_s).await;
                         return Ok(None);
                     }
-                    Ok(Some((tls_s, policy_hash)))
+                    Ok(Some((tls_s, policy_hash, is_asked)))
                 };
                 tokio::select! {
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
-                        Ok(Ok(Some((s, policy_hash)))) => {
+                        Ok(Ok(Some((s, policy_hash, is_asked)))) => {
                             let st = holder.load();
                             if st.config.server.metrics_enabled {
                                 st.metrics.record_tls_handshake(true);
                             }
                             handshake_mtls_policy = policy_hash;
+                            asks_for_certificate = is_asked;
                             s
                         }
                         Ok(Ok(None)) => return,
@@ -2347,6 +2393,29 @@ async fn serve_stream_with_tls_inner<S>(
         };
         #[cfg(feature = "pangolin")]
         let negotiated_sni: Option<Arc<str>> = tls_stream.get_ref().1.server_name().map(Arc::from);
+        let _open_connection = if asks_for_certificate {
+            let (stream, tls) = tls_stream.get_ref();
+            #[cfg(feature = "pangolin")]
+            let (name, policy) = match handshake_listener_mtls_policy {
+                0 => (negotiated_sni.clone(), handshake_mtls_policy),
+                policy => (None, policy),
+            };
+            #[cfg(not(feature = "pangolin"))]
+            let (name, policy) = (None, handshake_listener_mtls_policy);
+            let Some(guard) = add_client_connection(
+                &holder,
+                ConnectionHandle::tcp(stream.client_socket()),
+                peer_addr,
+                name,
+                tls.peer_certificates().unwrap_or_default().into(),
+                policy,
+            ) else {
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let client_cert = tls_stream
             .get_ref()
             .1

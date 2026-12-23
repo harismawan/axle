@@ -392,6 +392,12 @@ pub struct L4Manager {
     udp_unverified_sem: Arc<Semaphore>,
     tcp: Mutex<HashMap<SocketAddr, RunningTcpPort>>,
     udp: Mutex<HashMap<SocketAddr, RunningUdpPort>>,
+    /// Counts the changes of `tcp`.
+    #[cfg(feature = "pangolin")]
+    tcp_changes: AtomicU64,
+    /// TLS generation and `tcp_changes` for which client certificates have been checked.
+    #[cfg(feature = "pangolin")]
+    checked_client_auth: Mutex<Option<(u64, u64)>>,
 }
 
 /// Many ports may share one long server list, so only its start is logged for each of them.
@@ -486,7 +492,45 @@ impl L4Manager {
             udp_unverified_sem: Arc::new(Semaphore::new((max_udp / 2).max(1))),
             tcp: Mutex::new(HashMap::new()),
             udp: Mutex::new(HashMap::new()),
+            #[cfg(feature = "pangolin")]
+            tcp_changes: AtomicU64::new(0),
+            #[cfg(feature = "pangolin")]
+            checked_client_auth: Mutex::new(None),
         }
+    }
+
+    /// Close TCP tunnels whose client certificate is no longer accepted, if the client CAs or the
+    /// routes have changed since the last call. May read local CA files, so call it where blocking is
+    /// allowed.
+    #[cfg(feature = "pangolin")]
+    pub fn check_client_certificates(&self) {
+        let tls_gen = self.runtime.tls_gen.as_ref();
+        let mut checked = self.checked_client_auth.lock();
+        let current = (
+            tls_gen.map_or(0, |tls_gen| tls_gen.load(Ordering::Acquire)),
+            self.tcp_changes.load(Ordering::Acquire),
+        );
+        if *checked == Some(current) {
+            return;
+        }
+        let targets: Vec<_> = {
+            let tcp = self.tcp.lock();
+            tcp.values().map(|port| port.targets.load_full()).collect()
+        };
+        let policies: HashMap<String, _> = targets
+            .iter()
+            .flat_map(|targets| &targets.routes)
+            .filter_map(|route| {
+                let policy = route.client_auth_policy(&self.runtime, current.0)?;
+                Some((route.router_name.clone(), policy))
+            })
+            .collect();
+        // A tunnel of a router that is gone stays open, whatever its TLS options were.
+        self.runtime.client_connections.set_policies(move |router| {
+            let policy = router.and_then(|router| policies.get(router));
+            policy.cloned().unwrap_or_default()
+        });
+        *checked = Some(current);
     }
 
     /// Attach to pre-existing thread-per-core worker runtimes (e.g. `run_server_thread_per_core`'s
@@ -673,6 +717,8 @@ impl L4Manager {
         // 1. Reconcile TCP listeners
         {
             let mut map = self.tcp.lock();
+            #[cfg(feature = "pangolin")]
+            self.tcp_changes.fetch_add(1, Ordering::AcqRel);
             if self.shutting_down.load(Ordering::Acquire) {
                 return;
             }
