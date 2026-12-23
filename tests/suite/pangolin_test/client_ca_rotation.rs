@@ -1462,6 +1462,41 @@ async fn a_reload_that_changes_client_cas_applies_to_connections_at_once() {
     assert!(applied.elapsed() < interval / 2, "{:?}", applied.elapsed());
 }
 
+/// Nothing but `tls.options.default` changes, which the TCP router does not even mention.
+#[tokio::test]
+async fn changed_default_options_apply_to_open_tunnels() {
+    let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
+    let gw = Gateway::start("default_options", "default", &old_ca).await;
+    let (old, new) = (gw.client(&old_ca, &[]), gw.client(&new_ca, &[]));
+    gw.use_live_backend(&old).await;
+    gw.edit_dynamic_config(|dynamic| {
+        dynamic["tcp"]["routers"]["r"]["tls"] = serde_json::json!({});
+    });
+    let new_path = gw.dir.join("new-ca.pem");
+    std::fs::write(&new_path, &new_ca.pem).unwrap();
+    let use_cas = |cas: &[&PathBuf]| {
+        gw.edit_dynamic_config(|dynamic| {
+            dynamic["tls"]["options"]["default"]["clientAuth"]["caFiles"] = serde_json::json!(cas);
+        });
+    };
+    use_cas(&[&gw.http_ca, &new_path]);
+    let is_accepted =
+        async |client: &TlsConnector| connect_and_use(client, gw.tcp_port).await.is_ok();
+    eventually!(
+        is_accepted(&new).await,
+        "the route uses the default options"
+    );
+    let open = async |client: &TlsConnector| {
+        let stream = connect(client, gw.tcp_port).await.unwrap();
+        [("TCP tunnel", Live::Tunnel(Box::new(stream)))]
+    };
+    let (mut revoked, mut kept) = (open(&old).await, open(&new).await);
+    assert!(all_open(&mut revoked).await && all_open(&mut kept).await);
+    use_cas(&[&new_path]);
+    eventually!(all_closed(&mut revoked).await, "revoked ones are closed");
+    assert!(all_open(&mut kept).await && !is_accepted(&old).await);
+}
+
 /// The certificate is not sent again when a TLS session is resumed.
 #[tokio::test]
 async fn resumed_sessions_are_revoked_as_well() {
