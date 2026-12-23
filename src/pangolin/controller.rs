@@ -2522,6 +2522,24 @@ mod tests {
     }
 
     #[test]
+    fn errors_of_a_dynamic_configuration_directory_keep_their_kind() {
+        let missing = std::env::temp_dir().join(format!("axle_missing_{}", std::process::id()));
+        let kind = |depth: usize| {
+            let list = {
+                let missing = missing.clone();
+                move |progress: &storage::Progress| {
+                    let mut out = Vec::new();
+                    collect_yaml_files_recursive(&missing, "", depth, &mut out, progress)
+                }
+            };
+            storage::with_timeout(&missing, list).unwrap_err().kind()
+        };
+        assert_eq!(kind(0), std::io::ErrorKind::NotFound);
+        let too_deep = kind(MAX_DYNAMIC_DIR_DEPTH + 1);
+        assert_eq!(too_deep, std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn reads_directory_recursively_in_deterministic_lexical_order() {
         let tmp = std::env::temp_dir().join(format!(
             "axle_pangolin_dir_test_{}_{}",
