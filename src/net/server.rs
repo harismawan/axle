@@ -922,7 +922,9 @@ pub fn reload_state_from_file_with_tls(
     tls_holder: Option<&ArcSwap<Option<TlsAcceptor>>>,
     path: &Path,
 ) -> Result<Vec<&'static str>, crate::config::ConfigError> {
-    crate::core::storage::pass(|| {
+    // Files that were blocked before may only have to be tried again. Nobody else does that here.
+    const PATIENCE: Duration = Duration::from_secs(2);
+    crate::core::storage::retry_for(PATIENCE, || {
         let new_cfg = GatewayConfig::from_file(path)?;
         reload_state_from_config_with_tls(holder, tls_holder, &new_cfg)
     })

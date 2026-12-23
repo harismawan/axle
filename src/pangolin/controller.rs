@@ -669,7 +669,7 @@ pub fn spawn_pangolin_reconciler(
                 continue;
             }
             if let Some((held, waits_for)) = &held {
-                if *held == current && waits_for.iter().any(|path| storage::is_blocked(path)) {
+                if *held == current && storage::are_blocked(waits_for) {
                     keep_running("");
                     continue;
                 }
@@ -748,10 +748,12 @@ pub fn spawn_pangolin_reconciler(
             if !reads.blocked.is_empty() {
                 // Routers that need these files would fail. Files that no router uses are not read
                 // here, and neither are server certificates and client CAs.
-                warn!(
-                    files = ?reads.blocked,
-                    "keeping the running Pangolin configuration until the storage of these files answers"
-                );
+                if held.as_ref().is_none_or(|(held, _)| *held != current) {
+                    warn!(
+                        files = ?reads.blocked,
+                        "keeping the running Pangolin configuration until the storage of these files answers"
+                    );
+                }
                 held = Some((current, reads.blocked));
                 keep_running("");
                 continue;
@@ -960,19 +962,14 @@ pub fn read_dynamic_config_source(
 ) -> Result<Vec<(String, ZeroizingBytes)>, String> {
     let owned_path = path.to_path_buf();
     let list = move |progress: &storage::Progress| {
-        let failed = std::io::Error::other::<String>;
         let path = &*owned_path;
-        let meta = std::fs::metadata(path).map_err(|e| {
-            failed(format!(
-                "failed to stat dynamic config '{}': {e}",
-                path.display()
-            ))
-        })?;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| described(e, "failed to stat dynamic config", path))?;
         if !meta.is_dir() {
             return Ok(None);
         }
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        collect_yaml_files_recursive(path, "", 0, &mut entries, progress).map_err(failed)?;
+        collect_yaml_files_recursive(path, "", 0, &mut entries, progress)?;
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Some(entries))
     };
@@ -1015,24 +1012,30 @@ fn is_yaml_filename(name: &str) -> bool {
     lower.ends_with(".yml") || lower.ends_with(".yaml")
 }
 
+/// The same kind of error with a better message.
+fn described(e: std::io::Error, what: &str, path: &std::path::Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{what} '{}': {e}", path.display()))
+}
+
 fn collect_yaml_files_recursive(
     dir: &std::path::Path,
     rel_prefix: &str,
     depth: usize,
     out: &mut Vec<(String, PathBuf)>,
     progress: &storage::Progress,
-) -> Result<(), String> {
+) -> std::io::Result<()> {
+    let too_much = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
     if depth > MAX_DYNAMIC_DIR_DEPTH {
-        return Err(format!(
+        return Err(too_much(format!(
             "dynamic config directory exceeds maximum recursion depth ({MAX_DYNAMIC_DIR_DEPTH})"
-        ));
+        )));
     }
-    let read_dir = std::fs::read_dir(dir)
-        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    let read_dir =
+        std::fs::read_dir(dir).map_err(|e| described(e, "failed to read directory", dir))?;
     let mut children: Vec<std::fs::DirEntry> = Vec::new();
     for entry_res in read_dir {
-        let entry = entry_res
-            .map_err(|e| format!("failed to read directory entry in '{}': {e}", dir.display()))?;
+        let entry =
+            entry_res.map_err(|e| described(e, "failed to read directory entry in", dir))?;
         children.push(entry);
         progress.step();
     }
@@ -1054,15 +1057,15 @@ fn collect_yaml_files_recursive(
         };
         let ft = entry
             .file_type()
-            .map_err(|e| format!("failed to inspect entry '{}': {e}", entry.path().display()))?;
+            .map_err(|e| described(e, "failed to inspect entry", &entry.path()))?;
         if ft.is_dir() {
             // Only recurse into real directories (not symlink directories) to avoid symlink cycles.
             collect_yaml_files_recursive(&entry.path(), &rel, depth + 1, out, progress)?;
         } else if is_yaml_filename(name) {
             if out.len() >= MAX_DYNAMIC_DIR_FILES {
-                return Err(format!(
+                return Err(too_much(format!(
                     "dynamic config directory exceeds maximum file count ({MAX_DYNAMIC_DIR_FILES})"
-                ));
+                )));
             }
             out.push((rel, entry.path()));
         }
@@ -1934,6 +1937,63 @@ mod tests {
         }
     }
 
+    /// Nothing but loading the configuration reads the contents of the database, or the key while the
+    /// certificate cannot be read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_configuration_is_applied_when_attempts_have_ended_with_errors() {
+        let files = Files::new("held_errors");
+        files.write("geo", "x");
+        files.write("cert", new_ca());
+        files.write("key", "x");
+        let dynamic = |used: &str| {
+            let mut services = services();
+            services["mtls"] = json!({ "loadBalancer": {
+                "serversTransport": "mtls", "servers": [{ "url": "https://127.0.0.1:9" }]
+            } });
+            let (service, middlewares) = match used {
+                "geo" => ("s", vec!["geo"]),
+                "key" => ("mtls", vec![]),
+                _ => ("s", vec![]),
+            };
+            json!({ "http": {
+                "routers": { format!("uses-{used}"): {
+                    "rule": "Host(`a.example.com`)", "service": service,
+                    "middlewares": middlewares, "entryPoints": ["websecure"]
+                } },
+                "middlewares": { "geo": { "plugin": { "geoblock": {
+                    "enabled": true, "countries": ["DE"], "databaseFilePath": files.path("geo")
+                } } } },
+                "serversTransports": { "mtls": { "certificates": [{
+                    "certFile": files.path("cert"), "keyFile": files.path("key")
+                }] } },
+                "services": services
+            } })
+            .to_string()
+        };
+        let configs = ["geo", "key"].map(|used| (used, dynamic(used)));
+        let unused = dynamic("");
+        files.write("dynamic.yml", &unused);
+        let gw = Gateway::start(files).await;
+        gw.gets_router("p1@http").await;
+        for (used, config) in configs {
+            for is_hanging in [false, true] {
+                let failing = hold::unreachable(&gw.files.path(used));
+                let held = is_hanging.then(|| gw.files.hold(used));
+                gw.files.write("dynamic.yml", &config);
+                gw.polls_again().await;
+                assert!(!gw.has_router(&format!("uses-{used}@file")), "{used}");
+                // The attempts that hang end with an error, and so do others after them.
+                drop(held);
+                gw.polls_again().await;
+                assert!(!gw.has_router(&format!("uses-{used}@file")), "{used}");
+                drop(failing);
+                gw.gets_router(&format!("uses-{used}@file")).await;
+                gw.files.write("dynamic.yml", &unused);
+                gw.gets_router("uses-@file").await;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_without_answering_storage_is_made_up_for() {
         let files = Files::new("start");
@@ -1974,9 +2034,8 @@ mod tests {
         let blocked = load_file_config(&cfg, Some(&running)).await;
         assert!(Arc::ptr_eq(&blocked.unwrap().unwrap(), &running));
         drop(held);
-        while files.blocked_threads() > 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let path = [files.path("dynamic.yml")];
+        eventually("it answers", || !storage::are_blocked(&path)).await;
         assert!(matches!(load_file_config(&cfg, None).await, Ok(Some(_))));
         let _ = std::fs::remove_dir_all(&files.0);
     }
@@ -2124,7 +2183,8 @@ mod tests {
             eventually("all are blocked", all_blocked).await;
             gw.polls_again().await;
             drop(held);
-            eventually("no thread is left", || gw.files.blocked_threads() == 0).await;
+            let paths = FILES.map(|name| gw.files.path(name));
+            eventually("all answer", || !storage::are_blocked(&paths)).await;
             gw.polls_again().await;
             let after = in_use();
             assert!(Arc::ptr_eq(&before.0, &after.0), "{condition}");

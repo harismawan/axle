@@ -125,7 +125,7 @@ impl AcmeStorage {
         let certs_dir = dir.join("certs");
         let create = {
             let certs_dir = certs_dir.clone();
-            move |_: &Progress| fs::create_dir_all(certs_dir)
+            move |_: &Progress| fs::create_dir_all(&certs_dir)
         };
         storage::with_timeout(&certs_dir, create)?;
         Ok(Self { dir })
@@ -318,7 +318,7 @@ impl AcmeStorage {
         let list = {
             let certs_dir = certs_dir.clone();
             move |progress: &Progress| {
-                let entries = fs::read_dir(certs_dir)?.flatten();
+                let entries = fs::read_dir(&certs_dir)?.flatten();
                 let paths = entries.inspect(|_| progress.step()).map(|e| e.path());
                 Ok(paths.collect::<Vec<_>>())
             }
