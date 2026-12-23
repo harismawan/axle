@@ -1837,6 +1837,15 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        // Without anything to import, only loading reads the stored one.
+        std::fs::remove_file(dir.join("acme.json")).unwrap();
+        let held = crate::core::storage::hold::hold(&bundle);
+        assert!(start().is_err());
+        drop(held);
+        while crate::core::storage::hold::blocked_threads(&dir) > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(dir.join("acme.json"), traefik.to_string()).unwrap();
         let manager = start().unwrap();
         let expiries: Vec<u64> = manager
             .certs

@@ -1849,4 +1849,21 @@ async fn upstream_client_certificates_stay_in_use_while_their_files_are_replaced
     std::fs::write(&paths[0], &new.0).unwrap();
     std::fs::write(&paths[1], &new.1).unwrap();
     eventually!(used().await == [Some("new"); 2], "new certificate in use");
+
+    // Once the configuration has done without the certificate, it is not there to go on with.
+    let set_certificates = |certificates: serde_json::Value| {
+        gw.edit_dynamic_config(|dynamic| {
+            dynamic["http"]["serversTransports"]["up"]["certificates"] = certificates.clone();
+            dynamic["tcp"]["serversTransports"]["up"]["tls"]["certificates"] = certificates;
+        });
+    };
+    let status = async || {
+        let mut stream = connect(&client, gw.https_port).await.unwrap();
+        get(&mut stream).await.unwrap_or_default()
+    };
+    set_certificates(serde_json::json!([]));
+    eventually!(status().await.contains("502"), "refused by the upstream");
+    std::fs::write(&paths[1], &old.1).unwrap();
+    set_certificates(serde_json::json!([{ "certFile": paths[0], "keyFile": paths[1] }]));
+    eventually!(status().await.contains("503"), "there is no usable one");
 }

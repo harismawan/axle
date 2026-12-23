@@ -2751,6 +2751,8 @@ mod tests {
             let running = state.load_full();
             let held = hold::hold(path(name).as_ref());
             assert!(!reload(), "{name}");
+            let is_valid = crate::config::GatewayConfig::from_file(&config_path).is_ok();
+            assert_eq!(is_valid, name.starts_with("tls/"), "{name}");
             assert!(Arc::ptr_eq(&running, &state.load_full()), "{name}");
             drop(held);
             while hold::blocked_threads(&dir) > 0 {
