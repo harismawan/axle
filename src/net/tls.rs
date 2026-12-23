@@ -66,7 +66,9 @@ pub(crate) fn read_bounded_private_key_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(meta) = std::fs::metadata(path) {
+        let owned_path = path.to_path_buf();
+        let metadata = move || std::fs::metadata(owned_path);
+        if let Ok(Ok(meta)) = crate::core::storage::with_timeout(path, metadata) {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 tracing::warn!(
@@ -827,31 +829,44 @@ pub fn build_tls_acceptor_with_resolver(
 /// the verifiers built after it always see the same contents.
 #[derive(Default)]
 #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
-pub(crate) struct ClientCaFiles(std::cell::RefCell<HashMap<String, CaFileContents>>);
+pub(crate) struct ClientCaFiles {
+    read: std::cell::RefCell<HashMap<String, CaFileContents>>,
+    /// Used for files whose storage does not answer.
+    last_known: HashMap<String, Arc<Vec<u8>>>,
+}
 
 type CaFileContents = Result<Arc<Vec<u8>>, String>;
 
 #[cfg(feature = "pangolin")]
 impl ClientCaFiles {
+    /// Read the files again, but go on with `last_known` contents where the storage does not answer.
+    pub(crate) fn with_last_known(last_known: HashMap<String, Arc<Vec<u8>>>) -> Self {
+        Self {
+            read: Default::default(),
+            last_known,
+        }
+    }
+
     fn read(&self, path: &str) -> CaFileContents {
-        if let Some(contents) = self.0.borrow().get(path) {
+        if let Some(contents) = self.read.borrow().get(path) {
             return contents.clone();
         }
-        let contents = read_bounded_tls_file(path, "mTLS CA file", MAX_TLS_FILE_BYTES)
-            .map(Arc::new)
-            .map_err(|e| e.to_string());
-        self.0
+        let contents = match read_bounded_tls_file(path, "mTLS CA file", MAX_TLS_FILE_BYTES) {
+            Ok(contents) => Ok(Arc::new(contents)),
+            Err(e) => match self.last_known.get(path) {
+                Some(contents) if e.kind() == io::ErrorKind::TimedOut => Ok(Arc::clone(contents)),
+                _ => Err(e.to_string()),
+            },
+        };
+        self.read
             .borrow_mut()
             .insert(path.to_string(), contents.clone());
         contents
     }
 
-    /// Digest of a file's contents, `None` when it cannot be read.
-    pub(crate) fn digest(&self, path: &str) -> Option<[u8; 32]> {
-        use sha2::{Digest as _, Sha256};
-        self.read(path)
-            .ok()
-            .map(|bytes| Sha256::digest(&*bytes).into())
+    /// A file's contents, `None` when it cannot be read.
+    pub(crate) fn contents(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.read(path).ok()
     }
 }
 
@@ -1915,6 +1930,7 @@ impl CaVerifierCell {
             return current.clone();
         }
         let ca_files = ClientCaFiles::default();
+        let stalls = crate::core::storage::stalls();
         let (verifier, policy_hash, retry_at): (SharedClientCertVerifier, _, _) =
             match load_client_ca_verifier(ca_entries, require, &ca_files) {
                 Ok((verifier, policy_hash)) => (verifier, policy_hash, None),
@@ -1931,11 +1947,17 @@ impl CaVerifierCell {
                         .iter()
                         .any(|entry| !is_inline_pem(entry))
                         .then(|| Instant::now() + CLIENT_CA_RETRY_INTERVAL);
-                    (
-                        Arc::new(RejectAllClientCertVerifier),
-                        REJECT_ALL_MTLS_POLICY_HASH,
-                        retry_at,
-                    )
+                    match loaded.take() {
+                        // Says nothing about the file, so go on with what it was.
+                        Some(last) if crate::core::storage::stalls() != stalls => {
+                            (last.verifier, last.policy_hash, retry_at)
+                        }
+                        _ => (
+                            Arc::new(RejectAllClientCertVerifier),
+                            REJECT_ALL_MTLS_POLICY_HASH,
+                            retry_at,
+                        ),
+                    }
                 }
             };
         loaded
@@ -2645,12 +2667,12 @@ mod tests {
         let entry = path.to_str().unwrap().to_string();
         std::fs::write(&path, make_self_signed("ca.example.com").0).unwrap();
         let files = ClientCaFiles::default();
-        assert!(files.digest(&entry).is_some());
+        assert!(files.contents(&entry).is_some());
         std::fs::remove_file(&path).unwrap();
         assert!(load_client_ca_verifier(std::slice::from_ref(&entry), true, &files).is_ok());
 
         let files = ClientCaFiles::default();
-        assert!(files.digest(&entry).is_none());
+        assert!(files.contents(&entry).is_none());
         std::fs::write(&path, make_self_signed("ca.example.com").0).unwrap();
         assert!(load_client_ca_verifier(std::slice::from_ref(&entry), true, &files).is_err());
         let _ = std::fs::remove_file(&path);

@@ -71,7 +71,24 @@ pub(crate) fn safe_yaml_options() -> serde_saphyr::Options {
 /// Open and read a regular file up to `max_bytes` using `O_NONBLOCK` on Unix (preventing hangs
 /// on FIFOs or device nodes like `/dev/zero`). When `follow_symlinks` is `false`, `O_NOFOLLOW`
 /// is also set on Unix so symlink targets are rejected immediately.
+///
+/// Fails if the storage does not answer, see [`with_timeout`](crate::core::storage::with_timeout).
 pub(crate) fn read_bounded_regular_file(
+    path: &Path,
+    label: &str,
+    max_bytes: u64,
+    follow_symlinks: bool,
+) -> io::Result<Vec<u8>> {
+    let (owned_path, owned_label) = (path.to_path_buf(), label.to_string());
+    let read = move || {
+        read_regular_file(&owned_path, &owned_label, max_bytes, follow_symlinks)
+            .map(ZeroizingBytes::new)
+    };
+    let mut contents = crate::core::storage::with_timeout(path, read)??;
+    Ok(std::mem::take(&mut contents.0))
+}
+
+fn read_regular_file(
     path: &Path,
     label: &str,
     max_bytes: u64,

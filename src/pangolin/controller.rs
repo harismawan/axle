@@ -7,6 +7,7 @@
 use crate::acme::challenge::AcmeChallengeStore;
 use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
 use crate::config::{ServerConfig, TracingConfig};
+use crate::core::storage;
 use crate::net::client_auth::ClientConnections;
 use crate::pangolin::access_log::format_rfc3339_utc_nanos;
 use crate::pangolin::traefik_api::{TraefikApiRuntimeMeta, TraefikApiSnapshot};
@@ -30,6 +31,7 @@ use arc_swap::ArcSwap;
 use http::header::{HeaderValue, AUTHORIZATION};
 use http::{Method, Request};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -324,9 +326,12 @@ pub fn spawn_pangolin_reconciler(
                 None
             }
         });
+    let initial_file_digest = digest_of_files(initial_files.as_deref());
+    let mut has_file_cfg = initial_files.is_some();
     let initial_file_cfg = match build_file_provider_config(&cfg, initial_files.as_deref()) {
         Ok(c) => c,
         Err(e) => {
+            has_file_cfg = false;
             warn!(error = %e, "initial static dynamic_config invalid; starting with synthesized defaults only");
             build_file_provider_config(&cfg, None).unwrap_or_default()
         }
@@ -513,6 +518,10 @@ pub fn spawn_pangolin_reconciler(
         let mut last_crowdsecs = initial_crowdsecs;
         let mut last_geoblocks = initial_geoblocks;
         let mut last_watched_files = initial_watched_files;
+        let mut last_digests: HashMap<WatchedLocalFile, Option<[u8; 32]>> = HashMap::new();
+        // The `@file` configuration in use and the digest of its files, for when their storage does
+        // not answer. `None` if they were never read.
+        let mut last_file_cfg = has_file_cfg.then_some((initial_file_cfg, initial_file_digest));
         let mut interval = tokio::time::interval(poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -560,15 +569,25 @@ pub fn spawn_pangolin_reconciler(
 
             // Read dynamic_config file OR directory once off the event loop (no TOCTOU double-read).
             // On transient read errors of any file (e.g. non-atomic editor save), keep the previous
-            // live snapshot instead of wiping `@file` dashboard/mTLS/L4/middleware state.
+            // live snapshot instead of wiping `@file` dashboard/mTLS/L4/middleware state. If the
+            // storage does not answer, the polled configuration is applied with the `@file` one in use.
+            let mut file_cfg_in_use = None;
             let static_files: Option<Vec<(String, ZeroizingBytes)>> = match &cfg.dynamic_config_path
             {
                 Some(path) => {
                     let p = path.clone();
-                    match tokio::task::spawn_blocking(move || read_dynamic_config_source(&p)).await
-                    {
-                        Ok(Ok(files)) => Some(files),
-                        Ok(Err(e)) => {
+                    let read = move || {
+                        let stalls = storage::stalls();
+                        let files = read_dynamic_config_source(&p);
+                        (files, storage::stalls() != stalls)
+                    };
+                    match tokio::task::spawn_blocking(read).await {
+                        Ok((Ok(files), _)) => Some(files),
+                        Ok((Err(_), true)) if last_file_cfg.is_some() => {
+                            file_cfg_in_use = last_file_cfg.clone();
+                            None
+                        }
+                        Ok((Err(e), _)) => {
                             worker_state
                                 .load()
                                 .metrics
@@ -602,35 +621,53 @@ pub fn spawn_pangolin_reconciler(
             // Hash any local `@file`-referenced files (CrowdSec API key/templates/CA, htpasswd
             // usersFile, TLS cert/key files) via bounded regular-file reads and GeoBlock `.mmdb`
             // file stamps into the config digest so rotations hot-reload without `/dev/zero` hangs or OOM.
-            let watched_file_digests = if last_watched_files.is_empty() {
-                Vec::new()
-            } else {
-                let entries = last_watched_files.clone();
-                tokio::task::spawn_blocking(move || {
-                    entries
-                        .iter()
-                        .map(WatchedLocalFile::digest)
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default()
+            let entries = last_watched_files.clone();
+            let digest_all = move || {
+                let digest = |file: WatchedLocalFile| {
+                    let stalls = storage::stalls();
+                    let digest = file.digest();
+                    let is_stalled = storage::stalls() != stalls;
+                    (file, digest, is_stalled)
+                };
+                entries.into_iter().map(digest).collect::<Vec<_>>()
             };
-
-            let mut hasher = Sha256::new();
-            if let Some(ref files) = static_files {
-                for (rel_path, bytes) in files {
-                    hasher.update(rel_path.as_bytes());
-                    hasher.update(b"\x00");
-                    hasher.update(bytes);
-                    hasher.update(b"\x00");
+            let Ok(mut watched_files) = tokio::task::spawn_blocking(digest_all).await else {
+                continue;
+            };
+            let mut can_reload = true;
+            for (file, digest, is_stalled) in &mut watched_files {
+                if *is_stalled {
+                    *digest = last_digests.get(file).copied().flatten();
+                    // These have their own way to go on without the file.
+                    can_reload &= matches!(file, WatchedLocalFile::ServerTls(_));
                 }
             }
-            hasher.update(b"\x00");
+            if !can_reload {
+                // Translating the configuration would read these files, and whatever needs them would
+                // fail. So everything stays as it is, until the storage answers.
+                worker_state
+                    .load()
+                    .metrics
+                    .record_controller_reconcile("pangolin", false);
+                worker_l4.reconcile(&last_l4_state);
+                continue;
+            }
+            last_digests = watched_files
+                .into_iter()
+                .map(|(file, digest, _)| (file, digest))
+                .collect();
+
+            let file_digest = match &file_cfg_in_use {
+                Some((_, digest)) => *digest,
+                None => digest_of_files(static_files.as_deref()),
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(file_digest);
             hasher.update(&polled_bytes);
-            for wf in &watched_file_digests {
+            for file in &last_watched_files {
                 hasher.update(b"\x00");
-                if let Some(bytes) = wf {
-                    hasher.update(bytes);
+                if let Some(digest) = last_digests.get(file).copied().flatten() {
+                    hasher.update(digest);
                 }
             }
             let digest: [u8; 32] = hasher.finalize().into();
@@ -667,7 +704,11 @@ pub fn spawn_pangolin_reconciler(
                 }
             };
 
-            let file_cfg = match build_file_provider_config(&cfg, static_files.as_deref()) {
+            let file_cfg = match file_cfg_in_use {
+                Some((in_use, _)) => Ok(in_use),
+                None => build_file_provider_config(&cfg, static_files.as_deref()),
+            };
+            let file_cfg = match file_cfg {
                 Ok(c) => c,
                 Err(e) => {
                     worker_state
@@ -687,19 +728,29 @@ pub fn spawn_pangolin_reconciler(
             let prev_gb_clone = last_geoblocks.clone();
             let opts_clone = translator_opts.clone();
             let kept_state = Arc::clone(&kept_state);
-            let translated = match tokio::task::spawn_blocking(move || {
-                translate_pangolin_configs_with_state(
+            let translate = move || {
+                let stalls = storage::stalls();
+                let translated = translate_pangolin_configs_with_state(
                     &file_cfg,
                     &http_cfg,
                     &opts_clone,
                     Some(&prev_cs_clone),
                     Some(&prev_gb_clone),
                     &kept_state,
-                )
-            })
-            .await
-            {
-                Ok(t) => t,
+                );
+                (translated, file_cfg, storage::stalls() != stalls)
+            };
+            let (translated, file_cfg) = match tokio::task::spawn_blocking(translate).await {
+                Ok((_, _, true)) => {
+                    // Something in it failed only because of the storage.
+                    worker_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("pangolin", false);
+                    worker_l4.reconcile(&last_l4_state);
+                    continue;
+                }
+                Ok((translated, file_cfg, false)) => (translated, file_cfg),
                 Err(e) => {
                     worker_state
                         .load()
@@ -726,18 +777,28 @@ pub fn spawn_pangolin_reconciler(
             let challenges_bg = Arc::clone(&worker_challenges);
             let per_host_bg = Arc::clone(&per_host_tls_holder);
             let compile_res = tokio::task::spawn_blocking(move || {
-                GatewayState::from_pangolin(
+                let stalls = storage::stalls();
+                let state = GatewayState::from_pangolin(
                     &gateway_config,
                     pangolin_extras,
                     route_specs,
                     Some(&prev),
                     Some(challenges_bg),
                     Some(per_host_bg),
-                )
+                );
+                (state, storage::stalls() != stalls)
             })
             .await;
             let compile_res = match compile_res {
-                Ok(r) => r,
+                Ok((_, true)) => {
+                    worker_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("pangolin", false);
+                    worker_l4.reconcile(&last_l4_state);
+                    continue;
+                }
+                Ok((state, false)) => state,
                 Err(join_err) => {
                     worker_state
                         .load()
@@ -794,6 +855,7 @@ pub fn spawn_pangolin_reconciler(
                     last_crowdsecs = translated.compiled_crowdsecs;
                     last_geoblocks = translated.compiled_geoblocks;
                     last_watched_files = next_watched_files;
+                    last_file_cfg = Some((file_cfg, file_digest));
                     worker_state.store(Arc::new(next_state));
                     worker_api_snapshot.store(Arc::new(next_api_snapshot));
                     if metrics_ref.has_traefik_metrics() {
@@ -835,19 +897,37 @@ pub fn spawn_pangolin_reconciler(
     })
 }
 
+fn digest_of_files(files: Option<&[(String, ZeroizingBytes)]>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for (rel_path, contents) in files.unwrap_or_default() {
+        hasher.update((rel_path.len() as u64).to_be_bytes());
+        hasher.update(rel_path.as_bytes());
+        hasher.update((contents.len() as u64).to_be_bytes());
+        hasher.update(contents);
+    }
+    hasher.finalize().into()
+}
+
 /// Read `--dynamic-config` whether it points to a single YAML file or a directory of
 /// `.yml`/`.yaml` files (recursively bounded by depth, file count, and byte size, sorted
 /// deterministically by normalized relative path). The contents are cleared when dropped.
 pub fn read_dynamic_config_source(
     path: &std::path::Path,
 ) -> Result<Vec<(String, ZeroizingBytes)>, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("failed to stat dynamic config '{}': {e}", path.display()))?;
-    if meta.is_dir() {
+    let owned_path = path.to_path_buf();
+    let list = move || {
+        let path = &*owned_path;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("failed to stat dynamic config '{}': {e}", path.display()))?;
+        if !meta.is_dir() {
+            return Ok(None);
+        }
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
         collect_yaml_files_recursive(path, "", 0, &mut entries)?;
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-
+        Ok::<_, String>(Some(entries))
+    };
+    if let Some(entries) = storage::with_timeout(path, list).map_err(|e| e.to_string())?? {
         let mut total_bytes = 0usize;
         let mut out = Vec::with_capacity(entries.len());
         for (rel_path, full_path) in entries {
@@ -1030,8 +1110,10 @@ async fn fetch_pangolin_config(
     Ok(body.to_vec())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum WatchedLocalFile {
+    /// Server certificates and keys, and client CAs, which `AcmeManager` reads.
+    ServerTls(PathBuf),
     BoundedContent(PathBuf, u64),
     MetadataStamp(PathBuf),
 }
@@ -1040,23 +1122,18 @@ impl WatchedLocalFile {
     /// Digest of the current contents, `None` if the file cannot be read. The files may hold private
     /// keys, so the contents are cleared here and never leave this function.
     fn digest(&self) -> Option<[u8; 32]> {
-        match self {
-            Self::BoundedContent(path, max_bytes) => {
-                let contents = crate::util::read_bounded_regular_file(
-                    path,
-                    "watched local file",
-                    *max_bytes,
-                    true,
-                )
-                .map(crate::util::ZeroizingBytes::new)
-                .ok()?;
-                Some(Sha256::digest(&*contents).into())
-            }
+        let (path, max_bytes) = match self {
+            Self::BoundedContent(path, max_bytes) => (path, *max_bytes),
+            Self::ServerTls(path) => (path, crate::tls::MAX_TLS_FILE_BYTES as u64),
             Self::MetadataStamp(path) => {
                 let stamp = crate::middleware::geoblock::current_file_stamp(path)?;
-                Some(Sha256::digest(format!("{stamp:?}")).into())
+                return Some(Sha256::digest(format!("{stamp:?}")).into());
             }
-        }
+        };
+        let label = "watched local file";
+        let contents = crate::util::read_bounded_regular_file(path, label, max_bytes, true);
+        let contents = contents.map(ZeroizingBytes::new).ok()?;
+        Some(Sha256::digest(&*contents).into())
     }
 }
 
@@ -1140,16 +1217,10 @@ fn collect_watched_local_files(
             let cf = cf.trim();
             let kf = kf.trim();
             if !cf.is_empty() {
-                set.insert(WatchedLocalFile::BoundedContent(
-                    PathBuf::from(cf),
-                    crate::tls::MAX_TLS_FILE_BYTES as u64,
-                ));
+                set.insert(WatchedLocalFile::ServerTls(PathBuf::from(cf)));
             }
             if !kf.is_empty() {
-                set.insert(WatchedLocalFile::BoundedContent(
-                    PathBuf::from(kf),
-                    crate::tls::MAX_TLS_FILE_BYTES as u64,
-                ));
+                set.insert(WatchedLocalFile::ServerTls(PathBuf::from(kf)));
             }
         };
         for cert in &tls.certificates {
@@ -1165,10 +1236,7 @@ fn collect_watched_local_files(
                 for entry in &ca.ca_files {
                     let trimmed = entry.trim();
                     if !trimmed.is_empty() && !trimmed.contains("-----BEGIN ") {
-                        set.insert(WatchedLocalFile::BoundedContent(
-                            PathBuf::from(trimmed),
-                            crate::tls::MAX_TLS_FILE_BYTES as u64,
-                        ));
+                        set.insert(WatchedLocalFile::ServerTls(PathBuf::from(trimmed)));
                     }
                 }
             }
@@ -1205,6 +1273,224 @@ fn collect_watched_local_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::storage::hold;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// Answers every request with the current body and counts them.
+    async fn pangolin_mock(
+        body: Arc<parking_lot::Mutex<String>>,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    if conn.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = body.lock().clone();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all((head + &body).as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    async fn eventually(what: &str, mut is_true: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !is_true() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn storage_that_does_not_answer_only_holds_back_what_needs_it() {
+        let dir = std::env::temp_dir().join(format!("axle_hold_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(name);
+        let ca = || {
+            let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().pem()
+        };
+        for name in ["a.pem", "b.pem"] {
+            std::fs::write(file(name), ca()).unwrap();
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["a.example.com".into()]).unwrap();
+        std::fs::write(file("server.crt"), params.self_signed(&key).unwrap().pem()).unwrap();
+        std::fs::write(file("server.key"), key.serialize_pem()).unwrap();
+        let hash = "$2y$05$abcdefghijklmnopqrstuuW3XxQeXtJ8nTL3Y5hBZ2QGq2dVY5m6C";
+        std::fs::write(file("users"), format!("user:{hash}")).unwrap();
+
+        let service = serde_json::json!({
+            "s": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9" }] } }
+        });
+        let write_dynamic = |extra: &str| {
+            let router = |host: &str, options: &str| {
+                serde_json::json!({
+                    "rule": format!("Host(`{host}`)"), "service": "s", "middlewares": ["auth"],
+                    "entryPoints": ["websecure"], "tls": { "options": options }
+                })
+            };
+            let options = |ca: &str| {
+                serde_json::json!({ "clientAuth": {
+                    "clientAuthType": "RequireAndVerifyClientCert", "caFiles": [file(ca)]
+                } })
+            };
+            let cfg = serde_json::json!({
+                "tls": {
+                    "options": { "a": options("a.pem"), "b": options("b.pem") },
+                    "certificates": [{
+                        "certFile": file("server.crt"), "keyFile": file("server.key")
+                    }]
+                },
+                "http": {
+                    "routers": {
+                        "a": router("a.example.com", "a"),
+                        "b": router("b.example.com", "b"),
+                        extra: router("extra.example.com", "a")
+                    },
+                    "middlewares": { "auth": { "basicAuth": { "usersFile": file("users") } } },
+                    "services": service.clone()
+                }
+            });
+            std::fs::write(file("dynamic.yml"), cfg.to_string()).unwrap();
+        };
+        write_dynamic("extra1");
+
+        let polled = Arc::new(parking_lot::Mutex::new(String::new()));
+        let poll = |router: &str| {
+            let rule = format!("Host(`{router}.example.com`)");
+            let body = serde_json::json!({ "http": {
+                "routers": { router: { "rule": rule, "service": "s", "entryPoints": ["websecure"] } },
+                "services": service.clone()
+            } });
+            *polled.lock() = body.to_string();
+        };
+        poll("p1");
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = pangolin_mock(Arc::clone(&polled), Arc::clone(&polls)).await;
+
+        let (stop, shutdown) = watch::channel(false);
+        let handles = spawn_pangolin_reconciler(
+            PangolinControllerConfig {
+                endpoint: format!("http://{addr}/config"),
+                poll_interval: Duration::from_millis(200),
+                config_token: None,
+                api_base_url: format!("http://{addr}"),
+                dynamic_config_path: Some(file("dynamic.yml")),
+                dashboard_domain: None,
+                dashboard_next_url: "http://127.0.0.1:3002".into(),
+                dashboard_api_url: "http://127.0.0.1:3000".into(),
+                http_entrypoint: "web".into(),
+                https_entrypoint: "websecure".into(),
+                web_middlewares: Vec::new(),
+                websecure_middlewares: Vec::new(),
+                allow_encoded_slash: false,
+                access_log_file: None,
+                ping_on_web: false,
+                traefik_api: false,
+                traefik_api_listen: None,
+                traefik_metrics: false,
+                insecure_skip_verify: false,
+                trust_ips: Vec::new(),
+                disable_default_cf_ips: false,
+                allow_raw_resources: false,
+                l4_bind_ip: "127.0.0.1".parse().unwrap(),
+                tcp_entrypoints: Default::default(),
+                udp_entrypoints: Default::default(),
+                server: ServerConfig::default(),
+                tracing: Default::default(),
+                tls_enabled: true,
+                acme: AcmeManagerConfig {
+                    storage_dir: file("acme"),
+                    ..Default::default()
+                },
+                default_rule_syntax: Default::default(),
+                access_log_options: Default::default(),
+                metrics_export: Default::default(),
+            },
+            shutdown,
+        )
+        .unwrap();
+        let has_router = |name: &str| {
+            let (routers, _) = handles.traefik_api_snapshot.load().active_http_names();
+            routers.contains(name)
+        };
+        let policy = |host: &str| {
+            let state = handles.state_holder.load();
+            let per_host = state.per_host_tls.as_ref().unwrap().load_full();
+            per_host
+                .as_ref()
+                .as_ref()
+                .unwrap()
+                .policy_hash_for_host(Some(host))
+        };
+        let polled_again = || async {
+            let seen = polls.load(std::sync::atomic::Ordering::SeqCst);
+            let done = || polls.load(std::sync::atomic::Ordering::SeqCst) >= seen + 4;
+            eventually("the poller goes on", done).await;
+        };
+        eventually("first poll", || has_router("p1@http")).await;
+        assert!(has_router("extra1@file"));
+
+        // Only the `@file` configuration stays as it is.
+        let held = hold::hold(&file("dynamic.yml"));
+        write_dynamic("extra2");
+        poll("p2");
+        eventually("polled routers are applied", || has_router("p2@http")).await;
+        polled_again().await;
+        assert!(has_router("extra1@file") && !has_router("extra2@file"));
+        assert_eq!(hold::blocked_threads(&dir), 1);
+        drop(held);
+        eventually("the file is read again", || has_router("extra2@file")).await;
+
+        // Routers that need this file would fail, so nothing changes, except for client CAs.
+        let held = hold::hold(&file("users"));
+        eventually("the read is given up", || hold::blocked_threads(&dir) == 1).await;
+        poll("p3");
+        let (a, b) = (policy("a.example.com"), policy("b.example.com"));
+        std::fs::write(file("b.pem"), ca()).unwrap();
+        eventually("client CAs are checked", || policy("b.example.com") != b).await;
+        polled_again().await;
+        assert!(has_router("p2@http") && !has_router("p3@http"));
+        assert_eq!(hold::blocked_threads(&dir), 1);
+        drop(held);
+        eventually("the change is applied late", || has_router("p3@http")).await;
+
+        // Files that TLS goes on without.
+        let held = ["a.pem", "server.crt"].map(|name| hold::hold(&file(name)));
+        poll("p4");
+        let b = policy("b.example.com");
+        std::fs::write(file("a.pem"), ca()).unwrap();
+        std::fs::write(file("b.pem"), ca()).unwrap();
+        eventually("other client CAs are checked", || {
+            policy("b.example.com") != b
+        })
+        .await;
+        eventually("polled routers are applied", || has_router("p4@http")).await;
+        polled_again().await;
+        assert_eq!(policy("a.example.com"), a);
+        assert!(handles.tls_holder.load().is_some());
+        // The poller and a refresh task may each have started a read of the same file.
+        assert!((2..=4).contains(&hold::blocked_threads(&dir)));
+        drop(held);
+        eventually("the CA is read again", || policy("a.example.com") != a).await;
+        eventually("no thread is left", || hold::blocked_threads(&dir) == 0).await;
+
+        let _ = stop.send(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn watched_files_are_identified_by_a_digest_of_their_contents() {

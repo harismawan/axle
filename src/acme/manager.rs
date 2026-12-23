@@ -310,14 +310,21 @@ impl FileCerts {
     }
 }
 
-/// Client CA files and the digests of the contents the live TLS state was built from (`None` when a
-/// file could not be read).
-type TrackedClientCas = BTreeMap<String, Option<[u8; 32]>>;
+/// Client CA files and the contents the live TLS state was built from (`None` when a file could not be
+/// read).
+type TrackedClientCas = BTreeMap<String, Option<Arc<Vec<u8>>>>;
+
+/// Read the files again, or go on with what is loaded if the storage does not answer.
+fn read_client_cas(tracked: &TrackedClientCas) -> ClientCaFiles {
+    let loaded = tracked.iter();
+    let loaded = loaded.filter_map(|(path, loaded)| Some((path.clone(), loaded.clone()?)));
+    ClientCaFiles::with_last_known(loaded.collect())
+}
 
 fn client_cas_changed(tracked: &TrackedClientCas, files: &ClientCaFiles) -> bool {
     tracked
         .iter()
-        .any(|(path, loaded)| files.digest(path) != *loaded)
+        .any(|(path, loaded)| files.contents(path) != *loaded)
 }
 
 type PerHostTlsCallback = Arc<dyn Fn(Option<Arc<PerHostTlsConfig>>) + Send + Sync>;
@@ -804,11 +811,11 @@ impl AcmeManager {
         *tracked = client_ca_files
             .into_iter()
             .map(|path| {
-                let loaded = tracked.get(&path).copied().flatten();
+                let loaded = tracked.get(&path).cloned().flatten();
                 (path, loaded)
             })
             .collect();
-        let files = ClientCaFiles::default();
+        let files = read_client_cas(&tracked);
         if file_certs_changed
             || host_tls_changed
             || opts_changed
@@ -862,7 +869,7 @@ impl AcmeManager {
     /// Performs blocking file I/O.
     pub fn refresh_client_cas(&self) {
         let mut tracked = self.client_cas.lock();
-        let files = ClientCaFiles::default();
+        let files = read_client_cas(&tracked);
         let cas_changed = client_cas_changed(&tracked, &files);
         let certificate_expired = self.live_certificate_expired();
         if cas_changed || certificate_expired {
@@ -919,7 +926,8 @@ impl AcmeManager {
         }
         let changed = self.replace_file_certs(loaded);
         if changed {
-            self.rebuild_with(&mut tracked, &ClientCaFiles::default());
+            let files = read_client_cas(&tracked);
+            self.rebuild_with(&mut tracked, &files);
         }
         drop(tracked);
         self.wake_worker(false, changed);
@@ -930,7 +938,9 @@ impl AcmeManager {
     /// accepts none of them, the live ones are kept; if none were loaded or all have expired, the
     /// resolver becomes empty and handshakes fail. Isolates per-host TLS option failures fail-closed.
     pub fn rebuild_tls_acceptor(&self) -> Option<Arc<PerHostTlsConfig>> {
-        self.rebuild_with(&mut self.client_cas.lock(), &ClientCaFiles::default())
+        let mut tracked = self.client_cas.lock();
+        let files = read_client_cas(&tracked);
+        self.rebuild_with(&mut tracked, &files)
     }
 
     fn rebuild_with(
@@ -1107,7 +1117,7 @@ impl AcmeManager {
         // Before the new generation is visible: TCP routes read the files themselves from then on, and
         // a change after this point must still be noticed.
         for (path, loaded) in tracked.iter_mut() {
-            *loaded = ca_files.digest(path);
+            *loaded = ca_files.contents(path);
         }
         self.sni_resolver.store(Arc::clone(&resolver));
         self.live_tls_options.store(Arc::new(tls_opts.clone()));
