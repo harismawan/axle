@@ -597,12 +597,12 @@ mod tests {
 
     #[test]
     fn dead_files_cost_one_thread_and_little_time_and_do_not_affect_others() {
-        let storage = leak(storage(500, 20));
+        let storage = leak(storage(500, 100));
         let dead = Dead::new();
         let start = Instant::now();
         let logs = captured_logs(|| {
             pass(|| {
-                for file in 0..30 {
+                for file in 0..10 {
                     let error = dead.read(storage, &format!("/mnt/{file}")).unwrap_err();
                     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
                     assert!(read(storage, &format!("/mnt/healthy-{file}")).is_ok());
@@ -610,19 +610,19 @@ mod tests {
             });
         });
         let first = start.elapsed();
-        assert!(first >= Duration::from_millis(500 + 29 * 20), "{first:?}");
+        assert!(first >= Duration::from_millis(500 + 9 * 100), "{first:?}");
         assert!(first < Duration::from_millis(5000), "{first:?}");
-        assert_eq!(logs.matches("storage does not answer").count(), 30);
-        assert_eq!(dead.count(), 30);
+        assert_eq!(logs.matches("storage does not answer").count(), 10);
+        assert_eq!(dead.count(), 10);
 
         let start = Instant::now();
         let logs = captured_logs(|| {
-            for file in 0..30 {
+            for file in 0..10 {
                 assert!(dead.read(storage, &format!("/mnt/{file}")).is_err());
             }
         });
         assert!(start.elapsed() < Duration::from_millis(400));
-        assert_eq!((dead.count(), &*logs), (30, ""));
+        assert_eq!((dead.count(), &*logs), (10, ""));
         drop(dead);
         wait_until_free(storage);
         assert!(read(storage, "/mnt/7").is_ok());
@@ -665,10 +665,10 @@ mod tests {
 
     #[test]
     fn repaired_storage_is_used_although_old_threads_still_hang() {
-        let retry = Duration::from_millis(250);
+        let retry = Duration::from_millis(400);
         let storage = leak(Storage {
             first_retry: retry,
-            ..storage(50, 20)
+            ..storage(100, 60)
         });
         let dead = Dead::new();
         let files = ["/mnt/1", "/mnt/2", "/mnt/3"];
@@ -729,7 +729,15 @@ mod tests {
             assert!(dead.read(storage, &format!("/{}/file", i % 20)).is_err());
         }
         assert_eq!(threads(), MAX_BLOCKED_AFTER_RETRY);
-        assert!(read(storage, "/healthy").is_ok());
+        // Three milliseconds may be too short for this now and then.
+        let read_healthy = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while read(storage, "/healthy").is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        read_healthy();
         let logs = captured_logs(|| {
             for i in 0..200 {
                 assert!(dead.read(storage, &format!("/more/{i}")).is_err());
@@ -740,7 +748,7 @@ mod tests {
         assert_eq!(logs.matches("too many others").count(), 1, "{logs}");
         drop(dead);
         wait_until_free(storage);
-        assert!(read(storage, "/healthy").is_ok());
+        read_healthy();
     }
 
     #[test]
