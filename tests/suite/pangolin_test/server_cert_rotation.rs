@@ -766,15 +766,25 @@ impl rcgen::PublicKeyData for CsrKey {
 async fn spawn_acme_ca(
     next: impl Fn(usize, &str) -> rcgen::CertificateParams + Send + Sync + 'static,
 ) -> (String, Arc<AtomicUsize>, watch::Sender<bool>) {
+    spawn_acme_ca_with(|_| (Duration::ZERO, true), next).await
+}
+
+/// Like `spawn_acme_ca`, but answers to an order for a host after some time, and refuses it if
+/// `on_order` returns `false`. It can be placed again after five seconds then.
+async fn spawn_acme_ca_with(
+    on_order: impl Fn(&str) -> (Duration, bool) + Send + Sync + 'static,
+    next: impl Fn(usize, &str) -> rcgen::CertificateParams + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>, watch::Sender<bool>) {
     use base64::prelude::*;
     use x509_cert::der::Decode as _;
     let issued = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&issued);
-    let next = Arc::new(next);
+    let (on_order, next) = (Arc::new(on_order), Arc::new(next));
     let certificate = Arc::new(RwLock::new(String::new()));
     let host = Arc::new(RwLock::new(String::new()));
     let (addr, stop) = spawn_http_mock(move |req| {
         let (count, next) = (Arc::clone(&count), Arc::clone(&next));
+        let on_order = Arc::clone(&on_order);
         let (certificate, host) = (Arc::clone(&certificate), Arc::clone(&host));
         async move {
             let base = format!("http://{}", req.headers()[HOST].to_str().unwrap());
@@ -804,6 +814,16 @@ async fn spawn_acme_ca(
                 "/order" => {
                     let ordered = payload()["identifiers"][0]["value"].clone();
                     *host.write() = ordered.as_str().unwrap().to_string();
+                    let (wait, is_accepted) = on_order(ordered.as_str().unwrap());
+                    tokio::time::sleep(wait).await;
+                    if !is_accepted {
+                        return Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("replay-nonce", "nonce")
+                            .header("retry-after", "0")
+                            .body(full_body("{}"))
+                            .unwrap();
+                    }
                     order("ready")
                 }
                 "/authz" => serde_json::json!({
@@ -957,6 +977,53 @@ async fn a_host_without_a_certificate_does_not_wait_for_renewals() {
     let expected = [(NEW, false), (A, true), (B, true)].map(|(host, is)| (host.to_string(), is));
     assert_eq!(*orders.read(), expected);
     assert_eq!(c.generation(), generation + 2, "one more than for renewals");
+}
+
+#[tokio::test]
+async fn a_new_host_does_not_wait_for_hosts_whose_orders_failed() {
+    const BAD: &str = "bad.example.com";
+    const NEW: &str = "new.example.com";
+    const SLOW: &str = "slow.example.com";
+    type IsServed = Box<dyn Fn() -> bool + Send + Sync>;
+    let is_served: Arc<std::sync::OnceLock<IsServed>> = Arc::default();
+    let orders = Arc::new(RwLock::new(Vec::new()));
+    let (check, seen) = (Arc::clone(&is_served), Arc::clone(&orders));
+    let on_order = move |host: &str| {
+        let is_served = check.get().unwrap()();
+        seen.write().push((host.to_string(), is_served));
+        // While this one is in progress, the refused one may be placed again.
+        let wait = if host == SLOW { 6 } else { 0 };
+        (Duration::from_secs(wait), host != BAD)
+    };
+    let next = |_, host: &str| validity(host, Duration::ZERO, 24 * HOUR);
+    let (directory, _issued, _stop_directory) = spawn_acme_ca_with(on_order, next).await;
+    let c = Certs::new("new_and_failed", Some(directory));
+    let resolver = c.manager.sni_resolver_holder();
+    let _ = is_served.set(Box::new(move || {
+        resolver.load().resolve_name_strict(Some(NEW)).is_some()
+    }));
+    let wait_for = |count: usize| {
+        let orders = Arc::clone(&orders);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while orders.read().len() < count {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{:?}",
+                    orders.read()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    c.configure_with_orders(&[], &[BAD, SLOW]);
+    let _stop = start_worker(&c);
+    wait_for(2).await;
+    c.configure_with_orders(&[], &[BAD, NEW, SLOW]);
+    wait_for(4).await;
+    let expected = [(BAD, false), (SLOW, false), (NEW, false), (BAD, true)];
+    let expected = expected.map(|(host, is_served)| (host.to_string(), is_served));
+    assert_eq!(*orders.read(), expected);
 }
 
 #[tokio::test]

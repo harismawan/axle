@@ -1287,12 +1287,22 @@ impl AcmeManager {
                 pending.extend(due_soon.map(|order| (order, true)));
             }
 
-            // Hosts that cannot be served yet come first, and do not wait for the others.
-            let (mut pending, renewals): (Vec<_>, Vec<_>) = pending
+            // Hosts that cannot be served yet come first, and do not wait for those whose orders have
+            // failed before, which can take minutes each, nor for renewals.
+            let mut pending: Vec<_> = pending
                 .into_iter()
-                .partition(|(order, _)| !self.has_valid_certificates(order));
-            let first_renewal = pending.len();
-            pending.extend(renewals);
+                .map(|(order, in_batch)| {
+                    let turn = if self.has_valid_certificates(&order) {
+                        OrderTurn::Renewal
+                    } else if backoff.contains_key(&order) {
+                        OrderTurn::NewHostRetry
+                    } else {
+                        OrderTurn::NewHost
+                    };
+                    (turn, order, in_batch)
+                })
+                .collect();
+            pending.sort_by_key(|(turn, _, _)| *turn);
 
             let had_pending = !pending.is_empty();
             if had_pending {
@@ -1391,7 +1401,8 @@ impl AcmeManager {
                     // had none.
                     let mut rebuild_due = false;
                     let mut new_hosts_wait = false;
-                    for (index, (order, in_batch)) in pending.into_iter().enumerate() {
+                    let mut last_turn = OrderTurn::NewHost;
+                    for (turn, order, in_batch) in pending {
                         if *shutdown.borrow() {
                             return;
                         }
@@ -1399,7 +1410,9 @@ impl AcmeManager {
                         if self.covered_until(&order, in_batch).is_some() {
                             continue;
                         }
-                        if index >= first_renewal && std::mem::take(&mut new_hosts_wait) {
+                        if std::mem::replace(&mut last_turn, turn) != turn
+                            && std::mem::take(&mut new_hosts_wait)
+                        {
                             self.rebuild_after_issuance().await;
                             rebuild_due = false;
                         }
@@ -1468,14 +1481,15 @@ impl AcmeManager {
                                             !superseded
                                         });
                                         drop(certs_w);
-                                        backoff.remove(&order);
+                                        let previous = backoff.remove(&order).map(|(_, d)| d);
                                         if self.covered_until(&order, false).is_none() {
                                             // For example issued for so short a time that it is due
                                             // for renewal at once. The next one will hardly differ,
                                             // and CAs limit the number of identical certificates.
                                             let left = Duration::from_secs(new_not_after)
                                                 .saturating_sub(unix_now());
-                                            let next_delay = delay_if_due_when_issued(left);
+                                            let next_delay =
+                                                delay_if_due_when_issued(left, previous);
                                             warn!(
                                                 domains = ?domains,
                                                 retry_in_secs = next_delay.as_secs(),
@@ -1489,7 +1503,7 @@ impl AcmeManager {
                                         self.orders_ok.fetch_add(1, Ordering::Relaxed);
                                         issued_any = true;
                                         rebuild_due = true;
-                                        new_hosts_wait |= index < first_renewal;
+                                        new_hosts_wait |= turn != OrderTurn::Renewal;
                                     }
                                     Err(e) => {
                                         self.orders_err.fetch_add(1, Ordering::Relaxed);
@@ -1590,10 +1604,28 @@ impl AcmeManager {
     }
 }
 
+/// The part of a round in which an order is placed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OrderTurn {
+    NewHost,
+    NewHostRetry,
+    Renewal,
+}
+
 /// When to order a certificate again that is already due when it is issued and has `left` until it
-/// expires.
-fn delay_if_due_when_issued(left: Duration) -> Duration {
-    (left / 2).clamp(FAILURE_BACKOFF_INITIAL, FAILURE_BACKOFF_MAX)
+/// expires. If that is too little to be of use, the CA or a clock is wrong, and the delay grows from
+/// the `previous` one. Otherwise it has to be replaced in time, however often that is.
+fn delay_if_due_when_issued(left: Duration, previous: Option<Duration>) -> Duration {
+    const USEFUL: Duration = Duration::from_secs(10 * 60);
+    if left.is_zero() {
+        return FAILURE_BACKOFF_MAX;
+    }
+    let half = (left / 2).max(FAILURE_BACKOFF_INITIAL);
+    let delay = match previous {
+        Some(previous) if left < USEFUL => half.max(previous * 2),
+        _ => half,
+    };
+    delay.min(FAILURE_BACKOFF_MAX)
 }
 
 /// Build a collision-free storage filename stem for a `DesiredCertOrder`: keeps `<main>` for
@@ -1750,8 +1782,27 @@ mod tests {
     #[test]
     fn a_certificate_due_when_issued_is_replaced_before_it_expires() {
         let minutes = |n: u64| Duration::from_secs(60 * n);
-        for (left, delay) in [(0, 1), (1, 1), (30, 15), (90, 45), (120, 60), (10_000, 60)] {
-            assert_eq!(delay_if_due_when_issued(minutes(left)), minutes(delay));
+        for (left, delay) in [(1, 1), (30, 15), (90, 45), (120, 60), (10_000, 60)] {
+            assert_eq!(
+                delay_if_due_when_issued(minutes(left), None),
+                minutes(delay)
+            );
+        }
+        // Has to be ordered this often to be replaced in time.
+        let previous = Some(minutes(15));
+        assert_eq!(delay_if_due_when_issued(minutes(30), previous), minutes(15));
+    }
+
+    #[test]
+    fn useless_certificates_are_ordered_less_and_less_often() {
+        let minutes = |n: u64| Duration::from_secs(60 * n);
+        assert_eq!(delay_if_due_when_issued(Duration::ZERO, None), minutes(60));
+        for left in [Duration::from_secs(1), minutes(2)] {
+            let mut previous = None;
+            for delay in [1, 2, 4, 8, 16, 32, 60, 60] {
+                previous = Some(delay_if_due_when_issued(left, previous));
+                assert_eq!(previous, Some(minutes(delay)));
+            }
         }
     }
 
