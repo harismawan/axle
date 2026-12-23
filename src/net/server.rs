@@ -2102,6 +2102,10 @@ async fn serve_stream_with_optional_tls<S>(
                 let Ok(route) =
                     crate::proxy::l4::tcp::find_tcp_route(&routes, Some(sni_host), client_ip)
                 else {
+                    let st = ctx.holder.load();
+                    if st.config.server.metrics_enabled {
+                        st.metrics.record_l4_tcp_error();
+                    }
                     return;
                 };
                 if let Some(route) = route {

@@ -1386,6 +1386,9 @@ async fn serve_multi_router_tcp_conn(
     };
 
     let Ok(matching) = find_tcp_route(&snap.routes, sni.as_deref(), peer_addr.ip()) else {
+        if let Some(ref m) = runtime.metrics {
+            m.record_l4_tcp_error();
+        }
         return;
     };
     let Some(route) = matching else {
