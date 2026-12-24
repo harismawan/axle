@@ -657,6 +657,26 @@ pub struct HttpRouteStatus {
     pub parents: Vec<serde_json::Value>,
 }
 
+impl HttpRouteStatus {
+    fn take_own(this: &mut Option<Self>, controller_name: &str) -> bool {
+        let Some(status) = this else {
+            return false;
+        };
+        let before = status.parents.len();
+        let is_own = |p: &serde_json::Value| p["controllerName"].as_str() == Some(controller_name);
+        status.parents.retain(|p| !is_own(p));
+        let has_own = status.parents.len() < before;
+        if status.parents.is_empty() {
+            *this = None;
+        }
+        has_own
+    }
+}
+
+fn own_parent_mark(controller_name: &str) -> serde_json::Value {
+    serde_json::json!({ "controllerName": controller_name })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpRouteSpec {
@@ -1023,6 +1043,11 @@ pub trait KubeObject:
     /// object and for the status that is written for it.
     const OVERHEAD_BYTES: usize = 512;
 
+    /// Counted on top of that for what is worked out from the content.
+    fn derived_bytes(&self) -> usize {
+        0
+    }
+
     fn meta(&self) -> &ObjectMeta;
     fn meta_mut(&mut self) -> &mut ObjectMeta;
 
@@ -1036,8 +1061,21 @@ pub trait KubeObject:
 
     fn empty(&mut self, reason: &'static str) {
         self.clear();
-        self.meta_mut().over_limit = Some(reason);
+        let meta = self.meta_mut();
+        meta.labels.clear();
+        meta.annotations
+            .retain(|key, _| key == "kubernetes.io/ingress.class");
+        meta.over_limit = Some(reason);
     }
+
+    /// Remove what the given controller wrote into the status, so that its own writes do not count as
+    /// changes. Returns whether there was anything.
+    fn take_own_status(&mut self, _controller_name: &str) -> bool {
+        false
+    }
+
+    /// Remember that there was something, without its content.
+    fn mark_own_status(&mut self, _controller_name: &str) {}
 
     /// Drop what is not needed after decoding, and everything of an object beyond a cap.
     fn bound(&mut self) {
@@ -1081,6 +1119,11 @@ kube_object!(Secret {
     fn bound(&mut self) {
         let _ = self.tls();
         self.clear_data();
+    }
+    fn derived_bytes(&self) -> usize {
+        // Each name is held by the certificate, by the parsed list and by the tables to select one.
+        const NAME_BYTES: usize = 256;
+        self.tls().map_or(0, |tls| tls.dns_names.len() * NAME_BYTES)
     }
 });
 
@@ -1160,6 +1203,13 @@ kube_object!(HttpRoute {
         self.spec.hostnames = Vec::new();
         self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
     }
+    fn take_own_status(&mut self, controller_name: &str) -> bool {
+        HttpRouteStatus::take_own(&mut self.status, controller_name)
+    }
+    fn mark_own_status(&mut self, controller_name: &str) {
+        let status = self.status.get_or_insert_default();
+        status.parents.push(own_parent_mark(controller_name));
+    }
 });
 
 kube_object!(GrpcRoute {
@@ -1175,6 +1225,13 @@ kube_object!(GrpcRoute {
         self.spec.rules = Vec::new();
         self.spec.hostnames = Vec::new();
         self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
+    }
+    fn take_own_status(&mut self, controller_name: &str) -> bool {
+        HttpRouteStatus::take_own(&mut self.status, controller_name)
+    }
+    fn mark_own_status(&mut self, controller_name: &str) {
+        let status = self.status.get_or_insert_default();
+        status.parents.push(own_parent_mark(controller_name));
     }
 });
 

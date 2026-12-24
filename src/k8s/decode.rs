@@ -105,11 +105,14 @@ impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
         if item.meta().over_limit.is_some() {
             bytes = measure(&item).0;
         }
+        let derived = item.derived_bytes();
         Ok(Self {
             item,
             resource_version,
             footprint: Footprint {
-                bytes: bytes.saturating_add(T::OVERHEAD_BYTES),
+                bytes: bytes
+                    .saturating_add(T::OVERHEAD_BYTES)
+                    .saturating_add(derived),
                 hash,
             },
         })

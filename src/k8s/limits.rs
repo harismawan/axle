@@ -2,7 +2,7 @@
 //! emptied and marked in [`ObjectMeta::over_limit`](crate::k8s::types::ObjectMeta), and a namespace
 //! beyond its budget loses the objects that do not fit. Neither affects other namespaces.
 
-use crate::k8s::types::ResourceKey;
+use crate::k8s::types::{KubeObject, ResourceKey};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -40,8 +40,14 @@ pub const DEFAULT_NAMESPACE_ROUTES: usize = 5000;
 pub const DEFAULT_NAMESPACE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Objects of one kind and namespace that are kept without content after they did not fit, so that
-/// their status tells it.
-pub const MAX_REFUSED_KEPT: usize = 200;
+/// their status tells it, and how large they may be together as JSON.
+pub const MAX_STUBS: usize = 200;
+pub const MAX_STUB_BYTES: usize = 256 * 1024;
+
+/// Objects of one kind and namespace that did not fit and are known by name. More are only noticed.
+const MAX_REFUSED_KNOWN: usize = 1000;
+/// Room that is worth a new LIST if more objects than that did not fit.
+const ROOM_FOR_UNKNOWN_BYTES: usize = 64 * 1024;
 
 /// Size as JSON without building it, and a hash of it to recognize an unchanged object.
 pub fn measure<T: serde::Serialize>(value: &T) -> (usize, u64) {
@@ -120,6 +126,16 @@ pub struct Footprint {
     pub hash: u64,
 }
 
+impl Footprint {
+    pub fn of<T: KubeObject>(item: &T) -> Self {
+        let (bytes, hash) = measure(item);
+        Self {
+            bytes: bytes + T::OVERHEAD_BYTES + item.derived_bytes(),
+            hash,
+        }
+    }
+}
+
 /// Decides which objects of one kind fit into the budget of their namespace.
 ///
 /// A LIST fills a [`Self::restarted`] state and compares it with the other kinds again in
@@ -129,7 +145,16 @@ pub struct Admission {
     budget: Arc<NamespaceBudget>,
     by_namespace: HashMap<String, usize>,
     admitted: HashMap<ResourceKey, Footprint>,
-    refused: BTreeMap<ResourceKey, Footprint>,
+    refused: HashMap<String, Refused>,
+}
+
+/// Objects of one namespace that did not fit.
+#[derive(Default)]
+struct Refused {
+    known: BTreeMap<String, Footprint>,
+    has_more: bool,
+    /// Size of those that are kept without content.
+    stubs: HashMap<String, usize>,
 }
 
 impl Admission {
@@ -139,7 +164,7 @@ impl Admission {
             budget,
             by_namespace: HashMap::new(),
             admitted: HashMap::new(),
-            refused: BTreeMap::new(),
+            refused: HashMap::new(),
         }
     }
 
@@ -211,7 +236,7 @@ impl Admission {
                 let footprint = self.admitted[&key];
                 *excess = excess.saturating_sub(footprint.bytes);
                 self.forget(&key);
-                self.refused.insert(key.clone(), footprint);
+                self.refuse(&key, footprint);
                 evicted.push(key);
             }
         }
@@ -226,7 +251,7 @@ impl Admission {
         if !key.namespace.is_empty() {
             let total = self.total(used, &key.namespace);
             if total.saturating_add(footprint.bytes) > self.budget.max_bytes {
-                self.refused.insert(key.clone(), footprint);
+                self.refuse(key, footprint);
                 return false;
             }
             *self.by_namespace.entry(key.namespace.clone()).or_default() += footprint.bytes;
@@ -235,8 +260,36 @@ impl Admission {
         true
     }
 
+    fn refuse(&mut self, key: &ResourceKey, footprint: Footprint) {
+        let refused = self.refused.entry(key.namespace.clone()).or_default();
+        if refused.known.len() < MAX_REFUSED_KNOWN {
+            refused.known.insert(key.name.clone(), footprint);
+        } else {
+            refused.has_more = true;
+        }
+    }
+
+    /// Whether an object that did not fit may be kept without content, of which `bytes` are left.
+    pub fn keep_stub(&mut self, key: &ResourceKey, bytes: usize) -> bool {
+        let Some(refused) = self.refused.get_mut(&key.namespace) else {
+            return false;
+        };
+        let used: usize = refused.stubs.values().sum();
+        let fits = refused.stubs.len() < MAX_STUBS && used + bytes <= MAX_STUB_BYTES;
+        if fits {
+            refused.stubs.insert(key.name.clone(), bytes);
+        }
+        fits
+    }
+
     fn forget(&mut self, key: &ResourceKey) {
-        self.refused.remove(key);
+        if let Some(refused) = self.refused.get_mut(&key.namespace) {
+            refused.known.remove(&key.name);
+            refused.stubs.remove(&key.name);
+            if refused.known.is_empty() && !refused.has_more {
+                self.refused.remove(&key.namespace);
+            }
+        }
         if let Some(footprint) = self.admitted.remove(key) {
             if let Some(total) = self.by_namespace.get_mut(&key.namespace) {
                 *total -= footprint.bytes;
@@ -257,29 +310,26 @@ impl Admission {
         set_used(used, namespace, self.kind, bytes);
     }
 
-    /// Objects of one namespace that did not fit, by name.
-    pub fn refused_in(&self, namespace: &str) -> impl Iterator<Item = &ResourceKey> {
-        let namespace = namespace.to_string();
-        self.refused
-            .range(ResourceKey::new(namespace.as_str(), "")..)
-            .map(|(key, _)| key)
-            .take_while(move |key| key.namespace == namespace)
+    /// Names of objects of one namespace that did not fit, as far as they are known.
+    pub fn refused_in(&self, namespace: &str) -> impl Iterator<Item = &str> {
+        let refused = self.refused.get(namespace);
+        refused
+            .into_iter()
+            .flat_map(|r| r.known.keys().map(String::as_str))
     }
 
-    pub fn refused_namespaces(&self) -> BTreeSet<&str> {
-        self.refused
-            .keys()
-            .map(|key| key.namespace.as_str())
-            .collect()
+    pub fn refused_namespaces(&self) -> impl Iterator<Item = &str> {
+        self.refused.keys().map(String::as_str)
     }
 
     /// Whether an object that did not fit would do so now, so that a new LIST is worth it.
     pub fn has_room_for_refused(&self) -> bool {
         let used = self.budget.used.lock();
-        self.refused.iter().any(|(key, footprint)| {
-            self.total(&used, &key.namespace)
-                .saturating_add(footprint.bytes)
-                <= self.budget.max_bytes
+        self.refused.iter().any(|(namespace, refused)| {
+            let total = self.total(&used, namespace);
+            let free = self.budget.max_bytes.saturating_sub(total);
+            refused.known.values().any(|f| f.bytes <= free)
+                || refused.has_more && free >= ROOM_FOR_UNKNOWN_BYTES
         })
     }
 }
@@ -313,10 +363,7 @@ mod tests {
             services.admit_live(&key("a", "svc"), size(3000)),
             Admitted::No
         );
-        assert_eq!(
-            services.refused_in("a").collect::<Vec<_>>(),
-            [&key("a", "svc")]
-        );
+        assert_eq!(services.refused_in("a").collect::<Vec<_>>(), ["svc"]);
         assert_eq!(
             services.admit_live(&key("b", "svc"), size(3000)),
             Admitted::Yes
@@ -331,7 +378,7 @@ mod tests {
             services.admit_live(&key("a", "svc"), size(3000)),
             Admitted::Yes
         );
-        assert!(services.refused_namespaces().is_empty());
+        assert_eq!(services.refused_namespaces().count(), 0);
     }
 
     #[test]

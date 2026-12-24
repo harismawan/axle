@@ -1,7 +1,7 @@
 use crate::config::GatewayConfig;
 use crate::k8s::client::{percent_encode_component, Decoded, KubeClient, WatchAction, WatchSink};
 use crate::k8s::leader::{format_rfc3339_utc, run_leader_election};
-use crate::k8s::limits::{Admission, Admitted, NamespaceBudget, MAX_REFUSED_KEPT};
+use crate::k8s::limits::{measure, Admission, Admitted, Footprint, NamespaceBudget};
 use crate::k8s::translator::{
     translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch, TRANSITION_TIME_PLACEHOLDER,
 };
@@ -14,13 +14,14 @@ use crate::proxy::l7::GatewayState;
 use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
 use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
 use arc_swap::ArcSwap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{watch, Notify};
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// Handles exposed for running or testing the embedded Kubernetes controller alongside Axle's data plane.
@@ -108,7 +109,7 @@ pub fn spawn_kube_reconciler(
     let tls_holder: TlsAcceptorHolder = Arc::new(ArcSwap::from_pointee(initial_acceptor));
 
     let snapshot = Arc::new(RwLock::new(KubeSnapshot::default()));
-    let dirty = Arc::new(Notify::new());
+    let changes = Arc::new(Changes::default());
     let reconciled = Arc::new(Notify::new());
     let is_leader = Arc::new(AtomicBool::new(!cfg.leader_election));
     let (leader_tx, leader_rx) = watch::channel(!cfg.leader_election);
@@ -152,7 +153,8 @@ pub fn spawn_kube_reconciler(
         client: client.clone(),
         initial_sync_counter: Some(Arc::clone(&required_syncs)),
         snapshot: Arc::clone(&snapshot),
-        dirty: Arc::clone(&dirty),
+        changes: Arc::clone(&changes),
+        controller_name: cfg.controller_name.as_str().into(),
         shutdown: shutdown.clone(),
     };
 
@@ -282,18 +284,13 @@ pub fn spawn_kube_reconciler(
         let mut pace = ReconcilePace::default();
 
         loop {
-            tokio::select! {
-                _ = rec_shutdown.changed() => return,
-                _ = dirty.notified() => {}
-            }
-
             // Debounce bursty K8s watch events (e.g. rolling Pod deployments), longer if reconciles
             // are expensive.
-            tokio::select! {
+            let changed = tokio::select! {
                 _ = rec_shutdown.changed() => return,
-                _ = pace.wait(cfg.reconcile_debounce) => {}
-            }
-            let started = tokio::time::Instant::now();
+                changed = pace.wait(&changes, cfg.reconcile_debounce) => changed,
+            };
+            let started = Instant::now();
             // Before the snapshot is read, as a LIST that completes later is not part of it.
             let synced = rec_syncs.load(Ordering::Acquire) == 0;
 
@@ -383,7 +380,7 @@ pub fn spawn_kube_reconciler(
                     Ok(Ok(new_state)) => {
                         let ep_count = new_state.config.endpoints.len();
                         let has_default = new_state.config.default_backend.is_some();
-                        pace.retired(&rec_state.swap(Arc::new(new_state)));
+                        rec_state.store(Arc::new(new_state));
                         last_config_fingerprint = cfg_fp;
                         debug!(
                             endpoints = ep_count,
@@ -430,7 +427,7 @@ pub fn spawn_kube_reconciler(
                     false
                 }
             });
-            pace.finished(started);
+            pace.finished(started, changed);
             rec_done.notify_waiters();
         }
     });
@@ -592,7 +589,7 @@ async fn run_status_worker(
             retry_after = None;
             retry_backoff = std::time::Duration::from_secs(2);
         } else if any_failed {
-            retry_after = Some(tokio::time::Instant::now() + retry_backoff);
+            retry_after = Some(Instant::now() + retry_backoff);
             retry_backoff = (retry_backoff * 2).min(MAX_STATUS_RETRY_BACKOFF);
         } else {
             retry_after = None;
@@ -689,61 +686,97 @@ fn stamp_transition_times_inner(
     }
 }
 
-/// Keeps a namespace that changes its objects without pause from occupying the CPU with reconciles, or
-/// the memory with replaced routing tables that waiting requests still use.
+/// Namespaces with changes that no reconcile has seen yet. That of cluster-scoped objects is empty, and
+/// also stands for a new LIST.
+#[derive(Default)]
+struct Changes {
+    pending: Mutex<PendingChanges>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct PendingChanges {
+    namespaces: HashSet<String>,
+    since: Option<Instant>,
+}
+
+impl Changes {
+    fn add(&self, namespace: &str) {
+        let mut pending = self.pending.lock();
+        pending.since.get_or_insert_with(Instant::now);
+        if pending.namespaces.contains(namespace) {
+            return;
+        }
+        pending.namespaces.insert(namespace.to_string());
+        drop(pending);
+        self.notify.notify_one();
+    }
+}
+
+/// Keeps a namespace that changes its objects without pause from occupying the CPU with reconciles.
+/// Its changes have to wait, but not those of others.
 struct ReconcilePace {
     max_pause: Duration,
-    not_before: Option<tokio::time::Instant>,
-    retired: Vec<(Weak<GatewayState>, usize)>,
+    paused: HashMap<String, Instant>,
+    not_before: Instant,
 }
 
 impl Default for ReconcilePace {
     fn default() -> Self {
         Self {
             max_pause: Duration::from_secs(5),
-            not_before: None,
-            retired: Vec::new(),
+            paused: HashMap::new(),
+            not_before: Instant::now(),
         }
     }
 }
 
 impl ReconcilePace {
-    /// Reconciles take at most one part in this many of the time.
+    /// Reconciles for one namespace take at most one part in this many of the time.
     const PAUSE_FACTOR: u32 = 4;
-    /// Routes in replaced tables that do not slow down reconciles.
-    const FREE_RETIRED_ROUTES: usize = 10_000;
+    /// The longest pause for a namespace that did not cause the last reconciles.
+    const MAX_SHARED_PAUSE: Duration = Duration::from_millis(250);
 
-    /// After a quiet time this only takes `debounce`.
-    async fn wait(&mut self, debounce: Duration) {
-        let start = tokio::time::Instant::now();
-        tokio::time::sleep(debounce).await;
-        if let Some(not_before) = self.not_before {
-            tokio::time::sleep_until(not_before).await;
+    /// Wait until there are changes, and it is time to reconcile them. Returns their namespaces.
+    async fn wait(&mut self, changes: &Changes, debounce: Duration) -> HashSet<String> {
+        loop {
+            let start = {
+                let mut pending = changes.pending.lock();
+                let start = self.start(&pending, debounce);
+                if start.is_some_and(|start| start <= Instant::now()) {
+                    return std::mem::take(&mut *pending).namespaces;
+                }
+                start
+            };
+            let start = async {
+                match start {
+                    Some(start) => tokio::time::sleep_until(start).await,
+                    None => std::future::pending().await,
+                }
+            };
+            // Another namespace may be allowed to start earlier.
+            tokio::select! {
+                _ = start => {}
+                _ = changes.notify.notified() => {}
+            }
         }
-        while self.retired_routes() > Self::FREE_RETIRED_ROUTES && start.elapsed() < self.max_pause
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
     }
 
-    fn retired_routes(&mut self) -> usize {
-        self.retired.retain(|(state, _)| state.strong_count() > 0);
-        self.retired.iter().map(|(_, routes)| routes).sum()
+    fn start(&self, pending: &PendingChanges, debounce: Duration) -> Option<Instant> {
+        let since = pending.since?;
+        let namespaces = pending.namespaces.iter();
+        let allowed = namespaces.map(|ns| self.paused.get(ns).copied().unwrap_or(since));
+        Some(allowed.min()?.max(since + debounce).max(self.not_before))
     }
 
-    fn retired(&mut self, state: &Arc<GatewayState>) {
-        let routes = state
-            .config
-            .endpoints
-            .iter()
-            .map(|ep| ep.hosts.len().max(1));
-        self.retired.push((Arc::downgrade(state), routes.sum()));
-    }
-
-    fn finished(&mut self, started: tokio::time::Instant) {
-        let now = tokio::time::Instant::now();
+    fn finished(&mut self, started: Instant, namespaces: HashSet<String>) {
+        let now = Instant::now();
         let pause = ((now - started) * Self::PAUSE_FACTOR).min(self.max_pause);
-        self.not_before = Some(now + pause);
+        self.not_before = now + pause.min(Self::MAX_SHARED_PAUSE);
+        self.paused.retain(|_, until| *until > now);
+        // Nobody but the operator changes cluster-scoped objects.
+        let paused = namespaces.into_iter().filter(|ns| !ns.is_empty());
+        self.paused.extend(paused.map(|ns| (ns, now + pause)));
     }
 }
 
@@ -752,7 +785,8 @@ struct WatcherCtx {
     client: KubeClient,
     initial_sync_counter: Option<Arc<AtomicUsize>>,
     snapshot: Arc<RwLock<KubeSnapshot>>,
-    dirty: Arc<Notify>,
+    changes: Arc<Changes>,
+    controller_name: Arc<str>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -780,7 +814,8 @@ fn spawn_typed_watcher<T, FMap>(
 struct SnapshotSink<T, F> {
     kind: &'static str,
     snapshot: Arc<RwLock<KubeSnapshot>>,
-    dirty: Arc<Notify>,
+    changes: Arc<Changes>,
+    controller_name: Arc<str>,
     /// Taken by the first complete LIST.
     initial_sync_counter: Option<Arc<AtomicUsize>>,
     select: F,
@@ -791,13 +826,15 @@ struct SnapshotSink<T, F> {
 
 impl<T, F> SnapshotSink<T, F>
 where
+    T: KubeObject,
     F: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>>,
 {
     fn new(ctx: &WatcherCtx, kind: &'static str, select: F) -> Self {
         Self {
             kind,
             snapshot: Arc::clone(&ctx.snapshot),
-            dirty: Arc::clone(&ctx.dirty),
+            changes: Arc::clone(&ctx.changes),
+            controller_name: Arc::clone(&ctx.controller_name),
             initial_sync_counter: ctx.initial_sync_counter.clone(),
             select,
             admission: Admission::new(kind, Arc::clone(&ctx.budget)),
@@ -806,37 +843,43 @@ where
         }
     }
 
-    fn warn_refused(&mut self) {
+    /// Tell once that a namespace has objects that do not fit, as long as this lasts.
+    fn warn_refused(&mut self, namespace: &str) {
         const MAX_NAMED: usize = 10;
-        let refused = self.admission.refused_namespaces();
-        self.warned_namespaces
-            .retain(|namespace| refused.contains(namespace.as_str()));
-        for namespace in refused {
-            if self.warned_namespaces.insert(namespace.to_string()) {
-                let names: Vec<&str> = self
-                    .admission
-                    .refused_in(namespace)
-                    .take(MAX_NAMED)
-                    .map(|key| key.name.as_str())
-                    .collect();
-                warn!(
-                    namespace,
-                    kind = self.kind,
-                    objects = self.admission.refused_in(namespace).count(),
-                    first = names.join(", "),
-                    "namespace exceeds --max-namespace-bytes; ignoring its objects that do not fit"
-                );
-            }
+        let names: Vec<&str> = self
+            .admission
+            .refused_in(namespace)
+            .take(MAX_NAMED)
+            .collect();
+        if names.is_empty() {
+            self.warned_namespaces.remove(namespace);
+        } else if !self.warned_namespaces.contains(namespace) {
+            warn!(
+                namespace,
+                kind = self.kind,
+                first = names.join(", "),
+                "namespace exceeds --max-namespace-bytes; ignoring its objects that do not fit"
+            );
+            self.warned_namespaces.insert(namespace.to_string());
         }
     }
 }
 
-/// Whether `key` is one of the refused objects whose emptied form is kept.
-fn is_kept(admission: &Admission, key: &ResourceKey) -> bool {
-    admission
-        .refused_in(&key.namespace)
-        .take(MAX_REFUSED_KEPT)
-        .any(|refused| refused == key)
+/// Leave the writes of this controller to the status out of the hash that recognizes changes. Returns
+/// whether there were any.
+fn ignore_own_status<T: KubeObject>(decoded: &mut Decoded<T>, controller_name: &str) -> bool {
+    let has_own = decoded.item.take_own_status(controller_name);
+    if has_own {
+        decoded.footprint = Footprint::of(&decoded.item);
+        decoded.item.mark_own_status(controller_name);
+    }
+    has_own
+}
+
+/// What is left of an object that does not fit, unless there is too much of it.
+fn stub<T: KubeObject>(admission: &mut Admission, key: &ResourceKey, mut item: T) -> Option<T> {
+    item.empty(REFUSED);
+    admission.keep_stub(key, measure(&item).0).then_some(item)
 }
 
 const REFUSED: &str = "does not fit into --max-namespace-bytes of its namespace";
@@ -855,14 +898,15 @@ where
             return;
         };
         for mut decoded in items {
+            ignore_own_status(&mut decoded, &self.controller_name);
             let key = ResourceKey::from_meta(decoded.item.meta());
-            if !admission.admit_listed(&key, decoded.footprint) {
-                if !is_kept(admission, &key) {
-                    continue;
-                }
-                decoded.item.empty(REFUSED);
+            let item = match admission.admit_listed(&key, decoded.footprint) {
+                true => Some(decoded.item),
+                false => stub(admission, &key, decoded.item),
+            };
+            if let Some(item) = item {
+                objects.insert(key, Arc::new(item));
             }
-            objects.insert(key, Arc::new(decoded.item));
         }
     }
 
@@ -871,34 +915,48 @@ where
             return;
         };
         for key in admission.commit_list(&self.admission) {
-            match objects.get_mut(&key).and_then(Arc::get_mut) {
-                Some(object) if is_kept(&admission, &key) => object.empty(REFUSED),
-                _ => {
-                    objects.remove(&key);
-                }
+            let item = objects.remove(&key).and_then(Arc::into_inner);
+            if let Some(item) = item.and_then(|item| stub(&mut admission, &key, item)) {
+                objects.insert(key, Arc::new(item));
             }
         }
         self.admission = admission;
         let previous = std::mem::replace((self.select)(&mut self.snapshot.write()), objects);
         tokio::task::spawn_blocking(move || drop(previous));
-        self.warn_refused();
+        let refused: BTreeSet<String> = self
+            .admission
+            .refused_namespaces()
+            .map(str::to_string)
+            .collect();
+        self.warned_namespaces
+            .retain(|namespace| refused.contains(namespace));
+        for namespace in &refused {
+            self.warn_refused(namespace);
+        }
         if let Some(counter) = self.initial_sync_counter.take() {
             counter.fetch_sub(1, Ordering::AcqRel);
         }
-        self.dirty.notify_one();
+        self.changes.add("");
     }
 
     fn event(&mut self, action: WatchAction<T>) {
         let (key, item) = match action {
             WatchAction::Apply(mut decoded) => {
+                let has_own_status = ignore_own_status(&mut decoded, &self.controller_name);
                 let key = ResourceKey::from_meta(decoded.item.meta());
                 match self.admission.admit_live(&key, decoded.footprint) {
-                    Admitted::Unchanged => return,
+                    Admitted::Unchanged => {
+                        // Only to know later that there is a status to clean up.
+                        if has_own_status {
+                            let mut snapshot = self.snapshot.write();
+                            (self.select)(&mut snapshot).insert(key, Arc::new(decoded.item));
+                        }
+                        return;
+                    }
                     Admitted::Yes => (key, Some(Arc::new(decoded.item))),
                     Admitted::No => {
-                        decoded.item.empty(REFUSED);
-                        let kept = is_kept(&self.admission, &key);
-                        (key, kept.then(|| Arc::new(decoded.item)))
+                        let item = stub(&mut self.admission, &key, decoded.item);
+                        (key, item.map(Arc::new))
                     }
                 }
             }
@@ -912,6 +970,7 @@ where
             item.map(|item| item.meta().over_limit != Some(REFUSED))
         }
         let now = is_used(item.as_ref());
+        let namespace = key.namespace.clone();
         let before = {
             let mut snapshot = self.snapshot.write();
             let objects = (self.select)(&mut snapshot);
@@ -920,9 +979,9 @@ where
                 None => objects.remove(&key),
             }
         };
-        self.warn_refused();
+        self.warn_refused(&namespace);
         if now == Some(true) || now != is_used(before.as_ref()) {
-            self.dirty.notify_one();
+            self.changes.add(&namespace);
         }
     }
 
@@ -1094,7 +1153,6 @@ fn cert_fingerprint(certs: &[SniCert]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::k8s::limits::Footprint;
     use crate::k8s::types::Ingress;
 
     #[test]
@@ -1283,7 +1341,8 @@ endpoints:
             .unwrap(),
             initial_sync_counter: None,
             snapshot: Arc::default(),
-            dirty: Arc::new(Notify::new()),
+            changes: Arc::default(),
+            controller_name: "axle".into(),
             shutdown,
         }
     }
@@ -1352,59 +1411,139 @@ endpoints:
         assert_eq!(log(&["a", "b"]), 1);
     }
 
-    #[tokio::test]
-    async fn sink_reports_only_changes_that_matter() {
+    /// The namespaces to reconcile.
+    fn take_changes(ctx: &WatcherCtx) -> HashSet<String> {
+        std::mem::take(&mut *ctx.changes.pending.lock()).namespaces
+    }
+
+    #[test]
+    fn sink_reports_only_changes_that_matter() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(5 * 1024, shutdown);
         let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
-        let mut is_dirty = async |action| {
+        let mut is_dirty = |action| {
             sink.event(action);
-            tokio::time::timeout(Duration::ZERO, ctx.dirty.notified())
-                .await
-                .is_ok()
+            !take_changes(&ctx).is_empty()
         };
         let apply = |name: &str, bytes| WatchAction::Apply(ingress("a", name, bytes));
-        assert!(is_dirty(apply("1", 1000)).await);
-        assert!(!is_dirty(apply("1", 1000)).await, "unchanged");
-        assert!(is_dirty(apply("1", 1001)).await);
-        assert!(is_dirty(apply("big", 9000)).await, "its status changes");
-        assert!(!is_dirty(apply("big", 9001)).await, "still not used");
+        assert!(is_dirty(apply("1", 1000)));
+        assert!(!is_dirty(apply("1", 1000)), "unchanged");
+        assert!(is_dirty(apply("1", 1001)));
+        assert!(is_dirty(apply("big", 9000)), "its status changes");
+        assert!(!is_dirty(apply("big", 9001)), "still not used");
         let unknown = WatchAction::Remove(ResourceKey::new("a", "unknown"));
-        assert!(!is_dirty(unknown).await);
-        assert!(is_dirty(WatchAction::Remove(ResourceKey::new("a", "1"))).await);
+        assert!(!is_dirty(unknown));
+        assert!(is_dirty(WatchAction::Remove(ResourceKey::new("a", "1"))));
         let snapshot = ctx.snapshot.read();
         let big = &snapshot.ingresses[&ResourceKey::new("a", "big")];
         assert_eq!(big.metadata.over_limit, Some(REFUSED));
     }
 
+    #[test]
+    fn what_axle_writes_into_a_status_is_no_change() {
+        let (_stop, shutdown) = watch::channel(false);
+        let ctx = watcher_ctx(1024 * 1024, shutdown);
+        let mut sink = SnapshotSink::new(&ctx, "httproutes", |s| &mut s.http_routes);
+        let mut apply = |parents: &[&str]| {
+            let count = parents.len();
+            let parents = parents.iter();
+            let parents = parents
+                .map(|name| serde_json::json!({ "controllerName": name, "conditions": [count] }));
+            let mut route = serde_json::json!({
+                "metadata": { "name": "r", "namespace": "a" },
+                "spec": { "hostnames": ["a.example.com"] }
+            });
+            if count > 0 {
+                route["status"] = serde_json::json!({ "parents": parents.collect::<Vec<_>>() });
+            }
+            sink.event(WatchAction::Apply(serde_json::from_value(route).unwrap()));
+            let snapshot = ctx.snapshot.read();
+            let route = &snapshot.http_routes[&ResourceKey::new("a", "r")];
+            let parents = route.status.iter().flat_map(|status| &status.parents);
+            let names = parents.map(|p| p["controllerName"].as_str().unwrap().to_string());
+            (!take_changes(&ctx).is_empty(), names.collect::<Vec<_>>())
+        };
+        assert!(apply(&[]).0);
+        // It is remembered nevertheless, to clean up when the route moves to another Gateway.
+        assert_eq!(apply(&["axle"]), (false, vec!["axle".to_string()]));
+        assert!(!apply(&["axle", "axle"]).0);
+        assert!(apply(&["axle", "other"]).0);
+    }
+
+    #[test]
+    fn refused_objects_occupy_little_in_any_order() {
+        let (_stop, shutdown) = watch::channel(false);
+        let ctx = watcher_ctx(4096, shutdown);
+        let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+        let large = "x".repeat(200 * 1024);
+        let mut apply = |name: usize, class: &str| {
+            let mut decoded = ingress("a", &format!("{name:05}"), 5000);
+            let annotations = &mut decoded.item.metadata.annotations;
+            annotations.insert("axle.io/timeout".into(), large.clone());
+            annotations.insert("kubernetes.io/ingress.class".into(), class.into());
+            sink.event(WatchAction::Apply(decoded));
+            let snapshot = ctx.snapshot.read();
+            let kept = snapshot.ingresses.values();
+            let bytes: usize = kept.clone().map(|ing| measure(&**ing).0).sum();
+            (kept.len(), bytes)
+        };
+        for name in (0..1500).rev() {
+            let (kept, bytes) = apply(name, "axle");
+            assert!(
+                kept <= 200 && bytes <= 256 * 1024,
+                "{kept} objects, {bytes}"
+            );
+        }
+        assert_eq!(apply(2000, "axle").0, 200);
+        for name in 0..1500 {
+            let (_, bytes) = apply(name, &large);
+            assert!(bytes <= 256 * 1024, "{bytes}");
+        }
+    }
+
     #[tokio::test]
-    async fn reconciles_leave_time_in_between_but_start_fast_after_a_pause() {
-        let now = tokio::time::Instant::now;
+    async fn a_busy_namespace_waits_but_not_the_others() {
         let ms = Duration::from_millis;
+        let changes = Changes::default();
         let mut pace = ReconcilePace {
-            max_pause: ms(600),
+            max_pause: ms(1500),
             ..Default::default()
         };
-        let waited = async |pace: &mut ReconcilePace| {
-            let start = now();
-            pace.wait(ms(1)).await;
-            start.elapsed()
+        let waited = async |pace: &mut ReconcilePace, namespaces: &[&str]| {
+            for namespace in namespaces {
+                changes.add(namespace);
+            }
+            let start = Instant::now();
+            let changed = pace.wait(&changes, ms(1)).await;
+            (start.elapsed(), changed)
         };
-        assert!(waited(&mut pace).await < ms(100));
-        pace.finished(now() - ms(100));
-        assert!(waited(&mut pace).await >= ms(390));
-        assert!(waited(&mut pace).await < ms(100));
-        pace.finished(now() - Duration::from_secs(60));
-        assert!(pace.not_before.unwrap() - now() <= ms(600));
-        pace.not_before = None;
+        let set = |names: &[&str]| -> HashSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        assert!(waited(&mut pace, &["busy"]).await.0 < ms(100));
 
-        let config = translate_snapshot(&KubeSnapshot::default(), &Default::default()).config;
-        let state = Arc::new(GatewayState::from_config(&config).unwrap());
-        pace.retired.push((Arc::downgrade(&state), 10_000));
-        assert!(waited(&mut pace).await < ms(100));
-        pace.retired.push((Arc::downgrade(&state), 1));
-        assert!(waited(&mut pace).await >= ms(600));
-        drop(state);
-        assert!(waited(&mut pace).await < ms(100));
+        // A reconcile took a second, for a change in `busy`.
+        let long = || Instant::now() - Duration::from_secs(1);
+        pace.finished(long(), set(&["busy"]));
+        let (time, changed) = waited(&mut pace, &["busy", "other"]).await;
+        assert!((ms(240)..ms(600)).contains(&time), "{time:?}");
+        assert_eq!(changed, set(&["busy", "other"]));
+
+        pace.finished(long(), set(&["busy"]));
+        let other = async {
+            tokio::time::sleep(ms(400)).await;
+            changes.add("other");
+        };
+        let ((time, changed), ()) = tokio::join!(waited(&mut pace, &["busy"]), other);
+        assert!((ms(390)..ms(700)).contains(&time), "{time:?}");
+        assert_eq!(changed, set(&["busy", "other"]));
+
+        pace.finished(long(), set(&["busy"]));
+        assert!(waited(&mut pace, &["busy"]).await.0 >= ms(1400));
+
+        // A change that was reconciled leaves nothing behind.
+        pace.finished(Instant::now(), set(&["busy"]));
+        let again = tokio::time::timeout(ms(50), pace.wait(&changes, ms(1))).await;
+        assert!(again.is_err());
     }
 }

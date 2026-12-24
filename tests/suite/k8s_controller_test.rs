@@ -2315,3 +2315,91 @@ async fn slow_requests_do_not_keep_replaced_routes_alive() {
     let _ = stop.send(true);
     let _ = srv_tx.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
+    let busy = |name: usize, revision: usize| {
+        let mut ing = ingress(
+            &format!("busy{}", name % 2),
+            &format!("many{name}"),
+            "busy.example.com",
+        );
+        let path = ing["spec"]["rules"][0]["http"]["paths"][0].clone();
+        let paths = (0..900).map(|i| {
+            let mut path = path.clone();
+            path["path"] = json!(format!("/{name}/{i}"));
+            path
+        });
+        ing["spec"]["rules"][0]["http"]["paths"] = paths.collect();
+        ing["metadata"]["annotations"] = json!({ "axle.io/timeout": format!("{}s", 5 + revision) });
+        ing
+    };
+    let slice = |address: usize| {
+        json!({
+            "metadata": {
+                "name": "app-1",
+                "namespace": "good",
+                "labels": { "kubernetes.io/service-name": "app" }
+            },
+            "endpoints": [{ "addresses": [format!("10.1.0.{address}")] }],
+            "ports": [{ "port": 8080 }]
+        })
+    };
+    let api = MockKubeApi::new();
+    let mut ingresses = vec![ingress("good", "app", "good.example.com")];
+    ingresses.extend((0..6).map(|name| busy(name, 0)));
+    let (handles, stop) =
+        start_ingress_controller(&api, vec![], ingresses, KubeControllerConfig::default()).await;
+    let holder = Arc::clone(&handles.state_holder);
+
+    let busy_api = api.clone();
+    let updates = tokio::spawn(async move {
+        for revision in (0..100).cycle() {
+            let event = json!({ "type": "MODIFIED", "object": busy(0, revision) });
+            busy_api.emit_watch("/apis/networking.k8s.io/v1/ingresses", event);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let is_served = |address: usize| {
+        let address = format!("10.1.0.{address}");
+        let state = holder.load();
+        let backends = state.config.endpoints.iter().flat_map(|ep| &ep.backends);
+        let mut hosts = backends.flat_map(|b| b.hosts.iter());
+        hosts.any(|h| h.contains(&address))
+    };
+    let next_state = async || {
+        let current = Arc::downgrade(&holder.load_full());
+        eventually("the next state", || {
+            !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
+        })
+        .await;
+    };
+    // How often the changes of the busy namespace are used.
+    next_state().await;
+    let start = std::time::Instant::now();
+    for _ in 0..3 {
+        next_state().await;
+    }
+    let interval = start.elapsed() / 3;
+
+    let mut slowest = Duration::ZERO;
+    for address in 1..=4 {
+        next_state().await;
+        let start = std::time::Instant::now();
+        eventually("the new address", || {
+            // Repeated, as the WATCH may start after the first event.
+            let event = json!({ "type": "MODIFIED", "object": slice(address) });
+            api.emit_watch("/apis/discovery.k8s.io/v1/endpointslices", event);
+            is_served(address)
+        })
+        .await;
+        if address > 1 {
+            slowest = slowest.max(start.elapsed());
+        }
+        // Long enough that this namespace is not a busy one itself.
+        tokio::time::sleep(interval).await;
+    }
+    updates.abort();
+    assert!(slowest < interval, "{slowest:?} instead of {interval:?}");
+    let _ = stop.send(true);
+}
