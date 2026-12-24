@@ -1,3 +1,4 @@
+mod certs;
 mod endpoints;
 mod filters;
 mod gateway;
@@ -25,7 +26,8 @@ use crate::k8s::types::{
     IntOrString, ParentReference, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
-use hosts::HostOwners;
+use certs::{CertSource, CertTable};
+use hosts::{cert_covers, tls_wildcard, HostOwners, IngressHosts, Protocols};
 use http::header::{HeaderName, HeaderValue};
 use http::Method;
 use std::cell::RefCell;
@@ -33,7 +35,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::warn;
 
 /// Complete in-memory snapshot of watched Kubernetes resources.
 #[derive(Debug, Clone, Default)]
@@ -92,6 +93,8 @@ const MAX_ISSUES_PER_OBJECT: usize = 20;
 const MAX_ISSUE_CHARS: usize = 256;
 /// Bytes of settings that one route may bring along before it counts as more than one.
 const ROUTE_SETTINGS_BYTES: usize = 4096;
+/// Names of certificates that count as one route.
+const ROUTE_NAMES: usize = 16;
 /// Addresses in a new upstream list that count as one route.
 const ROUTE_ADDRESSES: usize = 64;
 
@@ -103,9 +106,28 @@ pub(super) struct TranslatorCtx<'a> {
     services: RefCell<HashMap<endpoints::ServiceKey, endpoints::ServiceResult>>,
     /// Routes compiled so far, by namespace.
     routes_used: RefCell<HashMap<String, usize>>,
+    issues: RefCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl TranslatorCtx<'_> {
+    /// Tell the operator that an object, or a part of it, is not used. Unlike a log line this can be
+    /// repeated by every reconcile.
+    pub(super) fn issue(&self, object: &str, reason: impl Into<String>) {
+        let mut issues = self.issues.borrow_mut();
+        if !issues.contains_key(object) {
+            issues.insert(object.to_string(), BTreeSet::new());
+        }
+        if let Some(reasons) = issues.get_mut(object) {
+            if reasons.len() < MAX_ISSUES_PER_OBJECT {
+                let mut reason: String = reason.into();
+                if let Some((end, _)) = reason.char_indices().nth(MAX_ISSUE_CHARS) {
+                    reason.truncate(end);
+                }
+                reasons.insert(reason);
+            }
+        }
+    }
+
     /// Count `routes` against the limit of the namespace, unless they exceed it.
     pub(super) fn charge(&self, namespace: &str, routes: usize) -> bool {
         let mut used = self.routes_used.borrow_mut();
@@ -179,115 +201,17 @@ pub(super) fn endpoint_routes(ep: &EndpointConfig) -> usize {
     ep.hosts.len().max(1) + settings / ROUTE_SETTINGS_BYTES + fixed_paths
 }
 
-/// A certificate for whatever hostnames it contains, as nothing else names them.
-pub(super) struct UnnamedCert {
-    pub(super) cert: Arc<TlsCert>,
-    pub(super) source: CertSource,
-}
-
-#[derive(PartialEq, Eq, Hash, Clone)]
-pub(super) enum CertSource {
-    Gateway(ResourceKey),
-    Ingress { namespace: String },
-}
-
 #[derive(Default)]
 pub(super) struct TranslatorAcc {
     pub(super) endpoints: Vec<EndpointConfig>,
     pub(super) default_backend: Option<BackendConfig>,
     pub(super) default_status: Option<u16>,
     pub(super) seen_routes: HashSet<RouteConflictKey>,
-    pub(super) tls_certs: Vec<SniCert>,
-    unnamed_certs: Vec<UnnamedCert>,
-    seen_unnamed_certs: HashSet<([u8; 32], CertSource)>,
-    pub(super) seen_tls_hosts: HashSet<String>,
+    certs: CertTable,
+    unnamed_listener_certs: gateway::UnnamedListenerCerts,
     pub(super) status_patches: Vec<StatusPatch>,
     owners: HostOwners,
-    /// Hostnames of Ingress rules, with the namespaces that use them.
-    pub(super) ingress_hosts: BTreeMap<Option<String>, HashSet<String>>,
-    issues: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl TranslatorAcc {
-    pub(super) fn issue(&mut self, object: &str, reason: impl Into<String>) {
-        if !self.issues.contains_key(object) {
-            self.issues.insert(object.to_string(), BTreeSet::new());
-        }
-        if let Some(reasons) = self.issues.get_mut(object) {
-            if reasons.len() < MAX_ISSUES_PER_OBJECT {
-                let mut reason: String = reason.into();
-                if let Some((end, _)) = reason.char_indices().nth(MAX_ISSUE_CHARS) {
-                    reason.truncate(end);
-                }
-                reasons.insert(reason);
-            }
-        }
-    }
-
-    /// Present `cert` for those of `hosts` that have no certificate yet.
-    pub(super) fn add_cert(&mut self, cert: &Arc<TlsCert>, hosts: Vec<String>) {
-        let hosts: Vec<String> = hosts
-            .into_iter()
-            .filter(|host| self.seen_tls_hosts.insert(host.clone()))
-            .collect();
-        if !hosts.is_empty() {
-            self.tls_certs.push(SniCert {
-                hosts,
-                cert: Arc::clone(cert),
-                default: false,
-            });
-        }
-    }
-
-    pub(super) fn add_unnamed_cert(&mut self, cert: &Arc<TlsCert>, source: CertSource) {
-        if self
-            .seen_unnamed_certs
-            .insert((cert.fingerprint, source.clone()))
-        {
-            self.unnamed_certs.push(UnnamedCert {
-                cert: Arc::clone(cert),
-                source,
-            });
-        }
-    }
-
-    /// Use the certificates of listeners and Ingress entries without hostnames for the names they
-    /// contain. This comes last, so that they never replace one with an explicit hostname. The first
-    /// is the default certificate.
-    fn place_unnamed_certs(&mut self) {
-        for (index, unnamed) in std::mem::take(&mut self.unnamed_certs)
-            .into_iter()
-            .enumerate()
-        {
-            let hosts: Vec<String> = unnamed
-                .cert
-                .dns_names
-                .iter()
-                .filter(|host| {
-                    match &unnamed.source {
-                        CertSource::Gateway(gateway) => {
-                            self.owners.check_gateway_cert(gateway, host)
-                        }
-                        CertSource::Ingress { namespace } => {
-                            self.owners.check_ingress_cert(namespace, host)
-                        }
-                    }
-                    .is_ok()
-                })
-                .filter(|host| !self.seen_tls_hosts.contains(*host))
-                .cloned()
-                .collect();
-            self.seen_tls_hosts.extend(hosts.iter().cloned());
-            let default = index == 0;
-            if default || !hosts.is_empty() {
-                self.tls_certs.push(SniCert {
-                    hosts,
-                    cert: unnamed.cert,
-                    default,
-                });
-            }
-        }
-    }
+    ingress_hosts: IngressHosts,
 }
 
 /// Source object coordinates for [`is_ref_permitted`] (`ReferenceGrant` `from` clause).
@@ -308,7 +232,7 @@ pub struct RefTo<'a> {
 }
 
 /// Compile a full [`KubeSnapshot`] deterministically into an Axle [`GatewayConfig`],
-/// in-memory SNI [`PemCertEntry`] list, and Kubernetes `.status` updates.
+/// in-memory SNI [`SniCert`] list, and Kubernetes `.status` updates.
 pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) -> TranslatedState {
     // Index EndpointSlices by `(namespace, service_name)` for O(1) lookup
     let mut slices_by_svc: HashMap<(String, String), Vec<&EndpointSlice>> = HashMap::new();
@@ -328,20 +252,21 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         slices_by_svc,
         services: RefCell::default(),
         routes_used: RefCell::default(),
+        issues: RefCell::default(),
     };
     let mut acc = TranslatorAcc::default();
 
-    // 1. Kubernetes Gateway API (`gateway.networking.k8s.io/v1`)
-    if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Gateway) {
-        gateway::translate_gateway_api(&ctx, &mut acc);
-    }
-
-    // 2. Kubernetes Ingress (`networking.k8s.io/v1`), after the Gateways have claimed their hostnames
-    if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Ingress) {
-        ingress::translate_ingresses(&ctx, &mut acc);
-    }
-
-    acc.place_unnamed_certs();
+    let select_ingresses = |ctx: &TranslatorCtx<'_>| match ctrl.mode {
+        KubeMode::Auto | KubeMode::Ingress => ingress::select_ingresses(ctx, snapshot),
+        KubeMode::Gateway => Default::default(),
+    };
+    let ingresses = match ctrl.mode {
+        KubeMode::Auto | KubeMode::Gateway => {
+            gateway::translate_gateway_api(&ctx, &mut acc, select_ingresses)
+        }
+        KubeMode::Ingress => select_ingresses(&ctx),
+    };
+    ingress::translate_ingresses(&ctx, &mut acc, ingresses);
     let host_scopes = acc.owners.scopes(&acc.ingress_hosts);
 
     let config = GatewayConfig {
@@ -371,10 +296,11 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
 
     TranslatedState {
         config,
-        tls_certs: acc.tls_certs,
+        tls_certs: acc.certs.finish(acc.ingress_hosts.exact_https()),
         status_patches: acc.status_patches,
-        issues: acc
+        issues: ctx
             .issues
+            .into_inner()
             .into_iter()
             .flat_map(|(object, reasons)| {
                 reasons.into_iter().map(move |reason| Issue {
@@ -439,7 +365,10 @@ fn in_watched_namespace(ctx: &TranslatorCtx<'_>, meta: &crate::k8s::types::Objec
     ctx.ctrl.namespace.is_none() || meta.namespace == ctx.ctrl.namespace
 }
 
-fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> (&str, &str, &str) {
+/// Creation, namespace and name, by which the older of two objects takes precedence.
+type MetaKey<'a> = (&'a str, &'a str, &'a str);
+
+fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> MetaKey<'_> {
     (
         meta.creation_timestamp.as_deref().unwrap_or(""),
         meta.namespace.as_deref().unwrap_or(""),
@@ -452,43 +381,20 @@ fn lcm_capped(a: u64, b: u64, cap: u64) -> u64 {
     (a / g).saturating_mul(b).clamp(1, cap)
 }
 
+/// A timeout, or `None` for the default of the controller.
 fn parse_kube_timeout_value(
+    ctx: &TranslatorCtx<'_>,
+    object: &str,
     raw: Option<&str>,
-    kind: &str,
-    ns: &str,
-    name: &str,
     field: &str,
 ) -> Option<Duration> {
     let raw = raw?;
-    match crate::config::duration::parse_duration(raw.trim()) {
-        Ok(d) if !d.is_zero() && d <= crate::config::duration::MAX_SAFE_DURATION => Some(d),
-        Ok(d) if d.is_zero() => {
-            warn!(
-                resource = %format!("{kind}/{ns}/{name}"),
-                field,
-                value = %raw,
-                "ignoring zero timeout (must be > 0); using controller default"
-            );
-            None
-        }
-        Ok(_) => {
-            warn!(
-                resource = %format!("{kind}/{ns}/{name}"),
-                field,
-                value = %raw,
-                "ignoring timeout exceeding maximum safe duration (365d); using controller default"
-            );
-            None
-        }
-        Err(reason) => {
-            warn!(
-                resource = %format!("{kind}/{ns}/{name}"),
-                field,
-                value = %raw,
-                reason = %reason,
-                "ignoring invalid timeout; using controller default"
-            );
-            None
-        }
-    }
+    let reason = match crate::config::duration::parse_duration(raw.trim()) {
+        Ok(d) if d.is_zero() => "must be greater than 0".to_string(),
+        Ok(d) if d <= crate::config::duration::MAX_SAFE_DURATION => return Some(d),
+        Ok(_) => "is longer than 365 days".to_string(),
+        Err(reason) => reason.to_string(),
+    };
+    ctx.issue(object, format!("{field} is not used: {reason}"));
+    None
 }

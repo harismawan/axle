@@ -253,10 +253,9 @@ fn lookup_service_endpoints(
                 for addr in &ep.addresses {
                     if let Ok(ip) = addr.parse::<IpAddr>() {
                         if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
-                            warn!(
-                                service = %format!("{ns}/{svc_name}"),
-                                ip = %ip,
-                                "rejecting forbidden special-purpose EndpointSlice IP (SSRF protection)"
+                            ctx.issue(
+                                &format!("Service {ns}/{svc_name}"),
+                                format!("address {ip} is not allowed (SSRF protection)"),
                             );
                             continue;
                         }
@@ -291,10 +290,9 @@ fn lookup_service_endpoints(
         if cip != "None" && (1..=65535).contains(&svc_port.port) {
             if let Ok(ip) = cip.parse::<IpAddr>() {
                 if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
-                    warn!(
-                        service = %format!("{ns}/{svc_name}"),
-                        ip = %ip,
-                        "rejecting forbidden special-purpose Service ClusterIP (SSRF protection)"
+                    ctx.issue(
+                        &format!("Service {ns}/{svc_name}"),
+                        format!("address {ip} is not allowed (SSRF protection)"),
                     );
                     return Err(BackendResolveErr::NoReadyEndpoints);
                 }

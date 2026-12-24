@@ -31,6 +31,7 @@ Options:
   --ingress-class <NAME>                IngressClass name [default: axle]
   --namespace <NS>                      Watch only a single Kubernetes namespace (default: all)
   --kubeconfig <PATH>                   Path to kubeconfig (default: $KUBECONFIG, in-cluster, or ~/.kube/config)
+  --gateway-namespaces <NS,...>         Namespaces whose Gateways are used, which are trusted with all hostnames [default: all]
   --gateway-http-ports <PORT,...>       Ports that reach the plain-HTTP listener, for Gateway listeners [default: 80 and its own port]
   --gateway-https-ports <PORT,...>      Ports that reach the HTTPS listener, for Gateway listeners [default: 443 and its own port]
   --allow-ingress-on-gateway-hosts      Let Ingresses of any namespace add paths and certificates to hostnames of a Gateway
@@ -76,6 +77,7 @@ pub(crate) struct KubeCliArgs {
     pub namespace: Option<String>,
     pub kubeconfig: Option<PathBuf>,
     pub publish_address: Option<String>,
+    pub gateway_namespaces: Option<Vec<String>>,
     pub gateway_http_ports: Vec<u16>,
     pub gateway_https_ports: Vec<u16>,
     pub allow_ingress_on_gateway_hosts: bool,
@@ -115,6 +117,7 @@ pub(super) fn parse_kube_flags(
     let mut namespace = None;
     let mut kubeconfig = None;
     let mut publish_address = None;
+    let mut gateway_namespaces = None;
     let mut gateway_http_ports = Vec::new();
     let mut gateway_https_ports = Vec::new();
     let mut allow_ingress_on_gateway_hosts = false;
@@ -216,6 +219,18 @@ pub(super) fn parse_kube_flags(
                     _ => gateway_https_ports = ports,
                 }
             }
+            "--gateway-namespaces" => {
+                let v = next_val("--gateway-namespaces")?;
+                let namespaces: Vec<String> =
+                    v.split(',').map(|ns| ns.trim().to_string()).collect();
+                if let Some(bad) = namespaces.iter().find(|ns| !is_dns1123(ns)) {
+                    eprintln!(
+                        "error: invalid Kubernetes namespace '{bad}' in --gateway-namespaces"
+                    );
+                    return Err(2);
+                }
+                gateway_namespaces = Some(namespaces);
+            }
             "--default-backend-ingress" => {
                 let v = next_val("--default-backend-ingress")?;
                 let key = v
@@ -309,6 +324,7 @@ pub(super) fn parse_kube_flags(
         namespace,
         kubeconfig,
         publish_address,
+        gateway_namespaces,
         gateway_http_ports,
         gateway_https_ports,
         allow_ingress_on_gateway_hosts,

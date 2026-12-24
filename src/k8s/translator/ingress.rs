@@ -1,9 +1,34 @@
 use super::endpoints::{resolve_ingress_backend, tls_secret, BackendResolveErr};
+use super::gateway::offer_names_of_unnamed_listeners;
 use super::routes::{claim_route_keys, RouteKeySpec};
 use super::*;
+use crate::k8s::types::{IngressRule, IngressSpec, IngressTls};
+use std::rc::Rc;
 
-pub(super) fn translate_ingresses(ctx: &TranslatorCtx<'_>, acc: &mut TranslatorAcc) {
-    let snapshot = ctx.snapshot;
+/// An Ingress that fits into the limits, before it is known which of its hosts it may serve.
+pub(super) struct UsableIngress<'a> {
+    pub(super) ns: &'a str,
+    /// Precedence, the oldest first.
+    pub(super) age: MetaKey<'a>,
+    /// Valid hosts, where `None` is a rule for all of them.
+    pub(super) rules: Vec<(Option<String>, &'a [HttpIngressPath])>,
+    object: String,
+    ingress: &'a Ingress,
+    spec: &'a IngressSpec,
+    has_invalid_host: bool,
+}
+
+/// The Ingresses for this controller, sorted by age.
+#[derive(Default)]
+pub(super) struct SelectedIngresses<'a> {
+    pub(super) usable: Vec<UsableIngress<'a>>,
+    over_limit: Vec<&'a Ingress>,
+}
+
+pub(super) fn select_ingresses<'a>(
+    ctx: &TranslatorCtx<'_>,
+    snapshot: &'a KubeSnapshot,
+) -> SelectedIngresses<'a> {
     let named_class_exists = snapshot
         .ingress_classes
         .values()
@@ -24,7 +49,7 @@ pub(super) fn translate_ingresses(ctx: &TranslatorCtx<'_>, acc: &mut TranslatorA
         })
         .collect();
 
-    let is_default_ingress_class = ctx.snapshot.ingress_classes.values().any(|ic| {
+    let is_default_ingress_class = snapshot.ingress_classes.values().any(|ic| {
         let owned = ic.spec.as_ref().and_then(|s| s.controller.as_deref())
             == Some(ctx.ctrl.ingress_controller_name.as_str());
         let is_default = ic
@@ -67,32 +92,240 @@ pub(super) fn translate_ingresses(ctx: &TranslatorCtx<'_>, acc: &mut TranslatorA
         .collect();
 
     // Deterministic K8s ordering: oldest creationTimestamp, then namespace, then name
-    ingresses.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
+    ingresses.sort_by_key(|ing| sort_meta_key(&ing.metadata));
 
+    let mut selected = SelectedIngresses::default();
+    for ingress in ingresses {
+        let ns = ingress.metadata.namespace.as_deref().unwrap_or("default");
+        let name = ingress.metadata.name.as_deref().unwrap_or("");
+        let object = format!("Ingress {ns}/{name}");
+        let Some(spec) = &ingress.spec else {
+            continue;
+        };
+        let refusal = ingress.metadata.over_limit.or_else(|| {
+            // Counted for the whole Ingress, so that it is used completely or not at all.
+            (!ctx.charge(ns, ingress_routes(ctx, ingress, spec, ns)))
+                .then_some("does not fit into --max-namespace-routes of its namespace")
+        });
+        if let Some(reason) = refusal {
+            ctx.issue(&object, reason);
+            selected.over_limit.push(ingress);
+            continue;
+        }
+        let mut has_invalid_host = false;
+        let mut rules = Vec::with_capacity(spec.rules.len());
+        for rule in &spec.rules {
+            let paths = rule.http.as_ref().map_or(&[][..], |http| &http.paths);
+            let host = rule
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty());
+            match host.map(normalize_route_host).transpose() {
+                Ok(host) => rules.push((host, paths)),
+                Err(reason) => {
+                    has_invalid_host = true;
+                    let host = host.unwrap_or_default();
+                    ctx.issue(&object, format!("invalid host {host:?}: {reason}"));
+                }
+            }
+        }
+        selected.usable.push(UsableIngress {
+            ns,
+            age: sort_meta_key(&ingress.metadata),
+            rules,
+            object,
+            ingress,
+            spec,
+            has_invalid_host,
+        });
+    }
+    selected
+}
+
+/// What an Ingress counts as in [`TranslatorCtx::charge`].
+fn ingress_routes(
+    ctx: &TranslatorCtx<'_>,
+    ingress: &Ingress,
+    spec: &IngressSpec,
+    ns: &str,
+) -> usize {
+    let settings: usize = ingress.metadata.annotations.values().map(String::len).sum();
+    // A rule without paths still needs an entry for its host.
+    let paths = |r: &IngressRule| r.http.as_ref().map_or(1, |h| h.paths.len().max(1));
+    let paths: usize = spec.rules.iter().map(paths).sum();
+    let defaults = match &spec.default_backend {
+        Some(_) => spec.rules.len(),
+        None => 0,
+    };
+    let cert_names = |tls: &IngressTls| match tls.hosts.len() {
+        0 => {
+            let secret = tls.secret_name.as_deref().unwrap_or("");
+            tls_secret(ctx.snapshot, ns, secret).map_or(0, |cert| cert.dns_names.len())
+        }
+        hosts => hosts,
+    };
+    let names: usize = spec.tls.iter().map(cert_names).sum();
+    (paths + defaults) * (1 + settings / ROUTE_SETTINGS_BYTES) + names.div_ceil(ROUTE_NAMES)
+}
+
+/// Add the routes of the Ingresses and all certificates that are left.
+///
+/// Certificates go by the order in which they are added. That of a hostname comes from whoever serves
+/// it, and certificates without explicit hostnames are for what is left.
+pub(super) fn translate_ingresses(
+    ctx: &TranslatorCtx<'_>,
+    acc: &mut TranslatorAcc,
+    selected: SelectedIngresses<'_>,
+) {
+    for ingress in selected.over_limit {
+        // Keep the address, as DNS records may depend on it while the limit is raised.
+        emit_ingress_status(ctx, acc, ingress, IngressUse::Served);
+    }
+    // By its oldest Ingress, so that a namespace does not compete with itself.
+    let mut ranks: HashMap<&str, CertSource> = HashMap::new();
+    for (index, ing) in selected.usable.iter().enumerate() {
+        ranks.entry(ing.ns).or_insert(CertSource::Ingress(index));
+    }
+    let certs = IngressCerts::new(ctx, &selected.usable, &ranks);
     let mut defaults = Vec::new();
-    for ing in ingresses {
-        let used = translate_ingress(ctx, acc, ing, &mut defaults);
-        emit_ingress_status(ctx, acc, ing, used);
+    for (index, ing) in selected.usable.iter().enumerate() {
+        let used = translate_ingress(ctx, acc, ing, index, &certs, &mut defaults);
+        emit_ingress_status(ctx, acc, ing.ingress, used);
     }
     // After the rules of all Ingresses, so that a default backend never replaces an explicit path.
     for default in defaults {
-        let paths = std::slice::from_ref(&ROOT_PATH);
         let routes = PathRoutes::DefaultBackend(default.backend);
-        add_routes(ctx, acc, &default.settings, default.hosts, paths, routes);
+        let host = Some(default.host);
+        add_routes(ctx, acc, &default.settings, host, default.protocols, routes);
+    }
+    let listener_certs = std::mem::take(&mut acc.unnamed_listener_certs);
+    offer_names_of_unnamed_listeners(&listener_certs, acc);
+    for (index, ing) in selected.usable.iter().enumerate() {
+        offer_certs(ctx, acc, ing, index, ranks[ing.ns]);
     }
 }
 
-const ROOT_PATH: (&str, PathType) = ("/", PathType::Prefix);
+/// The certificates that Ingresses bring along, by namespace.
+struct IngressCerts<'a>(HashMap<&'a str, NamespaceCerts>);
+
+#[derive(Default)]
+struct NamespaceCerts {
+    source: Option<CertSource>,
+    /// By the hosts of `spec.tls`, that of the oldest Ingress for each.
+    named: HashMap<String, Arc<TlsCert>>,
+    unnamed: Vec<Arc<TlsCert>>,
+}
+
+impl<'a> IngressCerts<'a> {
+    fn new(
+        ctx: &TranslatorCtx<'_>,
+        ingresses: &[UsableIngress<'a>],
+        ranks: &HashMap<&str, CertSource>,
+    ) -> Self {
+        let mut by_namespace: HashMap<&'a str, NamespaceCerts> = HashMap::new();
+        for ing in ingresses {
+            for tls in &ing.spec.tls {
+                let Some(name) = tls.secret_name.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                // Only from its own namespace, unlike a Gateway.
+                let cert = match tls_secret(ctx.snapshot, ing.ns, name) {
+                    Ok(cert) => cert,
+                    Err(reason) => {
+                        ctx.issue(&ing.object, format!("Secret {}/{name} {reason}", ing.ns));
+                        continue;
+                    }
+                };
+                let certs = by_namespace.entry(ing.ns).or_default();
+                certs.source = Some(ranks[ing.ns]);
+                if tls.hosts.is_empty() {
+                    certs.unnamed.push(Arc::clone(cert));
+                }
+                for host in tls.hosts.iter().filter_map(|h| normalize_sni_host(h)) {
+                    certs.named.entry(host).or_insert_with(|| Arc::clone(cert));
+                }
+            }
+        }
+        Self(by_namespace)
+    }
+
+    /// The certificate that a namespace has for one of its hosts.
+    fn find(&self, namespace: &str, host: &str) -> Option<(CertSource, &Arc<TlsCert>)> {
+        let certs = self.0.get(namespace)?;
+        let cert = certs
+            .named
+            .get(host)
+            .or_else(|| certs.named.get(&tls_wildcard(host)?))
+            .or_else(|| {
+                let mut unnamed = certs.unnamed.iter();
+                unnamed.find(|cert| cert_covers(&cert.dns_names, host))
+            })?;
+        Some((certs.source?, cert))
+    }
+}
+
+/// Offer the certificates of an Ingress for names that nobody has one for.
+fn offer_certs(
+    ctx: &TranslatorCtx<'_>,
+    acc: &mut TranslatorAcc,
+    ing: &UsableIngress<'_>,
+    index: usize,
+    source: CertSource,
+) {
+    let mut seen = HashSet::new();
+    for tls in &ing.spec.tls {
+        let secret = tls.secret_name.as_deref().unwrap_or("");
+        let Ok(cert) = tls_secret(ctx.snapshot, ing.ns, secret) else {
+            continue;
+        };
+        let is_unnamed = tls.hosts.is_empty();
+        let hosts: Vec<String> = match is_unnamed {
+            false => tls
+                .hosts
+                .iter()
+                .filter_map(|h| normalize_sni_host(h))
+                .collect(),
+            true if seen.insert(secret) => {
+                acc.certs.offer_default(source, cert);
+                cert.dns_names.clone()
+            }
+            true => continue,
+        };
+        for host in hosts {
+            let checked = match ctx.ctrl.allow_ingress_on_gateway_hosts {
+                true => Ok(()),
+                false => acc.owners.check_ingress_cert(
+                    &acc.ingress_hosts,
+                    ing.ns,
+                    (index, ing.age),
+                    &host,
+                ),
+            };
+            match checked {
+                Ok(()) => acc.certs.offer(source, cert, host),
+                Err(_) if is_unnamed => {}
+                Err(refusal) => ctx.issue(
+                    &ing.object,
+                    format!(
+                        "certificate for {host} not used, as {} serves it",
+                        refusal.0
+                    ),
+                ),
+            }
+        }
+    }
+}
 
 /// `spec.defaultBackend` of an Ingress for the hosts of its rules.
 struct HostDefault<'a> {
-    settings: IngressSettings<'a>,
-    hosts: Vec<String>,
+    settings: Rc<IngressSettings<'a>>,
+    host: String,
+    protocols: Protocols,
     backend: &'a IngressBackend,
 }
 
 /// What the annotations of an Ingress set for all its routes.
-#[derive(Clone)]
 struct IngressSettings<'a> {
     object: String,
     ns: &'a str,
@@ -104,44 +337,26 @@ struct IngressSettings<'a> {
 }
 
 impl<'a> IngressSettings<'a> {
-    fn new(
-        object: String,
-        ns: &'a str,
-        name: &str,
-        annotations: &'a BTreeMap<String, String>,
-    ) -> Self {
-        let max_body_bytes = match annotations.get("axle.io/max-body-bytes") {
-            Some(raw) => match crate::config::size::parse_byte_size(raw) {
-                Ok(sz) if sz > 0 => Some(sz),
-                Ok(_) => {
-                    warn!(
-                        ingress = %format!("{ns}/{name}"),
-                        value = %raw,
-                        "ignoring axle.io/max-body-bytes annotation (must be > 0); using controller default"
-                    );
-                    None
-                }
-                Err(reason) => {
-                    warn!(
-                        ingress = %format!("{ns}/{name}"),
-                        value = %raw,
-                        reason = %reason,
-                        "ignoring invalid axle.io/max-body-bytes annotation; using controller default"
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
+    fn new(ctx: &TranslatorCtx<'_>, ing: &UsableIngress<'a>) -> Self {
+        let annotations = &ing.ingress.metadata.annotations;
+        let max_body_bytes = annotations.get("axle.io/max-body-bytes").and_then(|raw| {
+            let reason = match crate::config::size::parse_byte_size(raw) {
+                Ok(bytes) if bytes > 0 => return Some(bytes),
+                Ok(_) => "must be greater than 0".to_string(),
+                Err(reason) => reason.to_string(),
+            };
+            let reason = format!("axle.io/max-body-bytes is not used: {reason}");
+            ctx.issue(&ing.object, reason);
+            None
+        });
         Self {
-            object,
-            ns,
+            object: ing.object.clone(),
+            ns: ing.ns,
             annotations,
             timeout: parse_kube_timeout_value(
+                ctx,
+                &ing.object,
                 annotations.get("axle.io/timeout").map(String::as_str),
-                "Ingress",
-                ns,
-                name,
                 "axle.io/timeout",
             ),
             max_body_bytes,
@@ -160,166 +375,78 @@ enum IngressUse {
 }
 
 fn translate_ingress<'a>(
-    ctx: &TranslatorCtx<'a>,
+    ctx: &TranslatorCtx<'_>,
     acc: &mut TranslatorAcc,
-    ing: &'a Ingress,
+    ing: &UsableIngress<'a>,
+    index: usize,
+    certs: &IngressCerts<'_>,
     defaults: &mut Vec<HostDefault<'a>>,
 ) -> IngressUse {
-    let ns = ing.metadata.namespace.as_deref().unwrap_or("default");
-    let name = ing.metadata.name.as_deref().unwrap_or("");
-    let object = format!("Ingress {ns}/{name}");
-    if let Some(reason) = ing.metadata.over_limit {
-        acc.issue(&object, reason);
-        return IngressUse::Refused;
-    }
-    let Some(spec) = &ing.spec else {
-        return IngressUse::Served;
-    };
-
-    // Counted for the whole Ingress first, so that it is used completely or not at all.
-    let annotation_bytes: usize = ing.metadata.annotations.values().map(String::len).sum();
-    let paths: usize = spec
-        .rules
-        .iter()
-        .map(|r| r.http.as_ref().map_or(0, |h| h.paths.len()))
-        .sum();
-    let host_defaults = match &spec.default_backend {
-        Some(_) => spec.rules.len(),
-        None => 0,
-    };
-    let routes = (paths + host_defaults) * (1 + annotation_bytes / ROUTE_SETTINGS_BYTES);
-    if !ctx.charge(ns, routes) {
-        acc.issue(
-            &object,
-            "does not fit into --max-namespace-routes of its namespace",
-        );
-        return IngressUse::Refused;
-    }
-
-    let may_serve = |acc: &mut TranslatorAcc, host: Option<&str>| {
-        if ctx.ctrl.allow_ingress_on_gateway_hosts {
-            return true;
-        }
-        let refusal = match acc.owners.check_ingress_route(ns, host) {
-            Ok(()) => return true,
-            Err(owner) => format!(
-                "host {} belongs to Gateway {}/{}",
-                host.unwrap_or("(any)"),
-                owner.namespace,
-                owner.name
-            ),
-        };
-        acc.issue(&object, refusal);
-        false
-    };
-
-    // TLS Secrets on Ingress (same namespace only per K8s Ingress spec)
-    for tls in &spec.tls {
-        let Some(secret_name) = tls.secret_name.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let cert = match tls_secret(ctx.snapshot, ns, secret_name) {
-            Ok(cert) => cert,
-            Err(reason) => {
-                acc.issue(&object, format!("Secret {ns}/{secret_name} {reason}"));
-                continue;
-            }
-        };
-        if tls.hosts.is_empty() {
-            let namespace = ns.to_string();
-            acc.add_unnamed_cert(cert, CertSource::Ingress { namespace });
-            continue;
-        }
-        let mut hosts = Vec::new();
-        for host in tls.hosts.iter().filter_map(|h| normalize_sni_host(h)) {
-            let refusal = match acc.owners.check_ingress_cert(ns, &host) {
-                Err(owner) if !ctx.ctrl.allow_ingress_on_gateway_hosts => format!(
-                    "certificate for {host} not used, as Gateway {}/{} owns the hostname",
-                    owner.namespace, owner.name
-                ),
-                _ => {
-                    hosts.push(host);
-                    continue;
-                }
-            };
-            acc.issue(&object, refusal);
-        }
-        acc.add_cert(cert, hosts);
-    }
-
-    let settings = IngressSettings::new(object.clone(), ns, name, &ing.metadata.annotations);
+    let ns = ing.ns;
+    let settings = Rc::new(IngressSettings::new(ctx, ing));
     let is_global_default = ctx
         .ctrl
         .default_backend_ingress
         .as_ref()
-        .is_some_and(|key| key.namespace == ns && key.name == name);
-    let (mut served, mut refused) = (false, false);
-    if let Some(backend) = spec.default_backend.as_ref().filter(|_| is_global_default) {
+        .is_some_and(|key| *key == ResourceKey::from_meta(&ing.ingress.metadata));
+    let (mut served, mut refused) = (false, ing.has_invalid_host);
+    let default_backend = ing.spec.default_backend.as_ref();
+    if let Some(backend) = default_backend.filter(|_| is_global_default) {
         served = true;
-        match resolve_ingress_backend(ctx, ns, backend, &ing.metadata.annotations) {
+        match resolve_ingress_backend(ctx, ns, backend, settings.annotations) {
             Ok(backend) => acc.default_backend = Some(backend),
             Err(_) => acc.default_status = Some(503),
         }
     }
 
-    let mut default_hosts = BTreeSet::new();
-    for rule in &spec.rules {
-        let host = match rule
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-        {
-            None => None,
-            Some(host) => match normalize_route_host(host) {
-                Ok(host) => Some(host),
-                Err(reason) => {
-                    acc.issue(&object, format!("invalid host {host:?}: {reason}"));
-                    refused = true;
-                    continue;
-                }
-            },
-        };
-        if !may_serve(acc, host.as_deref()) {
+    let mut hosts_with_default = BTreeMap::new();
+    for (host, paths) in &ing.rules {
+        let (mut protocols, mut owner) = acc.owners.ingress_protocols(ns, host.as_deref());
+        if ctx.ctrl.allow_ingress_on_gateway_hosts {
+            (protocols, owner) = (Protocols::BOTH, None);
+        }
+        if let Some(owner) = owner.filter(|_| protocols == Protocols::default()) {
+            let reason = format!(
+                "host {} belongs to Gateway {}/{}",
+                host.as_deref().unwrap_or("(any)"),
+                owner.namespace,
+                owner.name
+            );
+            ctx.issue(&ing.object, reason);
             refused = true;
             continue;
         }
+        let is_owned = owner.is_some();
         served = true;
-        acc.ingress_hosts
-            .entry(host.clone())
-            .or_default()
-            .insert(ns.to_string());
-        let paths = rule.http.as_ref().map_or(&[][..], |http| &http.paths);
+        acc.ingress_hosts.add(host, protocols, ns, index);
+        if let Some(name) = host.as_deref().and_then(normalize_sni_host) {
+            if let Some((source, cert)) = certs.find(ns, &name).filter(|_| !is_owned) {
+                acc.certs.add(source, cert, name);
+            }
+        }
         let routes = PathRoutes::Rule(paths);
-        let paths: Vec<(&str, PathType)> = paths
-            .iter()
-            .map(|p| {
-                let path_type = match p.path_type.as_str() {
-                    "Exact" => PathType::Exact,
-                    _ => PathType::Prefix, // "Prefix" | "ImplementationSpecific"
-                };
-                (p.path.as_deref().unwrap_or("/"), path_type)
-            })
-            .collect();
-        let hosts: Vec<String> = host.iter().cloned().collect();
-        add_routes(ctx, acc, &settings, hosts, &paths, routes);
-        default_hosts.extend(host);
+        add_routes(ctx, acc, &settings, host.clone(), protocols, routes);
+        if let Some(host) = host {
+            hosts_with_default.insert(host.clone(), protocols);
+        }
     }
 
-    if let Some(backend) = &spec.default_backend {
-        if !default_hosts.is_empty() {
-            defaults.push(HostDefault {
-                settings,
-                hosts: default_hosts.into_iter().collect(),
-                backend,
-            });
-        } else if !is_global_default {
+    if let Some(backend) = default_backend {
+        if hosts_with_default.is_empty() && !is_global_default {
             refused = true;
-            acc.issue(
-                &object,
+            ctx.issue(
+                &ing.object,
                 "spec.defaultBackend without a rule for a host is only used for the Ingress that \
                  --default-backend-ingress names",
             );
+        }
+        for (host, protocols) in hosts_with_default {
+            defaults.push(HostDefault {
+                settings: Rc::clone(&settings),
+                host,
+                protocols,
+                backend,
+            });
         }
     }
     match refused && !served {
@@ -338,8 +465,8 @@ fn add_routes(
     ctx: &TranslatorCtx<'_>,
     acc: &mut TranslatorAcc,
     settings: &IngressSettings<'_>,
-    hosts: Vec<String>,
-    paths: &[(&str, PathType)],
+    host: Option<String>,
+    protocols: Protocols,
     routes: PathRoutes<'_>,
 ) {
     let IngressSettings {
@@ -348,40 +475,58 @@ fn add_routes(
         annotations,
         ..
     } = settings;
-    for (i, &(raw_path, path_type)) in paths.iter().enumerate() {
+    let paths: Vec<(&str, PathType, &IngressBackend)> = match routes {
+        PathRoutes::Rule(paths) => paths
+            .iter()
+            .map(|p| {
+                let path_type = match p.path_type.as_str() {
+                    "Exact" => PathType::Exact,
+                    _ => PathType::Prefix, // "Prefix" | "ImplementationSpecific"
+                };
+                (p.path.as_deref().unwrap_or("/"), path_type, &p.backend)
+            })
+            .collect(),
+        PathRoutes::DefaultBackend(backend) => vec![("/", PathType::Prefix, backend)],
+    };
+    for (raw_path, path_type, backend) in paths {
         if !is_valid_kube_path_value(raw_path) {
-            acc.issue(object, format!("invalid path {raw_path:?}"));
+            ctx.issue(object, format!("invalid path {raw_path:?}"));
             continue;
         }
-        let mut ep_hosts = hosts.clone();
-        if !claim_route_keys(
-            &mut acc.seen_routes,
-            &mut ep_hosts,
-            &RouteKeySpec {
-                proto: None,
-                method: "ANY",
-                path_type,
-                raw_path,
-                match_headers: &[],
-                match_query_params: &[],
-            },
-        ) {
-            if matches!(routes, PathRoutes::Rule(_)) {
-                acc.issue(
-                    object,
-                    format!("path {raw_path} is already served by an older Ingress or a Gateway"),
-                );
-            }
-            continue;
-        }
-
-        let backend = match routes {
-            PathRoutes::Rule(paths) => &paths[i].backend,
-            PathRoutes::DefaultBackend(backend) => backend,
+        // Each protocol for itself, as a route may have taken the path on one of them.
+        let mut claim = |protocol| {
+            claim_route_keys(
+                &mut acc.seen_routes,
+                &mut host.iter().cloned().collect(),
+                &RouteKeySpec {
+                    proto: Some(protocol),
+                    method: "ANY",
+                    path_type,
+                    raw_path,
+                    match_headers: &[],
+                    match_query_params: &[],
+                },
+            )
         };
+        let http = protocols.http && claim(ListenerProtocol::Http);
+        let https = protocols.https && claim(ListenerProtocol::Https);
+        let served = Protocols { http, https };
+        if served != protocols && matches!(routes, PathRoutes::Rule(_)) {
+            ctx.issue(
+                object,
+                format!("path {raw_path} is already served by an older Ingress or a Gateway"),
+            );
+        }
+        let listener_protocol = match (http, https) {
+            (true, true) => None,
+            (true, false) => Some(ListenerProtocol::Http),
+            (false, true) => Some(ListenerProtocol::Https),
+            (false, false) => continue,
+        };
+
         let resolved = resolve_ingress_backend(ctx, ns, backend, annotations);
         if matches!(resolved, Err(BackendResolveErr::OverLimit)) {
-            acc.issue(
+            ctx.issue(
                 object,
                 "its Services do not fit into --max-namespace-routes of its namespace",
             );
@@ -391,9 +536,10 @@ fn add_routes(
             Err(_) => (Vec::new(), Some(503)),
         };
         acc.endpoints.push(EndpointConfig {
-            hosts: ep_hosts,
+            hosts: host.iter().cloned().collect(),
             path: raw_path.to_string(),
             path_type,
+            listener_protocol,
             method: "ANY".to_string(),
             timeout: settings.timeout,
             max_body_bytes: settings.max_body_bytes,

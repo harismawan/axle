@@ -6,8 +6,7 @@ use super::filters::{
     parse_query_param_matches, ParsedRouteFilters,
 };
 use super::gateway::{
-    attach_route_to_gateways, commit_route_and_emit_status, emit_detached_route_status_cleanup,
-    GatewayTranslateState, RouteCommitOutcome, RouteIdentity,
+    emit_detached_route_status_cleanup, GatewayTranslateState, ParentCandidate, RouteIdentity,
 };
 use super::*;
 
@@ -38,12 +37,15 @@ pub(super) const GRPC_ROUTE_META: RouteKindMeta = RouteKindMeta {
         "One or more GRPCRoute rules contain unsupported or invalid matchers/filters",
 };
 
-struct RouteRuleAccumulator {
-    all_refs_resolved: bool,
-    ref_error_reason: &'static str,
-    rule_validation_error: Option<&'static str>,
-    staged_endpoints: Vec<EndpointConfig>,
-    /// Routes charged to the namespace for `staged_endpoints`.
+pub(super) struct RouteRuleAccumulator {
+    pub(super) all_refs_resolved: bool,
+    pub(super) ref_error_reason: &'static str,
+    pub(super) rule_validation_error: Option<&'static str>,
+    /// Endpoints without hosts and protocol, which depend on the listeners of the route.
+    pub(super) staged_endpoints: Vec<EndpointConfig>,
+    /// For how many hosts each of them is wanted.
+    hosts: usize,
+    /// Routes charged to the namespace.
     charged: usize,
 }
 
@@ -51,96 +53,113 @@ struct RouteRuleAccumulator {
 const ROUTE_LIMIT_EXCEEDED: &str = "RouteLimitExceeded";
 
 impl RouteRuleAccumulator {
-    fn new() -> Self {
+    fn new(hosts: usize) -> Self {
         Self {
             all_refs_resolved: true,
             ref_error_reason: "ResolvedRefs",
             rule_validation_error: None,
             staged_endpoints: Vec::new(),
+            hosts,
             charged: 0,
         }
     }
 
-    /// Returns false if the namespace has no room, in which case the route is rejected.
-    fn stage(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, ep: EndpointConfig) -> bool {
-        let routes = endpoint_routes(&ep);
+    fn charge(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, routes: usize) -> bool {
         if !ctx.charge(route_ns, routes) {
             self.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
             return false;
         }
         self.charged += routes;
-        self.staged_endpoints.push(ep);
         true
+    }
+
+    /// Returns false if the namespace has no room, in which case the route is rejected.
+    fn stage(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, ep: EndpointConfig) -> bool {
+        let routes = endpoint_routes(&ep).saturating_mul(self.hosts);
+        let fits = self.charge(ctx, route_ns, routes);
+        if fits {
+            self.staged_endpoints.push(ep);
+        }
+        fits
     }
 }
 
-/// Shared Gateway API route translation lifecycle for both `HTTPRoute` and `GRPCRoute`:
-/// attaches to owned Gateway listeners, emits detached status cleanup when unattached,
-/// invokes `stage_rules` to populate `RouteRuleAccumulator`, and atomically commits routes + status.
-fn translate_gateway_route_lifecycle<F>(
+/// A route with its rules checked, before it is known which hostnames it may serve.
+pub(super) struct StagedRoute<'a> {
+    pub(super) identity: RouteIdentity<'a>,
+    pub(super) parents: Vec<ParentCandidate<'a>>,
+    pub(super) rules: RouteRuleAccumulator,
+    /// Hostnames that others have, for listeners without hostname.
+    pub(super) lost_hosts: HashSet<Option<String>>,
+}
+
+impl StagedRoute<'_> {
+    pub(super) fn is_valid(&self) -> bool {
+        self.rules.rule_validation_error.is_none()
+    }
+}
+
+/// Check the rules of a route once, whatever number of listeners it attaches to, and count it against
+/// the limit of its namespace. Routes of other Gateways get their old status removed.
+fn stage_route<'a>(
     ctx: &TranslatorCtx<'_>,
-    gw_state: &mut GatewayTranslateState<'_>,
+    gw_state: &GatewayTranslateState<'a>,
     acc: &mut TranslatorAcc,
-    route: &RouteIdentity<'_>,
-    parent_refs: &[ParentReference],
+    identity: RouteIdentity<'a>,
+    parent_refs: &'a [ParentReference],
     hostnames: &[String],
-    stage_rules: F,
-) where
-    F: FnOnce(&[(ListenerProtocol, Vec<String>)], &mut RouteRuleAccumulator),
-{
-    let attachment = attach_route_to_gateways(
-        route,
-        parent_refs,
-        hostnames,
-        gw_state,
-        &acc.owners,
-        &ctx.ctrl.controller_name,
-    );
-    if !attachment.matched_any_owned_parent {
+    stage_rules: impl FnOnce(&mut RouteRuleAccumulator),
+) -> Option<StagedRoute<'a>> {
+    let parents = gw_state.candidates(&identity, parent_refs, hostnames);
+    if parents.is_empty() {
         emit_detached_route_status_cleanup(
-            route.meta,
-            route.ns,
-            route.name,
-            route.existing_parents,
+            identity.meta,
+            identity.ns,
+            identity.name,
+            identity.existing_parents,
             &ctx.ctrl.controller_name,
             &mut acc.status_patches,
         );
-        return;
+        return None;
     }
+    let hosts: BTreeSet<(bool, &Option<String>)> = parents
+        .iter()
+        .flat_map(|parent| &parent.listeners)
+        .flat_map(|l| {
+            let is_https = l.protocol == ListenerProtocol::Https;
+            l.hosts.iter().map(move |host| (is_https, host))
+        })
+        .collect();
 
-    let mut rule_acc = RouteRuleAccumulator::new();
-    if route.over_limit.is_some() {
-        rule_acc.rule_validation_error = Some("UnsupportedValue");
-    } else if !attachment.protocol_scopes.is_empty() {
-        stage_rules(&attachment.protocol_scopes, &mut rule_acc);
+    let mut rules = RouteRuleAccumulator::new(hosts.len());
+    if identity.over_limit.is_some() {
+        rules.rule_validation_error = Some("UnsupportedValue");
+    } else if !hosts.is_empty() {
+        stage_rules(&mut rules);
+        if rules.staged_endpoints.is_empty() && rules.rule_validation_error.is_none() {
+            rules.charge(ctx, identity.ns, hosts.len());
+        }
     }
-    if rule_acc.rule_validation_error.is_some() {
-        ctx.refund(route.ns, rule_acc.charged);
+    if rules.rule_validation_error.is_some() {
+        rules.staged_endpoints = Vec::new();
+        ctx.refund(identity.ns, rules.charged);
     }
-    if rule_acc.rule_validation_error == Some(ROUTE_LIMIT_EXCEEDED) {
-        acc.issue(
-            &route.object(),
+    if rules.rule_validation_error == Some(ROUTE_LIMIT_EXCEEDED) {
+        ctx.issue(
+            &identity.object(),
             "does not fit into --max-namespace-routes of its namespace",
         );
     }
-
-    commit_route_and_emit_status(
-        ctx,
-        gw_state,
-        acc,
-        route,
-        RouteCommitOutcome {
-            attachment,
-            rule_validation_error: rule_acc.rule_validation_error,
-            all_refs_resolved: rule_acc.all_refs_resolved,
-            ref_error_reason: rule_acc.ref_error_reason,
-            staged_endpoints: rule_acc.staged_endpoints,
-        },
-    );
+    Some(StagedRoute {
+        identity,
+        parents,
+        rules,
+        lost_hosts: HashSet::new(),
+    })
 }
 
 /// Routes in the order of their precedence, the oldest first.
-pub(super) fn sorted_http_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a HttpRoute> {
+fn sorted_http_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a HttpRoute> {
     let mut routes: Vec<&HttpRoute> = ctx
         .snapshot
         .http_routes
@@ -152,7 +171,7 @@ pub(super) fn sorted_http_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a HttpRou
     routes
 }
 
-pub(super) fn sorted_grpc_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a GrpcRoute> {
+fn sorted_grpc_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a GrpcRoute> {
     let mut routes: Vec<&GrpcRoute> = ctx
         .snapshot
         .grpc_routes
@@ -164,29 +183,27 @@ pub(super) fn sorted_grpc_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a GrpcRou
     routes
 }
 
-pub(super) fn translate_http_routes(
-    ctx: &TranslatorCtx<'_>,
-    gw_state: &mut GatewayTranslateState<'_>,
+pub(super) fn stage_http_routes<'a>(
+    ctx: &TranslatorCtx<'a>,
+    gw_state: &GatewayTranslateState<'a>,
     acc: &mut TranslatorAcc,
+    staged: &mut Vec<StagedRoute<'a>>,
 ) {
     for route in sorted_http_routes(ctx) {
         let identity = RouteIdentity::new(&HTTP_ROUTE_META, &route.metadata, route.status.as_ref());
-        let (route_ns, route_name) = (identity.ns, identity.name);
+        let (route_ns, object) = (identity.ns, identity.object());
 
-        translate_gateway_route_lifecycle(
+        staged.extend(stage_route(
             ctx,
             gw_state,
             acc,
-            &identity,
+            identity,
             &route.spec.parent_refs,
             &route.spec.hostnames,
-            |protocol_scopes, rule_acc| {
+            |rule_acc| {
                 for rule in &route.spec.rules {
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
-                        warn!(
-                            httproute = %format!("{route_ns}/{route_name}"),
-                            "rejecting HTTPRoute rule with unsupported backendRef filters (fail-closed)"
-                        );
+                        ctx.issue(&object, "backendRef filters are not supported");
                         rule_acc
                             .rule_validation_error
                             .get_or_insert("UnsupportedValue");
@@ -195,30 +212,24 @@ pub(super) fn translate_http_routes(
                     let parsed_filters = match parse_http_route_filters(&rule.filters) {
                         Ok(f) => f,
                         Err(reason) => {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                reason,
-                                "rejecting HTTPRoute rule with invalid/unsupported filter (fail-closed)"
-                            );
+                            ctx.issue(&object, format!("unsupported filter: {reason}"));
                             rule_acc.rule_validation_error.get_or_insert(reason);
                             continue;
                         }
                     };
 
                     let ep_timeout = parse_kube_timeout_value(
+                        ctx,
+                        &object,
                         rule.timeouts.as_ref().and_then(|t| t.request.as_deref()),
-                        "HTTPRoute",
-                        route_ns,
-                        route_name,
                         "timeouts.request",
                     );
                     let backend_timeout = parse_kube_timeout_value(
+                        ctx,
+                        &object,
                         rule.timeouts
                             .as_ref()
                             .and_then(|t| t.backend_request.as_deref()),
-                        "HTTPRoute",
-                        route_ns,
-                        route_name,
                         "timeouts.backendRequest",
                     );
 
@@ -250,11 +261,7 @@ pub(super) fn translate_http_routes(
                         let match_headers = match parse_header_matches(&m.headers) {
                             Ok(h) => h,
                             Err(reason) => {
-                                warn!(
-                                    httproute = %format!("{route_ns}/{route_name}"),
-                                    reason,
-                                    "rejecting HTTPRoute match with invalid/unsupported headers matcher (fail-closed)"
-                                );
+                                ctx.issue(&object, format!("unsupported header match: {reason}"));
                                 rule_acc.rule_validation_error.get_or_insert(reason);
                                 continue;
                             }
@@ -262,10 +269,9 @@ pub(super) fn translate_http_routes(
                         let match_query_params = match parse_query_param_matches(&m.query_params) {
                             Ok(q) => q,
                             Err(reason) => {
-                                warn!(
-                                    httproute = %format!("{route_ns}/{route_name}"),
-                                    reason,
-                                    "rejecting HTTPRoute match with invalid/unsupported queryParams matcher (fail-closed)"
+                                ctx.issue(
+                                    &object,
+                                    format!("unsupported query parameter match: {reason}"),
                                 );
                                 rule_acc.rule_validation_error.get_or_insert(reason);
                                 continue;
@@ -278,11 +284,7 @@ pub(super) fn translate_http_routes(
                             .and_then(|p| p.value.as_deref())
                             .unwrap_or("/");
                         if !is_valid_kube_path_value(raw_path) {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                path = raw_path,
-                                "rejecting HTTPRoute match with invalid path"
-                            );
+                            ctx.issue(&object, format!("invalid path {raw_path:?}"));
                             rule_acc
                                 .rule_validation_error
                                 .get_or_insert("UnsupportedValue");
@@ -299,10 +301,9 @@ pub(super) fn translate_http_routes(
                             "Exact" => PathType::Exact,
                             "PathPrefix" => PathType::Prefix,
                             other => {
-                                warn!(
-                                    httproute = %format!("{route_ns}/{route_name}"),
-                                    match_type = other,
-                                    "rejecting unsupported HTTPRoute path match type (fail-closed)"
+                                ctx.issue(
+                                    &object,
+                                    format!("unsupported path match type {other:?}"),
                                 );
                                 rule_acc
                                     .rule_validation_error
@@ -317,9 +318,9 @@ pub(super) fn translate_http_routes(
                             .is_some_and(|r| r.replace_prefix.is_some())
                             && path_type != PathType::Prefix
                         {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                "rejecting RequestRedirect ReplacePrefixMatch on Exact path match"
+                            ctx.issue(
+                                &object,
+                                "RequestRedirect with replacePrefixMatch needs a PathPrefix match",
                             );
                             rule_acc
                                 .rule_validation_error
@@ -329,9 +330,9 @@ pub(super) fn translate_http_routes(
                         if parsed_filters.rewrite_replace_prefix.is_some()
                             && path_type != PathType::Prefix
                         {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                "rejecting URLRewrite ReplacePrefixMatch on Exact path match"
+                            ctx.issue(
+                                &object,
+                                "URLRewrite with replacePrefixMatch needs a PathPrefix match",
                             );
                             rule_acc
                                 .rule_validation_error
@@ -363,65 +364,59 @@ pub(super) fn translate_http_routes(
                             apply_path_rewrite(&mut mc.backend, raw_path, &parsed_filters);
                         }
 
-                        for (proto, effective_hosts) in protocol_scopes {
-                            let endpoint = EndpointConfig {
-                                hosts: effective_hosts.clone(),
-                                path: raw_path.to_string(),
-                                path_type,
-                                listener_protocol: Some(*proto),
-                                method: method.clone(),
-                                match_headers: match_headers.clone(),
-                                match_query_params: match_query_params.clone(),
-                                timeout: ep_timeout,
-                                output_encoding: OutputEncoding::NoOp,
-                                input_headers: Some(vec!["*".to_string()]),
-                                input_query_strings: Some(vec!["*".to_string()]),
-                                request_headers: parsed_filters.req_set_headers.clone(),
-                                extra_add_request_headers: parsed_filters.req_add_headers.clone(),
-                                remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                                extra_response_headers: parsed_filters.resp_add_headers.clone(),
-                                set_response_headers: parsed_filters.resp_set_headers.clone(),
-                                remove_response_headers: parsed_filters.resp_remove_headers.clone(),
-                                redirect: parsed_filters.redirect.clone(),
-                                static_status,
-                                mirror: mirror_opt.clone(),
-                                backends: backend_opt.clone().into_iter().collect(),
-                                ..Default::default()
-                            };
-                            if !rule_acc.stage(ctx, route_ns, endpoint) {
-                                return;
-                            }
+                        let endpoint = EndpointConfig {
+                            path: raw_path.to_string(),
+                            path_type,
+                            method: method.clone(),
+                            match_headers: match_headers.clone(),
+                            match_query_params: match_query_params.clone(),
+                            timeout: ep_timeout,
+                            output_encoding: OutputEncoding::NoOp,
+                            input_headers: Some(vec!["*".to_string()]),
+                            input_query_strings: Some(vec!["*".to_string()]),
+                            request_headers: parsed_filters.req_set_headers.clone(),
+                            extra_add_request_headers: parsed_filters.req_add_headers.clone(),
+                            remove_request_headers: parsed_filters.req_remove_headers.clone(),
+                            extra_response_headers: parsed_filters.resp_add_headers.clone(),
+                            set_response_headers: parsed_filters.resp_set_headers.clone(),
+                            remove_response_headers: parsed_filters.resp_remove_headers.clone(),
+                            redirect: parsed_filters.redirect.clone(),
+                            static_status,
+                            mirror: mirror_opt.clone(),
+                            backends: backend_opt.clone().into_iter().collect(),
+                            ..Default::default()
+                        };
+                        if !rule_acc.stage(ctx, route_ns, endpoint) {
+                            return;
                         }
                     }
                 }
             },
-        );
+        ));
     }
 }
 
-pub(super) fn translate_grpc_routes(
-    ctx: &TranslatorCtx<'_>,
-    gw_state: &mut GatewayTranslateState<'_>,
+pub(super) fn stage_grpc_routes<'a>(
+    ctx: &TranslatorCtx<'a>,
+    gw_state: &GatewayTranslateState<'a>,
     acc: &mut TranslatorAcc,
+    staged: &mut Vec<StagedRoute<'a>>,
 ) {
     for route in sorted_grpc_routes(ctx) {
         let identity = RouteIdentity::new(&GRPC_ROUTE_META, &route.metadata, route.status.as_ref());
-        let (route_ns, route_name) = (identity.ns, identity.name);
+        let (route_ns, object) = (identity.ns, identity.object());
 
-        translate_gateway_route_lifecycle(
+        staged.extend(stage_route(
             ctx,
             gw_state,
             acc,
-            &identity,
+            identity,
             &route.spec.parent_refs,
             &route.spec.hostnames,
-            |protocol_scopes, rule_acc| {
+            |rule_acc| {
                 for rule in &route.spec.rules {
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
-                        warn!(
-                            grpcroute = %format!("{route_ns}/{route_name}"),
-                            "rejecting GRPCRoute rule with unsupported backendRef filters (fail-closed)"
-                        );
+                        ctx.issue(&object, "backendRef filters are not supported");
                         rule_acc
                             .rule_validation_error
                             .get_or_insert("UnsupportedValue");
@@ -430,11 +425,7 @@ pub(super) fn translate_grpc_routes(
                     let parsed_filters = match parse_grpc_route_filters(&rule.filters) {
                         Ok(f) => f,
                         Err(reason) => {
-                            warn!(
-                                grpcroute = %format!("{route_ns}/{route_name}"),
-                                reason,
-                                "rejecting GRPCRoute rule with invalid/unsupported filter (fail-closed)"
-                            );
+                            ctx.issue(&object, format!("unsupported filter: {reason}"));
                             rule_acc.rule_validation_error.get_or_insert(reason);
                             continue;
                         }
@@ -468,11 +459,7 @@ pub(super) fn translate_grpc_routes(
                         let match_headers = match parse_header_matches(&m.headers) {
                             Ok(h) => h,
                             Err(reason) => {
-                                warn!(
-                                    grpcroute = %format!("{route_ns}/{route_name}"),
-                                    reason,
-                                    "rejecting GRPCRoute match with invalid/unsupported headers matcher (fail-closed)"
-                                );
+                                ctx.issue(&object, format!("unsupported header match: {reason}"));
                                 rule_acc.rule_validation_error.get_or_insert(reason);
                                 continue;
                             }
@@ -487,10 +474,9 @@ pub(super) fn translate_grpc_routes(
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("Exact");
                                 if mt != "Exact" {
-                                    warn!(
-                                        grpcroute = %format!("{route_ns}/{route_name}"),
-                                        match_type = mt,
-                                        "rejecting unsupported GRPCRoute method match type (fail-closed)"
+                                    ctx.issue(
+                                        &object,
+                                        format!("unsupported method match type {mt:?}"),
                                     );
                                     rule_acc
                                         .rule_validation_error
@@ -531,36 +517,32 @@ pub(super) fn translate_grpc_routes(
                             }
                         };
 
-                        for (proto, effective_hosts) in protocol_scopes {
-                            let endpoint = EndpointConfig {
-                                hosts: effective_hosts.clone(),
-                                path: grpc_path.clone(),
-                                path_type,
-                                listener_protocol: Some(*proto),
-                                method: "POST".to_string(),
-                                match_headers: match_headers.clone(),
-                                output_encoding: OutputEncoding::NoOp,
-                                input_headers: Some(vec!["*".to_string()]),
-                                input_query_strings: Some(vec!["*".to_string()]),
-                                request_headers: parsed_filters.req_set_headers.clone(),
-                                extra_add_request_headers: parsed_filters.req_add_headers.clone(),
-                                remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                                extra_response_headers: parsed_filters.resp_add_headers.clone(),
-                                set_response_headers: parsed_filters.resp_set_headers.clone(),
-                                remove_response_headers: parsed_filters.resp_remove_headers.clone(),
-                                static_status,
-                                mirror: resolved_mirror.clone(),
-                                backends: resolved_backend.clone().into_iter().collect(),
-                                ..Default::default()
-                            };
-                            if !rule_acc.stage(ctx, route_ns, endpoint) {
-                                return;
-                            }
+                        let endpoint = EndpointConfig {
+                            path: grpc_path.clone(),
+                            path_type,
+                            method: "POST".to_string(),
+                            match_headers: match_headers.clone(),
+                            output_encoding: OutputEncoding::NoOp,
+                            input_headers: Some(vec!["*".to_string()]),
+                            input_query_strings: Some(vec!["*".to_string()]),
+                            request_headers: parsed_filters.req_set_headers.clone(),
+                            extra_add_request_headers: parsed_filters.req_add_headers.clone(),
+                            remove_request_headers: parsed_filters.req_remove_headers.clone(),
+                            extra_response_headers: parsed_filters.resp_add_headers.clone(),
+                            set_response_headers: parsed_filters.resp_set_headers.clone(),
+                            remove_response_headers: parsed_filters.resp_remove_headers.clone(),
+                            static_status,
+                            mirror: resolved_mirror.clone(),
+                            backends: resolved_backend.clone().into_iter().collect(),
+                            ..Default::default()
+                        };
+                        if !rule_acc.stage(ctx, route_ns, endpoint) {
+                            return;
                         }
                     }
                 }
             },
-        );
+        ));
     }
 }
 

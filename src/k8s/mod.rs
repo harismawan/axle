@@ -66,6 +66,9 @@ pub struct KubeControllerConfig {
     /// Ports that reach the HTTPS listener from outside (empty: 443 and the port of the listener
     /// itself).
     pub gateway_https_ports: Vec<u16>,
+    /// Namespaces whose Gateways are used (`None` for all). Whoever can create or edit a Gateway there
+    /// is trusted with all hostnames.
+    pub gateway_namespaces: Option<Vec<String>>,
     /// Let an `Ingress` of any namespace add paths and certificates to hostnames of a Gateway.
     pub allow_ingress_on_gateway_hosts: bool,
     /// The `Ingress` (`namespace/name`) whose `spec.defaultBackend` answers for all hosts.
@@ -108,6 +111,7 @@ impl Default for KubeControllerConfig {
             max_namespace_routes: limits::DEFAULT_NAMESPACE_ROUTES,
             gateway_http_ports: Vec::new(),
             gateway_https_ports: Vec::new(),
+            gateway_namespaces: None,
             allow_ingress_on_gateway_hosts: false,
             default_backend_ingress: None,
         }
@@ -118,6 +122,12 @@ impl KubeControllerConfig {
     /// Whether `server.listen` is an HTTPS listener.
     pub fn serves_tls(&self) -> bool {
         self.tls_enabled || self.server.http_listen.is_some() || self.server.tls.is_some()
+    }
+
+    fn allows_gateways_in(&self, namespace: &str) -> bool {
+        self.gateway_namespaces
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|ns| ns == namespace))
     }
 
     /// Whether requests to `port` can reach the listener of `protocol`. `gateway_ports` are those of

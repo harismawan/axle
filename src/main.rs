@@ -249,6 +249,7 @@ async fn main() -> ExitCode {
                 tls_enabled: cli.tls,
                 leader_election: cli.leader_election,
                 allow_loopback_endpoints: cli.allow_loopback_endpoints,
+                gateway_namespaces: cli.gateway_namespaces,
                 gateway_http_ports: cli.gateway_http_ports,
                 gateway_https_ports: cli.gateway_https_ports,
                 allow_ingress_on_gateway_hosts: cli.allow_ingress_on_gateway_hosts,
@@ -670,6 +671,7 @@ mod tests {
         };
         let k = parse(&[]).unwrap();
         assert!(k.gateway_http_ports.is_empty() && k.gateway_https_ports.is_empty());
+        assert_eq!(k.gateway_namespaces, None);
         assert!(!k.allow_ingress_on_gateway_hosts);
         assert_eq!(k.default_backend_ingress, None);
         assert_eq!(
@@ -678,6 +680,7 @@ mod tests {
         );
 
         let k = parse(&[
+            "--gateway-namespaces=infra, edge",
             "--gateway-http-ports=80, 8888",
             "--gateway-https-ports",
             "8443",
@@ -687,6 +690,8 @@ mod tests {
             "--max-namespace-routes=100",
         ])
         .unwrap();
+        let namespaces = k.gateway_namespaces.as_deref();
+        assert_eq!(namespaces, Some(&["infra".into(), "edge".into()][..]));
         assert_eq!(k.gateway_http_ports, [80, 8888]);
         assert_eq!(k.gateway_https_ports, [8443]);
         assert!(k.allow_ingress_on_gateway_hosts);
@@ -698,6 +703,8 @@ mod tests {
         assert_eq!(k.max_namespace_routes, Some(100));
 
         for bad in [
+            "--gateway-namespaces=",
+            "--gateway-namespaces=infra,",
             "--gateway-http-ports=0",
             "--gateway-https-ports=443,",
             "--default-backend-ingress=fallback",
