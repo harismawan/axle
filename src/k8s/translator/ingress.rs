@@ -1,5 +1,5 @@
 use super::endpoints::{resolve_ingress_backend, tls_secret, BackendResolveErr};
-use super::gateway::offer_names_of_unnamed_listeners;
+use super::gateway::{add_certs_of_route_wildcards, offer_names_of_unnamed_listeners};
 use super::routes::StagedMatch;
 use super::*;
 use crate::k8s::types::{IngressRule, IngressSpec, IngressTls};
@@ -217,6 +217,7 @@ pub(super) fn translate_ingresses<'a>(
     for (index, ing) in selected.usable.iter().enumerate() {
         offer_certs(ctx, acc, ing, index);
     }
+    add_certs_of_route_wildcards(&listener_certs, acc);
 }
 
 /// The certificates that Ingresses bring along, by namespace.

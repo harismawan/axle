@@ -357,14 +357,24 @@ fn add_certs_of_unnamed_listeners(
 /// Certificates of HTTPS listeners without hostname, by the namespace of the Gateway.
 pub(super) type UnnamedListenerCerts = BTreeMap<String, Vec<Arc<TlsCert>>>;
 
-/// Use these certificates for the names that their Gateways only serve over HTTP so far, and for those
-/// they contain, as far as nobody else owns them.
+/// Use these certificates for wildcards of routes that no Ingress has one for since before.
+pub(super) fn add_certs_of_route_wildcards(certs: &UnnamedListenerCerts, acc: &mut TranslatorAcc) {
+    for (namespace, host, _) in acc.owners.route_hosts() {
+        if let Some(certs) = certs.get(namespace).filter(|_| host.starts_with("*.")) {
+            acc.certs.add_best(CertSource::Route, certs, host);
+        }
+    }
+}
+
+/// Use these certificates for the hosts that their Gateways only serve over HTTP so far, and for the
+/// names they contain, as far as nobody else owns them.
 pub(super) fn offer_names_of_unnamed_listeners(
     certs: &UnnamedListenerCerts,
     acc: &mut TranslatorAcc,
 ) {
     for (namespace, host, is_https) in acc.owners.route_hosts() {
-        if let Some(certs) = certs.get(namespace).filter(|_| !is_https) {
+        let is_missing = !is_https && !host.starts_with("*.");
+        if let Some(certs) = certs.get(namespace).filter(|_| is_missing) {
             acc.certs.add_best(CertSource::Route, certs, host);
         }
     }
@@ -942,7 +952,8 @@ fn attach_route<'a>(
             accepted = true;
             if is_https && listener.own_host.is_none() {
                 let certs = &unnamed_certs[namespace];
-                for host in usable.iter().flatten() {
+                let exact = usable.iter().flatten().filter(|h| !h.starts_with("*."));
+                for host in exact {
                     acc.certs.add_best(CertSource::Route, certs, host);
                 }
             }

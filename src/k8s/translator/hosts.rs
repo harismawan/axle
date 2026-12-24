@@ -255,6 +255,9 @@ impl HostOwners {
         host: &str,
     ) -> Result<(), CertRefusal> {
         const HTTPS: ListenerProtocol = ListenerProtocol::Https;
+        // What is newer than the Ingress changes nothing, so an older one for a wider pattern may still
+        // follow.
+        let mut is_narrowest = true;
         for pattern in covering_patterns(host).map(Some).chain([None]) {
             let pattern = pattern.as_deref();
             let listener = pattern.and_then(|p| self.listener_owner(p));
@@ -264,12 +267,13 @@ impl HostOwners {
                 let since = claim.and_then(|claim| claim.https_since.as_ref());
                 let is_newer =
                     since.is_some_and(|[a, b, c]| age < (a.as_str(), b.as_str(), c.as_str()));
-                if gateway.namespace == namespace {
-                    return Ok(());
-                } else if !is_newer {
+                if gateway.namespace != namespace && !is_newer {
                     let name = format!("Gateway {}/{}", gateway.namespace, gateway.name);
                     return Err(CertRefusal(name));
+                } else if gateway.namespace == namespace && is_narrowest {
+                    return Ok(());
                 }
+                is_narrowest = false;
             }
             // The default backend serves like a rule without host.
             let default = ingress_hosts.default_backend.as_ref();
@@ -280,12 +284,12 @@ impl HostOwners {
                 .into_iter()
                 .chain(default)
             {
-                if first == namespace {
-                    return Ok(());
-                } else if first_index < index {
+                if first != namespace && first_index < index {
                     return Err(CertRefusal(format!("an older Ingress in {first}")));
+                } else if first == namespace && is_narrowest {
+                    return Ok(());
                 }
-                // What is newer changes nothing, so an older one may still follow.
+                is_narrowest = false;
             }
         }
         Ok(())
@@ -402,10 +406,10 @@ impl IngressHosts {
     }
 
     /// Hosts without wildcard that are served over HTTPS, with the first Ingress of each.
-    pub(super) fn exact_https(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.https.iter().filter_map(|(host, (_, index))| {
+    pub(super) fn exact_https(&self) -> impl Iterator<Item = (&str, &str, usize)> {
+        self.https.iter().filter_map(|(host, (namespace, index))| {
             let host = host.as_deref().filter(|h| !h.starts_with("*."))?;
-            Some((host, *index))
+            Some((host, namespace.as_str(), *index))
         })
     }
 }

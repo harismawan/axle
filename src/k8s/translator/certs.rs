@@ -63,20 +63,20 @@ impl CertTable {
     }
 
     /// `ingress_hosts` are the hosts of Ingresses without wildcard that are served over HTTPS, with the
-    /// first Ingress of each.
+    /// namespace and position of the first Ingress of each.
     ///
-    /// Hosts without a certificate of their own keep what they had before newer Ingresses came, or that of
-    /// a Gateway if it has the host.
+    /// Hosts without a certificate of their own keep what they had before newer Ingresses came. Those of a
+    /// Gateway get its certificate, if that is known, whoever else adds paths to them.
     pub(super) fn finish<'h>(
         mut self,
-        ingress_hosts: impl Iterator<Item = (&'h str, usize)>,
+        ingress_hosts: impl Iterator<Item = (&'h str, &'h str, usize)>,
         owners: &'h HostOwners,
     ) -> Vec<SniCert> {
         let route_hosts = owners
             .route_hosts()
             .filter(|(_, host, is_https)| *is_https && !host.starts_with("*."));
-        let route_hosts = route_hosts.map(|(_, host, _)| (host, 0));
-        for (host, first) in route_hosts.chain(ingress_hosts) {
+        let route_hosts = route_hosts.map(|(namespace, host, _)| (host, namespace, 0));
+        for (host, namespace, first) in route_hosts.chain(ingress_hosts) {
             let Some(host) = normalize_sni_host(host).filter(|h| !self.by_name.contains_key(h))
             else {
                 continue;
@@ -84,9 +84,12 @@ impl CertTable {
             let wildcard = tls_wildcard(&host);
             let covering = wildcard.as_ref().and_then(|w| self.wildcards.get(w));
             let all = || covering.into_iter().chain(&self.default);
+            if owners.ingress_protocols(namespace, Some(&host)).1.is_some() {
+                continue;
+            }
             let first = match owners.owner(Some(&host)) {
-                Some(_) => CertSource::Ingress(0),
-                None => CertSource::Ingress(first),
+                Some(owner) if owner.namespace == namespace => CertSource::Ingress(0),
+                _ => CertSource::Ingress(first),
             };
             let older = all().find(|(source, _)| *source < first);
             let Some((source, cert)) = older.or(all().min_by_key(|(source, _)| *source)) else {

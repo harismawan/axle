@@ -748,6 +748,39 @@ fn a_newer_path_on_a_host_does_not_change_its_certificate_or_its_other_paths() {
 }
 
 #[test]
+fn a_path_on_a_gateway_hostname_does_not_change_its_certificate() {
+    let build = || {
+        Cluster::new()
+            .services(&["infra", "team"])
+            .secret("infra", "wild", &["*.example.com"])
+            .secret("other", "cert", &["other.org"])
+            .gateway(
+                "infra",
+                1,
+                json!([listener("web", "HTTP", "a.example.com", "All")]),
+            )
+            .gateway("other", 2, json!([listener("tls", "HTTPS", "", "Same")]))
+            .ingress(
+                "infra",
+                "wild",
+                json!({ "tls": [{ "hosts": ["*.example.com"], "secretName": "wild" }] }),
+            )
+    };
+    let cluster = build();
+    let cert = cluster.translate().cert("a.example.com");
+    assert_eq!(cert.as_deref(), Some("infra/wild"));
+    // The route allows the path, as for the HTTP-01 challenges of cert-manager.
+    let cluster = build()
+        .route("team", "r", parent("infra"), &["a.example.com"], "/")
+        .ingress(
+            "team",
+            "solver",
+            json!({ "rules": rules(&[("a.example.com", "/.well-known/acme-challenge/t")]) }),
+        );
+    assert_eq!(cluster.translate().cert("a.example.com"), cert);
+}
+
+#[test]
 fn a_route_loses_a_hostname_only_where_others_have_it() {
     let named = |host| json!([listener("web", "HTTP", host, "All")]);
     let mut cluster = Cluster::new()

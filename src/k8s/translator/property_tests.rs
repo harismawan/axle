@@ -690,7 +690,12 @@ impl<'a> Claims<'a> {
 
     /// The narrowest pattern in use for a host, by listeners or by objects that the filter allows.
     fn narrowest(&self, host: &str, filter: impl Fn(&Use) -> bool) -> Option<usize> {
-        let used = self.granted.iter().filter(|u| filter(u));
+        // A listener with a hostname that serves nothing does not keep the names of its routes.
+        let is_idle = |u: &Use| {
+            let route = u.route.as_ref();
+            route.is_some_and(|r| r.is_broken && !r.listener.is_empty())
+        };
+        let used = self.granted.iter().filter(|u| filter(u) && !is_idle(u));
         let used = used.map(|u| u.pattern.as_str());
         let listeners = self.listening.iter().map(|l| l.host);
         let patterns = used.chain(listeners.filter(|h| !h.is_empty()));
@@ -710,15 +715,20 @@ impl<'a> Claims<'a> {
         let patterns = covering_patterns(host).chain([String::new()]);
         let mut patterns = patterns.filter(|p| width(p) >= width(than));
         patterns.any(|pattern| {
-            let uses = self.granted.iter().filter(|u| u.pattern == pattern);
-            let first = uses.min_by_key(|u| (&u.since, u.route.is_none(), &u.age));
+            // Each protocol can have another one.
+            let is_first = |scheme: &str| {
+                let uses = self.granted.iter();
+                let uses = uses.filter(|u| u.pattern == pattern && u.scheme == scheme);
+                let first = uses.min_by_key(|u| (&u.since, u.route.is_none(), &u.age));
+                first.is_some_and(|u| u.ns == ATTACKER)
+            };
             // Routes of an older Gateway keep a pattern from a listener.
             let is_route = |u: &Use| u.route.as_ref().is_some_and(|r| r.listener.is_empty());
             let mut uses = self.granted.iter().filter(|u| u.pattern == pattern);
             let is_free = pattern.is_empty()
                 || self.listener_over(&pattern, |_| true).is_none()
                 || uses.any(is_route);
-            first.is_some_and(|u| u.ns == ATTACKER) && is_free
+            SCHEMES.into_iter().any(is_first) && is_free
         })
     }
 
@@ -761,7 +771,14 @@ impl<'a> Claims<'a> {
         let served = served.filter(|u| u.ns != ATTACKER);
         let default = out.cluster.ctrl.default_backend_ingress.as_ref();
         let default = default.and_then(|key| out.cluster.snap.ingresses.get(key));
-        let default = default.filter(|ing| ing.spec.as_ref().unwrap().default_backend.is_some());
+        let default = default.filter(|ing| {
+            let (_, ns, name) = age(&ing.metadata);
+            let is_used = !out.has_issue(
+                &format!("Ingress {ns}/{name}"),
+                "does not fit into --max-namespace-routes",
+            );
+            is_used && ing.spec.as_ref().unwrap().default_backend.is_some()
+        });
         // It serves like a rule for any host.
         let default = default.map(|ing| {
             let mut ing = Ingress::clone(ing);
@@ -862,11 +879,9 @@ impl<'a> Claims<'a> {
             uses.any(|u| (&u.object, &u.pattern, u.scheme) == (&is.object, &is.pattern, scheme))
         };
         // The default backend answers for what a route or Ingress without host leaves.
-        let mut own = self
-            .granted
-            .iter()
-            .filter(|u| u.ns == ATTACKER && matches(&u.pattern, host));
-        let has_only_the_rest = own.all(|u| u.pattern.is_empty());
+        let own = self.granted.iter();
+        let own = own.filter(|u| u.ns == ATTACKER && matches(&u.pattern, host));
+        let has_only_the_rest = own.map(|u| width(&u.pattern)).max() == Some(0);
         if has_only_the_rest && was.is_some_and(|was| was.object == "default") {
             return is.is_some_and(is_granted);
         }
@@ -1047,7 +1062,7 @@ fn others_keep_what_they_have() {
     // Those at the end once found a case that the first ones do not.
     let rare = [
         8774, 14504, 21774, 23088, 25178, 56608, 65864, 88774, 107486, 145821, 158810, 627805,
-        673907,
+        673907, 1000927, 2131280, 2349804, 3286275,
     ];
     for seed in (1..=3000u64).chain(rare) {
         choices.state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
