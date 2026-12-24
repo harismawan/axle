@@ -240,6 +240,18 @@ impl Choices {
         if limits_gateways {
             self.gateway(&mut attacked, ATTACKER, attacker);
         }
+        let allows_ingress = self.one_in(8);
+        let selects = self.one_in(5).then(|| self.of(&["l0", "l1", "l2"]));
+        for cluster in [&mut cluster, &mut attacked] {
+            cluster.ctrl.allow_ingress_on_gateway_hosts = allows_ingress;
+            for gw in cluster.snap.gateways.values_mut() {
+                let listeners = Arc::make_mut(gw).spec.listeners.iter_mut();
+                for l in listeners.filter(|l| Some(l.name.as_str()) == selects) {
+                    let allowed = l.allowed_routes.as_mut().unwrap();
+                    allowed.namespaces.as_mut().unwrap().from = Some("Selector".into());
+                }
+            }
+        }
         (cluster, attacked)
     }
 }
@@ -351,6 +363,8 @@ enum Exception {
     MatchOnSharedListener,
     /// An old object counts as old for hostnames that are added to it later.
     OlderObject,
+    /// With `--allow-ingress-on-gateway-hosts`, single paths and certificates of Gateway hostnames.
+    AllowedByOperator,
 }
 
 type Age = (String, String, String);
@@ -449,6 +463,8 @@ struct HostFacts {
     ingress_patterns: Vec<String>,
     /// The attacker has an object for the host that is older than one of the others.
     is_attacker_older: bool,
+    /// `--allow-ingress-on-gateway-hosts` is set, and a Gateway of others has the host.
+    is_allowed: bool,
 }
 
 impl HostFacts {
@@ -488,6 +504,8 @@ impl HostFacts {
         let used = scopes.http.keys().chain(scopes.https.keys());
         let used = used.map(|host| host.as_deref().unwrap_or(""));
         let names = |kind: &str| kind == "Ingress" || kind == "route";
+        let mut of_gateways = here().filter(is_other).filter(|n| n.kind != "tls");
+        let is_of_gateway = of_gateways.any(|n| n.kind != "Ingress");
         let is_of_route = owners.pop_last().is_some_and(|(listener, owner)| {
             let has_hostless = |ns: &str| {
                 let mut gateways = named.iter().filter(|n| n.kind == "Gateway");
@@ -498,6 +516,7 @@ impl HostFacts {
         });
         let oldest = here().filter(own).map(|n| &n.age).min();
         Self {
+            is_allowed: after.cluster.ctrl.allow_ingress_on_gateway_hosts && is_of_gateway,
             listeners: widths.pop_last(),
             is_shared,
             is_of_route,
@@ -557,9 +576,13 @@ impl HostFacts {
         if is_more_specific && self.is_shared {
             return Some(Exception::MatchOnSharedListener);
         }
+        if is_more_specific && self.is_allowed && own?.object.starts_with("Ingress") {
+            return Some(Exception::AllowedByOperator);
+        }
         // Nobody gets a hostname of a listener by age.
         let is_of_listener = self.listeners.is_some() && !self.is_of_route;
-        let is_taken = own.is_some() && is_of_listener && !self.is_shared;
+        let is_allowed = |is: &Answer| self.is_allowed && is.object.starts_with("Ingress");
+        let is_taken = own.is_some_and(|is| !is_allowed(is)) && is_of_listener && !self.is_shared;
         (self.is_attacker_older && !is_taken).then_some(Exception::OlderObject)
     }
 }
@@ -578,6 +601,12 @@ impl Tally {
     fn share(&self, exception: Exception) -> f64 {
         let changed = self.changed.get(&exception).copied().unwrap_or(0);
         100.0 * changed as f64 / self.requests as f64
+    }
+
+    /// The same for certificates.
+    fn certificate_share(&self, exception: Exception) -> f64 {
+        let changed = self.changed_certificates.get(&exception);
+        100.0 * changed.copied().unwrap_or(0) as f64 / self.certificates as f64
     }
 
     fn compare(&mut self, before: &Outcome<'_>, after: &Outcome<'_>, context: &str) {
@@ -623,6 +652,7 @@ impl Tally {
                     || after.cluster.has_newer_gateway();
                 let exception = match facts.is_of_attacker() {
                     true => Exception::NameUnderWildcard,
+                    false if facts.is_allowed => Exception::AllowedByOperator,
                     // Nobody replaces the certificate of a listener by age.
                     false if is_older && !is_taken => Exception::OlderObject,
                     false => panic!(
@@ -776,7 +806,11 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
                     .as_ref()
                     .is_none_or(|name| *name == l.name)
             };
-            let takes = |l: &GatewayListener| allows_all(l) || ns == gateway_ns;
+            let takes = |l: &GatewayListener| {
+                let from = l.allowed_routes.as_ref().unwrap().namespaces.as_ref();
+                let from = from.unwrap().from.as_deref().unwrap();
+                from == "All" || from == "Same" && ns == gateway_ns
+            };
             let listeners = gw.spec.listeners.iter();
             let any = [String::new()];
             let hostnames = match hostnames.is_empty() {
@@ -784,6 +818,20 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
                 false => hostnames,
             };
             let mut is_anywhere = false;
+            let accepted_listeners = listeners
+                .clone()
+                .filter(|l| out.listener(gateway_ns, &l.name, "Accepted").0 == "True");
+            for l in accepted_listeners.filter(is_named).filter(|l| !takes(l)) {
+                let own = l.hostname.as_deref().unwrap_or("");
+                for pattern in hostnames.iter().filter_map(|h| common(own, h)) {
+                    let answer = answer(&l.protocol.to_lowercase(), pattern, &path, method);
+                    let lost = format!("not used for {} over {}: ", name(pattern), l.protocol);
+                    let is_served = is_served(&answer, &object, pattern, &path);
+                    if !is_served && !out.has_issue(&object, &lost) {
+                        fail(format!("{object} does not tell that it is {lost}"));
+                    }
+                }
+            }
             for l in listeners
                 .clone()
                 .filter(is_named)
@@ -887,6 +935,7 @@ fn what_a_newer_namespace_changes_is_documented() {
         |choices, context| {
             let (cluster, attacked) = choices.clusters((0, 30), (40, 20));
             let (before, after) = (cluster.translate(), attacked.translate());
+            check_that_status_tells_the_truth(&before, context);
             check_that_status_tells_the_truth(&after, context);
             tally.compare(&before, &after, context);
         },
@@ -900,6 +949,9 @@ fn what_a_newer_namespace_changes_is_documented() {
         tally.share(Exception::MatchOnSharedListener) < 2.0,
         "{tally:?}"
     );
+    let certificates = [Exception::NameUnderWildcard, Exception::AllowedByOperator]
+        .map(|exception| tally.certificate_share(exception));
+    assert!(certificates[0] < 4.0 && certificates[1] < 1.0, "{tally:?}");
 }
 
 #[test]
@@ -915,11 +967,14 @@ fn an_older_object_takes_no_hostname_of_a_listener() {
             let ages = choices.of(&[(0, 60), (0, 3)]);
             let (cluster, attacked) = choices.clusters(ages, ages);
             let (before, after) = (cluster.translate(), attacked.translate());
+            check_that_status_tells_the_truth(&before, context);
             check_that_status_tells_the_truth(&after, context);
             tally.compare(&before, &after, context);
         },
     );
     assert!(tally.share(Exception::OlderObject) < 1.5, "{tally:?}");
+    let share = tally.certificate_share(Exception::OlderObject);
+    assert!(share < 4.0, "{tally:?}");
 }
 
 /// Whoever has a hostname can add paths to it, by an Ingress or a route, whatever others do meanwhile.
@@ -973,14 +1028,15 @@ fn what_an_owner_adds_is_served_as_without_others() {
             let name = format!(" owner/{name}");
             answer.as_ref().is_some_and(|a| a.object.ends_with(&name))
         };
-        // Only what the owner has already, on this protocol.
-        let owned = answers(&attacked, "/first").map(|answer| is_of(&answer, "first"));
+        // Only what the owner has already. It can add the other protocol.
+        let owned = answers(&attacked, "/first");
+        let owned = owned.iter().any(|answer| is_of(answer, "first"));
         add(&mut cluster, added);
         add(&mut attacked, added);
         for (path, name) in [("/added", "added"), ("/first", "first")] {
             let (without, with) = (answers(&cluster, path), answers(&attacked, path));
             for i in 0..2 {
-                if owned[i] && is_of(&without[i], name) {
+                if owned && is_of(&without[i], name) {
                     served += 1;
                     assert_eq!(
                         without[i],
@@ -1000,10 +1056,11 @@ impl Cluster {
     /// The generated objects, for a failed check.
     fn describe(&self) -> Vec<String> {
         let mut out = vec![format!(
-            "default backend {:?}, routes {}, gateways in {:?}",
+            "default backend {:?}, routes {}, gateways in {:?}, allows Ingress {}",
             self.ctrl.default_backend_ingress,
             self.ctrl.max_namespace_routes,
-            self.ctrl.gateway_namespaces
+            self.ctrl.gateway_namespaces,
+            self.ctrl.allow_ingress_on_gateway_hosts
         )];
         for (key, gw) in &self.snap.gateways {
             for l in &gw.spec.listeners {

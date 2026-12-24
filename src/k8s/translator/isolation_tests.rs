@@ -1044,6 +1044,25 @@ fn an_owner_by_a_route_can_add_one_for_the_other_protocol() {
 }
 
 #[test]
+fn letting_ingresses_use_gateway_hostnames_does_not_make_routes_older() {
+    let mut cluster = Cluster::new()
+        .services(&["infra", "team", "evil"])
+        .gateway("infra", 1, json!([listener("web", "HTTP", "", "All")]))
+        .ingress(
+            "team",
+            "app",
+            json!({ "rules": rules(&[("shop.example.com", "/app")]) }),
+        )
+        .route("evil", "r", parent("infra"), &["shop.example.com"], "/")
+        .created("evil", "r", 70);
+    cluster.ctrl.allow_ingress_on_gateway_hosts = true;
+    let out = cluster.translate();
+    assert_eq!(out.target("http", "shop.example.com", "/app"), "team");
+    assert_eq!(out.target("http", "shop.example.com", "/"), "404");
+    assert_eq!(out.route_accepted("evil", "r").0, "False");
+}
+
+#[test]
 fn a_certificate_that_contains_the_name_comes_before_an_older_default() {
     let tls = |hosts: &[&str]| json!({ "tls": [{ "hosts": hosts, "secretName": "cert" }] });
     let cluster = Cluster::new()

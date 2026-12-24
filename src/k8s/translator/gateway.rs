@@ -577,10 +577,8 @@ fn claim_hosts<'a>(
             ));
         }
     }
-    if !ctx.ctrl.allow_ingress_on_gateway_hosts {
-        for (index, ing) in ingresses.usable.iter().enumerate() {
-            claimants.push((ing.age, 2, ing.age, Claimant::Ingress(index)));
-        }
+    for (index, ing) in ingresses.usable.iter().enumerate() {
+        claimants.push((ing.age, 2, ing.age, Claimant::Ingress(index)));
     }
     claimants.sort_by_key(|(since, kind, age, _)| (*since, *kind, *age));
 
@@ -946,7 +944,7 @@ fn attach_route<'a>(
         let gw = gw_state.by_key[&parent.gateway];
         for (listener, _) in gw_state.selected_listeners(parent.parent_ref, &parent.gateway, gw) {
             // One more than can be told, as nothing limits what a route asks for in vain.
-            if !is_valid || lost.len() > unreported {
+            if lost.len() > unreported {
                 break;
             }
             let cause = exclusion_cause(namespace, &parent.gateway.name, listener, &identity);
