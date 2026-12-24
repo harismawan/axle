@@ -1193,6 +1193,10 @@ struct RouterTable {
     max_wildcard_suffix_len: usize,
     default_routes: MethodRouter,
     has_host_routes: bool,
+    /// Scopes of patterns without routes, which only stop a request from reaching wider ones.
+    empty_hosts: FastMap<String, HostScope>,
+    /// Keyed like `wildcard_hosts`.
+    empty_wildcards: FastMap<String, HostScope>,
     /// Some hosts are not served by the default backend.
     limits_default_backend: bool,
 }
@@ -1226,33 +1230,39 @@ impl RouterTable {
             }
         }
 
+        let mut empty_hosts: FastMap<String, HostScope> = FastMap::default();
+        let mut empty_wildcards: FastMap<String, HostScope> = FastMap::default();
         for (host, scope) in scopes.into_iter().flatten() {
-            let routes = match host.as_deref() {
-                None => &mut default_routes,
-                Some(host) => match host.strip_prefix("*.") {
-                    Some(suffix) => wildcard_hosts.entry(suffix.to_string()).or_default(),
-                    None => exact_hosts.entry(host.to_string()).or_default(),
-                },
+            let Some(host) = host.as_deref() else {
+                default_routes.scope = *scope;
+                continue;
             };
-            routes.scope = *scope;
+            let (name, routes, empty) = match host.strip_prefix("*.") {
+                Some(suffix) => (suffix, &mut wildcard_hosts, &mut empty_wildcards),
+                None => (host, &mut exact_hosts, &mut empty_hosts),
+            };
+            match routes.get_mut(name) {
+                Some(routes) => routes.scope = *scope,
+                None => {
+                    empty.insert(name.to_string(), *scope);
+                }
+            }
         }
         let limits_default_backend = scopes
             .into_iter()
             .flatten()
             .any(|(_, scope)| !scope.default_backend);
 
-        let has_host_routes = !exact_hosts.is_empty() || !wildcard_hosts.is_empty();
-        let (min_wildcard_suffix_len, max_wildcard_suffix_len) = if wildcard_hosts.is_empty() {
-            (usize::MAX, 0)
-        } else {
-            let mut min_len = usize::MAX;
-            let mut max_len = 0usize;
-            for k in wildcard_hosts.keys() {
-                min_len = min_len.min(k.len());
-                max_len = max_len.max(k.len());
-            }
-            (min_len, max_len)
-        };
+        let has_host_routes = !exact_hosts.is_empty()
+            || !wildcard_hosts.is_empty()
+            || !empty_hosts.is_empty()
+            || !empty_wildcards.is_empty();
+        let mut min_wildcard_suffix_len = usize::MAX;
+        let mut max_wildcard_suffix_len = 0usize;
+        for k in wildcard_hosts.keys().chain(empty_wildcards.keys()) {
+            min_wildcard_suffix_len = min_wildcard_suffix_len.min(k.len());
+            max_wildcard_suffix_len = max_wildcard_suffix_len.max(k.len());
+        }
 
         Ok(Self {
             exact_hosts,
@@ -1261,6 +1271,8 @@ impl RouterTable {
             max_wildcard_suffix_len,
             default_routes,
             has_host_routes,
+            empty_hosts,
+            empty_wildcards,
             limits_default_backend,
         })
     }
@@ -1280,8 +1292,10 @@ impl RouterTable {
                     return Some(res);
                 }
                 *scope = Some(mr.scope);
+            } else if !self.empty_hosts.is_empty() {
+                *scope = self.empty_hosts.get(h).copied();
             }
-            if !self.wildcard_hosts.is_empty() && !h.starts_with('[') {
+            if self.max_wildcard_suffix_len > 0 && !h.starts_with('[') {
                 let mut rest = h;
                 while let Some(dot_idx) = rest.find('.') {
                     if dot_idx == 0 {
@@ -1299,6 +1313,8 @@ impl RouterTable {
                                 }
                                 *scope = Some(mr.scope);
                             }
+                        } else if scope.is_none() && !self.empty_wildcards.is_empty() {
+                            *scope = self.empty_wildcards.get(suffix).copied();
                         }
                     }
                     rest = suffix;
@@ -1309,8 +1325,10 @@ impl RouterTable {
     }
 
     fn host_is_configured(&self, raw_host: &str) -> bool {
-        self.find_host_tier(raw_host, &mut None, |_| Some(()))
+        let mut scope = None;
+        self.find_host_tier(raw_host, &mut scope, |_| Some(()))
             .is_some()
+            || scope.is_some()
     }
 
     #[inline]
@@ -1335,10 +1353,19 @@ impl RouterTable {
     }
 
     fn allows_default_backend(&self, host: Option<&str>) -> bool {
-        !self.limits_default_backend
-            || self
-                .for_each_tier(host, |mr| Some(mr.scope.default_backend))
-                .unwrap_or(true)
+        if !self.limits_default_backend {
+            return true;
+        }
+        let mut scope = None;
+        if let Some(raw_host) = host {
+            let mut first = None;
+            self.find_host_tier(raw_host, &mut scope, |mr| {
+                first = Some(mr.scope);
+                first
+            });
+            scope = scope.or(first);
+        }
+        scope.unwrap_or(self.default_routes.scope).default_backend
     }
 
     #[inline]
@@ -2468,6 +2495,8 @@ endpoints:
         assert_eq!(port(&router, false, "a.example.com", "/b").unwrap(), "9003");
         assert_eq!(port(&router, false, "b.example.com", "/").unwrap(), "9002");
         assert_eq!(port(&router, false, "empty.example.com", "/"), None);
+        assert!(router.http.empty_hosts.contains_key("empty.example.com"));
+        assert_eq!(router.http.exact_hosts.len(), 1);
         assert!(router
             .allowed_methods_for_path(Some("empty.example.com"), "/")
             .is_empty());
@@ -2482,6 +2511,24 @@ endpoints:
             .default_backend_for(false, Some("a.example.com"))
             .is_some());
         assert!(router.default_backend_for(false, None).is_some());
+
+        // Patterns without routes pass a request on to wider ones of their scope only.
+        let router = build(&[
+            (Some("empty.example.com"), 2, true),
+            (Some("*.example.com"), 2, true),
+            (Some("*.empty.org"), 3, false),
+            (Some("*.b.empty.org"), 4, false),
+        ]);
+        assert_eq!(
+            port(&router, false, "empty.example.com", "/").unwrap(),
+            "9002"
+        );
+        assert_eq!(port(&router, false, "a.empty.org", "/"), None);
+        assert_eq!(port(&router, false, "a.b.empty.org", "/"), None);
+        assert_eq!(router.host_is_configured("a.empty.org"), Ok(true));
+        assert!(router
+            .default_backend_for(false, Some("a.b.empty.org"))
+            .is_none());
 
         // The other protocol has no scopes.
         assert_eq!(port(&router, true, "a.example.com", "/b").unwrap(), "9002");
