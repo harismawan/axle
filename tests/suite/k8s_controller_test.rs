@@ -21,6 +21,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -2407,4 +2408,161 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
     updates.abort();
     assert!(slowest < interval, "{slowest:?} instead of {interval:?}");
     let _ = stop.send(true);
+}
+
+/// Answers requests once `release` allows it, and echoes what comes over a WebSocket.
+async fn spawn_slow_or_websocket_pod(
+    arrived: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (arrived, release) = (Arc::clone(&arrived), Arc::clone(&release));
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap().to_lowercase();
+                if head.contains("upgrade: websocket") {
+                    let accepted = "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\
+                                    upgrade: websocket\r\n\
+                                    sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                    stream.write_all(accepted.as_bytes()).await.unwrap();
+                    arrived.add_permits(1);
+                    let (mut read, mut write) = stream.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                } else {
+                    arrived.add_permits(1);
+                    let _permit = release.acquire().await.unwrap();
+                    let answer = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nslow";
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn http3_and_websocket_requests_keep_only_their_own_route() {
+    let host = "slow.example.com";
+    let arrived = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let pod = spawn_slow_or_websocket_pod(Arc::clone(&arrived), Arc::clone(&release)).await;
+
+    let (cert_pem, key_pem, cert) = super::http3_test::make_self_signed_cert(host);
+    let secret = json!({
+        "metadata": { "name": "cert", "namespace": "good" },
+        "type": "kubernetes.io/tls",
+        "data": { "tls.crt": B64.encode(cert_pem), "tls.key": B64.encode(key_pem) }
+    });
+    let slow = |generation: usize| {
+        let mut ing = ingress("good", "slow", host);
+        ing["spec"]["tls"] = json!([{ "hosts": [host], "secretName": "cert" }]);
+        ing["metadata"]["annotations"] = json!({
+            "axle.io/timeout": "1h",
+            "axle.io/max-body-bytes": format!("{}", 1_000_000 + generation)
+        });
+        ing
+    };
+    // A port that is free for both TCP and UDP.
+    let listen = loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        if TcpListener::bind(addr).await.is_ok() {
+            break addr;
+        }
+    };
+    let api = MockKubeApi::new();
+    let mut cfg = KubeControllerConfig {
+        allow_loopback_endpoints: true,
+        ..Default::default()
+    };
+    cfg.server.listen = listen.to_string();
+    cfg.server.http3 = true;
+    let (handles, stop) = start_ingress_controller(&api, vec![secret], vec![slow(0)], cfg).await;
+    let holder = Arc::clone(&handles.state_holder);
+    let slice = json!({
+        "metadata": {
+            "name": "app-1",
+            "namespace": "good",
+            "labels": { "kubernetes.io/service-name": "app" }
+        },
+        "endpoints": [{ "addresses": ["127.0.0.1"] }],
+        "ports": [{ "port": pod.port() }]
+    });
+    eventually("the address of the pod", || {
+        // Repeated, as the WATCH may start after the first event.
+        let event = json!({ "type": "ADDED", "object": slice });
+        api.emit_watch("/apis/discovery.k8s.io/v1/endpointslices", event);
+        let state = holder.load();
+        let backends = state.config.endpoints.iter().flat_map(|ep| &ep.backends);
+        let mut hosts = backends.flat_map(|b| b.hosts.iter());
+        hosts.any(|h| h.contains("127.0.0.1"))
+    })
+    .await;
+    let mut server_stop = stop.subscribe();
+    let server = axle::server::run_server_with_tls_holder(
+        Arc::clone(&holder),
+        Arc::clone(&handles.tls_holder),
+        async move {
+            let _ = server_stop.changed().await;
+        },
+    );
+    tokio::spawn(server);
+    let (plain, plain_stop) = spawn_http_gw_listener(&holder).await;
+
+    let endpoint = super::http3_test::build_h3_client_endpoint(cert);
+    let mut generations = Vec::new();
+    let mut requests = Vec::new();
+    let mut sockets = Vec::new();
+    for generation in 1..=6 {
+        let current = Arc::downgrade(&holder.load_full());
+        let endpoint = endpoint.clone();
+        requests.push(tokio::spawn(async move {
+            super::http3_test::send_h3_request(&endpoint, listen, host, "GET", "/", None).await
+        }));
+        let mut socket = TcpStream::connect(plain).await.unwrap();
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nhost: {host}\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        arrived.acquire_many(2).await.unwrap().forget();
+        sockets.push(socket);
+
+        api.emit_watch(
+            "/apis/networking.k8s.io/v1/ingresses",
+            json!({ "type": "MODIFIED", "object": slow(generation) }),
+        );
+        eventually("the next state", || {
+            !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
+        })
+        .await;
+        generations.push(current);
+    }
+    let live = generations.iter().filter(|g| g.strong_count() > 0).count();
+    assert!(live <= 1, "{live} of 6 replaced states are still alive");
+
+    release.add_permits(requests.len());
+    for request in requests {
+        let (status, _, body) = request.await.unwrap();
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "slow"));
+    }
+    for mut socket in sockets {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        socket.write_all(b"ping").await.unwrap();
+        let mut echo = [0; 4];
+        socket.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+    }
+    let _ = stop.send(true);
+    let _ = plain_stop.send(());
 }
