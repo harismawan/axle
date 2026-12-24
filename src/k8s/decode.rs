@@ -1,7 +1,7 @@
 //! Decoding of LIST pages and WATCH lines. The buffers can hold Secrets, so they are cleared when
 //! dropped, and errors never quote the content.
 
-use crate::k8s::limits::measure;
+use crate::k8s::limits::{measure, Footprint};
 use crate::k8s::types::{
     entries, KubeList, KubeObject, KubeStatusObj, ListMeta, ObjectMeta, ResourceKey,
 };
@@ -89,10 +89,7 @@ pub struct Decoded<T> {
     pub item: T,
     /// Taken out of the object, as it changes with every write.
     pub resource_version: Option<String>,
-    /// What the object holds in memory, as JSON.
-    pub bytes: usize,
-    /// Hash of what was read, before anything was dropped.
-    pub hash: u64,
+    pub footprint: Footprint,
 }
 
 impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
@@ -111,8 +108,10 @@ impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
         Ok(Self {
             item,
             resource_version,
-            bytes,
-            hash,
+            footprint: Footprint {
+                bytes: bytes.saturating_add(T::OVERHEAD_BYTES),
+                hash,
+            },
         })
     }
 }
@@ -377,7 +376,7 @@ mod tests {
         let decode = |text: &str| decode_event::<Service>(&line(text, false), true);
         assert!(matches!(
             decode(r#"{"type":"ADDED","object":{"metadata":{"name":"s"}}}"#),
-            WatchEvent::Apply(d) if d.item.metadata.name.as_deref() == Some("s") && d.bytes > 0
+            WatchEvent::Apply(d) if d.item.metadata.name.as_deref() == Some("s") && d.footprint.bytes > 512
         ));
         assert!(matches!(
             decode(r#"{"object":{"metadata":{"name":"s"}},"type":"DELETED"}"#),
@@ -412,7 +411,7 @@ mod tests {
             items[0].item.metadata.over_limit,
             Some("has more than 20000 list entries")
         );
-        assert!(items[0].bytes < 1000, "charged for what is left");
+        assert!(items[0].footprint.bytes < 3000, "charged for what is left");
         assert_eq!(items[1].item.metadata.over_limit, None);
         assert_eq!(items[1].item.spec.as_ref().unwrap().tls.len(), 1000);
 
@@ -436,7 +435,7 @@ mod tests {
             let WatchEvent::Apply(d) = decode_event::<Service>(&line(text, false), true) else {
                 panic!("expected the object");
             };
-            (d.hash, d.resource_version)
+            (d.footprint.hash, d.resource_version)
         };
         let event = |rv: u32, port: u32| {
             format!(

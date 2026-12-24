@@ -1019,6 +1019,10 @@ pub struct LeaseSpec {
 pub trait KubeObject:
     Serialize + serde::de::DeserializeOwned + Default + Send + Sync + 'static
 {
+    /// Counted against the budget of a namespace on top of the size as JSON, for the maps around the
+    /// object and for the status that is written for it.
+    const OVERHEAD_BYTES: usize = 512;
+
     fn meta(&self) -> &ObjectMeta;
     fn meta_mut(&mut self) -> &mut ObjectMeta;
 
@@ -1100,6 +1104,8 @@ kube_object!(GatewayClass {
 });
 
 kube_object!(Ingress {
+    const OVERHEAD_BYTES: usize = 2048;
+
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = self.spec.as_ref()?;
         let paths = |r: &IngressRule| r.http.as_ref().map_or(1, |h| h.paths.len().max(1));
@@ -1122,6 +1128,8 @@ kube_object!(Ingress {
 });
 
 kube_object!(Gateway {
+    const OVERHEAD_BYTES: usize = 4096;
+
     fn exceeded_cap(&self) -> Option<&'static str> {
         let listeners = &self.spec.listeners;
         let refs = |l: &GatewayListener| l.tls.as_ref().map_or(0, |t| t.certificate_refs.len());
@@ -1139,6 +1147,8 @@ kube_object!(Gateway {
 });
 
 kube_object!(HttpRoute {
+    const OVERHEAD_BYTES: usize = 4096;
+
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
@@ -1153,6 +1163,8 @@ kube_object!(HttpRoute {
 });
 
 kube_object!(GrpcRoute {
+    const OVERHEAD_BYTES: usize = 4096;
+
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
