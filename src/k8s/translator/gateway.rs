@@ -308,11 +308,9 @@ pub(super) fn translate_gateway_api<'a>(
                 owned_classes.insert(name.clone());
                 let gen = gc.metadata.generation.unwrap_or(1);
                 let enc_name = percent_encode_component(name);
-                acc.status_patches.push(StatusPatch {
-                    status_path: format!(
-                        "/apis/gateway.networking.k8s.io/v1/gatewayclasses/{enc_name}/status"
-                    ),
-                    body: serde_json::json!({
+                acc.status_patches.push(StatusPatch::new(
+                    format!("/apis/gateway.networking.k8s.io/v1/gatewayclasses/{enc_name}/status"),
+                    &serde_json::json!({
                         "status": {
                             "conditions": [{
                                 "type": "Accepted",
@@ -324,7 +322,7 @@ pub(super) fn translate_gateway_api<'a>(
                             }]
                         }
                     }),
-                });
+                ));
             }
         }
     }
@@ -784,11 +782,11 @@ fn emit_gateway_status(
 
     let enc_ns = percent_encode_component(&gw_key.namespace);
     let enc_name = percent_encode_component(&gw_key.name);
-    acc.status_patches.push(StatusPatch {
-        status_path: format!(
+    acc.status_patches.push(StatusPatch::new(
+        format!(
             "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/gateways/{enc_name}/status"
         ),
-        body: serde_json::json!({
+        &serde_json::json!({
             "status": {
                 "addresses": addresses,
                 "conditions": [
@@ -808,7 +806,7 @@ fn emit_gateway_status(
                 "listeners": listeners
             }
         }),
-    });
+    ));
 }
 
 impl<'a> GatewayTranslateState<'a> {
@@ -1094,6 +1092,7 @@ fn report_lost_hosts(
     let mut told = String::new();
     for ((is_https, host), cause) in lost {
         if *left == 0 || told.len() > MAX_BYTES {
+            *left = 0;
             told.push_str("not used for other hostnames; ");
             break;
         }
@@ -1136,17 +1135,17 @@ pub(super) fn emit_detached_route_status_cleanup(
         .collect();
     let enc_ns = percent_encode_component(route_ns);
     let enc_name = percent_encode_component(route_name);
-    status_patches.push(StatusPatch {
-        status_path: format!(
+    status_patches.push(StatusPatch::new(
+        format!(
             "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
             meta.plural
         ),
-        body: serde_json::json!({
+        &serde_json::json!({
             "status": {
                 "parents": remaining
             }
         }),
-    });
+    ));
 }
 
 fn emit_route_status(
@@ -1221,17 +1220,17 @@ fn emit_route_status(
 
         let enc_ns = percent_encode_component(route_ns);
         let enc_name = percent_encode_component(route_name);
-        acc.status_patches.push(StatusPatch {
-            status_path: format!(
+        acc.status_patches.push(StatusPatch::new(
+            format!(
                 "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
                 meta.plural
             ),
-            body: serde_json::json!({
+            &serde_json::json!({
                 "status": {
                     "parents": merged_parents
                 }
             }),
-        });
+        ));
     }
 }
 

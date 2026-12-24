@@ -133,8 +133,13 @@ impl Cluster {
     pub(super) fn translate(&self) -> Outcome<'_> {
         let out = translate_snapshot(&self.snap, &self.ctrl);
         let state = GatewayState::from_config_for_check(&out.config).expect("must compile");
+        let statuses = out.status_patches.iter().map(|patch| {
+            let mut body: Value = serde_json::from_str(&patch.body).unwrap();
+            (patch.status_path.clone(), body["status"].take())
+        });
         Outcome {
             cluster: self,
+            statuses: statuses.collect(),
             out,
             state,
         }
@@ -189,6 +194,7 @@ pub(super) struct Outcome<'a> {
     pub(super) cluster: &'a Cluster,
     pub(super) out: TranslatedState,
     pub(super) state: GatewayState,
+    statuses: HashMap<String, Value>,
 }
 
 impl Outcome<'_> {
@@ -223,12 +229,9 @@ impl Outcome<'_> {
 
     pub(super) fn status(&self, resource: &str) -> &Value {
         let path = format!("/{resource}/status");
-        let patch = self
-            .out
-            .status_patches
-            .iter()
-            .find(|p| p.status_path.ends_with(&path));
-        &patch.expect("status patch").body["status"]
+        let mut statuses = self.statuses.iter();
+        let status = statuses.find(|(p, _)| p.ends_with(&path));
+        status.expect("status patch").1
     }
 
     /// `(status, reason)` of a listener condition.

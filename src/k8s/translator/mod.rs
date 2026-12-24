@@ -58,7 +58,17 @@ pub struct KubeSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusPatch {
     pub status_path: String,
-    pub body: serde_json::Value,
+    /// JSON as text, which takes a fraction of the memory of a [`serde_json::Value`].
+    pub body: Box<str>,
+}
+
+impl StatusPatch {
+    fn new(status_path: String, body: &serde_json::Value) -> Self {
+        Self {
+            status_path,
+            body: body.to_string().into(),
+        }
+    }
 }
 
 /// Certificate to present for `hosts`, shared with the other entries that use the same Secret.
@@ -70,7 +80,7 @@ pub struct SniCert {
 }
 
 /// An object, or a part of it, that is not used.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Issue {
     pub object: String,
     pub reason: String,

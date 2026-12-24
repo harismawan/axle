@@ -1085,6 +1085,10 @@ pub trait KubeObject:
     }
 }
 
+/// What the status for another `parentRef` or listener takes, which repeats names from the object and
+/// comes with the times of its conditions.
+const STATUS_ENTRY_BYTES: usize = 2048;
+
 macro_rules! kube_object {
     ($ty:ty { $($methods:tt)* }) => {
         impl KubeObject for $ty {
@@ -1175,6 +1179,10 @@ kube_object!(Ingress {
 kube_object!(Gateway {
     const OVERHEAD_BYTES: usize = 4096;
 
+    fn derived_bytes(&self) -> usize {
+        self.spec.listeners.len().saturating_sub(1) * STATUS_ENTRY_BYTES
+    }
+
     fn exceeded_cap(&self) -> Option<&'static str> {
         let listeners = &self.spec.listeners;
         let refs = |l: &GatewayListener| l.tls.as_ref().map_or(0, |t| t.certificate_refs.len());
@@ -1205,6 +1213,9 @@ kube_object!(HttpRoute {
         self.spec.hostnames = Vec::new();
         self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
     }
+    fn derived_bytes(&self) -> usize {
+        self.spec.parent_refs.len().saturating_sub(1) * STATUS_ENTRY_BYTES
+    }
     fn take_own_status(&mut self, controller_name: &str) -> bool {
         HttpRouteStatus::take_own(&mut self.status, controller_name)
     }
@@ -1227,6 +1238,9 @@ kube_object!(GrpcRoute {
         self.spec.rules = Vec::new();
         self.spec.hostnames = Vec::new();
         self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
+    }
+    fn derived_bytes(&self) -> usize {
+        self.spec.parent_refs.len().saturating_sub(1) * STATUS_ENTRY_BYTES
     }
     fn take_own_status(&mut self, controller_name: &str) -> bool {
         HttpRouteStatus::take_own(&mut self.status, controller_name)
@@ -1369,6 +1383,10 @@ mod tests {
         secret.data = data;
         secret.bound();
         assert_eq!(secret.derived_bytes(), 64 * 1000);
+        let parents = vec![serde_json::json!({ "name": "gw" }); 32];
+        let spec = serde_json::json!({ "parentRefs": parents, "rules": [] });
+        let route: HttpRoute = bounded(serde_json::json!({ "metadata": {}, "spec": spec }));
+        assert_eq!(route.derived_bytes(), 31 * STATUS_ENTRY_BYTES);
     }
 
     #[test]

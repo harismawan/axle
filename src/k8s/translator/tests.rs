@@ -3,6 +3,10 @@ use super::gateway::{intersect_hostnames, intersect_single_host, HostIntersectio
 use super::*;
 use crate::k8s::types::*;
 
+fn body(patch: &StatusPatch) -> serde_json::Value {
+    serde_json::from_str(&patch.body).unwrap()
+}
+
 #[test]
 fn reference_grant_enforces_cross_namespace_isolation() {
     let mut snap = KubeSnapshot::default();
@@ -427,7 +431,7 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
     assert!(out.status_patches.iter().any(|p| {
         p.status_path
             == "/apis/gateway.networking.k8s.io/v1/namespaces/app/grpcroutes/invalid-grpc/status"
-            && p.body["status"]["parents"][0]["conditions"]
+            && body(p)["status"]["parents"][0]["conditions"]
                 .as_array()
                 .is_some_and(|cs| {
                     cs.iter()
@@ -812,7 +816,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         .find(|p| p.status_path.contains("/dup-filter/status"))
         .expect("status patch for dup-filter");
     assert_eq!(
-        dup_patch.body["status"]["parents"][0]["conditions"][0]["reason"],
+        body(dup_patch)["status"]["parents"][0]["conditions"][0]["reason"],
         "IncompatibleFilters"
     );
 
@@ -822,7 +826,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         .iter()
         .find(|p| p.status_path.contains("/detached-route/status"))
         .expect("status patch clearing stale parent on detached-route");
-    let parents = detached_patch.body["status"]["parents"].as_array().unwrap();
+    let body = body(detached_patch);
+    let parents = body["status"]["parents"].as_array().unwrap();
     assert_eq!(parents.len(), 1);
     assert_eq!(parents[0]["controllerName"], "other.io/controller");
 }

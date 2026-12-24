@@ -17,6 +17,7 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::hash::{BuildHasher as _, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -291,7 +292,8 @@ pub fn spawn_kube_reconciler(
         let mut last_cert_fingerprint: Vec<u8> = cert_fingerprint(&[]);
         let mut last_config_fingerprint: Option<Vec<u8>> = None;
         let mut marked_ready = false;
-        let mut known_issues = BTreeSet::new();
+        let mut known_issues = HashSet::new();
+        let hasher = RandomState::new();
         let mut pace = ReconcilePace::default();
 
         loop {
@@ -329,7 +331,7 @@ pub fn spawn_kube_reconciler(
                 }
             };
 
-            log_new_issues(&mut known_issues, translated.issues);
+            log_new_issues(&mut known_issues, &hasher, translated.issues);
 
             // 1. Update SNI TLS acceptor atomically when certificates changed (offloaded from async worker)
             let mut tls_ok = true;
@@ -462,9 +464,10 @@ async fn run_status_worker(
     _keep_leader_tx: Option<watch::Sender<bool>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut last_status_cache: HashMap<String, serde_json::Value> = HashMap::new();
-    // Track `(status_path, condition_key) -> (status_val, rfc3339_transition_time)`
-    let mut transition_times: HashMap<(String, String), (String, String)> = HashMap::new();
+    // Hashes of what was written, by path, as there can be megabytes of it.
+    let mut last_status_cache: HashMap<String, u64> = HashMap::new();
+    let mut transition_times: HashMap<String, TransitionTimes> = HashMap::new();
+    let hasher = RandomState::new();
     let mut was_leader = *leader_rx.borrow_and_update();
     let mut retry_after: Option<tokio::time::Instant> = None;
     let mut retry_backoff = std::time::Duration::from_secs(2);
@@ -520,7 +523,7 @@ async fn run_status_worker(
         let patches = Arc::clone(&*status_rx.borrow_and_update());
         let active_paths: HashSet<&str> = patches.iter().map(|p| p.status_path.as_str()).collect();
         last_status_cache.retain(|k, _| active_paths.contains(k.as_str()));
-        transition_times.retain(|(p, _), _| active_paths.contains(p.as_str()));
+        transition_times.retain(|p, _| active_paths.contains(p.as_str()));
 
         let mut any_failed = false;
         let mut lost_leadership = false;
@@ -542,13 +545,14 @@ async fn run_status_worker(
                 any_failed = true;
                 break;
             }
-            // Stamp stable real RFC 3339 lastTransitionTime values before comparing/patching
-            let mut body = patch.body.clone();
-            stamp_transition_times(&patch.status_path, &mut body, &mut transition_times);
-
-            if last_status_cache.get(&patch.status_path) == Some(&body) {
+            let hash = hasher.hash_one(&patch.body);
+            if last_status_cache.get(&patch.status_path) == Some(&hash) {
                 continue;
             }
+            // Only after comparing, as the times change with nothing but the conditions.
+            let mut body = serde_json::from_str(&patch.body).unwrap_or_default();
+            let times = transition_times.entry(patch.status_path.clone());
+            stamp_transition_times(&mut body, times.or_default(), &hasher);
             let patch_res = tokio::select! {
                 _ = shutdown.changed() => return,
                 res = leader_rx.changed() => {
@@ -570,7 +574,7 @@ async fn run_status_worker(
             };
             match patch_res {
                 Ok(()) => {
-                    last_status_cache.insert(patch.status_path.clone(), body);
+                    last_status_cache.insert(patch.status_path.clone(), hash);
                 }
                 Err(crate::k8s::client::KubeError::Api { status, message })
                     if status == http::StatusCode::NOT_FOUND
@@ -578,7 +582,7 @@ async fn run_status_worker(
                 {
                     // Permanent error for the current resource/payload: cache body so we wait
                     // for the next reconcile instead of hammering the API server.
-                    last_status_cache.insert(patch.status_path.clone(), body);
+                    last_status_cache.insert(patch.status_path.clone(), hash);
                     warn!(
                         path = %patch.status_path,
                         status = status.as_u16(),
@@ -612,42 +616,51 @@ async fn run_status_worker(
     }
 }
 
+/// Since when the conditions of one object have their status, by the hash of what they are about.
+type TransitionTimes = HashMap<u64, (ConditionStatus, SystemTime)>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ConditionStatus {
+    True,
+    False,
+    Unknown,
+}
+
 fn stamp_transition_times(
-    status_path: &str,
     val: &mut serde_json::Value,
-    cache: &mut HashMap<(String, String), (String, String)>,
+    cache: &mut TransitionTimes,
+    hasher: &RandomState,
 ) {
-    stamp_transition_times_inner(status_path, "", val, cache);
+    stamp_transition_times_inner("", val, cache, hasher);
 }
 
 fn stamp_transition_times_inner(
-    status_path: &str,
     scope: &str,
     val: &mut serde_json::Value,
-    cache: &mut HashMap<(String, String), (String, String)>,
+    cache: &mut TransitionTimes,
+    hasher: &RandomState,
 ) {
     match val {
         serde_json::Value::Object(map) => {
             if let (Some(cond_type), Some(cond_status), Some(lt)) = (
-                map.get("type").and_then(|v| v.as_str()).map(str::to_string),
-                map.get("status")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                map.get("type").and_then(|v| v.as_str()),
+                map.get("status").and_then(|v| v.as_str()),
                 map.get("lastTransitionTime").and_then(|v| v.as_str()),
             ) {
                 if lt == TRANSITION_TIME_PLACEHOLDER {
-                    let key = (status_path.to_string(), format!("{scope}:{cond_type}"));
-                    let ts = match cache.get(&key) {
-                        Some((prev_st, prev_ts)) if *prev_st == cond_status => prev_ts.clone(),
-                        _ => {
-                            let now = format_rfc3339_utc(SystemTime::now());
-                            cache.insert(key, (cond_status, now.clone()));
-                            now
-                        }
+                    let status = match cond_status {
+                        "True" => ConditionStatus::True,
+                        "False" => ConditionStatus::False,
+                        _ => ConditionStatus::Unknown,
                     };
+                    let entry = cache.entry(hasher.hash_one((scope, cond_type)));
+                    let last = entry.or_insert_with(|| (status, SystemTime::now()));
+                    if last.0 != status {
+                        *last = (status, SystemTime::now());
+                    }
                     map.insert(
                         "lastTransitionTime".to_string(),
-                        serde_json::Value::String(ts),
+                        serde_json::Value::String(format_rfc3339_utc(last.1)),
                     );
                     return;
                 }
@@ -658,7 +671,7 @@ fn stamp_transition_times_inner(
                     Some(n) => format!("{scope}/{n}/{k}"),
                     None => format!("{scope}/{k}"),
                 };
-                stamp_transition_times_inner(status_path, &next_scope, v, cache);
+                stamp_transition_times_inner(&next_scope, v, cache, hasher);
             }
         }
         serde_json::Value::Array(arr) => {
@@ -693,7 +706,7 @@ fn stamp_transition_times_inner(
                     })
                     .unwrap_or_else(|| idx.to_string());
                 let next_scope = format!("{scope}[{elem_id}]");
-                stamp_transition_times_inner(status_path, &next_scope, item, cache);
+                stamp_transition_times_inner(&next_scope, item, cache, hasher);
             }
         }
         _ => {}
@@ -1021,9 +1034,14 @@ where
 
 /// Warn about what the last reconcile left out, once for each problem as long as it lasts. Returns how
 /// many are new.
-fn log_new_issues(known: &mut BTreeSet<Issue>, current: BTreeSet<Issue>) -> usize {
+fn log_new_issues(
+    known: &mut HashSet<u64>,
+    hasher: &RandomState,
+    current: BTreeSet<Issue>,
+) -> usize {
     const MAX_LOGGED: usize = 100;
-    let new: Vec<&Issue> = current.difference(known).collect();
+    let is_new = |issue: &&Issue| !known.contains(&hasher.hash_one(issue));
+    let new: Vec<&Issue> = current.iter().filter(is_new).collect();
     for issue in new.iter().take(MAX_LOGGED) {
         warn!(object = %issue.object, reason = %issue.reason, "Kubernetes object is not fully used");
     }
@@ -1032,7 +1050,8 @@ fn log_new_issues(known: &mut BTreeSet<Issue>, current: BTreeSet<Issue>) -> usiz
         warn!(more, "further Kubernetes objects are not fully used");
     }
     let new = new.len();
-    *known = current;
+    // Only hashes, as there can be megabytes of reasons.
+    *known = current.iter().map(|issue| hasher.hash_one(issue)).collect();
     new
 }
 
@@ -1242,7 +1261,7 @@ endpoints:
                 ]
             }
         });
-        stamp_transition_times("/apis/gateway/httproutes/r/status", &mut body, &mut cache);
+        stamp_transition_times(&mut body, &mut cache, &RandomState::new());
         assert_eq!(
             cache.len(),
             2,
@@ -1431,9 +1450,14 @@ endpoints:
             object: object.into(),
             reason: "r".into(),
         };
-        let mut known = BTreeSet::new();
+        let mut known = HashSet::new();
+        let hasher = RandomState::new();
         let mut log = |objects: &[&str]| {
-            log_new_issues(&mut known, objects.iter().map(|o| issue(o)).collect())
+            log_new_issues(
+                &mut known,
+                &hasher,
+                objects.iter().map(|o| issue(o)).collect(),
+            )
         };
         assert_eq!(log(&["a", "b"]), 2);
         assert_eq!(log(&["b"]), 0);

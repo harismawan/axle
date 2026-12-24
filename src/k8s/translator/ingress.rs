@@ -476,12 +476,10 @@ fn emit_ingress_status(
     };
     let enc_ns = percent_encode_component(ns);
     let enc_name = percent_encode_component(name);
-    acc.status_patches.push(StatusPatch {
-        status_path: format!(
-            "/apis/networking.k8s.io/v1/namespaces/{enc_ns}/ingresses/{enc_name}/status"
-        ),
-        body: serde_json::json!({ "status": { "loadBalancer": { "ingress": ingress } } }),
-    });
+    acc.status_patches.push(StatusPatch::new(
+        format!("/apis/networking.k8s.io/v1/namespaces/{enc_ns}/ingresses/{enc_name}/status"),
+        &serde_json::json!({ "status": { "loadBalancer": { "ingress": ingress } } }),
+    ));
 }
 
 fn parse_ingress_rate_limit(ann: &BTreeMap<String, String>) -> Option<RateLimitConfig> {
