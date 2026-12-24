@@ -1734,6 +1734,10 @@ pub struct EndpointConfig {
     /// Per-endpoint rate limit override (set `disabled: true` to disable global rate limit)
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
+    /// Endpoints of the same group, such as a namespace, share a limit for the entries that their rate
+    /// limiters keep for clients.
+    #[serde(skip)]
+    pub rate_limit_group: Option<Arc<str>>,
     /// Per-endpoint auth override (set `disabled: true` to disable global auth)
     #[serde(default)]
     pub auth: Option<AuthConfig>,
@@ -1816,6 +1820,7 @@ impl Default for EndpointConfig {
             cache_max_bytes: None,
             cache_stale_while_revalidate: None,
             rate_limit: None,
+            rate_limit_group: None,
             auth: None,
             authorization: None,
             redirect: None,

@@ -202,6 +202,20 @@ impl GatewayState {
         }));
     }
 
+    /// Forget clients whose rate limit has recovered.
+    pub(crate) fn clean_rate_limiters(&self) {
+        let mut budgets = std::collections::HashMap::new();
+        for endpoint in self.config.all_endpoints() {
+            let limiter = endpoint.rate_limit.as_ref();
+            if let Some((budget, left)) = limiter.and_then(|l| l.local().remove_recovered()) {
+                budgets.entry(Arc::as_ptr(budget)).or_insert((budget, 0)).1 += left;
+            }
+        }
+        for (budget, left) in budgets.into_values() {
+            budget.set_used(left);
+        }
+    }
+
     pub(crate) fn has_separate_routes(&self) -> bool {
         self.single_routes.is_some()
     }
@@ -792,6 +806,62 @@ mod tests {
             }
         }
         separate
+    }
+
+    #[test]
+    fn rate_limiters_of_a_group_share_a_limit_for_clients() {
+        use std::net::{IpAddr, Ipv4Addr};
+        crate::tls::ensure_crypto_provider();
+        let route = |path: &str, group: &str| crate::config::EndpointConfig {
+            path: path.into(),
+            static_status: Some(204),
+            rate_limit: Some(crate::config::RateLimitConfig {
+                per_second: if path == "/slow" { 0.001 } else { 1e6 },
+                burst: Some(1),
+                strategy: crate::config::RateLimitStrategy::Ip,
+                ..Default::default()
+            }),
+            rate_limit_group: Some(group.into()),
+            ..Default::default()
+        };
+        let cfg = GatewayConfig {
+            endpoints: vec![route("/a", "x"), route("/slow", "x"), route("/c", "y")],
+            ..GatewayConfig::from_yaml_str("endpoints: [{ path: /x, static_status: 404 }]").unwrap()
+        };
+        let state = GatewayState::from_config(&cfg).unwrap();
+        let check = |state: &GatewayState, route: usize, client: u32| {
+            let ip = IpAddr::V4(Ipv4Addr::from_bits(client));
+            let limiter = state.config.endpoints[route].rate_limit.as_ref().unwrap();
+            limiter.local().check(ip)
+        };
+        let overflows = |state: &GatewayState| {
+            let counter = state.metrics.rate_limit_overflow_counter();
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert!(check(&state, 1, 1));
+        assert!(!check(&state, 1, 1));
+        for client in 0..99_999 {
+            check(&state, 0, client);
+        }
+        assert_eq!(overflows(&state), 0);
+        check(&state, 1, 2);
+        assert_eq!(
+            overflows(&state),
+            1,
+            "the other route of the group is full too"
+        );
+        check(&state, 2, 2);
+        assert_eq!(overflows(&state), 1);
+
+        // It stays full after a reload, until the clients have recovered.
+        let state = GatewayState::from_config_reloading(&cfg, &state).unwrap();
+        check(&state, 1, 3);
+        assert_eq!(overflows(&state), 2);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        state.clean_rate_limiters();
+        assert!(check(&state, 1, 4));
+        assert_eq!(overflows(&state), 2);
+        assert!(!check(&state, 1, 1), "this one has not recovered");
     }
 
     #[test]

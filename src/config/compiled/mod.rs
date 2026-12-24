@@ -57,7 +57,7 @@ use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
 use crate::middleware::health::{HostHealthPool, HostInFlightGuard, HostSlot, WeightedSchedule};
-use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
+use crate::middleware::rate_limit::{EffectiveRateLimiter, EntryBudget, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::l7::client::{
     build_custom_sharded_upstream_client_with_mode, ShardedUpstreamClient, UpstreamClient,

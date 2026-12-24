@@ -5,7 +5,7 @@ use http::header::{HeaderMap, HeaderName};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -351,6 +351,32 @@ fn should_retain_bucket(
     pinned || is_bucket_fresh(now_ms, v.last_seen_ms.load(Ordering::Relaxed), stale_ms)
 }
 
+/// A limit for the entries of several tables together, such as those of all routes of a namespace. New
+/// keys beyond it share the overflow bucket. Only a control plane sets it, and has to call
+/// [`RateLimiter::remove_recovered`] from time to time, as the tables do not clean up on their own then.
+pub struct EntryBudget {
+    max: usize,
+    /// Counted for new entries, and corrected by each cleanup.
+    used: AtomicUsize,
+}
+
+impl EntryBudget {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.used.load(Ordering::Relaxed) >= self.max
+    }
+
+    pub fn set_used(&self, used: usize) {
+        self.used.store(used, Ordering::Relaxed);
+    }
+}
+
 struct SweepGuard(Arc<AtomicBool>);
 
 impl Drop for SweepGuard {
@@ -377,6 +403,7 @@ struct BoundedKeyTable<K: Eq + std::hash::Hash + Send + Sync + 'static> {
     overflow_warn_interval_ms: u64,
     last_overflow_warn_ms: AtomicU64,
     overflow_events: Arc<AtomicU64>,
+    budget: Option<Arc<EntryBudget>>,
     #[cfg(test)]
     overflow_warn_count: AtomicU64,
     #[cfg(test)]
@@ -433,6 +460,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
             overflow_warn_interval_ms: overflow_warn_interval_ms.max(1),
             last_overflow_warn_ms: AtomicU64::new(0),
             overflow_events,
+            budget: None,
             #[cfg(test)]
             overflow_warn_count: AtomicU64::new(0),
             #[cfg(test)]
@@ -445,6 +473,24 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                 now,
             ),
         }
+    }
+
+    fn is_full(&self) -> bool {
+        self.buckets.len() >= self.max_buckets
+            || self.budget.as_ref().is_some_and(|budget| budget.is_full())
+    }
+
+    /// Remove entries that are the same as new ones, because their limit has recovered completely. Those
+    /// that are only unused for a while would let a client start again.
+    #[cfg(feature = "k8s")]
+    fn remove_recovered(&self) -> usize {
+        let elapsed = Instant::now().saturating_duration_since(self.epoch);
+        let now_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.buckets.retain(|_, bucket| {
+            bucket.tat_ns.load(Ordering::Relaxed) > now_ns
+                || bucket.has_batch_state.load(Ordering::Acquire)
+        });
+        self.buckets.len()
     }
 
     #[inline]
@@ -482,13 +528,14 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
         }
 
         // Hard memory cap: offload stale sweep to spawn_blocking when inside Tokio (unless a test hook is attached)
-        if self.buckets.len() >= self.max_buckets {
+        if self.is_full() {
             let now_ms_u64 = elapsed
                 .as_secs()
                 .saturating_mul(1000)
                 .saturating_add(elapsed.subsec_millis() as u64);
             let last = self.last_sweep_ms.load(Ordering::Acquire);
-            if now_ms_u64.saturating_sub(last) >= self.sweep_interval_ms
+            if self.budget.is_none()
+                && now_ms_u64.saturating_sub(last) >= self.sweep_interval_ms
                 && self
                     .last_sweep_ms
                     .compare_exchange(last, now_ms_u64, Ordering::AcqRel, Ordering::Acquire)
@@ -538,7 +585,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                 }
             }
 
-            if self.buckets.len() >= self.max_buckets {
+            if self.is_full() {
                 self.overflow_events.fetch_add(1, Ordering::Relaxed);
                 let warn_ts = now_ms_u64.saturating_add(1);
                 let last_warn = self.last_overflow_warn_ms.load(Ordering::Acquire);
@@ -564,10 +611,14 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
             }
         }
 
-        let (decision, flush_now, needs_queue) = self.buckets.or_insert_with_and(
-            key,
-            || AtomicIpBucket::new(now_coarse_ms),
-            |entry| {
+        let new_bucket = || {
+            if let Some(budget) = &self.budget {
+                budget.used.fetch_add(1, Ordering::Relaxed);
+            }
+            AtomicIpBucket::new(now_coarse_ms)
+        };
+        let (decision, flush_now, needs_queue) =
+            self.buckets.or_insert_with_and(key, new_bucket, |entry| {
                 let decision = entry.try_acquire(
                     now_ns,
                     now_coarse_ms,
@@ -585,8 +636,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                 } else {
                     (decision, false, false)
                 }
-            },
-        );
+            });
         if needs_queue {
             self.dirty.lock().push(key);
         }
@@ -931,6 +981,32 @@ impl RateLimiter {
         Self {
             inner,
             batched_active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Count the entries of this limiter against `budget` as well.
+    pub fn with_budget(mut self, budget: Option<Arc<EntryBudget>>) -> Self {
+        match &mut self.inner {
+            RateLimiterInner::Global(_) => {}
+            RateLimiterInner::PerIp(table) => table.budget = budget,
+            RateLimiterInner::PerKey(limiter) => limiter.table.budget = budget,
+        }
+        self
+    }
+
+    /// Remove entries whose limit has recovered completely. Returns the budget for them, and how many
+    /// are left.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn remove_recovered(&self) -> Option<(&Arc<EntryBudget>, usize)> {
+        match &self.inner {
+            RateLimiterInner::Global(_) => None,
+            RateLimiterInner::PerIp(table) => {
+                Some((table.budget.as_ref()?, table.remove_recovered()))
+            }
+            RateLimiterInner::PerKey(limiter) => {
+                let table = &limiter.table;
+                Some((table.budget.as_ref()?, table.remove_recovered()))
+            }
         }
     }
 

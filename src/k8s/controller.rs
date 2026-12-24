@@ -281,6 +281,21 @@ pub fn spawn_kube_reconciler(
         shutdown.clone(),
     ));
 
+    // Rate limiters keep an entry for each client.
+    let limited_state = Arc::clone(&state_holder);
+    let mut limiter_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        const INTERVAL: Duration = Duration::from_secs(10);
+        loop {
+            tokio::select! {
+                _ = limiter_shutdown.changed() => return,
+                _ = tokio::time::sleep(INTERVAL) => {}
+            }
+            let state = limited_state.load_full();
+            let _ = tokio::task::spawn_blocking(move || state.clean_rate_limiters()).await;
+        }
+    });
+
     // Debounced data-plane reconciler task
     let rec_state = Arc::clone(&state_holder);
     let rec_tls = Arc::clone(&tls_holder);

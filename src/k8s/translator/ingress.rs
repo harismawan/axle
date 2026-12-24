@@ -279,6 +279,7 @@ struct IngressSettings<'a> {
     timeout: Option<Duration>,
     max_body_bytes: Option<usize>,
     rate_limit: Option<RateLimitConfig>,
+    rate_limit_group: Arc<str>,
     shared: Option<Arc<SharedSettings>>,
 }
 
@@ -308,6 +309,7 @@ impl<'a> IngressSettings<'a> {
             ),
             max_body_bytes,
             rate_limit: parse_ingress_rate_limit(annotations),
+            rate_limit_group: ing.ns.into(),
             shared: ingress_shared_settings(annotations).map(Arc::new),
         }
     }
@@ -459,6 +461,7 @@ fn add_routes<'a>(
             input_headers: Some(vec!["*".to_string()]),
             input_query_strings: Some(vec!["*".to_string()]),
             rate_limit: settings.rate_limit.clone(),
+            rate_limit_group: Some(Arc::clone(&settings.rate_limit_group)),
             static_status,
             backends,
             ..Default::default()
