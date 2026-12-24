@@ -1062,6 +1062,45 @@ fn letting_ingresses_use_gateway_hostnames_does_not_make_routes_older() {
     assert_eq!(out.route_accepted("evil", "r").0, "False");
 }
 
+/// As the README warns, a hostname that moves from an Ingress to a route needs a listener for it.
+#[test]
+fn a_hostname_that_moved_to_a_route_can_go_to_others_with_the_old_ingress() {
+    let rule = |path| json!({ "rules": rules(&[("shop.example.com", path)]) });
+    let build = |has_listener: bool| {
+        let mut listeners = vec![listener("web", "HTTP", "", "All")];
+        if has_listener {
+            listeners.push(listener("shop", "HTTP", "shop.example.com", "All"));
+        }
+        Cluster::new()
+            .services(&["infra", "team", "evil"])
+            .gateway("infra", 1, json!(listeners))
+            .ingress("team", "old", rule("/"))
+            .created("team", "old", 20)
+            .ingress("evil", "i", rule("/evil"))
+            .created("evil", "i", 30)
+            .route(
+                "team",
+                "new",
+                parent("infra"),
+                &["shop.example.com"],
+                "/new",
+            )
+    };
+    for has_listener in [false, true] {
+        let mut cluster = build(has_listener);
+        let get = |cluster: &Cluster, path: &str| {
+            let out = cluster.translate();
+            out.target("http", "shop.example.com", path)
+        };
+        assert_eq!(get(&cluster, "/new"), "team");
+        assert_eq!(get(&cluster, "/"), "team");
+        let old = ResourceKey::new("team", "old");
+        cluster.snap.ingresses.remove(&old).unwrap();
+        let expected = if has_listener { "team" } else { "404" };
+        assert_eq!(get(&cluster, "/new"), expected);
+    }
+}
+
 #[test]
 fn a_certificate_that_contains_the_name_comes_before_an_older_default() {
     let tls = |hosts: &[&str]| json!({ "tls": [{ "hosts": hosts, "secretName": "cert" }] });
