@@ -1129,6 +1129,13 @@ fn a_certificate_that_contains_the_name_comes_before_an_older_default() {
         "Ingress certs/wild",
         "certificate for x.org not used, as it does not contain this name"
     ));
+    // The same for the default certificate of a Gateway.
+    let cluster = cluster
+        .gateway("a", 1, json!([listener("tls", "HTTPS", "", "Same")]))
+        .route("a", "r", parent("a"), &["a.example.com", "a.org"], "/");
+    let out = cluster.translate();
+    assert_eq!(out.cert("a.example.com").as_deref(), Some("certs/cert"));
+    assert_eq!(out.cert("a.org").as_deref(), Some("a/cert"));
 }
 
 #[test]
