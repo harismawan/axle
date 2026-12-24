@@ -118,14 +118,14 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // SSRF via @169.254.169.254 in URLRewrite must be rejected
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "URLRewrite".into(),
-        url_rewrite: Some(HttpUrlRewriteFilter {
+        url_rewrite: Some(Box::new(HttpUrlRewriteFilter {
             hostname: None,
             path: Some(HttpPathModifier {
                 modifier_type: "ReplaceFullPath".into(),
                 replace_full_path: Some("@169.254.169.254/latest/meta-data/".into()),
                 replace_prefix_match: None,
             }),
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
@@ -133,10 +133,10 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // javascript: scheme in RequestRedirect must be rejected
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestRedirect".into(),
-        request_redirect: Some(HttpRequestRedirectFilter {
+        request_redirect: Some(Box::new(HttpRequestRedirectFilter {
             scheme: Some("javascript".into()),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
@@ -144,25 +144,25 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // CRLF / forbidden Host in RequestHeaderModifier must be rejected
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestHeaderModifier".into(),
-        request_header_modifier: Some(HttpHeaderFilter {
+        request_header_modifier: Some(Box::new(HttpHeaderFilter {
             set: vec![HttpHeader {
                 name: "X-Test".into(),
                 value: "bad\r\nInjected: 1".into(),
             }],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestHeaderModifier".into(),
-        request_header_modifier: Some(HttpHeaderFilter {
+        request_header_modifier: Some(Box::new(HttpHeaderFilter {
             set: vec![HttpHeader {
                 name: "Host".into(),
                 value: "evil.com".into(),
             }],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
@@ -178,12 +178,12 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     assert!(parse_http_route_filters(&[
         HttpRouteFilter {
             filter_type: "URLRewrite".into(),
-            url_rewrite: Some(HttpUrlRewriteFilter::default()),
+            url_rewrite: Some(Box::new(HttpUrlRewriteFilter::default())),
             ..Default::default()
         },
         HttpRouteFilter {
             filter_type: "RequestRedirect".into(),
-            request_redirect: Some(HttpRequestRedirectFilter::default()),
+            request_redirect: Some(Box::new(HttpRequestRedirectFilter::default())),
             ..Default::default()
         }
     ])
@@ -192,7 +192,7 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // RequestMirror validation: valid percent/fraction pass, out-of-range/incompatible fail
     let ok_mirror = parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestMirror".into(),
-        request_mirror: Some(HttpRequestMirrorFilter {
+        request_mirror: Some(Box::new(HttpRequestMirrorFilter {
             backend_ref: BackendObjectReference {
                 name: "shadow-svc".into(),
                 port: Some(80),
@@ -200,7 +200,7 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
             },
             percent: Some(25),
             fraction: None,
-        }),
+        })),
         ..Default::default()
     }])
     .unwrap();
@@ -208,21 +208,21 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
 
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestMirror".into(),
-        request_mirror: Some(HttpRequestMirrorFilter {
+        request_mirror: Some(Box::new(HttpRequestMirrorFilter {
             backend_ref: BackendObjectReference {
                 name: "shadow-svc".into(),
                 ..Default::default()
             },
             percent: Some(150),
             fraction: None,
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
 
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestMirror".into(),
-        request_mirror: Some(HttpRequestMirrorFilter {
+        request_mirror: Some(Box::new(HttpRequestMirrorFilter {
             backend_ref: BackendObjectReference {
                 name: "shadow-svc".into(),
                 ..Default::default()
@@ -232,7 +232,7 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
                 numerator: 1,
                 denominator: Some(0),
             }),
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());

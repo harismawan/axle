@@ -331,7 +331,10 @@ pub fn spawn_kube_reconciler(
                 }
             };
 
-            log_new_issues(&mut known_issues, &hasher, translated.issues);
+            // Before, objects that were not read yet would be reported as missing.
+            if synced {
+                log_new_issues(&mut known_issues, &hasher, translated.issues);
+            }
 
             // 1. Update SNI TLS acceptor atomically when certificates changed (offloaded from async worker)
             let mut tls_ok = true;

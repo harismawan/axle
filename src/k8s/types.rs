@@ -785,15 +785,15 @@ pub struct HttpRouteFilter {
     #[serde(rename = "type")]
     pub filter_type: String,
     #[serde(default)]
-    pub request_header_modifier: Option<HttpHeaderFilter>,
+    pub request_header_modifier: Option<Box<HttpHeaderFilter>>,
     #[serde(default)]
-    pub response_header_modifier: Option<HttpHeaderFilter>,
+    pub response_header_modifier: Option<Box<HttpHeaderFilter>>,
     #[serde(default)]
-    pub request_redirect: Option<HttpRequestRedirectFilter>,
+    pub request_redirect: Option<Box<HttpRequestRedirectFilter>>,
     #[serde(default)]
-    pub url_rewrite: Option<HttpUrlRewriteFilter>,
+    pub url_rewrite: Option<Box<HttpUrlRewriteFilter>>,
     #[serde(default)]
-    pub request_mirror: Option<HttpRequestMirrorFilter>,
+    pub request_mirror: Option<Box<HttpRequestMirrorFilter>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -979,11 +979,11 @@ pub struct GrpcRouteFilter {
     #[serde(rename = "type")]
     pub filter_type: String,
     #[serde(default)]
-    pub request_header_modifier: Option<HttpHeaderFilter>,
+    pub request_header_modifier: Option<Box<HttpHeaderFilter>>,
     #[serde(default)]
-    pub response_header_modifier: Option<HttpHeaderFilter>,
+    pub response_header_modifier: Option<Box<HttpHeaderFilter>>,
     #[serde(default)]
-    pub request_mirror: Option<HttpRequestMirrorFilter>,
+    pub request_mirror: Option<Box<HttpRequestMirrorFilter>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

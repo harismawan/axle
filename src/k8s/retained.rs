@@ -43,6 +43,12 @@ impl<T: Retained> Retained for Option<T> {
     }
 }
 
+impl<T: Retained> Retained for Box<T> {
+    fn heap_bytes(&self) -> usize {
+        allocation(size_of::<T>()) + T::heap_bytes(self)
+    }
+}
+
 impl<T: Retained> Retained for Vec<T> {
     fn heap_bytes(&self) -> usize {
         let entries: usize = self.iter().map(T::heap_bytes).sum();

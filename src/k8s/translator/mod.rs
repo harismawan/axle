@@ -178,7 +178,7 @@ impl TranslatorCtx<'_> {
 
 /// The part of `--max-namespace-bytes` that routes may take for their settings, which are kept in other
 /// forms than in the objects, and for a while twice while the configuration is replaced.
-const SETTINGS_SHARE: usize = 4;
+const SETTINGS_SHARE: usize = 2;
 
 /// Pairs of hostnames and listeners for each route of `--max-namespace-routes`, which only cost time. A
 /// route for a Gateway with 64 listeners has a few hundred.

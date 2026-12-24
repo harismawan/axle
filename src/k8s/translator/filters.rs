@@ -250,9 +250,9 @@ pub(super) fn parse_grpc_route_filters(
     for f in filters {
         let common = CommonRouteFilter {
             filter_type: f.filter_type.as_str(),
-            req_hdr_mod: f.request_header_modifier.as_ref(),
-            resp_hdr_mod: f.response_header_modifier.as_ref(),
-            req_mirror: f.request_mirror.as_ref(),
+            req_hdr_mod: f.request_header_modifier.as_deref(),
+            resp_hdr_mod: f.response_header_modifier.as_deref(),
+            req_mirror: f.request_mirror.as_deref(),
         };
         if !apply_common_route_filter(common, &mut state, &mut out)? {
             return Err("UnsupportedValue");
@@ -271,9 +271,9 @@ pub(super) fn parse_http_route_filters(
     for f in filters {
         let common = CommonRouteFilter {
             filter_type: f.filter_type.as_str(),
-            req_hdr_mod: f.request_header_modifier.as_ref(),
-            resp_hdr_mod: f.response_header_modifier.as_ref(),
-            req_mirror: f.request_mirror.as_ref(),
+            req_hdr_mod: f.request_header_modifier.as_deref(),
+            resp_hdr_mod: f.response_header_modifier.as_deref(),
+            req_mirror: f.request_mirror.as_deref(),
         };
         if apply_common_route_filter(common, &mut state, &mut out)? {
             continue;
