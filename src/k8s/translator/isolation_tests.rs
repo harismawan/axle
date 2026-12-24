@@ -2069,8 +2069,32 @@ fn large_settings_and_new_address_lists_count_as_more_routes() {
 }
 
 #[test]
+fn paths_are_limited_in_length() {
+    let [longest, too_long] = [1023, 1024].map(|n| format!("/{}", "x".repeat(n)));
+    let paths = [
+        ("a.example.com", longest.as_str()),
+        ("a.example.com", &too_long),
+    ];
+    let cluster = Cluster::new()
+        .services(&["a"])
+        .ingress("a", "i", json!({ "rules": rules(&paths) }))
+        .gateway("a", 1, json!([listener("web", "HTTP", "b.org", "Same")]))
+        .route("a", "r", parent("a"), &[], &too_long);
+    let out = cluster.translate();
+    let endpoints = &out.out.config.endpoints;
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].path, longest);
+    for object in ["Ingress a/i", "HTTPRoute a/r"] {
+        assert!(
+            out.has_issue(object, "is longer than 1024 bytes"),
+            "{object}"
+        );
+    }
+}
+
+#[test]
 fn issues_are_bounded_per_object() {
-    let long = "\u{e9}".repeat(1000);
+    let long = "\u{e9}".repeat(400);
     let paths: Vec<String> = (0..100).map(|i| format!("bad{i}{long}")).collect();
     let paths: Vec<(&str, &str)> = paths
         .iter()

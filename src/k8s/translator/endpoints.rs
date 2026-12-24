@@ -349,11 +349,11 @@ pub(super) fn resolve_ingress_backend(
         .min(MAX_INGRESS_RETRIES);
     let strip_prefix = ann
         .get("axle.io/strip-prefix")
-        .filter(|v| is_valid_kube_path_value(v))
+        .filter(|v| kube_path_error(v).is_none())
         .cloned();
     let add_prefix = ann
         .get("axle.io/add-prefix")
-        .filter(|v| is_valid_kube_path_value(v))
+        .filter(|v| kube_path_error(v).is_none())
         .cloned();
 
     Ok(BackendConfig {

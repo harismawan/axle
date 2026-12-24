@@ -289,8 +289,8 @@ pub(super) fn stage_http_routes<'a>(
                             .as_ref()
                             .and_then(|p| p.value.as_deref())
                             .unwrap_or("/");
-                        if !is_valid_kube_path_value(raw_path) {
-                            ctx.issue(&object, format!("invalid path {raw_path:?}"));
+                        if let Some(reason) = kube_path_error(raw_path) {
+                            ctx.issue(&object, reason);
                             rule_acc
                                 .rule_validation_error
                                 .get_or_insert("UnsupportedValue");

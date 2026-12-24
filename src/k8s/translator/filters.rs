@@ -178,14 +178,14 @@ fn parse_path_modifier(
         let val = modifier
             .replace_full_path
             .as_deref()
-            .filter(|s| is_valid_kube_path_value(s))
+            .filter(|s| kube_path_error(s).is_none())
             .ok_or("UnsupportedValue")?;
         Ok((Some(val.to_string()), None))
     } else if modifier.modifier_type == "ReplacePrefixMatch" {
         let val = modifier
             .replace_prefix_match
             .as_deref()
-            .filter(|s| is_valid_kube_path_value(s))
+            .filter(|s| kube_path_error(s).is_none())
             .ok_or("UnsupportedValue")?;
         Ok((None, Some(val.to_string())))
     } else {

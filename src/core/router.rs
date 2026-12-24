@@ -2218,7 +2218,7 @@ endpoints:
         assert!(router.find(None, &Method::GET, "/apiv2").is_none());
         let def_ep = router.default_backend().unwrap();
         assert_eq!(def_ep.backends[0].hosts[0], "http://127.0.0.1:9999");
-        assert_eq!(def_ep.metrics_key, "DEFAULT");
+        assert_eq!(&*def_ep.metrics_key, "DEFAULT");
         // Method mismatch on /api still reports GET/HEAD in allowed_methods_for_path (for 405)
         assert!(router.find(None, &Method::POST, "/api").is_none());
         let allowed = router.allowed_methods_for_path(None, "/api");

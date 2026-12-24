@@ -78,7 +78,7 @@ pub struct CompiledEndpoint {
     /// Exact URL query parameter matchers (sorted by parameter name for deterministic equality checks).
     pub match_query_params: Vec<CompiledQueryParamMatch>,
     /// Stable Prometheus label key (e.g. `"GET /v1/users"` or `"GET api.example.com/v1/users"`).
-    pub metrics_key: String,
+    pub metrics_key: Arc<str>,
     pub timeout: Duration,
     pub max_body_bytes: usize,
     pub access_log: bool,
@@ -555,6 +555,7 @@ impl CompiledEndpoint {
             );
             (format!("{proto_prefix}{}{pred_suffix}", cfg.path), key)
         };
+        let metrics_key: Arc<str> = crate::metrics::bounded_label(&metrics_key).into();
         let ep_id: EndpointId = (hosts.clone(), method.clone(), ep_id_path);
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);

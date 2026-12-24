@@ -413,8 +413,8 @@ fn add_routes<'a>(
         PathRoutes::DefaultBackend(backend) => vec![("/", PathType::Prefix, backend)],
     };
     for (raw_path, path_type, backend) in paths {
-        if !is_valid_kube_path_value(raw_path) {
-            ctx.issue(object, format!("invalid path {raw_path:?}"));
+        if let Some(reason) = kube_path_error(raw_path) {
+            ctx.issue(object, reason);
             continue;
         }
         let resolved = resolve_ingress_backend(ctx, ns, backend, annotations);

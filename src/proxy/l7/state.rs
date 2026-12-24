@@ -494,36 +494,36 @@ impl GatewayState {
             };
 
         if prev.is_some() {
-            let active_endpoints: std::collections::HashSet<String> = compiled
+            let active_endpoints: std::collections::HashSet<Arc<str>> = compiled
                 .all_endpoints()
                 .map(|ep| ep.metrics_key.clone())
                 .collect();
-            let active_backends: std::collections::HashSet<(String, crate::metrics::BackendSlot)> =
-                compiled
-                    .all_endpoints()
-                    .flat_map(|ep| {
-                        let key = ep.metrics_key.clone();
-                        let fb_keys = (0..ep.fallback_backends.len()).map({
-                            let key = key.clone();
-                            move |idx| (key.clone(), crate::metrics::BackendSlot::Fallback(idx))
-                        });
-                        let mirror_key = ep
-                            .mirror
-                            .as_ref()
-                            .map(|_| (key.clone(), crate::metrics::BackendSlot::Mirror));
-                        let extra_mirror_keys = (0..ep.extra_mirrors.len()).map({
-                            let key = key.clone();
-                            move |idx| (key.clone(), crate::metrics::BackendSlot::ExtraMirror(idx))
-                        });
-                        (0..ep.backends.len())
-                            .map(move |idx| {
-                                (key.clone(), crate::metrics::BackendSlot::Primary(idx))
-                            })
-                            .chain(fb_keys)
-                            .chain(mirror_key)
-                            .chain(extra_mirror_keys)
-                    })
-                    .collect();
+            let active_backends: std::collections::HashSet<(
+                Arc<str>,
+                crate::metrics::BackendSlot,
+            )> = compiled
+                .all_endpoints()
+                .flat_map(|ep| {
+                    let key = ep.metrics_key.clone();
+                    let fb_keys = (0..ep.fallback_backends.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), crate::metrics::BackendSlot::Fallback(idx))
+                    });
+                    let mirror_key = ep
+                        .mirror
+                        .as_ref()
+                        .map(|_| (key.clone(), crate::metrics::BackendSlot::Mirror));
+                    let extra_mirror_keys = (0..ep.extra_mirrors.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), crate::metrics::BackendSlot::ExtraMirror(idx))
+                    });
+                    (0..ep.backends.len())
+                        .map(move |idx| (key.clone(), crate::metrics::BackendSlot::Primary(idx)))
+                        .chain(fb_keys)
+                        .chain(mirror_key)
+                        .chain(extra_mirror_keys)
+                })
+                .collect();
             metrics.prune_unused(&active_endpoints, &active_backends);
 
             if resets.is_empty() {

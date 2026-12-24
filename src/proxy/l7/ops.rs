@@ -5,7 +5,7 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use std::fmt::Write as _;
 
-use crate::metrics::escape_prom_label;
+use crate::metrics::{escape_prom_label, RouteSeries};
 
 #[inline]
 fn json_or_head_response(status: StatusCode, body: Vec<u8>, is_head: bool) -> Response<ProxyBody> {
@@ -110,7 +110,8 @@ pub(super) fn try_serve_operational(
 }
 
 fn render_prometheus_response(state: &GatewayState) -> Response<ProxyBody> {
-    let mut text = state.metrics.render_prometheus();
+    let head = state.metrics.render_gateway();
+    let mut text = String::new();
     #[cfg(feature = "pangolin")]
     let acme_certs = state
         .acme_manager
@@ -137,8 +138,27 @@ fn render_prometheus_response(state: &GatewayState) -> Response<ProxyBody> {
             CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )
-        .body(full_body(Bytes::from(text)))
+        .body(ProxyBody::Metrics(Box::new(MetricsBody {
+            head: Some(head),
+            routes: state.metrics.route_series(),
+            tail: Some(text),
+        })))
         .unwrap()
+}
+
+/// A scrape, of which only a small part is in memory, however many routes there are.
+pub struct MetricsBody {
+    head: Option<String>,
+    routes: RouteSeries,
+    tail: Option<String>,
+}
+
+impl MetricsBody {
+    pub(super) fn next_part(&mut self) -> Option<Bytes> {
+        let head = self.head.take();
+        let part = head.or_else(|| self.routes.next());
+        part.or_else(|| self.tail.take()).map(Bytes::from)
+    }
 }
 
 /// Traefik-compatible `/ping` response: `200 OK` ("OK") normally, `503 Service Unavailable`

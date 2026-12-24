@@ -172,6 +172,7 @@ An object beyond one of these limits is ignored as a whole. The reason is logged
 | Any | 8 MiB as JSON, 20000 entries in all of its lists |
 | TLS `Secret` | 128 KiB `tls.crt`, 32 KiB `tls.key` (PEM), 1000 DNS names in the certificate |
 | `Ingress` | 1000 paths, 1000 `spec.tls` entries, 1000 `spec.tls` hosts |
+| Path in an `Ingress` or route | 1024 bytes. Of an Ingress, only this path is ignored |
 | `Gateway` | 64 listeners, 64 `certificateRefs` per listener |
 | `HTTPRoute`, `GRPCRoute` | 1000 matches, 64 hostnames, 32 `parentRefs`, 64 `backendRefs` per rule |
 | `Service` | 1000 ports |

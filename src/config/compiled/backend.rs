@@ -61,7 +61,7 @@ pub struct BackendCompileCtx<'a> {
     pub default_timeout: Duration,
     pub server_cfg: &'a ServerConfig,
     pub ep_id: &'a EndpointId,
-    pub ep_metrics_key: &'a str,
+    pub ep_metrics_key: &'a Arc<str>,
     pub merged_ep_req_headers: &'a Arc<[(HeaderName, HeaderValue)]>,
     pub ep_add_req_headers: &'a [(HeaderName, HeaderValue)],
     pub ep_remove_req_headers: &'a Arc<[HeaderName]>,

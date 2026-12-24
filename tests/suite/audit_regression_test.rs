@@ -244,7 +244,7 @@ fn compression_honors_q_values_weakens_etag_and_skips_no_transform_and_partial_c
 #[test]
 fn metrics_counts_1xx_separately_from_5xx_and_escapes_newlines() {
     let m = Metrics::new();
-    let ep = m.register_endpoint_key("GET /ws\nline");
+    let ep = m.register_endpoint_key(&"GET /ws\nline".into());
     m.record_response(101, 500, Some(&ep));
 
     let prom = m.render_prometheus();
