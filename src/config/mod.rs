@@ -149,23 +149,6 @@ impl Default for HostScope {
     }
 }
 
-#[cfg(feature = "k8s")]
-impl HostScope {
-    pub(crate) fn of_gateway(id: u32) -> Self {
-        Self {
-            id,
-            default_backend: false,
-        }
-    }
-
-    pub(crate) fn of_ingress(id: u32) -> Self {
-        Self {
-            id,
-            default_backend: true,
-        }
-    }
-}
-
 pub const DEFAULT_L4_MAX_TCP_CONNECTIONS: usize = 4096;
 pub const DEFAULT_L4_MAX_UDP_SESSIONS: usize = 1024;
 pub const DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT: usize = 512;

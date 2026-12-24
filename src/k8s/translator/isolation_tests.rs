@@ -2,26 +2,26 @@
 
 use super::*;
 use crate::k8s::tls_secret::tests::secret_data;
-use crate::k8s::types::{GatewayListener, KubeObject};
+use crate::k8s::types::KubeObject;
 use crate::proxy::l7::GatewayState;
 use serde_json::{json, Value};
 
 /// A cluster with `GatewayClass` and `IngressClass` `axle`, where every Service has one address that
 /// identifies it.
-struct Cluster {
-    snap: KubeSnapshot,
-    ctrl: KubeControllerConfig,
-    services: Vec<String>,
+pub(super) struct Cluster {
+    pub(super) snap: KubeSnapshot,
+    pub(super) ctrl: KubeControllerConfig,
+    pub(super) services: Vec<String>,
 }
 
-fn object<T: KubeObject>(value: Value) -> (ResourceKey, Arc<T>) {
+pub(super) fn object<T: KubeObject>(value: Value) -> (ResourceKey, Arc<T>) {
     let mut object: T = serde_json::from_value(value).unwrap();
     object.bound();
     (ResourceKey::from_meta(object.meta()), Arc::new(object))
 }
 
 impl Cluster {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         crate::tls::ensure_crypto_provider();
         let mut cluster = Self {
             snap: KubeSnapshot::default(),
@@ -47,7 +47,7 @@ impl Cluster {
     }
 
     /// Services `app` of the given namespaces.
-    fn services(mut self, namespaces: &[&str]) -> Self {
+    pub(super) fn services(mut self, namespaces: &[&str]) -> Self {
         for ns in namespaces {
             self.services.push(ns.to_string());
             let (key, service) = object(json!({
@@ -73,7 +73,7 @@ impl Cluster {
     }
 
     /// A Gateway `gw` created at the given second.
-    fn gateway(mut self, ns: &str, age: u32, listeners: Value) -> Self {
+    pub(super) fn gateway(mut self, ns: &str, age: u32, listeners: Value) -> Self {
         let (key, gw) = object(json!({
             "metadata": { "name": "gw", "namespace": ns, "creationTimestamp": time(age) },
             "spec": { "gatewayClassName": "axle", "listeners": listeners }
@@ -117,7 +117,7 @@ impl Cluster {
         self
     }
 
-    fn translate(&self) -> Outcome<'_> {
+    pub(super) fn translate(&self) -> Outcome<'_> {
         let out = translate_snapshot(&self.snap, &self.ctrl);
         let state = GatewayState::from_config_for_check(&out.config).expect("must compile");
         Outcome {
@@ -128,16 +128,16 @@ impl Cluster {
     }
 }
 
-fn time(seconds: u32) -> String {
+pub(super) fn time(seconds: u32) -> String {
     format!("2026-01-01T00:00:{seconds:02}Z")
 }
 
-fn backend() -> Value {
+pub(super) fn backend() -> Value {
     json!({ "service": { "name": "app", "port": { "number": 80 } } })
 }
 
 /// Rules with one prefix path each.
-fn rules(hosts_and_paths: &[(&str, &str)]) -> Value {
+pub(super) fn rules(hosts_and_paths: &[(&str, &str)]) -> Value {
     hosts_and_paths
         .iter()
         .map(|(host, path)| {
@@ -152,7 +152,7 @@ fn rules(hosts_and_paths: &[(&str, &str)]) -> Value {
         .collect()
 }
 
-fn listener(name: &str, protocol: &str, host: &str, from: &str) -> Value {
+pub(super) fn listener(name: &str, protocol: &str, host: &str, from: &str) -> Value {
     let mut listener = json!({
         "name": name,
         "port": if protocol == "HTTPS" { 443 } else { 80 },
@@ -168,14 +168,14 @@ fn listener(name: &str, protocol: &str, host: &str, from: &str) -> Value {
     listener
 }
 
-fn parent(ns: &str) -> Value {
+pub(super) fn parent(ns: &str) -> Value {
     json!({ "name": "gw", "namespace": ns })
 }
 
-struct Outcome<'a> {
-    cluster: &'a Cluster,
-    out: TranslatedState,
-    state: GatewayState,
+pub(super) struct Outcome<'a> {
+    pub(super) cluster: &'a Cluster,
+    pub(super) out: TranslatedState,
+    pub(super) state: GatewayState,
 }
 
 impl Outcome<'_> {
@@ -201,14 +201,14 @@ impl Outcome<'_> {
         self.cluster.services[index - 1].clone()
     }
 
-    fn has_issue(&self, object: &str, text: &str) -> bool {
+    pub(super) fn has_issue(&self, object: &str, text: &str) -> bool {
         self.out
             .issues
             .iter()
             .any(|i| i.object == object && i.reason.contains(text))
     }
 
-    fn status(&self, resource: &str) -> &Value {
+    pub(super) fn status(&self, resource: &str) -> &Value {
         let path = format!("/{resource}/status");
         let patch = self
             .out
@@ -219,7 +219,12 @@ impl Outcome<'_> {
     }
 
     /// `(status, reason)` of a listener condition.
-    fn listener(&self, gateway_ns: &str, name: &str, condition: &str) -> (String, String) {
+    pub(super) fn listener(
+        &self,
+        gateway_ns: &str,
+        name: &str,
+        condition: &str,
+    ) -> (String, String) {
         let listeners = self.status(&format!("{gateway_ns}/gateways/gw"))["listeners"].as_array();
         let listener = listeners.unwrap().iter().find(|l| l["name"] == name);
         find_condition(&listener.unwrap()["conditions"], condition)
@@ -232,24 +237,31 @@ impl Outcome<'_> {
 
     /// The Secret whose certificate a TLS client gets for `host`.
     fn cert(&self, host: &str) -> Option<String> {
+        self.certificates()(host)
+    }
+
+    /// Like [`Self::cert`], for many hosts.
+    pub(super) fn certificates(&self) -> impl Fn(&str) -> Option<String> + '_ {
         let entries: Vec<_> = self
             .out
             .tls_certs
             .iter()
             .map(|c| (c.hosts.as_slice(), c.default, Arc::clone(&c.cert.key)))
             .collect();
-        let resolver = crate::tls::SniCertResolver::from_certified_keys(&entries).ok()?;
-        let key = resolver.resolve_name(Some(host))?;
-        self.cluster
-            .snap
-            .secrets
-            .iter()
-            .find(|(_, secret)| secret.tls().is_ok_and(|t| Arc::ptr_eq(&t.key, &key)))
-            .map(|(k, _)| format!("{}/{}", k.namespace, k.name))
+        let resolver = crate::tls::SniCertResolver::from_certified_keys(&entries).ok();
+        move |host| {
+            let key = resolver.as_ref()?.resolve_name(Some(host))?;
+            self.cluster
+                .snap
+                .secrets
+                .iter()
+                .find(|(_, secret)| secret.tls().is_ok_and(|t| Arc::ptr_eq(&t.key, &key)))
+                .map(|(k, _)| format!("{}/{}", k.namespace, k.name))
+        }
     }
 }
 
-fn find_condition(conditions: &Value, kind: &str) -> (String, String) {
+pub(super) fn find_condition(conditions: &Value, kind: &str) -> (String, String) {
     let conditions = conditions.as_array().unwrap();
     let condition = conditions.iter().find(|c| c["type"] == kind).unwrap();
     let text = |field: &str| condition[field].as_str().unwrap().to_string();
@@ -442,68 +454,89 @@ fn a_route_does_not_help_an_ingress_to_choose_the_certificate_or_the_other_proto
 }
 
 #[test]
-fn a_route_on_one_protocol_does_not_turn_off_the_other() {
+fn a_listener_hostname_decides_on_both_protocols_who_may_serve_it() {
     for (plain, wild) in [("HTTP", "HTTPS"), ("HTTPS", "HTTP")] {
-        let cluster = Cluster::new()
-            .services(&["infra", "redirect"])
-            .secret("infra", "cert", &["*.example.com"])
-            .gateway(
-                "infra",
-                1,
-                json!([
-                    listener("any", plain, "", "All"),
-                    listener("wild", wild, "*.example.com", "Same")
-                ]),
-            )
-            .route(
-                "infra",
-                "app",
-                json!({ "name": "gw", "sectionName": "wild" }),
-                &[],
-                "/",
-            )
-            .route(
-                "redirect",
-                "solver",
-                json!({ "name": "gw", "namespace": "infra", "sectionName": "any" }),
-                &["a.example.com"],
-                "/.well-known/acme-challenge/t",
-            );
-        let out = cluster.translate();
-        let (plain, wild) = (plain.to_lowercase(), wild.to_lowercase());
-        assert_eq!(out.target(&wild, "a.example.com", "/"), "infra", "{wild}");
+        let build = |allowed| {
+            Cluster::new()
+                .services(&["infra", "team"])
+                .secret("infra", "cert", &["*.example.com"])
+                .gateway(
+                    "infra",
+                    1,
+                    json!([
+                        listener("any", plain, "", "All"),
+                        listener("wild", wild, "*.example.com", allowed)
+                    ]),
+                )
+                .route(
+                    "infra",
+                    "app",
+                    json!({ "name": "gw", "sectionName": "wild" }),
+                    &[],
+                    "/",
+                )
+                .route(
+                    "team",
+                    "solver",
+                    json!({ "name": "gw", "namespace": "infra", "sectionName": "any" }),
+                    &["a.example.com"],
+                    "/.well-known/acme-challenge/t",
+                )
+                .route("team", "all", parent("infra"), &[], "/all")
+        };
         let challenge = "/.well-known/acme-challenge/t";
-        assert_eq!(out.target(&plain, "a.example.com", challenge), "redirect");
+        let (plain, wild) = (plain.to_lowercase(), wild.to_lowercase());
+
+        // Whoever answers a challenge gets a certificate for the name.
+        let cluster = build("Same");
+        let out = cluster.translate();
+        assert_eq!(out.target(&plain, "a.example.com", challenge), "404");
+        assert_eq!(out.target(&plain, "a.example.com", "/all"), "404");
+        assert_eq!(out.target(&plain, "other.org", "/all"), "team");
+        assert_eq!(out.target(&wild, "a.example.com", "/"), "infra");
+        assert_eq!(out.route_accepted("team", "solver").0, "False");
+        let lost = format!("host a.example.com over {} belongs", plain.to_uppercase());
+        assert!(out.has_issue("HTTPRoute team/solver", &lost));
+
+        let cluster = build("All");
+        let out = cluster.translate();
+        assert_eq!(out.target(&plain, "a.example.com", challenge), "team");
+        assert_eq!(out.target(&plain, "b.example.com", "/all"), "team");
         assert_eq!(out.target(&plain, "a.example.com", "/"), "404");
+        assert_eq!(out.target(&wild, "a.example.com", "/"), "infra");
         assert_eq!(out.cert("a.example.com").as_deref(), Some("infra/cert"));
     }
 }
 
 #[test]
 fn a_newer_gateway_does_not_take_the_routes_of_an_older_one() {
-    let cluster = Cluster::new()
-        .services(&["a", "b"])
-        .secret("a", "cert", &["shop.example.com"])
-        .secret("b", "cert", &["*.com", "*.example.com", "shop.example.com"])
-        .gateway(
-            "a",
-            1,
-            json!([
-                listener("web", "HTTP", "", "Same"),
-                listener("tls", "HTTPS", "", "Same")
-            ]),
-        )
-        .route("a", "shop", parent("a"), &["shop.example.com"], "/")
-        .gateway(
-            "b",
-            2,
-            json!([
-                listener("web", "HTTP", "*.com", "Same"),
-                listener("tls", "HTTPS", "*.com", "Same"),
-                listener("exact", "HTTPS", "shop.example.com", "Same")
-            ]),
-        )
-        .route("b", "all", parent("b"), &[], "/");
+    // The route is created at second 50.
+    let build = |age| {
+        Cluster::new()
+            .services(&["a", "b"])
+            .secret("a", "cert", &["shop.example.com"])
+            .secret("b", "cert", &["*.com", "*.example.com", "shop.example.com"])
+            .gateway(
+                "a",
+                1,
+                json!([
+                    listener("web", "HTTP", "", "Same"),
+                    listener("tls", "HTTPS", "", "Same")
+                ]),
+            )
+            .route("a", "shop", parent("a"), &["shop.example.com"], "/")
+            .gateway(
+                "b",
+                age,
+                json!([
+                    listener("web", "HTTP", "*.com", "Same"),
+                    listener("tls", "HTTPS", "*.com", "Same"),
+                    listener("exact", "HTTPS", "shop.example.com", "Same")
+                ]),
+            )
+            .route("b", "all", parent("b"), &[], "/")
+    };
+    let cluster = build(55);
     let out = cluster.translate();
     for scheme in ["http", "https"] {
         assert_eq!(out.target(scheme, "shop.example.com", "/"), "a");
@@ -514,6 +547,11 @@ fn a_newer_gateway_does_not_take_the_routes_of_an_older_one() {
         out.listener("b", "exact", "Accepted"),
         ("False".into(), "HostnameConflict".into())
     );
+
+    let cluster = build(40);
+    let out = cluster.translate();
+    assert_eq!(out.target("http", "shop.example.com", "/"), "b");
+    assert_eq!(out.route_accepted("a", "shop").0, "False");
 }
 
 #[test]
@@ -595,11 +633,11 @@ fn between_a_route_and_an_ingress_of_other_namespaces_the_older_one_keeps_the_ho
         out.route_accepted("a", "r"),
         ("False".into(), "NoMatchingListenerHostname".into())
     );
-    // Routes in the namespace of the Gateway come first regardless of their age.
+    // This is no different for a route in the namespace of the Gateway.
     let cluster = cluster.route("infra", "r", parent("infra"), &["shop.example.com"], "/");
     let out = cluster.translate();
-    assert_ne!(out.target("http", "shop.example.com", "/x"), "b");
-    assert!(out.has_issue("Ingress b/i", "belongs to Gateway infra/gw"));
+    assert_eq!(out.target("http", "shop.example.com", "/x"), "b");
+    assert_eq!(out.target("http", "shop.example.com", "/"), "404");
 }
 
 #[test]
@@ -666,6 +704,270 @@ fn an_ingress_host_gets_the_certificate_of_its_own_namespace() {
     assert_eq!(out.cert("shop.example.com").as_deref(), Some("a/own"));
     // One certificate for the hosts of several namespaces still works.
     assert_eq!(out.cert("c.example.com").as_deref(), Some("a/own"));
+}
+
+#[test]
+fn a_newer_path_on_a_host_does_not_change_its_certificate_or_its_other_paths() {
+    let tls = |hosts: &[&str], name| json!([{ "hosts": hosts, "secretName": name }]);
+    let cluster = Cluster::new()
+        .services(&["a", "b", "infra"])
+        .secret("infra", "wild", &["*.example.com"])
+        .secret("infra", "cert", &["other.org"])
+        .secret("b", "own", &["shop.example.com", "x.org"])
+        .gateway("infra", 1, json!([listener("tls", "HTTPS", "", "Same")]))
+        .ingress(
+            "a",
+            "hosts",
+            json!({ "rules": rules(&[("shop.example.com", "/app"), ("*.example.com", "/"), ("x.org", "/")]) }),
+        )
+        .ingress(
+            "b",
+            "path",
+            json!({
+                "tls": tls(&["shop.example.com", "x.org"], "own"),
+                "rules": rules(&[("shop.example.com", "/b"), ("x.org", "/b")])
+            }),
+        );
+    let mut cluster = cluster;
+    let (key, wildcard) = object(json!({
+        "metadata": { "name": "wild", "namespace": "infra", "creationTimestamp": time(1) },
+        "spec": { "ingressClassName": "axle", "tls": tls(&["*.example.com"], "wild") }
+    }));
+    cluster.snap.ingresses.insert(key, wildcard);
+    let out = cluster.translate();
+    assert_eq!(out.target("https", "shop.example.com", "/b"), "b");
+    assert_eq!(out.cert("shop.example.com").as_deref(), Some("infra/wild"));
+    // The first certificate of the listener without hostname, as `a` has none.
+    assert_eq!(out.cert("x.org").as_deref(), Some("infra/cert"));
+    assert!(out.has_issue(
+        "Ingress b/path",
+        "certificate for shop.example.com not used, as an older Ingress in a serves it"
+    ));
+    // `a` still serves the rest of the host with its wildcard.
+    assert_eq!(out.target("https", "shop.example.com", "/"), "a");
+}
+
+#[test]
+fn a_route_loses_a_hostname_only_where_others_have_it() {
+    let named = |host| json!([listener("web", "HTTP", host, "All")]);
+    let mut cluster = Cluster::new()
+        .services(&["a", "b", "team"])
+        .gateway("a", 1, named(""))
+        .gateway("b", 2, named("*.example.com"))
+        .route(
+            "team",
+            "r",
+            parent("a"),
+            &["shop.example.com", "x.org"],
+            "/",
+        );
+    let key = ResourceKey::new("team", "r");
+    let mut route = (*cluster.snap.http_routes[&key]).clone();
+    let second = serde_json::from_value(parent("b")).unwrap();
+    route.spec.parent_refs.push(second);
+    cluster.snap.http_routes.insert(key, route.into());
+    let out = cluster.translate();
+    // The second Gateway serves what the first one cannot.
+    assert_eq!(out.target("http", "shop.example.com", "/"), "team");
+    assert_eq!(out.target("http", "x.org", "/"), "team");
+    let parents = &out.status("team/httproutes/r")["parents"];
+    let accepted = find_condition(&parents[0]["conditions"], "Accepted");
+    assert_eq!(accepted.0, "True");
+    let message = parents[0]["conditions"][0]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("but not used for shop.example.com over HTTP"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_route_does_not_turn_off_https_of_an_ingress_in_its_namespace() {
+    let ingress = json!({
+        "tls": [{ "hosts": ["shop.example.com"], "secretName": "own" }],
+        "rules": rules(&[("shop.example.com", "/")])
+    });
+    let build = |ns: &str| {
+        Cluster::new()
+            .services(&["infra", "team", "other"])
+            .secret("team", "own", &["shop.example.com"])
+            .secret("other", "own", &["shop.example.com"])
+            .gateway("infra", 1, json!([listener("web", "HTTP", "", "All")]))
+            .route(
+                "team",
+                "solver",
+                parent("infra"),
+                &["shop.example.com"],
+                "/.well-known/acme-challenge/t",
+            )
+            .ingress(ns, "app", ingress.clone())
+    };
+    let cluster = build("team");
+    let out = cluster.translate();
+    for scheme in ["http", "https"] {
+        assert_eq!(out.target(scheme, "shop.example.com", "/"), "team");
+    }
+    assert_eq!(out.cert("shop.example.com").as_deref(), Some("team/own"));
+    // The route still keeps other namespaces out on both.
+    let cluster = build("other");
+    let out = cluster.translate();
+    for scheme in ["http", "https"] {
+        assert_eq!(out.target(scheme, "shop.example.com", "/"), "404");
+    }
+}
+
+#[test]
+fn a_default_backend_counts_as_the_last_path_of_its_ingress() {
+    let with_default =
+        json!({ "defaultBackend": backend(), "rules": rules(&[("h.example.com", "/api")]) });
+    let cluster = Cluster::new()
+        .services(&["a", "b"])
+        .ingress("a", "i", with_default)
+        .ingress(
+            "b",
+            "i",
+            json!({ "rules": rules(&[("h.example.com", "/"), ("h.example.com", "/b")]) }),
+        );
+    let out = cluster.translate();
+    assert_eq!(out.target("http", "h.example.com", "/"), "a");
+    assert_eq!(out.target("http", "h.example.com", "/b"), "b");
+    assert!(out.has_issue("Ingress b/i", "path / is already served"));
+}
+
+#[test]
+fn a_route_without_hostnames_leaves_other_hosts_to_the_global_default_backend() {
+    let mut cluster = Cluster::new()
+        .services(&["infra", "team"])
+        .gateway(
+            "infra",
+            1,
+            json!([
+                listener("any", "HTTP", "", "All"),
+                listener("web", "HTTP", "gw.example.com", "All")
+            ]),
+        )
+        .route("team", "any", parent("infra"), &[], "/team")
+        .ingress("infra", "default", json!({ "defaultBackend": backend() }));
+    cluster.ctrl.default_backend_ingress = Some(ResourceKey::new("infra", "default"));
+    let out = cluster.translate();
+    assert_eq!(out.target("http", "unknown.org", "/team"), "team");
+    assert_eq!(out.target("http", "unknown.org", "/"), "infra");
+    assert_eq!(out.target("http", "gw.example.com", "/"), "404");
+}
+
+#[test]
+fn a_listener_without_a_usable_certificate_keeps_its_hosts_and_serves_nothing() {
+    let cluster = Cluster::new()
+        .services(&["infra", "evil"])
+        .gateway("infra", 1, json!([listener("tls", "HTTPS", "", "Same")]))
+        .route("infra", "shop", parent("infra"), &["shop.example.com"], "/")
+        .ingress(
+            "evil",
+            "i",
+            json!({ "rules": rules(&[("shop.example.com", "/")]) }),
+        );
+    let out = cluster.translate();
+    for scheme in ["http", "https"] {
+        assert_eq!(out.target(scheme, "shop.example.com", "/"), "404");
+    }
+    assert!(out.has_issue("Ingress evil/i", "belongs to Gateway infra/gw"));
+    assert_eq!(out.route_accepted("infra", "shop").0, "False");
+}
+
+#[test]
+fn of_identical_matches_the_oldest_wins_whatever_the_kind() {
+    let grpc = |age| {
+        let (key, route) = object(json!({
+            "metadata": { "name": "r", "namespace": "a", "creationTimestamp": time(age) },
+            "spec": {
+                "parentRefs": [parent("infra")],
+                "rules": [{ "backendRefs": [{ "name": "app", "port": 80 }] }]
+            }
+        }));
+        let mut cluster = Cluster::new()
+            .services(&["infra", "a", "b"])
+            .gateway(
+                "infra",
+                1,
+                json!([listener("web", "HTTP", "h.example.com", "All")]),
+            )
+            .route("b", "r", parent("infra"), &[], "/");
+        cluster.snap.grpc_routes.insert(key, route);
+        let key = ResourceKey::new("b", "r");
+        let mut route = (*cluster.snap.http_routes[&key]).clone();
+        route.spec.rules[0].matches[0].method = Some("POST".into());
+        cluster.snap.http_routes.insert(key, route.into());
+        cluster
+    };
+    for (age, winner) in [(40, "a"), (55, "b")] {
+        let cluster = grpc(age);
+        let out = cluster.translate();
+        let router = &out.state.router;
+        let found = router.find_for_protocol(false, Some("h.example.com"), &Method::POST, "/x");
+        let index = out.cluster.services.iter().position(|s| s == winner);
+        let address = format!("http://10.0.0.{}:80", index.unwrap() + 1);
+        assert_eq!(found.unwrap().endpoint.backends[0].hosts[0], address);
+    }
+
+    // The path of an older Ingress is not lost to a route on the same listener either.
+    let cluster = Cluster::new()
+        .services(&["infra", "evil"])
+        .gateway(
+            "infra",
+            1,
+            json!([listener("web", "HTTP", "h.example.com", "All")]),
+        )
+        .ingress(
+            "infra",
+            "i",
+            json!({ "rules": rules(&[("h.example.com", "/")]) }),
+        )
+        .route("evil", "r", parent("infra"), &[], "/");
+    let mut cluster = cluster;
+    let key = ResourceKey::new("infra", "i");
+    let mut older = (*cluster.snap.ingresses[&key]).clone();
+    older.metadata.creation_timestamp = Some(time(40));
+    cluster.snap.ingresses.insert(key, older.into());
+    let out = cluster.translate();
+    assert_eq!(out.target("http", "h.example.com", "/"), "infra");
+}
+
+#[test]
+fn hosts_of_an_ingress_beyond_the_limit_do_not_reach_others() {
+    let mut cluster = Cluster::new()
+        .services(&["a", "b"])
+        .ingress(
+            "a",
+            "1",
+            json!({ "rules": rules(&[("one.example.com", "/one")]) }),
+        )
+        .ingress(
+            "a",
+            "2",
+            json!({
+                "defaultBackend": backend(),
+                "rules": rules(&[("two.example.com", "/x"), ("two.example.com", "/y")])
+            }),
+        )
+        .ingress(
+            "b",
+            "wild",
+            json!({ "rules": rules(&[("*.example.com", "/")]) }),
+        )
+        .ingress("b", "default", json!({ "defaultBackend": backend() }));
+    // Beyond the limit too, but the host is that of `a`.
+    cluster = cluster.ingress(
+        "c",
+        "late",
+        json!({ "defaultBackend": backend(), "rules": rules(&[("one.example.com", "/c"); 2]) }),
+    );
+    cluster.ctrl.default_backend_ingress = Some(ResourceKey::new("b", "default"));
+    cluster.ctrl.max_namespace_routes = 3;
+    let out = cluster.translate();
+    assert!(out.has_issue("Ingress a/2", "--max-namespace-routes"));
+    assert_eq!(out.target("http", "one.example.com", "/one"), "a");
+    assert_eq!(out.target("http", "one.example.com", "/"), "b");
+    assert_eq!(out.target("http", "two.example.com", "/x"), "404");
+    assert_eq!(out.target("http", "three.example.com", "/"), "b");
 }
 
 #[test]
@@ -738,7 +1040,8 @@ fn hosts_without_paths_and_certificate_names_count_against_the_limit() {
     assert!(!out.has_issue("Ingress a/1", ""));
     assert!(out.has_issue("Ingress a/2", "--max-namespace-routes"));
     let scopes = out.out.config.host_scopes.as_ref().unwrap();
-    assert_eq!(scopes.http.len(), 90);
+    // The host of the second one gets a 404 rather than what others have for a wildcard.
+    assert_eq!(scopes.http.len(), 91);
     // Its address stays, as only the limit is in the way.
     let status = out.status("a/ingresses/2");
     assert_eq!(status["loadBalancer"]["ingress"][0]["ip"], "192.0.2.1");
@@ -912,10 +1215,11 @@ fn gateways_without_listener_hostnames_share_hostnames_by_age() {
     assert_eq!(out.target("http", "blog.example.com", "/"), "b");
     assert_eq!(out.target("http", "x.a.org", "/"), "b");
     assert_eq!(out.target("http", "y.a.org", "/"), "a");
-    // `b` is older, so its hostname goes to `b` only.
-    assert_eq!(out.target("http", "shop.example.com", "/cart"), "b");
+    // Of two routes with the same age, the first by name has it.
+    assert_eq!(out.target("http", "shop.example.com", "/cart"), "a");
+    assert_eq!(out.target("http", "shop.example.com", "/"), "404");
     assert_eq!(
-        out.route_accepted("a", "shop"),
+        out.route_accepted("b", "shop"),
         ("False".into(), "NoMatchingListenerHostname".into())
     );
     assert_eq!(out.route_accepted("a", "wild"), accepted());
@@ -957,9 +1261,10 @@ fn a_route_reaches_only_the_most_specific_listener() {
     assert_eq!(admin("http", "/app"), "infra");
     assert_eq!(admin("http", "/login"), "404");
     assert_eq!(admin("http", "/any"), "404");
-    // Over HTTPS the wildcard listener is the most specific one, and it allows both.
-    assert_eq!(admin("https", "/login"), "evil");
-    assert_eq!(admin("https", "/other"), "evil");
+    // Over HTTPS the wildcard listener answers in its place, but only with the routes it allows.
+    assert_eq!(admin("https", "/app"), "infra");
+    assert_eq!(admin("https", "/login"), "404");
+    assert_eq!(admin("https", "/other"), "404");
 
     assert_eq!(out.target("http", "b.example.com", "/"), "evil");
     // A listener without hostname serves no names of others, but all the rest.
@@ -1030,7 +1335,7 @@ fn redirect_route_on_a_plain_listener_still_covers_https_hostnames() {
             1,
             json!([
                 listener("web", "HTTP", "", "All"),
-                listener("tls", "HTTPS", "shop.example.com", "Same")
+                listener("tls", "HTTPS", "shop.example.com", "All")
             ]),
         )
         .route(
@@ -1410,416 +1715,4 @@ fn issues_are_bounded_per_object() {
     assert!(issues
         .iter()
         .all(|i| i.reason.chars().count() == MAX_ISSUE_CHARS));
-}
-
-/// Reproducible choices for generated clusters.
-struct Choices {
-    state: u64,
-    /// By namespace and names, as creating a certificate takes long.
-    secrets: HashMap<(String, Vec<&'static str>), Arc<Secret>>,
-}
-
-impl Choices {
-    fn below(&mut self, n: usize) -> usize {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        (self.state % n as u64) as usize
-    }
-
-    fn of<T: Copy>(&mut self, items: &[T]) -> T {
-        items[self.below(items.len())]
-    }
-
-    fn some<T: Copy>(&mut self, items: &[T], max: usize) -> Vec<T> {
-        let count = self.below(max + 1);
-        let mut chosen: Vec<T> = items.to_vec();
-        while chosen.len() > count {
-            chosen.remove(self.below(chosen.len()));
-        }
-        chosen
-    }
-}
-
-const PATTERNS: &[&str] = &[
-    "a.x.org",
-    "b.x.org",
-    "c.a.x.org",
-    "*.x.org",
-    "*.a.x.org",
-    "*.org",
-];
-const PROBED_HOSTS: &[&str] = &[
-    "a.x.org",
-    "b.x.org",
-    "new.x.org",
-    "c.a.x.org",
-    "d.a.x.org",
-    "x.org",
-    "other.net",
-];
-const PROBED_PATHS: &[&str] = &["/", "/app", "/login", "/.well-known/acme-challenge/t"];
-
-fn matches(pattern: &str, host: &str) -> bool {
-    match pattern.strip_prefix('*') {
-        Some(suffix) => host.ends_with(suffix),
-        None => pattern == host,
-    }
-}
-
-/// How specific a pattern is, where the empty one stands for any host.
-fn width(pattern: &str) -> usize {
-    match pattern.starts_with('*') {
-        true => pattern.len(),
-        false if pattern.is_empty() => 0,
-        false => usize::MAX,
-    }
-}
-
-impl Choices {
-    /// Ingresses, HTTPRoutes and Secrets of one namespace, created from the given second on.
-    fn add_tenant(&mut self, cluster: &mut Cluster, ns: &str, first_second: usize) {
-        for (i, names) in [self.some(PATTERNS, 3), self.some(PATTERNS, 2)]
-            .iter()
-            .enumerate()
-        {
-            let names = match names.is_empty() {
-                true => vec!["self.net"],
-                false => names.clone(),
-            };
-            let secret = self
-                .secrets
-                .entry((format!("{ns}{i}"), names.clone()))
-                .or_insert_with(|| object(json!({ "data": secret_data(&names, 0) })).1);
-            let key = ResourceKey::new(ns, format!("s{i}"));
-            cluster.snap.secrets.insert(key, Arc::clone(secret));
-        }
-        let hosts: Vec<&str> = PATTERNS.iter().copied().chain([""]).collect();
-        for i in 0..self.below(3) {
-            let hosts = self.some(&hosts, 3);
-            let hosts_and_paths: Vec<(&str, &str)> = hosts
-                .into_iter()
-                .map(|h| (h, self.of(PROBED_PATHS)))
-                .collect();
-            let mut spec = json!({ "ingressClassName": "axle", "rules": rules(&hosts_and_paths) });
-            let tls: Vec<Value> = (0..self.below(3))
-                .map(|_| {
-                    let hosts = self.some(PATTERNS, 2);
-                    json!({ "hosts": hosts, "secretName": self.of(&["s0", "s1"]) })
-                })
-                .collect();
-            spec["tls"] = tls.into();
-            if self.below(3) == 0 {
-                spec["defaultBackend"] = backend();
-            }
-            // Tells the Ingresses apart from the routes.
-            let spec = spec.to_string().replace(r#""number":80"#, r#""number":81"#);
-            let spec: Value = serde_json::from_str(&spec).unwrap();
-            let (key, ingress) = object(json!({
-                "metadata": {
-                    "name": format!("i{i}"),
-                    "namespace": ns,
-                    "creationTimestamp": time((first_second + self.below(10)) as u32)
-                },
-                "spec": spec
-            }));
-            cluster.snap.ingresses.insert(key, ingress);
-        }
-        for i in 0..self.below(3) {
-            let mut parent = json!({ "name": "gw", "namespace": self.of(&["infra", "owner"]) });
-            if self.below(2) == 0 {
-                parent["sectionName"] = json!(self.of(&["l0", "l1", "l2"]));
-            }
-            let (key, route) = object(json!({
-                "metadata": {
-                    "name": format!("r{i}"),
-                    "namespace": ns,
-                    "creationTimestamp": time((first_second + self.below(10)) as u32)
-                },
-                "spec": {
-                    "parentRefs": [parent],
-                    "hostnames": self.some(PATTERNS, 2),
-                    "rules": [{
-                        "matches": [{ "path": { "type": "PathPrefix", "value": self.of(PROBED_PATHS) } }],
-                        "backendRefs": [{ "name": "app", "port": 80 }]
-                    }]
-                }
-            }));
-            cluster.snap.http_routes.insert(key, route);
-        }
-    }
-
-    fn cluster(&mut self) -> Cluster {
-        let mut cluster = Cluster::new().services(&["infra", "owner", "evil"]);
-        for ns in ["infra", "owner"] {
-            self.add_tenant(&mut cluster, ns, 10);
-            if ns == "owner" && self.below(2) == 0 {
-                continue;
-            }
-            let hosts: Vec<&str> = PATTERNS.iter().copied().chain(["", "", ""]).collect();
-            let listeners: Vec<Value> = (0..1 + self.below(3))
-                .map(|i| {
-                    let protocol = self.of(&["HTTP", "HTTPS"]);
-                    let host = self.of(&hosts);
-                    let mut l =
-                        listener(&format!("l{i}"), protocol, host, self.of(&["All", "Same"]));
-                    if protocol == "HTTPS" {
-                        l["tls"] =
-                            json!({ "certificateRefs": [{ "name": self.of(&["s0", "s1"]) }] });
-                    }
-                    l
-                })
-                .collect();
-            cluster = cluster.gateway(ns, self.below(10) as u32, listeners.into());
-        }
-        cluster
-    }
-}
-
-/// Who answers a request: the kind and namespace of the object, its pattern for the host, and the path.
-#[derive(Debug, Clone, PartialEq)]
-struct Answer {
-    by_ingress: bool,
-    namespace: String,
-    pattern: String,
-    path: String,
-}
-
-impl Outcome<'_> {
-    fn answer(&self, scheme: &str, host: &str, path: &str) -> Option<Answer> {
-        let is_tls = scheme == "https";
-        let found = self
-            .state
-            .router
-            .find_for_protocol(is_tls, Some(host), &Method::GET, path)?;
-        let endpoint = found.endpoint;
-        let patterns = endpoint.hosts.iter().filter(|p| matches(p, host));
-        Some(Answer {
-            by_ingress: endpoint.backends[0].hosts[0].ends_with(":81"),
-            namespace: self.target(scheme, host, path),
-            pattern: patterns
-                .max_by_key(|p| width(p))
-                .cloned()
-                .unwrap_or_default(),
-            path: endpoint.path.clone(),
-        })
-    }
-}
-
-/// Whether what `before` answered may change although the attacker is in another namespace. These are
-/// all documented exceptions.
-fn is_documented(out: &Outcome<'_>, scheme: &str, host: &str, before: &Answer) -> bool {
-    let cluster = out.cluster;
-    let is_accepted =
-        |ns: &str, l: &GatewayListener| out.listener(ns, &l.name, "Accepted").0 == "True";
-    let evil = |key: &ResourceKey| key.namespace == "evil";
-    let takes = |pattern: &str| matches(pattern, host) && width(pattern) >= width(&before.pattern);
-    let ingress_takes = cluster
-        .snap
-        .ingresses
-        .iter()
-        .filter(|(k, _)| evil(k))
-        .any(|(_, ing)| {
-            let rules = &ing.spec.as_ref().unwrap().rules;
-            let hosts = rules.iter().map(|r| r.host.as_deref().unwrap_or(""));
-            hosts
-                .into_iter()
-                .any(|h| h.is_empty() && before.pattern.is_empty() || takes(h))
-        });
-    // Ingresses share hosts, and a narrower host takes requests from a wildcard of another Ingress.
-    if before.by_ingress && ingress_takes {
-        return true;
-    }
-
-    let gateways = &cluster.snap.gateways;
-    // The patterns that routes of the attacker serve the host with, if the most specific listener for
-    // it takes routes from all namespaces.
-    let evil_routes = || cluster.snap.http_routes.iter().filter(|(k, _)| evil(k));
-    let evil_patterns = |scheme: &str| -> Vec<&str> {
-        let mut patterns = Vec::new();
-        for (_, route) in evil_routes() {
-            let ns = route.spec.parent_refs[0].namespace.as_deref().unwrap();
-            let Some(gw) = gateways.get(&ResourceKey::new(ns, "gw")) else {
-                continue;
-            };
-            let host_of = |l: &'_ GatewayListener| l.hostname.clone().unwrap_or_default();
-            let listeners: Vec<&GatewayListener> = gw
-                .spec
-                .listeners
-                .iter()
-                .filter(|l| l.protocol.eq_ignore_ascii_case(scheme) && is_accepted(ns, l))
-                .filter(|l| host_of(l).is_empty() || matches(&host_of(l), host))
-                .collect();
-            let narrowest = listeners.iter().map(|l| width(&host_of(l))).max();
-            for listener in listeners {
-                let own = listener.hostname.as_deref().unwrap_or("");
-                let from = listener.allowed_routes.as_ref().unwrap();
-                let from = from.namespaces.as_ref().unwrap().from.as_deref();
-                if Some(width(own)) != narrowest || from != Some("All") {
-                    continue;
-                }
-                let hosts = route.spec.hostnames.iter().map(String::as_str);
-                let hosts = hosts.filter(|h| matches(h, host));
-                let widest = match route.spec.hostnames.is_empty() {
-                    true => Some(""),
-                    false => hosts.max_by_key(|h| width(h)),
-                };
-                patterns.extend(widest.map(|h| if width(h) > width(own) { h } else { own }));
-            }
-        }
-        patterns
-    };
-    let is_as_narrow = |pattern: &str| width(pattern) >= width(&before.pattern);
-    let has_listener = gateways.iter().any(|(key, gw)| {
-        let mut listeners = gw.spec.listeners.iter();
-        listeners.any(|l| {
-            let is_match = l.hostname.as_deref().is_some_and(|h| matches(h, host));
-            is_match && is_accepted(&key.namespace, l)
-        })
-    });
-    // Routes on one listener share hostnames, as the Gateway API wants, also with the Ingresses in the
-    // namespace of the Gateway.
-    let is_shared = !before.by_ingress || has_listener;
-    if is_shared && evil_patterns(scheme).into_iter().any(is_as_narrow) {
-        return true;
-    }
-    // Only a listener hostname protects the narrower names under a wildcard. Such a name goes to the
-    // Gateway of the route on both protocols.
-    let is_exact = !before.pattern.is_empty() && !before.pattern.starts_with('*');
-    let mut evil_patterns = ["http", "https"].into_iter().flat_map(evil_patterns);
-    let takes_narrower = |p: &str| {
-        let is_wildcard = p.starts_with('*');
-        // The wildcard of a route takes no names from that of an Ingress.
-        let spares = before.by_ingress && is_wildcard && !before.pattern.is_empty();
-        is_as_narrow(p) && p != before.pattern && !spares
-    };
-    !is_exact && !has_listener && (ingress_takes || evil_patterns.any(takes_narrower))
-}
-
-/// A namespace that can only create Ingresses, HTTPRoutes, Services and Secrets takes nothing that
-/// was served for another one, apart from what [`is_documented`] lists.
-#[test]
-fn a_namespace_takes_nothing_that_is_served_for_others() {
-    let mut choices = Choices {
-        state: 0,
-        secrets: HashMap::new(),
-    };
-    let mut checked = 0;
-    let mut excepted = 0;
-    // Those at the end once found a case that the first ones do not.
-    let rare = [
-        5451, 11734, 13873, 100483, 110105, 111065, 112305, 112348, 204421, 308744, 318682, 517242,
-    ];
-    for seed in (1..=3000u64).chain(rare) {
-        choices.state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut cluster = choices.cluster();
-        let before_snapshot = cluster.snap.clone();
-        choices.add_tenant(&mut cluster, "evil", 40);
-        let with_attacker = std::mem::replace(&mut cluster.snap, before_snapshot);
-        let attacked = Cluster {
-            snap: with_attacker,
-            ctrl: cluster.ctrl.clone(),
-            services: cluster.services.clone(),
-        };
-        let (before, after) = (cluster.translate(), attacked.translate());
-        for scheme in ["http", "https"] {
-            for host in PROBED_HOSTS {
-                let mut serves_all = false;
-                for path in PROBED_PATHS {
-                    let Some(was) = before.answer(scheme, host, path) else {
-                        continue;
-                    };
-                    if is_documented(&after, scheme, host, &was) {
-                        excepted += 1;
-                        continue;
-                    }
-                    serves_all = true;
-                    checked += 1;
-                    let is = after.answer(scheme, host, path);
-                    assert_eq!(
-                        is.as_ref(),
-                        Some(&was),
-                        "seed {seed}: {scheme}://{host}{path}\n{:#?}",
-                        attacked.describe()
-                    );
-                }
-                if scheme == "https" && serves_all {
-                    let was = before.cert(host);
-                    if was.is_some() {
-                        assert_eq!(
-                            after.cert(host),
-                            was,
-                            "seed {seed}: certificate of {host}\n{:#?}",
-                            attacked.describe()
-                        );
-                    }
-                }
-            }
-        }
-    }
-    assert!(checked > 10_000, "{checked} checked, {excepted} excepted");
-}
-
-impl Cluster {
-    /// The generated objects, for a failed check.
-    fn describe(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for (key, gw) in &self.snap.gateways {
-            let created = gw.metadata.creation_timestamp.as_deref().unwrap_or("");
-            for l in &gw.spec.listeners {
-                let host = l.hostname.as_deref().unwrap_or("(any)");
-                let from = l
-                    .allowed_routes
-                    .as_ref()
-                    .unwrap()
-                    .namespaces
-                    .as_ref()
-                    .unwrap();
-                let certs = l.tls.as_ref().map(|t| t.certificate_refs[0].name.as_str());
-                out.push(format!(
-                    "{created} Gateway {} {} {} {host} from {:?} {certs:?}",
-                    key.namespace, l.name, l.protocol, from.from
-                ));
-            }
-        }
-        for (key, r) in &self.snap.http_routes {
-            let created = r.metadata.creation_timestamp.as_deref().unwrap_or("");
-            let parent = &r.spec.parent_refs[0];
-            let path = r.spec.rules[0].matches[0].path.as_ref().unwrap();
-            out.push(format!(
-                "{created} HTTPRoute {}/{} to {:?}/{:?} {:?} {:?}",
-                key.namespace,
-                key.name,
-                parent.namespace,
-                parent.section_name,
-                r.spec.hostnames,
-                path.value
-            ));
-        }
-        for (key, ing) in &self.snap.ingresses {
-            let created = ing.metadata.creation_timestamp.as_deref().unwrap_or("");
-            let spec = ing.spec.as_ref().unwrap();
-            let rules: Vec<_> = spec
-                .rules
-                .iter()
-                .map(|r| (r.host.as_deref(), &r.http.as_ref().unwrap().paths[0].path))
-                .collect();
-            let tls: Vec<_> = spec
-                .tls
-                .iter()
-                .map(|t| (&t.hosts, &t.secret_name))
-                .collect();
-            out.push(format!(
-                "{created} Ingress {}/{} {rules:?} tls {tls:?} default {}",
-                key.namespace,
-                key.name,
-                spec.default_backend.is_some()
-            ));
-        }
-        for (key, secret) in &self.snap.secrets {
-            let names = secret.tls().map(|t| t.dns_names.clone());
-            out.push(format!("Secret {}/{} {names:?}", key.namespace, key.name));
-        }
-        out
-    }
 }

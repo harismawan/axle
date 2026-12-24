@@ -1,9 +1,9 @@
 use super::endpoints::tls_secret;
-use super::hosts::covering_patterns;
-use super::ingress::{SelectedIngresses, UsableIngress};
+use super::hosts::{covering_patterns, RouteHost};
+use super::ingress::SelectedIngresses;
 use super::routes::{
-    claim_route_keys, stage_grpc_routes, stage_http_routes, RouteKeySpec, RouteKindMeta,
-    RouteRuleAccumulator, StagedRoute,
+    stage_grpc_routes, stage_http_routes, RouteKindMeta, RouteRuleAccumulator, StagedMatch,
+    StagedRoute,
 };
 use super::*;
 use crate::k8s::types::{GatewayListener, HttpRouteStatus, ObjectMeta};
@@ -13,10 +13,14 @@ type ListenerKey = (ResourceKey, String);
 /// A `parentRef` to one of our Gateways, and the listeners that would take the route.
 pub(super) struct ParentCandidate<'a> {
     gateway: ResourceKey,
+    /// Age of the Gateway.
+    age: MetaKey<'a>,
     parent_ref: &'a ParentReference,
     pub(super) listeners: Vec<ListenerCandidate>,
     /// Status reason if no listener takes it.
     reason: &'static str,
+    /// What others have of the hostnames on listeners without one.
+    lost_hosts: HashSet<(ListenerProtocol, Option<String>)>,
 }
 
 pub(super) struct ListenerCandidate {
@@ -24,8 +28,118 @@ pub(super) struct ListenerCandidate {
     pub(super) protocol: ListenerProtocol,
     /// Hostname of the listener.
     own_host: Option<String>,
-    /// Hostnames in common with the route, of which only those that belong to the listener are used.
+    /// Hostnames in common with the route, of which [`ListenerNames::hosts_for`] tells the used ones.
     pub(super) hosts: Vec<Option<String>>,
+    /// Without a usable certificate a listener serves nothing, but keeps its hostnames from others.
+    has_certs: bool,
+}
+
+/// Listeners with the same hostname.
+type NamedListeners<'a> = Vec<(ListenerProtocol, &'a GatewayListener)>;
+
+/// Hostnames of accepted listeners.
+///
+/// The most specific hostname that covers a name decides on both protocols which namespaces may serve
+/// it, as whoever answers for it on one of them can get a certificate. On a protocol without a listener
+/// for this hostname, the next wider listener answers for it.
+#[derive(Default)]
+pub(super) struct ListenerNames<'a> {
+    by_namespace: HashMap<&'a str, BTreeMap<String, NamedListeners<'a>>>,
+    /// Hostnames that a listener answers for in place of one with this hostname.
+    stand_ins: HashMap<(&'a str, ListenerProtocol, Option<String>), Vec<String>>,
+}
+
+impl<'a> ListenerNames<'a> {
+    fn new(
+        gateways: &'a [(ResourceKey, &'a Gateway)],
+        states: &HashMap<ListenerKey, ListenerState>,
+    ) -> Self {
+        let mut names = Self::default();
+        let mut hostless = HashSet::new();
+        for (key, gw) in gateways {
+            for listener in &gw.spec.listeners {
+                let is_accepted = states[&(key.clone(), listener.name.clone())].accepted;
+                match (listener_protocol(listener), listener_host(listener)) {
+                    (Some(protocol), Ok(Some(host))) if is_accepted => {
+                        let hosts = names.by_namespace.entry(&key.namespace).or_default();
+                        hosts.entry(host).or_default().push((protocol, listener));
+                    }
+                    (Some(protocol), Ok(None)) if is_accepted => {
+                        hostless.insert((key.namespace.as_str(), protocol));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (namespace, hosts) in &names.by_namespace {
+            for (host, listeners) in hosts {
+                for protocol in [ListenerProtocol::Http, ListenerProtocol::Https] {
+                    let has = |l: &[(ListenerProtocol, _)]| l.iter().any(|(p, _)| *p == protocol);
+                    if has(listeners) {
+                        continue;
+                    }
+                    let wider = covering_patterns(host)
+                        .find(|pattern| hosts.get(pattern).is_some_and(|l| has(l)));
+                    if wider.is_some() || hostless.contains(&(*namespace, protocol)) {
+                        let stand_ins = names.stand_ins.entry((*namespace, protocol, wider));
+                        stand_ins.or_default().push(host.clone());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    fn remove(&mut self, namespace: &str, host: &str, listener: &GatewayListener) {
+        let hosts = self.by_namespace.get_mut(namespace);
+        if let Some(listeners) = hosts.and_then(|hosts| hosts.get_mut(host)) {
+            listeners.retain(|(_, other)| !std::ptr::eq(*other, listener));
+        }
+    }
+
+    /// The hostname of the listeners that decide about `host`, or `None` for those without one.
+    fn deciding(&self, namespace: &str, host: Option<&str>) -> Option<String> {
+        let hosts = self.by_namespace.get(namespace)?;
+        covering_patterns(host?).find(|p| hosts.get(p).is_some_and(|l| !l.is_empty()))
+    }
+
+    fn stand_ins(
+        &self,
+        namespace: &'a str,
+        protocol: ListenerProtocol,
+        own_host: Option<String>,
+    ) -> &[String] {
+        self.stand_ins
+            .get(&(namespace, protocol, own_host))
+            .map_or(&[], |hosts| hosts)
+    }
+
+    /// What a route gets through a listener that allows it.
+    pub(super) fn hosts_for(
+        &self,
+        gateway_ns: &'a str,
+        listener: &ListenerCandidate,
+        route: &RouteIdentity<'_>,
+    ) -> Vec<Option<String>> {
+        let decided_here =
+            |host: &Option<String>| self.deciding(gateway_ns, host.as_deref()) == listener.own_host;
+        let own = listener.hosts.iter().filter(|h| decided_here(h)).cloned();
+        let mut hosts: Vec<Option<String>> = own.collect();
+        for name in self.stand_ins(gateway_ns, listener.protocol, listener.own_host.clone()) {
+            let is_allowed = self.by_namespace[gateway_ns][name].iter().any(|(_, l)| {
+                listener_allows_route_ns(l, gateway_ns, route.ns)
+                    && listener_allows_route_kind(l, route.meta.kind)
+            });
+            if is_allowed {
+                let common = intersect_hostnames(Some(name), route.hostnames).into_hosts();
+                let is_decisive = |host: &Option<String>| {
+                    self.deciding(gateway_ns, host.as_deref()).as_ref() == Some(name)
+                };
+                hosts.extend(common.into_iter().filter(is_decisive));
+            }
+        }
+        hosts
+    }
 }
 
 /// What became of a listener, as its status tells it.
@@ -50,7 +164,7 @@ impl ListenerState {
 
 pub(super) struct GatewayTranslateState<'a> {
     /// The oldest first, so that it wins conflicts.
-    gateways: Vec<(ResourceKey, &'a Gateway)>,
+    gateways: Rc<[(ResourceKey, &'a Gateway)]>,
     by_key: HashMap<ResourceKey, &'a Gateway>,
     listeners: HashMap<ListenerKey, ListenerState>,
 }
@@ -63,6 +177,7 @@ pub(super) struct RouteIdentity<'a> {
     pub(super) existing_parents: Option<&'a [serde_json::Value]>,
     pub(super) over_limit: Option<&'static str>,
     pub(super) age: MetaKey<'a>,
+    pub(super) hostnames: &'a [String],
 }
 
 impl<'a> RouteIdentity<'a> {
@@ -70,6 +185,7 @@ impl<'a> RouteIdentity<'a> {
         kind: &'a RouteKindMeta,
         meta: &'a ObjectMeta,
         status: Option<&'a HttpRouteStatus>,
+        hostnames: &'a [String],
     ) -> Self {
         Self {
             meta: kind,
@@ -79,6 +195,7 @@ impl<'a> RouteIdentity<'a> {
             existing_parents: status.map(|s| s.parents.as_slice()),
             over_limit: meta.over_limit,
             age: sort_meta_key(meta),
+            hostnames,
         }
     }
 
@@ -109,7 +226,7 @@ fn listener_host(listener: &GatewayListener) -> Result<Option<String>, &'static 
 /// limits, and before it is decided who owns which hostname.
 pub(super) fn translate_gateway_api<'a>(
     ctx: &TranslatorCtx<'a>,
-    acc: &mut TranslatorAcc,
+    acc: &mut TranslatorAcc<'a>,
     select_ingresses: impl FnOnce(&TranslatorCtx<'a>) -> SelectedIngresses<'a>,
 ) -> SelectedIngresses<'a> {
     let mut owned_classes: HashSet<String> = HashSet::new();
@@ -154,8 +271,9 @@ pub(super) fn translate_gateway_api<'a>(
         .collect();
     gateways.sort_by(|(_, a), (_, b)| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
 
+    let gateways: Rc<[(ResourceKey, &Gateway)]> = gateways.into();
     let mut listeners = HashMap::new();
-    for (key, gw) in &gateways {
+    for (key, gw) in gateways.iter() {
         for listener in &gw.spec.listeners {
             let state = check_listener(ctx, key, gw, listener);
             listeners.insert((key.clone(), listener.name.clone()), state);
@@ -164,22 +282,21 @@ pub(super) fn translate_gateway_api<'a>(
 
     let mut gw_state = GatewayTranslateState {
         by_key: gateways.iter().cloned().collect(),
-        gateways,
+        gateways: Rc::clone(&gateways),
         listeners,
     };
+    let mut names = ListenerNames::new(&gateways, &gw_state.listeners);
     let mut routes = Vec::new();
-    stage_http_routes(ctx, &gw_state, acc, &mut routes);
-    stage_grpc_routes(ctx, &gw_state, acc, &mut routes);
+    stage_http_routes(ctx, &gw_state, &names, acc, &mut routes);
+    stage_grpc_routes(ctx, &gw_state, &names, acc, &mut routes);
+    // The older one wins if two routes have the same match, whatever their kinds.
+    routes.sort_by_key(|route| route.identity.age);
     let ingresses = select_ingresses(ctx);
-    claim_hosts(
-        ctx,
-        &mut gw_state,
-        &mut acc.owners,
-        &mut routes,
-        &IngressAges::new(&ingresses.usable),
-    );
+    if claim_hosts(ctx, &mut gw_state, &mut names, acc, &mut routes, &ingresses) {
+        names = ListenerNames::new(&gateways, &gw_state.listeners);
+    }
 
-    for (key, gw) in &gw_state.gateways {
+    for (key, gw) in gateways.iter() {
         for listener in &gw.spec.listeners {
             let state = &gw_state.listeners[&(key.clone(), listener.name.clone())];
             if !state.accepted || !state.refs_ok {
@@ -194,24 +311,26 @@ pub(super) fn translate_gateway_api<'a>(
             }
         }
     }
+    let certs = add_certs_of_unnamed_listeners(&gw_state, &names, acc);
     for route in routes {
-        attach_route(ctx, &mut gw_state, acc, route);
+        attach_route(ctx, &mut gw_state, &names, &certs, acc, route);
     }
-    acc.unnamed_listener_certs = add_certs_of_unnamed_listeners(&gw_state, acc);
-    for (key, gw) in &gw_state.gateways {
+    acc.unnamed_listener_certs = certs;
+    for (key, gw) in gateways.iter() {
         emit_gateway_status(ctx, &gw_state, acc, key, gw);
     }
     ingresses
 }
 
-/// Name the certificates of listeners without hostname for every hostname that the Gateway owns, so
-/// that nobody else's wildcard covers it. Returns all of them, by namespace.
+/// Name the certificates of listeners without hostname for the hostnames of HTTP listeners that they
+/// answer for, so that nobody else's wildcard covers them. Returns all of them, by namespace.
 fn add_certs_of_unnamed_listeners(
     gw_state: &GatewayTranslateState<'_>,
+    names: &ListenerNames<'_>,
     acc: &mut TranslatorAcc,
 ) -> UnnamedListenerCerts {
     let mut by_namespace = UnnamedListenerCerts::new();
-    for (key, gw) in &gw_state.gateways {
+    for (key, gw) in gw_state.gateways.iter() {
         for listener in &gw.spec.listeners {
             let state = &gw_state.listeners[&(key.clone(), listener.name.clone())];
             if state.accepted && state.refs_ok && listener_host(listener) == Ok(None) {
@@ -224,9 +343,12 @@ fn add_certs_of_unnamed_listeners(
             }
         }
     }
-    for (namespace, certs) in &by_namespace {
-        for host in acc.owners.hosts_without_https_listener(namespace) {
-            acc.certs.add_best(certs, &host);
+    for ((namespace, protocol, own_host), hosts) in &names.stand_ins {
+        let certs = by_namespace.get(*namespace);
+        if let (ListenerProtocol::Https, None, Some(certs)) = (protocol, own_host, certs) {
+            for host in hosts {
+                acc.certs.add_best(CertSource::Gateway, certs, host);
+            }
         }
     }
     by_namespace
@@ -235,17 +357,24 @@ fn add_certs_of_unnamed_listeners(
 /// Certificates of HTTPS listeners without hostname, by the namespace of the Gateway.
 pub(super) type UnnamedListenerCerts = BTreeMap<String, Vec<Arc<TlsCert>>>;
 
-/// Use these certificates for the names they contain, as far as nobody else owns them.
+/// Use these certificates for the names that their Gateways only serve over HTTP so far, and for those
+/// they contain, as far as nobody else owns them.
 pub(super) fn offer_names_of_unnamed_listeners(
     certs: &UnnamedListenerCerts,
     acc: &mut TranslatorAcc,
 ) {
+    for (namespace, host, is_https) in acc.owners.route_hosts() {
+        if let Some(certs) = certs.get(namespace).filter(|_| !is_https) {
+            acc.certs.add_best(CertSource::Route, certs, host);
+        }
+    }
     for (namespace, certs) in certs {
         for cert in certs {
             for host in &cert.dns_names {
-                let owner = acc.owners.lasting_owner(host);
+                let owner = acc.owners.owner(Some(host));
+                acc.certs.note_wildcard(CertSource::Gateway, cert, host);
                 if owner.is_none_or(|owner| owner.namespace == *namespace) {
-                    acc.certs.offer(CertSource::Gateway, cert, host.clone());
+                    acc.certs.add(CertSource::Gateway, cert, host.clone());
                 }
             }
         }
@@ -403,145 +532,117 @@ fn resolve_listener_certs(
     all_ok.then_some(certs)
 }
 
-/// The oldest Ingress of each namespace for a hostname.
-#[derive(Default)]
-struct IngressAges<'a>(HashMap<Option<&'a str>, Vec<(MetaKey<'a>, &'a str)>>);
-
-impl<'a> IngressAges<'a> {
-    /// `ingresses` must be sorted by age.
-    fn new(ingresses: &'a [UsableIngress<'a>]) -> Self {
-        let mut ages = Self::default();
-        for ing in ingresses {
-            for (host, _) in &ing.rules {
-                let users = ages.0.entry(host.as_deref()).or_default();
-                if !users.iter().any(|(_, ns)| *ns == ing.ns) {
-                    users.push((ing.age, ing.ns));
-                }
-            }
-        }
-        ages
-    }
-
-    /// Whether an Ingress of a namespace other than `own` serves the hostname since before `age`. For
-    /// a wildcard, one with a wider hostname counts too, as it serves all names under it.
-    /// `route_namespaces` are those that may do so for a Gateway of another namespace.
-    fn has_older(
-        &self,
-        owners: &HostOwners,
-        host: Option<&str>,
-        age: MetaKey<'_>,
-        own: &str,
-        route_namespaces: &HashMap<Option<String>, HashSet<&str>>,
-    ) -> bool {
-        let is_served = |pattern: Option<&str>| {
-            let allowed = route_namespaces.get(&pattern.map(str::to_string));
-            let is_usable = |ns: &str| {
-                owners
-                    .owner(pattern)
-                    .is_none_or(|owner| owner.namespace == ns)
-                    || allowed.is_some_and(|allowed| allowed.contains(ns))
-            };
-            self.0.get(&pattern).is_some_and(|users| {
-                users
-                    .iter()
-                    .any(|(other, ns)| *ns != own && *other < age && is_usable(ns))
-            })
-        };
-        match host.filter(|h| h.starts_with("*.")) {
-            None => is_served(host),
-            Some(host) => covering_patterns(host).any(|pattern| is_served(Some(&pattern))),
-        }
-    }
-}
-
-/// Decide which Gateway owns which hostname, in the order that [`HostOwners`] wants.
+/// Decide which Gateway owns which hostname, in the order that [`HostOwners`] wants. Returns whether a
+/// listener lost its hostname.
 fn claim_hosts(
     ctx: &TranslatorCtx<'_>,
     gw_state: &mut GatewayTranslateState<'_>,
-    owners: &mut HostOwners,
+    names: &mut ListenerNames<'_>,
+    acc: &mut TranslatorAcc,
     routes: &mut [StagedRoute<'_>],
-    ingresses: &IngressAges<'_>,
-) {
-    let mut own_routes: HashMap<&ResourceKey, Vec<&ParentCandidate<'_>>> = HashMap::new();
-    for route in routes.iter().filter(|route| route.is_valid()) {
-        for parent in &route.parents {
-            if parent.gateway.namespace == route.identity.ns {
-                own_routes.entry(&parent.gateway).or_default().push(parent);
-            }
+    ingresses: &SelectedIngresses<'_>,
+) -> bool {
+    enum Claimant {
+        Gateway(usize),
+        Route(usize, usize),
+        Ingress(usize),
+    }
+    let gateways = Rc::clone(&gw_state.gateways);
+    let mut claimants = Vec::new();
+    for (index, (_, gw)) in gateways.iter().enumerate() {
+        let age = sort_meta_key(&gw.metadata);
+        claimants.push((age, 0, age, Claimant::Gateway(index)));
+    }
+    for (index, route) in routes.iter().enumerate().filter(|(_, r)| r.is_valid()) {
+        for (parent_index, parent) in route.parents.iter().enumerate() {
+            let claimant = Claimant::Route(index, parent_index);
+            claimants.push((
+                route.identity.age.max(parent.age),
+                1,
+                route.identity.age,
+                claimant,
+            ));
         }
     }
-
-    for (key, gw) in &gw_state.gateways {
-        for listener in &gw.spec.listeners {
-            let Some(state) = gw_state
-                .listeners
-                .get_mut(&(key.clone(), listener.name.clone()))
-            else {
-                continue;
-            };
-            let (Some(protocol), Ok(Some(host))) =
-                (listener_protocol(listener), listener_host(listener))
-            else {
-                continue;
-            };
-            if !state.accepted {
-                continue;
-            }
-            if let Err(owner) = owners.claim_listener(key, &host, protocol) {
-                let message = format!(
-                    "hostname {host} belongs to the older Gateway {}/{}",
-                    owner.namespace, owner.name
-                );
-                let object = format!(
-                    "Gateway {}/{} listener {}",
-                    key.namespace, key.name, listener.name
-                );
-                ctx.issue(&object, message.clone());
-                state.reject("HostnameConflict", message);
-                state.conflicted = true;
-            }
-        }
-        for parent in own_routes.get(key).into_iter().flatten() {
-            for (protocol, host) in parent.unnamed_listener_hosts() {
-                owners.claim_route_host(key, host, protocol, None);
-            }
+    if !ctx.ctrl.allow_ingress_on_gateway_hosts {
+        for (index, ing) in ingresses.usable.iter().enumerate() {
+            claimants.push((ing.age, 2, ing.age, Claimant::Ingress(index)));
         }
     }
+    claimants.sort_by_key(|(since, kind, age, _)| (*since, *kind, *age));
 
-    let mut others: Vec<&mut StagedRoute<'_>> =
-        routes.iter_mut().filter(|route| route.is_valid()).collect();
-    others.sort_by_key(|route| route.identity.age);
-    let mut namespaces: HashMap<Option<String>, HashSet<&str>> = HashMap::new();
-    for route in others {
-        let ns = route.identity.ns;
-        for parent in route.parents.iter().filter(|p| p.gateway.namespace != ns) {
-            for (protocol, host) in parent.unnamed_listener_hosts() {
-                let host_key = host.map(str::to_string);
-                let is_taken = !ctx.ctrl.allow_ingress_on_gateway_hosts
-                    && ingresses.has_older(owners, host, route.identity.age, ns, &namespaces);
-                if !is_taken
-                    && owners.claim_route_host(
-                        &parent.gateway,
-                        host,
-                        protocol,
-                        Some(route.identity.age),
-                    )
+    let mut has_conflict = false;
+    for (since, _, _, claimant) in claimants {
+        match claimant {
+            Claimant::Gateway(index) => {
+                let (key, gw) = &gateways[index];
+                for listener in &gw.spec.listeners {
+                    let state = gw_state
+                        .listeners
+                        .get_mut(&(key.clone(), listener.name.clone()));
+                    let Some(state) = state.filter(|state| state.accepted) else {
+                        continue;
+                    };
+                    let Ok(Some(host)) = listener_host(listener) else {
+                        continue;
+                    };
+                    if let Err(owner) = acc.owners.claim_listener(key, &host) {
+                        let message = format!(
+                            "hostname {host} belongs to the older Gateway {}/{}",
+                            owner.namespace, owner.name
+                        );
+                        let object = format!(
+                            "Gateway {}/{} listener {}",
+                            key.namespace, key.name, listener.name
+                        );
+                        ctx.issue(&object, message.clone());
+                        state.reject("HostnameConflict", message);
+                        state.conflicted = true;
+                        names.remove(&key.namespace, &host, listener);
+                        has_conflict = true;
+                    }
+                }
+            }
+            Claimant::Route(index, parent_index) => {
+                let StagedRoute {
+                    identity, parents, ..
+                } = &mut routes[index];
+                let parent = &mut parents[parent_index];
+                let unnamed = parent.listeners.iter().filter(|l| l.own_host.is_none());
+                for (protocol, host) in
+                    unnamed.flat_map(|l| l.hosts.iter().map(|host| (l.protocol, host)))
                 {
-                    namespaces.entry(host_key).or_default().insert(ns);
-                } else {
-                    route.lost_hosts.insert(host_key);
+                    let host = host.as_deref();
+                    let namespace = &parent.gateway.namespace;
+                    if names.deciding(namespace, host).is_none()
+                        && !acc.owners.claim_route_host(&RouteHost {
+                            gateway: &parent.gateway,
+                            namespace: identity.ns,
+                            protocol,
+                            host,
+                            since,
+                        })
+                    {
+                        let lost = (protocol, host.map(str::to_string));
+                        parent.lost_hosts.insert(lost);
+                    }
+                }
+            }
+            Claimant::Ingress(index) => {
+                let ing = &ingresses.usable[index];
+                for (host, _) in &ing.rules {
+                    acc.owners.claim_ingress_host(ing.ns, host.as_deref());
                 }
             }
         }
     }
+    acc.owners.finish_claims();
+    has_conflict
 }
 
 impl ParentCandidate<'_> {
-    fn unnamed_listener_hosts(&self) -> impl Iterator<Item = (ListenerProtocol, Option<&str>)> {
-        self.listeners
-            .iter()
-            .filter(|l| l.own_host.is_none())
-            .flat_map(|l| l.hosts.iter().map(|h| (l.protocol, h.as_deref())))
+    pub(super) fn namespace(&self) -> &str {
+        &self.gateway.namespace
     }
 }
 
@@ -726,13 +827,12 @@ impl<'a> GatewayTranslateState<'a> {
         &self,
         route: &RouteIdentity<'_>,
         parent_refs: &'a [ParentReference],
-        hostnames: &[String],
     ) -> Vec<ParentCandidate<'a>> {
         parent_refs
             .iter()
             .filter_map(|parent_ref| {
                 let (key, gw) = self.parent(parent_ref, route.ns)?;
-                Some(self.candidate(route, parent_ref, key, gw, hostnames))
+                Some(self.candidate(route, parent_ref, key, gw))
             })
             .collect()
     }
@@ -742,24 +842,23 @@ impl<'a> GatewayTranslateState<'a> {
         route: &RouteIdentity<'_>,
         parent_ref: &'a ParentReference,
         gw_key: &ResourceKey,
-        gw: &Gateway,
-        hostnames: &[String],
+        gw: &'a Gateway,
     ) -> ParentCandidate<'a> {
         let section = parent_ref.section_name.as_deref().filter(|s| !s.is_empty());
         let mut candidate = ParentCandidate {
             gateway: gw_key.clone(),
+            age: sort_meta_key(&gw.metadata),
             parent_ref,
             listeners: Vec::new(),
             reason: "NoMatchingParent",
+            lost_hosts: HashSet::new(),
         };
         for listener in &gw.spec.listeners {
+            let state = &self.listeners[&(gw_key.clone(), listener.name.clone())];
             // Fail closed on listeners without a usable certificate, so that routes are never served
             // under an unrelated one.
-            let is_usable = self
-                .listeners
-                .get(&(gw_key.clone(), listener.name.clone()))
-                .is_some_and(|state| state.accepted && state.refs_ok);
-            if !is_usable
+            let has_certs = state.refs_ok;
+            if !state.accepted
                 || section.is_some_and(|name| listener.name != name)
                 || parent_ref.port.is_some_and(|port| listener.port != port)
             {
@@ -776,8 +875,8 @@ impl<'a> GatewayTranslateState<'a> {
                 candidate.reason = "NotAllowedByListeners";
                 continue;
             }
-            let hosts = intersect_hostnames(own_host.as_deref(), hostnames).into_hosts();
-            if candidate.reason == "NoMatchingParent" {
+            let hosts = intersect_hostnames(own_host.as_deref(), route.hostnames).into_hosts();
+            if has_certs && candidate.reason == "NoMatchingParent" {
                 candidate.reason = "NoMatchingListenerHostname";
             }
             if !hosts.is_empty() {
@@ -786,6 +885,7 @@ impl<'a> GatewayTranslateState<'a> {
                     protocol,
                     own_host,
                     hosts,
+                    has_certs,
                 });
             }
         }
@@ -794,68 +894,67 @@ impl<'a> GatewayTranslateState<'a> {
 }
 
 /// Serve a route for those of its hostnames that belong to its listeners.
-fn attach_route(
+fn attach_route<'a>(
     ctx: &TranslatorCtx<'_>,
     gw_state: &mut GatewayTranslateState<'_>,
-    acc: &mut TranslatorAcc,
-    route: StagedRoute<'_>,
+    names: &ListenerNames<'_>,
+    unnamed_certs: &UnnamedListenerCerts,
+    acc: &mut TranslatorAcc<'a>,
+    route: StagedRoute<'a>,
 ) {
     let StagedRoute {
         identity,
         parents,
         rules,
-        lost_hosts,
-        ..
     } = route;
     let is_valid = rules.rule_validation_error.is_none();
     let mut parent_statuses: Vec<serde_json::Value> = Vec::new();
     let mut attached: BTreeSet<ListenerKey> = BTreeSet::new();
     let mut hosts: [BTreeSet<Option<String>>; 2] = Default::default();
 
-    for parent in parents {
+    for parent in &parents {
+        let namespace = &parent.gateway.namespace;
         let mut accepted = false;
-        for listener in parent.listeners {
-            let key = (parent.gateway.clone(), listener.name);
-            if !gw_state.listeners[&key].accepted {
-                continue;
-            }
+        let mut wanted: BTreeSet<(bool, &Option<String>)> = BTreeSet::new();
+        let mut served: BTreeSet<(bool, Option<String>)> = BTreeSet::new();
+        for listener in parent.listeners.iter().filter(|l| l.has_certs) {
+            let is_https = listener.protocol == ListenerProtocol::Https;
             if !is_valid {
                 accepted = true;
                 continue;
             }
-            // Requests for the other hostnames belong to a more specific listener, another Gateway or
-            // an older Ingress.
-            let usable: Vec<Option<String>> = listener
-                .hosts
-                .into_iter()
-                .filter(|host| listener.own_host.is_some() || !lost_hosts.contains(host))
-                .filter(|host| {
-                    acc.owners.belongs_to_listener(
-                        &parent.gateway,
-                        listener.own_host.as_deref(),
-                        host.as_deref(),
-                        listener.protocol,
-                    )
-                })
-                .collect();
+            wanted.extend(listener.hosts.iter().map(|host| (is_https, host)));
+            let key = (parent.gateway.clone(), listener.name.clone());
+            if !gw_state.listeners[&key].accepted {
+                continue;
+            }
+            let mut usable = names.hosts_for(namespace, listener, &identity);
+            usable.retain(|host| {
+                let owner = acc.owners.owner(host.as_deref());
+                owner.is_some_and(|owner| owner.namespace == *namespace)
+                    && !parent
+                        .lost_hosts
+                        .contains(&(listener.protocol, host.clone()))
+            });
             if usable.is_empty() {
                 continue;
             }
             accepted = true;
-            let is_https = listener.protocol == ListenerProtocol::Https;
             if is_https && listener.own_host.is_none() {
-                let certs = &gw_state.listeners[&key].certs;
+                let certs = &unnamed_certs[namespace];
                 for host in usable.iter().flatten() {
-                    acc.certs.add_best(certs, host);
+                    acc.certs.add_best(CertSource::Route, certs, host);
                 }
             }
             for host in &usable {
                 acc.owners
                     .add_user(listener.protocol, host.as_deref(), identity.ns);
             }
+            served.extend(usable.iter().map(|host| (is_https, host.clone())));
             hosts[usize::from(is_https)].extend(usable);
             attached.insert(key);
         }
+        let lost = lost_hosts(ctx, &identity, &wanted, &served);
 
         let reason = match accepted {
             true => "Accepted",
@@ -874,15 +973,15 @@ fn attach_route(
         if let Some(port) = parent_ref.port {
             parent_ref_json["port"] = serde_json::json!(port);
         }
-        let message = if accepted {
-            identity.meta.accepted_msg
-        } else {
-            identity.meta.rejected_msg
+        let message = match accepted {
+            true => identity.meta.accepted_msg,
+            false => identity.meta.rejected_msg,
         };
+        let message = format!("{message}{lost}");
         parent_statuses.push(serde_json::json!({
             "parentRef": parent_ref_json,
             "controllerName": ctx.ctrl.controller_name,
-            "conditions": [condition("Accepted", accepted, identity.generation, reason, message)]
+            "conditions": [condition("Accepted", accepted, identity.generation, reason, &message)]
         }));
     }
 
@@ -892,6 +991,7 @@ fn attach_route(
         }
     }
     let [http, https] = hosts;
+    let object: Rc<str> = identity.object().into();
     for endpoint in &rules.staged_endpoints {
         for (protocol, hosts) in [
             (ListenerProtocol::Http, &http),
@@ -907,41 +1007,49 @@ fn attach_route(
                 let mut endpoint = endpoint.clone();
                 endpoint.hosts = hosts;
                 endpoint.listener_protocol = Some(protocol);
-                add_route_endpoint(ctx, acc, &identity, endpoint);
+                acc.matches.push(StagedMatch {
+                    age: identity.age,
+                    object: Rc::clone(&object),
+                    is_default: false,
+                    endpoint,
+                });
             }
         }
     }
     emit_route_status(ctx, acc, &identity, &rules, parent_statuses);
 }
 
-fn add_route_endpoint(
+/// Tell which hostnames of a route others have, and return it for the status as well.
+fn lost_hosts(
     ctx: &TranslatorCtx<'_>,
-    acc: &mut TranslatorAcc,
     route: &RouteIdentity<'_>,
-    mut ep: EndpointConfig,
-) {
-    let is_new = claim_route_keys(
-        &mut acc.seen_routes,
-        &mut ep.hosts,
-        &RouteKeySpec {
-            proto: ep.listener_protocol,
-            method: &ep.method,
-            path_type: ep.path_type,
-            raw_path: &ep.path,
-            match_headers: &ep.match_headers,
-            match_query_params: &ep.match_query_params,
-        },
-    );
-    if is_new {
-        acc.endpoints.push(ep);
-    } else {
+    wanted: &BTreeSet<(bool, &Option<String>)>,
+    served: &BTreeSet<(bool, Option<String>)>,
+) -> String {
+    /// Hostnames in a status, which has a limited size.
+    const MAX_NAMED: usize = 10;
+    let lost: Vec<String> = wanted
+        .iter()
+        .filter(|(is_https, host)| !served.contains(&(*is_https, (*host).clone())))
+        .map(|(is_https, host)| {
+            let protocol = if *is_https { "HTTPS" } else { "HTTP" };
+            format!("{} over {protocol}", host.as_deref().unwrap_or("(any)"))
+        })
+        .collect();
+    for host in &lost {
         ctx.issue(
             &route.object(),
-            format!(
-                "{} {} is already served by another match or an older route",
-                ep.method, ep.path
-            ),
+            format!("host {host} belongs to another listener, Gateway or Ingress"),
         );
+    }
+    match lost.len() {
+        0 => String::new(),
+        1..=MAX_NAMED => format!(", but not used for {}", lost.join(", ")),
+        more => format!(
+            ", but not used for {} and {} more",
+            lost[..MAX_NAMED].join(", "),
+            more - MAX_NAMED
+        ),
     }
 }
 

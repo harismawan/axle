@@ -6,7 +6,8 @@ use super::filters::{
     parse_query_param_matches, ParsedRouteFilters,
 };
 use super::gateway::{
-    emit_detached_route_status_cleanup, GatewayTranslateState, ParentCandidate, RouteIdentity,
+    emit_detached_route_status_cleanup, GatewayTranslateState, ListenerNames, ParentCandidate,
+    RouteIdentity,
 };
 use super::*;
 
@@ -89,8 +90,6 @@ pub(super) struct StagedRoute<'a> {
     pub(super) identity: RouteIdentity<'a>,
     pub(super) parents: Vec<ParentCandidate<'a>>,
     pub(super) rules: RouteRuleAccumulator,
-    /// Hostnames that others have, for listeners without hostname.
-    pub(super) lost_hosts: HashSet<Option<String>>,
 }
 
 impl StagedRoute<'_> {
@@ -104,13 +103,13 @@ impl StagedRoute<'_> {
 fn stage_route<'a>(
     ctx: &TranslatorCtx<'_>,
     gw_state: &GatewayTranslateState<'a>,
+    names: &ListenerNames<'_>,
     acc: &mut TranslatorAcc,
     identity: RouteIdentity<'a>,
     parent_refs: &'a [ParentReference],
-    hostnames: &[String],
     stage_rules: impl FnOnce(&mut RouteRuleAccumulator),
 ) -> Option<StagedRoute<'a>> {
-    let parents = gw_state.candidates(&identity, parent_refs, hostnames);
+    let parents = gw_state.candidates(&identity, parent_refs);
     if parents.is_empty() {
         emit_detached_route_status_cleanup(
             identity.meta,
@@ -122,14 +121,16 @@ fn stage_route<'a>(
         );
         return None;
     }
-    let hosts: BTreeSet<(bool, &Option<String>)> = parents
-        .iter()
-        .flat_map(|parent| &parent.listeners)
-        .flat_map(|l| {
-            let is_https = l.protocol == ListenerProtocol::Https;
-            l.hosts.iter().map(move |host| (is_https, host))
-        })
-        .collect();
+    let mut hosts: BTreeSet<(bool, Option<String>)> = BTreeSet::new();
+    for parent in &parents {
+        for listener in &parent.listeners {
+            let is_https = listener.protocol == ListenerProtocol::Https;
+            // With the hostnames that other listeners have so far, as those may still lose them.
+            let used = names.hosts_for(parent.namespace(), listener, &identity);
+            let all = used.into_iter().chain(listener.hosts.iter().cloned());
+            hosts.extend(all.map(|host| (is_https, host)));
+        }
+    }
 
     let mut rules = RouteRuleAccumulator::new(hosts.len());
     if identity.over_limit.is_some() {
@@ -154,7 +155,6 @@ fn stage_route<'a>(
         identity,
         parents,
         rules,
-        lost_hosts: HashSet::new(),
     })
 }
 
@@ -186,20 +186,26 @@ fn sorted_grpc_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a GrpcRoute> {
 pub(super) fn stage_http_routes<'a>(
     ctx: &TranslatorCtx<'a>,
     gw_state: &GatewayTranslateState<'a>,
+    names: &ListenerNames<'_>,
     acc: &mut TranslatorAcc,
     staged: &mut Vec<StagedRoute<'a>>,
 ) {
     for route in sorted_http_routes(ctx) {
-        let identity = RouteIdentity::new(&HTTP_ROUTE_META, &route.metadata, route.status.as_ref());
+        let identity = RouteIdentity::new(
+            &HTTP_ROUTE_META,
+            &route.metadata,
+            route.status.as_ref(),
+            &route.spec.hostnames,
+        );
         let (route_ns, object) = (identity.ns, identity.object());
 
         staged.extend(stage_route(
             ctx,
             gw_state,
+            names,
             acc,
             identity,
             &route.spec.parent_refs,
-            &route.spec.hostnames,
             |rule_acc| {
                 for rule in &route.spec.rules {
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
@@ -399,20 +405,26 @@ pub(super) fn stage_http_routes<'a>(
 pub(super) fn stage_grpc_routes<'a>(
     ctx: &TranslatorCtx<'a>,
     gw_state: &GatewayTranslateState<'a>,
+    names: &ListenerNames<'_>,
     acc: &mut TranslatorAcc,
     staged: &mut Vec<StagedRoute<'a>>,
 ) {
     for route in sorted_grpc_routes(ctx) {
-        let identity = RouteIdentity::new(&GRPC_ROUTE_META, &route.metadata, route.status.as_ref());
+        let identity = RouteIdentity::new(
+            &GRPC_ROUTE_META,
+            &route.metadata,
+            route.status.as_ref(),
+            &route.spec.hostnames,
+        );
         let (route_ns, object) = (identity.ns, identity.object());
 
         staged.extend(stage_route(
             ctx,
             gw_state,
+            names,
             acc,
             identity,
             &route.spec.parent_refs,
-            &route.spec.hostnames,
             |rule_acc| {
                 for rule in &route.spec.rules {
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
@@ -643,89 +655,84 @@ fn apply_path_rewrite(
     }
 }
 
-pub(super) struct RouteKeySpec<'a> {
-    pub(super) proto: Option<ListenerProtocol>,
-    pub(super) method: &'a str,
-    pub(super) path_type: PathType,
-    pub(super) raw_path: &'a str,
-    pub(super) match_headers: &'a [HeaderMatch],
-    pub(super) match_query_params: &'a [QueryParamMatch],
+/// One match of a route, or path of an Ingress, with the hosts and protocols it may serve.
+pub(super) struct StagedMatch<'a> {
+    pub(super) age: MetaKey<'a>,
+    pub(super) object: Rc<str>,
+    /// From `spec.defaultBackend`, which nobody expects to be used if there is a path `/`.
+    pub(super) is_default: bool,
+    pub(super) endpoint: EndpointConfig,
 }
 
-pub(super) fn claim_route_keys(
-    seen: &mut HashSet<RouteConflictKey>,
-    hosts: &mut Vec<String>,
-    spec: &RouteKeySpec<'_>,
-) -> bool {
-    let RouteKeySpec {
-        proto,
-        method,
-        path_type,
-        raw_path,
-        match_headers,
-        match_query_params,
-    } = *spec;
-    let is_prefix = path_type == PathType::Prefix;
-    let norm_path = if is_prefix {
-        normalize_k8s_prefix(raw_path)
-    } else {
-        raw_path.to_string()
-    };
+/// Of matches for the same requests keep the oldest, whatever kind of object it is from. Each host and
+/// protocol is looked at for itself, so that a conflict on one of them does not affect the others.
+pub(super) fn select_matches(
+    ctx: &TranslatorCtx<'_>,
+    mut matches: Vec<StagedMatch<'_>>,
+) -> Vec<EndpointConfig> {
+    matches.sort_by_key(|m| m.age);
+    let mut seen: HashSet<RouteConflictKey> = HashSet::new();
+    let mut selected = Vec::with_capacity(matches.len());
+    for staged in matches {
+        let ep = staged.endpoint;
+        let is_prefix = ep.path_type == PathType::Prefix;
+        let path = match is_prefix {
+            true => normalize_k8s_prefix(&ep.path),
+            false => ep.path.clone(),
+        };
+        let mut match_headers: Vec<(String, String)> = ep
+            .match_headers
+            .iter()
+            .map(|h| (h.name.to_ascii_lowercase(), h.value.clone()))
+            .collect();
+        match_headers.sort();
+        let mut match_query_params: Vec<(String, String)> = ep
+            .match_query_params
+            .iter()
+            .map(|q| (q.name.clone(), q.value.clone()))
+            .collect();
+        match_query_params.sort();
 
-    let mut norm_hdrs: Vec<(String, String)> = match_headers
-        .iter()
-        .map(|h| (h.name.to_ascii_lowercase(), h.value.clone()))
-        .collect();
-    norm_hdrs.sort();
-
-    let mut norm_qps: Vec<(String, String)> = match_query_params
-        .iter()
-        .map(|q| (q.name.clone(), q.value.clone()))
-        .collect();
-    norm_qps.sort();
-
-    // An unscoped (`proto = None`) route claims both HTTP and HTTPS slots so Ingress vs Gateway conflicts are caught
-    let protos = canonical_route_protocols(proto);
-    let make_key = |host: Option<String>, protocol: ListenerProtocol| RouteConflictKey {
-        host,
-        protocol,
-        method: method.to_string(),
-        is_prefix,
-        path: norm_path.clone(),
-        match_headers: norm_hdrs.clone(),
-        match_query_params: norm_qps.clone(),
-    };
-
-    if hosts.is_empty() {
-        if protos.iter().any(|&p| seen.contains(&make_key(None, p))) {
-            return false;
+        let mut hosts: Vec<Option<&String>> = ep.hosts.iter().map(Some).collect();
+        if hosts.is_empty() {
+            hosts.push(None);
         }
-        for &p in protos {
-            seen.insert(make_key(None, p));
+        let mut free = Vec::new();
+        for protocol in canonical_route_protocols(ep.listener_protocol) {
+            let is_free = |host: &Option<&String>| {
+                seen.insert(RouteConflictKey {
+                    host: host.cloned(),
+                    protocol: *protocol,
+                    method: ep.method.clone(),
+                    is_prefix,
+                    path: path.clone(),
+                    match_headers: match_headers.clone(),
+                    match_query_params: match_query_params.clone(),
+                })
+            };
+            let used: Vec<Option<&String>> = hosts.iter().copied().filter(is_free).collect();
+            free.push((Some(*protocol), used));
         }
-        true
-    } else {
-        // Filter `hosts` to only unclaimed hosts so a conflict on one host never drops
-        // traffic for non-conflicting sibling hosts on the same multi-host route.
-        let mut retained_hosts = Vec::with_capacity(hosts.len());
-        for h in hosts.iter() {
-            let conflicted = protos
-                .iter()
-                .any(|&p| seen.contains(&make_key(Some(h.clone()), p)));
-            if !conflicted {
-                for &p in protos {
-                    seen.insert(make_key(Some(h.clone()), p));
-                }
-                retained_hosts.push(h.clone());
-            }
+        if !staged.is_default && free.iter().any(|(_, used)| used.len() < hosts.len()) {
+            let reason = format!(
+                "path {} is already served by another match or an older object",
+                ep.path
+            );
+            ctx.issue(&staged.object, reason);
         }
-        if retained_hosts.is_empty() {
-            false
-        } else {
-            *hosts = retained_hosts;
-            true
+        if free.windows(2).all(|pair| pair[0].1 == pair[1].1) {
+            free.truncate(1);
+            free[0].0 = ep.listener_protocol;
+        }
+        for (listener_protocol, used) in free.iter().filter(|(_, used)| !used.is_empty()) {
+            selected.push(EndpointConfig {
+                hosts: used.iter().copied().flatten().cloned().collect(),
+                listener_protocol: *listener_protocol,
+                ..ep.clone()
+            });
         }
     }
+    selected
 }
 
 fn is_valid_grpc_identifier(s: &str) -> bool {

@@ -2,29 +2,32 @@
 
 use super::*;
 
-/// Who brought a certificate, in the order of precedence. For Ingresses this is the position by age of
-/// the first one in their namespace.
+/// Who brought a certificate, the oldest first. For Ingresses this is their position by age.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CertSource {
     Gateway,
     Ingress(usize),
+    /// A Gateway, but only for the sake of a route, which is newer than some of the Ingresses.
+    Route,
 }
 
 #[derive(Default)]
 pub(super) struct CertTable {
     certs: Vec<SniCert>,
-    sources: HashMap<String, CertSource>,
-    /// The first certificate that was offered for a name, whether it is used or not.
-    offered: HashMap<String, (CertSource, Arc<TlsCert>)>,
+    /// Position in `certs`.
+    by_name: HashMap<String, usize>,
+    /// The oldest certificate that there is for a wildcard, whether it is used or not.
+    wildcards: HashMap<String, (CertSource, Arc<TlsCert>)>,
     default: Option<(CertSource, Arc<TlsCert>)>,
 }
 
 impl CertTable {
-    /// Use a certificate for a name that its owner serves, unless there is one already.
+    /// Use a certificate for a name, unless there is one already.
     pub(super) fn add(&mut self, source: CertSource, cert: &Arc<TlsCert>, host: String) {
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.sources.entry(host) {
+        self.note_wildcard(source, cert, &host);
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.by_name.entry(host) {
             let host = entry.key().clone();
-            entry.insert(source);
+            entry.insert(self.certs.len());
             self.certs.push(SniCert {
                 hosts: vec![host],
                 cert: Arc::clone(cert),
@@ -33,24 +36,24 @@ impl CertTable {
         }
     }
 
+    /// Remember a certificate for hosts that had it before a newer route or Ingress took the wildcard.
+    pub(super) fn note_wildcard(&mut self, source: CertSource, cert: &Arc<TlsCert>, host: &str) {
+        let known = self.wildcards.get(host);
+        if host.starts_with("*.") && known.is_none_or(|(oldest, _)| source < *oldest) {
+            self.wildcards
+                .insert(host.to_string(), (source, Arc::clone(cert)));
+        }
+    }
+
     /// Use the one of the listener certificates that is valid for `host`, or the first if there is none.
-    /// This is not needed for wildcards, which no one else can use, but would cover names of others.
-    pub(super) fn add_best(&mut self, certs: &[Arc<TlsCert>], host: &str) {
-        let Some(host) = normalize_sni_host(host).filter(|h| !h.starts_with("*.")) else {
+    pub(super) fn add_best(&mut self, source: CertSource, certs: &[Arc<TlsCert>], host: &str) {
+        let Some(host) = normalize_sni_host(host) else {
             return;
         };
         let valid = certs.iter().find(|c| cert_covers(&c.dns_names, &host));
         if let Some(cert) = valid.or(certs.first()) {
-            self.add(CertSource::Gateway, cert, host);
+            self.add(source, cert, host);
         }
-    }
-
-    /// Use a certificate for a name that nobody has one for.
-    pub(super) fn offer(&mut self, source: CertSource, cert: &Arc<TlsCert>, host: String) {
-        self.offered
-            .entry(host.clone())
-            .or_insert_with(|| (source, Arc::clone(cert)));
-        self.add(source, cert, host);
     }
 
     /// Use a certificate for clients that ask for a name without one, unless there is one already.
@@ -61,32 +64,40 @@ impl CertTable {
 
     /// `ingress_hosts` are the hosts of Ingresses without wildcard that are served over HTTPS, with the
     /// first Ingress of each.
+    ///
+    /// Hosts without a certificate of their own keep what they had before newer Ingresses came, or that of
+    /// a Gateway if it has the host.
     pub(super) fn finish<'h>(
         mut self,
         ingress_hosts: impl Iterator<Item = (&'h str, usize)>,
+        owners: &'h HostOwners,
     ) -> Vec<SniCert> {
-        // The wildcard of an Ingress would cover hosts of others that have no own certificate. They
-        // keep what they had without this Ingress, if it is newer.
-        for (host, first) in ingress_hosts {
-            let Some(wildcard) = tls_wildcard(host) else {
+        let route_hosts = owners
+            .route_hosts()
+            .filter(|(_, host, is_https)| *is_https && !host.starts_with("*."));
+        let route_hosts = route_hosts.map(|(_, host, _)| (host, 0));
+        for (host, first) in route_hosts.chain(ingress_hosts) {
+            let Some(host) = normalize_sni_host(host).filter(|h| !self.by_name.contains_key(h))
+            else {
                 continue;
             };
-            let Some(source @ CertSource::Ingress(_)) = self.sources.get(&wildcard).copied() else {
+            let wildcard = tls_wildcard(&host);
+            let covering = wildcard.as_ref().and_then(|w| self.wildcards.get(w));
+            let all = || covering.into_iter().chain(&self.default);
+            let first = match owners.owner(Some(&host)) {
+                Some(_) => CertSource::Ingress(0),
+                None => CertSource::Ingress(first),
+            };
+            let older = all().find(|(source, _)| *source < first);
+            let Some((source, cert)) = older.or(all().min_by_key(|(source, _)| *source)) else {
                 continue;
             };
-            let offered = self
-                .offered
-                .get(&wildcard)
-                .filter(|(from, _)| *from < source);
-            let newest = offered.map_or(source, |(from, _)| *from);
-            let default = self
-                .default
-                .as_ref()
-                .filter(|(from, _)| *from < newest && CertSource::Ingress(first) < newest);
-            let kept = default.or(offered);
-            let kept = kept.cloned();
-            if let (Some((from, cert)), Some(host)) = (kept, normalize_sni_host(host)) {
-                self.add(from, &cert, host);
+            let used = wildcard.as_ref().and_then(|w| self.by_name.get(w));
+            let used = used.map(|index| &self.certs[*index].cert);
+            let used = used.or(self.default.as_ref().map(|(_, cert)| cert));
+            if !used.is_some_and(|used| Arc::ptr_eq(used, cert)) {
+                let (source, cert) = (*source, Arc::clone(cert));
+                self.add(source, &cert, host);
             }
         }
         if let Some((_, cert)) = self.default {

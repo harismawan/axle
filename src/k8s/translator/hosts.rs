@@ -52,26 +52,40 @@ impl Protocols {
     }
 }
 
-struct Claim {
+/// What routes on listeners without hostname have of a pattern.
+struct RouteClaim {
     gateway: ResourceKey,
-    /// Made for a route in another namespace than the Gateway.
-    is_for_other: bool,
-    /// Where the Gateway itself answers for the hostname.
+    /// Namespace of the first route.
+    by: String,
+    /// One of the routes is in the namespace of the Gateway.
+    has_own: bool,
+    /// Where the routes answer.
     protocols: Protocols,
-    /// Creation of the route that made it answer over HTTPS, if that is in another namespace.
+    /// Age of the first route that answers over HTTPS.
     https_since: Option<[String; 3]>,
 }
 
-/// Hostnames that belong to Gateways.
+/// A route that names a pattern on a listener without hostname.
+pub(super) struct RouteHost<'a> {
+    pub(super) gateway: &'a ResourceKey,
+    pub(super) namespace: &'a str,
+    pub(super) protocol: ListenerProtocol,
+    /// `None` for a route without hostnames.
+    pub(super) host: Option<&'a str>,
+    /// Since when both the route and its Gateway exist.
+    pub(super) since: MetaKey<'a>,
+}
+
+/// Which namespace a pattern belongs to.
 ///
-/// A listener owns its hostname and all names under a wildcard. A route on a listener without
-/// hostname owns exactly the pattern it names, but no names under it, where `None` stands for a route
-/// without hostnames. The narrowest pattern decides. Claims have to be made in order: Gateways and the
-/// routes of their own namespaces from the oldest on, then routes of other namespaces.
+/// A listener owns its hostname and all names under a wildcard. Everything else belongs to the oldest
+/// object that names exactly this pattern, so claims have to be made in the order of age.
 #[derive(Default)]
 pub(super) struct HostOwners {
-    listeners: BTreeMap<String, Claim>,
-    routes: BTreeMap<Option<String>, Claim>,
+    listeners: BTreeMap<String, ResourceKey>,
+    routes: BTreeMap<Option<String>, RouteClaim>,
+    /// Namespaces with Ingress rules, as long as claims are made.
+    ingresses: HashMap<Option<String>, HashSet<String>>,
     /// Namespaces whose accepted routes serve exactly this pattern.
     http_users: BTreeMap<Option<String>, HashSet<String>>,
     https_users: BTreeMap<Option<String>, HashSet<String>>,
@@ -83,50 +97,66 @@ impl HostOwners {
         &mut self,
         gateway: &ResourceKey,
         host: &str,
-        protocol: ListenerProtocol,
     ) -> Result<(), ResourceKey> {
-        if let Some(owner) = self.owner(Some(host)) {
-            if owner.namespace != gateway.namespace {
-                return Err(owner.clone());
+        let by_route = self.routes.get(&Some(host.to_string()));
+        let owner = match by_route.filter(|claim| claim.has_own) {
+            Some(claim) => Some(&claim.gateway),
+            None => self.listener_owner(host),
+        };
+        match owner.filter(|owner| owner.namespace != gateway.namespace) {
+            Some(owner) => Err(owner.clone()),
+            None => {
+                let owners = self.listeners.entry(host.to_string());
+                owners.or_insert_with(|| gateway.clone());
+                Ok(())
             }
         }
-        add_claim(
-            &mut self.listeners,
-            host.to_string(),
-            gateway,
-            protocol,
-            None,
-        );
-        Ok(())
     }
 
-    /// Whether the routes of `gateway` may serve this pattern on a listener without hostname. `since`
-    /// is the age of a route in another namespace than the Gateway.
-    pub(super) fn claim_route_host(
-        &mut self,
-        gateway: &ResourceKey,
-        host: Option<&str>,
-        protocol: ListenerProtocol,
-        since: Option<MetaKey<'_>>,
-    ) -> bool {
-        let is_foreign = self
-            .owner(host)
-            .is_some_and(|owner| owner.namespace != gateway.namespace);
-        // A listener with a hostname answers instead.
-        let has_listener =
-            host.is_some_and(|h| self.listener_for(&gateway.namespace, h, protocol).is_some());
-        // The wildcard of another Gateway keeps its names from those who do not own a Gateway.
-        let has_wildcard = since.is_some()
-            && host.is_some_and(|h| {
-                covering_patterns(h)
-                    .filter_map(|pattern| self.routes.get(&Some(pattern)))
-                    .any(|c| !c.is_for_other && c.gateway.namespace != gateway.namespace)
-            });
-        if is_foreign || has_listener || has_wildcard {
+    pub(super) fn claim_ingress_host(&mut self, namespace: &str, host: Option<&str>) {
+        if self.ingress_protocols(namespace, host).0 != Protocols::default() {
+            let users = self.ingresses.entry(host.map(str::to_string)).or_default();
+            users.insert(namespace.to_string());
+        }
+    }
+
+    /// Whether the pattern belongs to the Gateway of the route, or to nobody else so far.
+    pub(super) fn claim_route_host(&mut self, route: &RouteHost<'_>) -> bool {
+        let RouteHost {
+            gateway,
+            namespace,
+            protocol,
+            host,
+            since,
+        } = *route;
+        let owner = self.owner(host);
+        if owner.is_some_and(|owner| owner.namespace != gateway.namespace) {
             return false;
         }
         let host = host.map(str::to_string);
-        add_claim(&mut self.routes, host, gateway, protocol, since);
+        // Where routes of the Gateway answer already, they share the pattern with this one.
+        let is_shared = self
+            .routes
+            .get(&host)
+            .is_some_and(|claim| claim.protocols.has(protocol));
+        let users = self.ingresses.get(&host);
+        if !is_shared && users.is_some_and(|users| users.iter().any(|ns| ns != namespace)) {
+            return false;
+        }
+        self.add_user(protocol, host.as_deref(), namespace);
+        let claim = self.routes.entry(host).or_insert_with(|| RouteClaim {
+            gateway: gateway.clone(),
+            by: namespace.to_string(),
+            has_own: false,
+            protocols: Protocols::default(),
+            https_since: None,
+        });
+        claim.has_own |= namespace == gateway.namespace;
+        if protocol == ListenerProtocol::Https && !claim.protocols.https {
+            let (created, ns, name) = since;
+            claim.https_since = Some([created, ns, name].map(str::to_string));
+        }
+        claim.protocols.add(protocol);
         true
     }
 
@@ -146,124 +176,77 @@ impl HostOwners {
             .insert(namespace.to_string());
     }
 
-    fn is_user(&self, protocol: ListenerProtocol, host: &Option<String>, namespace: &str) -> bool {
-        let users = match protocol {
-            ListenerProtocol::Http => &self.http_users,
-            ListenerProtocol::Https => &self.https_users,
-        };
-        users.get(host).is_some_and(|ns| ns.contains(namespace))
+    /// The claim of routes, unless a listener of another Gateway has the pattern: whoever may only
+    /// create routes for a Gateway of others takes nothing from one with hostnames, even with an
+    /// older route.
+    fn route_claim(&self, host: Option<&str>) -> Option<&RouteClaim> {
+        let claim = self.routes.get(&host.map(str::to_string))?;
+        let is_lasting = claim.has_own
+            || host
+                .and_then(|host| self.listener_owner(host))
+                .is_none_or(|owner| owner.namespace == claim.gateway.namespace);
+        is_lasting.then_some(claim)
     }
 
     /// The Gateway that a pattern belongs to.
     pub(super) fn owner(&self, host: Option<&str>) -> Option<&ResourceKey> {
-        let by_route = self.routes.get(&host.map(str::to_string));
-        by_route
-            .map(|claim| &claim.gateway)
-            .or_else(|| self.listener_owner(host?))
-    }
-
-    /// Like [`Self::owner`] without routes in other namespaces than their Gateway, which only count
-    /// against what is newer.
-    pub(super) fn lasting_owner(&self, host: &str) -> Option<&ResourceKey> {
-        let by_route = self.routes.get(&Some(host.to_string()));
-        match by_route.filter(|claim| !claim.is_for_other) {
+        match self.route_claim(host) {
             Some(claim) => Some(&claim.gateway),
-            None => self.listener_owner(host),
+            None => self.listener_owner(host?),
         }
     }
 
     fn listener_owner(&self, host: &str) -> Option<&ResourceKey> {
-        let claim = covering_patterns(host).find_map(|p| self.listeners.get(&p));
-        claim.map(|claim| &claim.gateway)
+        covering_patterns(host).find_map(|pattern| self.listeners.get(&pattern))
     }
 
-    /// Hostname of the most specific listener of a namespace that answers for `host`, if it has one
-    /// with a hostname.
-    fn listener_for(
-        &self,
-        namespace: &str,
-        host: &str,
-        protocol: ListenerProtocol,
-    ) -> Option<String> {
-        covering_patterns(host).find(|pattern| {
-            self.listeners.get(pattern).is_some_and(|claim| {
-                claim.gateway.namespace == namespace && claim.protocols.has(protocol)
-            })
-        })
+    /// Forget what only matters while claims are made. What routes serve in the end is known later.
+    pub(super) fn finish_claims(&mut self) {
+        self.ingresses.clear();
+        self.http_users.clear();
+        self.https_users.clear();
     }
 
-    /// Hostnames of Gateways in a namespace that no HTTPS listener has a hostname for, so that one
-    /// without hostname answers.
-    pub(super) fn hosts_without_https_listener(&self, namespace: &str) -> Vec<String> {
-        self.listeners
-            .iter()
-            .chain(
-                self.routes
-                    .iter()
-                    .filter_map(|(host, claim)| Some((host.as_ref()?, claim))),
-            )
-            .filter(|(_, claim)| claim.gateway.namespace == namespace)
-            .filter(|(host, _)| {
-                self.listener_for(namespace, host, ListenerProtocol::Https)
-                    .is_none()
-            })
-            .map(|(host, _)| host.clone())
-            .collect()
-    }
-
-    /// Whether requests for `host` belong to the listener of `gateway` with hostname `listener_host`.
-    pub(super) fn belongs_to_listener(
-        &self,
-        gateway: &ResourceKey,
-        listener_host: Option<&str>,
-        host: Option<&str>,
-        protocol: ListenerProtocol,
-    ) -> bool {
-        let namespace = &gateway.namespace;
-        // An older Gateway may have routes for a wildcard that is narrower than the listener.
-        let has_narrower_route = listener_host
-            .zip(host)
-            .is_some_and(|(listener_host, host)| {
-                covering_patterns(host)
-                    .take_while(|pattern| pattern != listener_host)
-                    .filter_map(|pattern| self.routes.get(&Some(pattern)))
-                    .any(|claim| claim.gateway.namespace != *namespace)
-            });
-        !has_narrower_route
-            && self
-                .owner(host)
-                .is_some_and(|owner| owner.namespace == *namespace)
-            && host
-                .and_then(|h| self.listener_for(namespace, h, protocol))
-                .as_deref()
-                == listener_host
-    }
-
-    /// Where an Ingress of `namespace` may route `host`, and the Gateway that owns it otherwise. The
-    /// namespace of the Gateway may do so everywhere, and one with an accepted route for the same
-    /// hostname on the protocols of that route.
+    /// Where an Ingress of `namespace` may route `host`, and the Gateway that owns it otherwise. That
+    /// is everywhere in the namespace of the Gateway or of the first route for this host, and in one
+    /// with another accepted route for the same host on the protocols of that route.
     pub(super) fn ingress_protocols(
         &self,
         namespace: &str,
         host: Option<&str>,
     ) -> (Protocols, Option<&ResourceKey>) {
-        match self.owner(host) {
-            Some(owner) if owner.namespace != namespace => {
-                let host = host.map(str::to_string);
-                let protocols = Protocols {
-                    http: self.is_user(ListenerProtocol::Http, &host, namespace),
-                    https: self.is_user(ListenerProtocol::Https, &host, namespace),
-                };
-                (protocols, Some(owner))
-            }
-            _ => (Protocols::BOTH, None),
-        }
+        let owner = self.owner(host).filter(|o| o.namespace != namespace);
+        let is_first = self.route_claim(host).is_some_and(|c| c.by == namespace);
+        let Some(owner) = owner.filter(|_| !is_first) else {
+            return (Protocols::BOTH, None);
+        };
+        let host = host.map(str::to_string);
+        let is_user = |users: &BTreeMap<Option<String>, HashSet<String>>| {
+            users.get(&host).is_some_and(|ns| ns.contains(namespace))
+        };
+        let protocols = Protocols {
+            http: is_user(&self.http_users),
+            https: is_user(&self.https_users),
+        };
+        (protocols, Some(owner))
     }
 
-    /// Whether an Ingress may choose the certificate of `host`: only for names that nobody else
+    /// Patterns that routes answer for, with the namespace of their Gateway and whether they do so over
+    /// HTTPS.
+    pub(super) fn route_hosts(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.routes.keys().filter_map(|host| {
+            let host = host.as_deref()?;
+            let claim = self.route_claim(Some(host))?;
+            Some((
+                claim.gateway.namespace.as_str(),
+                host,
+                claim.protocols.https,
+            ))
+        })
+    }
+
+    /// Whether an Ingress may bring the certificate for `host`: only for names that nobody else
     /// answers for over HTTPS, or did before this Ingress. `index` is its position by `age`.
-    ///
-    /// This is stricter than for paths, where an accepted route is enough for an exception.
     pub(super) fn check_ingress_cert(
         &self,
         ingress_hosts: &IngressHosts,
@@ -271,137 +254,119 @@ impl HostOwners {
         (index, age): (usize, MetaKey<'_>),
         host: &str,
     ) -> Result<(), CertRefusal> {
-        let by_gateway = |gateway: &ResourceKey| {
-            let name = format!("Gateway {}/{}", gateway.namespace, gateway.name);
-            Err(CertRefusal(name))
-        };
-        if let Some(owner) = self.lasting_owner(host) {
-            return match owner.namespace == namespace {
-                true => Ok(()),
-                false => by_gateway(owner),
-            };
-        }
+        const HTTPS: ListenerProtocol = ListenerProtocol::Https;
         for pattern in covering_patterns(host).map(Some).chain([None]) {
-            if let Some(users) = ingress_hosts.https.get(&pattern) {
-                if users.contains_key(namespace) {
+            let pattern = pattern.as_deref();
+            let listener = pattern.and_then(|p| self.listener_owner(p));
+            let claim = self.route_claim(pattern).filter(|c| c.protocols.https);
+            let gateway = claim.map(|claim| &claim.gateway).or(listener);
+            if let Some(gateway) = gateway {
+                let since = claim.and_then(|claim| claim.https_since.as_ref());
+                let is_newer =
+                    since.is_some_and(|[a, b, c]| age < (a.as_str(), b.as_str(), c.as_str()));
+                if gateway.namespace == namespace {
                     return Ok(());
-                }
-                if let Some((other, _)) = users.iter().find(|(_, first)| **first < index) {
-                    return Err(CertRefusal(format!("an older Ingress in {other}")));
+                } else if !is_newer {
+                    let name = format!("Gateway {}/{}", gateway.namespace, gateway.name);
+                    return Err(CertRefusal(name));
                 }
             }
-            let is_older = |claim: &&Claim| {
-                let since = claim.https_since.as_ref();
-                since.is_none_or(|[a, b, c]| (a.as_str(), b.as_str(), c.as_str()) < age)
-            };
-            let claim = self.routes.get(&pattern).filter(|c| c.protocols.https);
-            let claim = claim.filter(is_older);
-            if let Some(claim) = claim {
-                return match claim.gateway.namespace == namespace {
-                    true => Ok(()),
-                    false => by_gateway(&claim.gateway),
-                };
+            // The default backend serves like a rule without host.
+            let default = ingress_hosts.default_backend.as_ref();
+            let default = default.filter(|_| pattern.is_none());
+            let default = default.map(|(ns, index)| (ns.as_str(), *index));
+            for (first, first_index) in ingress_hosts
+                .first(HTTPS, pattern)
+                .into_iter()
+                .chain(default)
+            {
+                if first == namespace {
+                    return Ok(());
+                } else if first_index < index {
+                    return Err(CertRefusal(format!("an older Ingress in {first}")));
+                }
+                // What is newer changes nothing, so an older one may still follow.
             }
         }
         Ok(())
     }
 
-    /// Tell the router which patterns may answer together for one request. `ingress_hosts` has the
-    /// hostnames of Ingress rules on both protocols, and the namespaces that use them.
+    /// Tell the router which patterns may answer together for one request.
     pub(super) fn scopes(&self, ingress_hosts: &IngressHosts) -> HostScopes {
         let mut ids = ScopeIds::default();
         HostScopes {
-            http: self.scopes_for(ListenerProtocol::Http, &ingress_hosts.http, &mut ids),
-            https: self.scopes_for(ListenerProtocol::Https, &ingress_hosts.https, &mut ids),
+            http: self.scopes_for(ListenerProtocol::Http, ingress_hosts, &mut ids),
+            https: self.scopes_for(ListenerProtocol::Https, ingress_hosts, &mut ids),
         }
     }
 
-    /// Only the listeners of the owner may answer for its patterns: the most specific one on this
-    /// protocol, or those without hostname.
-    fn owned_scope(
-        &self,
-        protocol: ListenerProtocol,
-        host: Option<&str>,
-        owner: &ResourceKey,
-        ids: &mut ScopeIds,
-    ) -> HostScope {
-        let namespace = &owner.namespace;
-        let key = match host.and_then(|h| self.listener_for(namespace, h, protocol)) {
-            Some(listener) => ScopeKey::Listener(protocol, listener),
-            None => ScopeKey::Hostless(namespace.clone()),
-        };
-        HostScope::of_gateway(ids.get(key))
-    }
-
+    /// Requests stay within the routes of the most specific listener, or within the rules of the
+    /// namespace with the oldest one for the pattern.
     fn scopes_for(
         &self,
         protocol: ListenerProtocol,
-        ingress_hosts: &BTreeMap<Option<String>, FirstUse>,
+        ingress_hosts: &IngressHosts,
         ids: &mut ScopeIds,
     ) -> BTreeMap<Option<String>, HostScope> {
-        let users = match protocol {
-            ListenerProtocol::Http => &self.http_users,
-            ListenerProtocol::Https => &self.https_users,
+        let ingress_hosts_here = match protocol {
+            ListenerProtocol::Http => &ingress_hosts.http,
+            ListenerProtocol::Https => &ingress_hosts.https,
         };
-        let mut scopes = BTreeMap::new();
+        // A pattern that is used on one protocol belongs to the same Gateway on the other one.
+        let users = self.http_users.keys().chain(self.https_users.keys());
         let listeners = self.listeners.keys().map(|host| Some(host.as_str()));
-        let routes = self.routes.keys().chain(users.keys()).map(Option::as_deref);
-        for host in listeners.chain(routes) {
-            if let Some(owner) = self.owner(host) {
-                let scope = self.owned_scope(protocol, host, owner, ids);
-                scopes.insert(host.map(str::to_string), scope);
-            }
-        }
-        for (host, namespaces) in ingress_hosts {
-            let scope = match self.owner(host.as_deref()) {
-                Some(owner) => self.owned_scope(protocol, host.as_deref(), owner, ids),
-                None => {
-                    let key = match (host, namespaces.keys().next()) {
-                        (None, _) => ScopeKey::IngressWithoutHost,
-                        (Some(_), Some(ns)) if namespaces.len() == 1 => {
-                            ScopeKey::Ingress(ns.clone())
-                        }
-                        (Some(host), _) => ScopeKey::SharedIngressHost(host.clone()),
-                    };
-                    HostScope::of_ingress(ids.get(key))
+        let claimed = self.routes.keys();
+        let claimed = claimed.filter(|host| self.route_claim(host.as_deref()).is_some());
+        let others = claimed.chain(users);
+        let others = others.chain(ingress_hosts_here.keys());
+        let mut scopes = BTreeMap::new();
+        for host in listeners.chain(others.map(Option::as_deref)) {
+            let scope = match (self.owner(host), ingress_hosts.first(protocol, host)) {
+                (Some(owner), _) => {
+                    let namespace = &owner.namespace;
+                    let mut patterns = host.into_iter().flat_map(covering_patterns);
+                    let listener = patterns.find(|pattern| {
+                        let listener = self.listeners.get(pattern);
+                        listener.is_some_and(|gateway| gateway.namespace == *namespace)
+                    });
+                    HostScope {
+                        id: ids.get(match listener {
+                            Some(listener) => ScopeKey::Listener(listener),
+                            None => ScopeKey::Hostless(namespace.clone()),
+                        }),
+                        default_backend: host.is_none(),
+                    }
                 }
+                (None, Some((namespace, _))) => HostScope {
+                    id: ids.get(match host {
+                        Some(_) => ScopeKey::Ingress(namespace.to_string()),
+                        None => ScopeKey::IngressWithoutHost,
+                    }),
+                    default_backend: host.is_none_or(|h| !ingress_hosts.refused.contains(h)),
+                },
+                (None, None) => continue,
             };
-            scopes.insert(host.clone(), scope);
+            scopes.insert(host.map(str::to_string), scope);
         }
         scopes
     }
 }
 
-fn add_claim<K: Ord>(
-    claims: &mut BTreeMap<K, Claim>,
-    host: K,
-    gateway: &ResourceKey,
-    protocol: ListenerProtocol,
-    since: Option<MetaKey<'_>>,
-) {
-    let claim = claims.entry(host).or_insert_with(|| Claim {
-        gateway: gateway.clone(),
-        is_for_other: since.is_some(),
-        protocols: Protocols::default(),
-        https_since: None,
-    });
-    if protocol == ListenerProtocol::Https && !claim.protocols.https {
-        claim.https_since = since.map(|(a, b, c)| [a, b, c].map(str::to_string));
-    }
-    claim.protocols.add(protocol);
-}
-
 /// Who answers for a name instead of the Ingress that brings a certificate for it.
 pub(super) struct CertRefusal(pub(super) String);
 
-/// Namespaces, and the position by age of the first Ingress of each.
-type FirstUse = BTreeMap<String, usize>;
+/// Namespace and position by age of the first Ingress for each host.
+type FirstUse = BTreeMap<Option<String>, (String, usize)>;
 
 /// Hostnames of used Ingress rules per protocol.
 #[derive(Default)]
 pub(super) struct IngressHosts {
-    http: BTreeMap<Option<String>, FirstUse>,
-    https: BTreeMap<Option<String>, FirstUse>,
+    http: FirstUse,
+    https: FirstUse,
+    /// Hosts of Ingresses beyond the limit, which get a `404` instead of the default backend.
+    pub(super) refused: HashSet<String>,
+    /// The Ingress that answers for all other hosts.
+    pub(super) default_backend: Option<(String, usize)>,
 }
 
 impl IngressHosts {
@@ -417,18 +382,30 @@ impl IngressHosts {
             (protocols.http, &mut self.http),
             (protocols.https, &mut self.https),
         ] {
-            if used {
-                let users = hosts.entry(host.clone()).or_default();
-                users.entry(namespace.to_string()).or_insert(index);
+            if used && !hosts.contains_key(host) {
+                hosts.insert(host.clone(), (namespace.to_string(), index));
             }
         }
     }
 
+    pub(super) fn first(
+        &self,
+        protocol: ListenerProtocol,
+        host: Option<&str>,
+    ) -> Option<(&str, usize)> {
+        let hosts = match protocol {
+            ListenerProtocol::Http => &self.http,
+            ListenerProtocol::Https => &self.https,
+        };
+        let (namespace, index) = hosts.get(&host.map(str::to_string))?;
+        Some((namespace, *index))
+    }
+
     /// Hosts without wildcard that are served over HTTPS, with the first Ingress of each.
     pub(super) fn exact_https(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.https.iter().filter_map(|(host, users)| {
+        self.https.iter().filter_map(|(host, (_, index))| {
             let host = host.as_deref().filter(|h| !h.starts_with("*."))?;
-            Some((host, *users.values().min()?))
+            Some((host, *index))
         })
     }
 }
@@ -449,12 +426,12 @@ pub(super) fn tls_wildcard(host: &str) -> Option<String> {
 
 #[derive(PartialEq, Eq, Hash)]
 enum ScopeKey {
-    Listener(ListenerProtocol, String),
+    /// All listeners with this hostname, which are in one namespace.
+    Listener(String),
     /// Listeners without hostname, of all Gateways in a namespace.
     Hostless(String),
-    /// Hosts that only Ingresses of one namespace use.
+    /// Hosts whose oldest Ingress is in this namespace.
     Ingress(String),
-    SharedIngressHost(String),
     IngressWithoutHost,
 }
 

@@ -6,6 +6,8 @@ mod hosts;
 mod ingress;
 #[cfg(test)]
 mod isolation_tests;
+#[cfg(test)]
+mod property_tests;
 mod routes;
 #[cfg(test)]
 mod tests;
@@ -33,6 +35,7 @@ use http::Method;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -106,6 +109,8 @@ pub(super) struct TranslatorCtx<'a> {
     services: RefCell<HashMap<endpoints::ServiceKey, endpoints::ServiceResult>>,
     /// Routes compiled so far, by namespace.
     routes_used: RefCell<HashMap<String, usize>>,
+    /// Hosts kept of Ingresses beyond the limit, by namespace.
+    refused_hosts: RefCell<HashMap<String, usize>>,
     issues: RefCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
@@ -130,9 +135,23 @@ impl TranslatorCtx<'_> {
 
     /// Count `routes` against the limit of the namespace, unless they exceed it.
     pub(super) fn charge(&self, namespace: &str, routes: usize) -> bool {
-        let mut used = self.routes_used.borrow_mut();
+        self.charge_to(&self.routes_used, namespace, routes)
+    }
+
+    /// The same for hosts of Ingresses that do not fit, which have as much room again.
+    pub(super) fn charge_refused_hosts(&self, namespace: &str, hosts: usize) -> bool {
+        self.charge_to(&self.refused_hosts, namespace, hosts)
+    }
+
+    fn charge_to(
+        &self,
+        used: &RefCell<HashMap<String, usize>>,
+        namespace: &str,
+        amount: usize,
+    ) -> bool {
+        let mut used = used.borrow_mut();
         let used = used.entry(namespace.to_string()).or_default();
-        let total = used.saturating_add(routes);
+        let total = used.saturating_add(amount);
         if total > self.ctrl.max_namespace_routes {
             return false;
         }
@@ -202,11 +221,10 @@ pub(super) fn endpoint_routes(ep: &EndpointConfig) -> usize {
 }
 
 #[derive(Default)]
-pub(super) struct TranslatorAcc {
-    pub(super) endpoints: Vec<EndpointConfig>,
+pub(super) struct TranslatorAcc<'a> {
+    matches: Vec<routes::StagedMatch<'a>>,
     pub(super) default_backend: Option<BackendConfig>,
     pub(super) default_status: Option<u16>,
-    pub(super) seen_routes: HashSet<RouteConflictKey>,
     certs: CertTable,
     unnamed_listener_certs: gateway::UnnamedListenerCerts,
     pub(super) status_patches: Vec<StatusPatch>,
@@ -252,6 +270,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         slices_by_svc,
         services: RefCell::default(),
         routes_used: RefCell::default(),
+        refused_hosts: RefCell::default(),
         issues: RefCell::default(),
     };
     let mut acc = TranslatorAcc::default();
@@ -288,7 +307,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         set_response_headers: HashMap::new(),
         remove_response_headers: Vec::new(),
         default_backend: acc.default_backend,
-        endpoints: acc.endpoints,
+        endpoints: routes::select_matches(&ctx, acc.matches),
         l4: Default::default(),
         default_status: acc.default_status,
         host_scopes: Some(host_scopes),
@@ -296,7 +315,9 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
 
     TranslatedState {
         config,
-        tls_certs: acc.certs.finish(acc.ingress_hosts.exact_https()),
+        tls_certs: acc
+            .certs
+            .finish(acc.ingress_hosts.exact_https(), &acc.owners),
         status_patches: acc.status_patches,
         issues: ctx
             .issues
