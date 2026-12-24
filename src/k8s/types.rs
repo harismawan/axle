@@ -158,7 +158,7 @@ pub struct Service {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSpec {
-    #[serde(default)]
+    #[serde(default, rename = "clusterIP")]
     pub cluster_ip: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ports: Vec<ServicePort>,
@@ -883,6 +883,13 @@ mod tests {
             serde_json::from_str(r#"{"metadata": null, "items": null}"#)
                 .expect("KubeList with null items must decode");
         assert!(empty_list.items.is_empty());
+
+        let service: Service = serde_json::from_str(r#"{"spec": {"clusterIP": "10.96.0.10"}}"#)
+            .expect("Service must decode");
+        assert_eq!(
+            service.spec.unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.10")
+        );
 
         let secret: Secret = serde_json::from_str(r#"{"metadata": {"name": "s"}, "data": null}"#)
             .expect("Secret with null data must decode");
