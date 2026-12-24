@@ -2,7 +2,7 @@ use crate::sharded_map::FastShardedMap;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default latency histogram upper bounds in seconds (1ms .. 1s).
@@ -135,60 +135,79 @@ impl AlignedBuckets {
     }
 }
 
-#[repr(align(64))]
-struct ShardedSum(AtomicU64);
+/// Counters of one route or backend: per shard a line of [`SUM`] and status classes, and then the
+/// latency buckets, all cache-line aligned so that shards never share a line.
+///
+/// Allocated by the first request. A route has several KiB of them, and most routes of a large
+/// configuration never see a request.
+struct ShardedCounters {
+    lines_per_shard: usize,
+    lines: OnceLock<Box<[BucketLine]>>,
+}
 
-/// Lock-free, cache-line sharded latency histogram for upstream backend calls.
-/// Uses a single contiguous cache-line-aligned `Box<[BucketLine]>` across all `NUM_SHARDS`
-/// (1 heap allocation instead of `NUM_SHARDS` separate allocations) while preserving full
-/// 64-byte false-sharing isolation between shards.
+/// Position of the latency sum in the first line of a shard, after the five status classes.
+const SUM: usize = 5;
+
+impl ShardedCounters {
+    fn new(num_buckets: usize) -> Self {
+        Self {
+            lines_per_shard: 1 + num_buckets.div_ceil(8).max(1),
+            lines: OnceLock::new(),
+        }
+    }
+
+    /// The lines of one shard.
+    #[inline]
+    fn shard(&self, shard: usize) -> &[BucketLine] {
+        let lines = self.lines.get_or_init(|| {
+            let total = self.lines_per_shard * NUM_SHARDS;
+            (0..total).map(|_| BucketLine::zeroed()).collect()
+        });
+        &lines[shard * self.lines_per_shard..][..self.lines_per_shard]
+    }
+
+    /// Totals of the first line, and of each bucket.
+    fn totals(&self, num_buckets: usize) -> ([u64; 8], Vec<u64>) {
+        let mut head = [0u64; 8];
+        let mut buckets = vec![0u64; num_buckets];
+        let lines = self.lines.get().map_or(&[][..], |lines| lines);
+        for shard in lines.chunks_exact(self.lines_per_shard) {
+            for (total, counter) in head.iter_mut().zip(&shard[0].0) {
+                *total += counter.load(Ordering::Relaxed);
+            }
+            for (i, total) in buckets.iter_mut().enumerate() {
+                *total += shard[1 + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
+            }
+        }
+        (head, buckets)
+    }
+}
+
+/// Lock-free, sharded latency histogram for upstream backend calls.
 pub struct BackendMetrics {
     bounds_us: Arc<[u64]>,
-    lines_per_shard: usize,
-    sums_us: [ShardedSum; NUM_SHARDS],
-    bucket_lines: Box<[BucketLine]>,
+    counters: ShardedCounters,
 }
 
 impl BackendMetrics {
     fn new(bounds_us: Arc<[u64]>) -> Self {
-        let num_buckets = bounds_us.len() + 1;
-        let lines_per_shard = num_buckets.div_ceil(8).max(1);
-        let total_lines = lines_per_shard * NUM_SHARDS;
-        let mut v = Vec::with_capacity(total_lines);
-        for _ in 0..total_lines {
-            v.push(BucketLine::zeroed());
-        }
         Self {
+            counters: ShardedCounters::new(bounds_us.len() + 1),
             bounds_us,
-            lines_per_shard,
-            sums_us: std::array::from_fn(|_| ShardedSum(AtomicU64::new(0))),
-            bucket_lines: v.into_boxed_slice(),
         }
     }
 
     #[inline]
     pub fn record(&self, elapsed_us: u64) {
-        let shard = current_shard();
-        self.sums_us[shard]
-            .0
-            .fetch_add(elapsed_us, Ordering::Relaxed);
+        let shard = self.counters.shard(current_shard());
+        shard[0].0[SUM].fetch_add(elapsed_us, Ordering::Relaxed);
         let idx = bucket_index_us(&self.bounds_us, elapsed_us);
-        let line_idx = shard * self.lines_per_shard + (idx >> 3);
-        self.bucket_lines[line_idx].0[idx & 7].fetch_add(1, Ordering::Relaxed);
+        shard[1 + (idx >> 3)].0[idx & 7].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> (u64, Vec<u64>) {
-        let num_buckets = self.bounds_us.len() + 1;
-        let mut sum_us = 0u64;
-        let mut counts = vec![0u64; num_buckets];
-        for shard in 0..NUM_SHARDS {
-            sum_us += self.sums_us[shard].0.load(Ordering::Relaxed);
-            let base = shard * self.lines_per_shard;
-            for (i, c) in counts.iter_mut().enumerate() {
-                *c += self.bucket_lines[base + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
-            }
-        }
-        (sum_us, counts)
+        let (head, buckets) = self.counters.totals(self.bounds_us.len() + 1);
+        (head[SUM], buckets)
     }
 }
 
@@ -309,42 +328,17 @@ fn write_prometheus_histogram(
     }
 }
 
-#[repr(align(64))]
-struct EndpointShard {
-    statuses: StatusClassCounters,
-    latency_sum_us: AtomicU64,
-}
-
-impl EndpointShard {
-    fn new() -> Self {
-        Self {
-            statuses: StatusClassCounters::new(),
-            latency_sum_us: AtomicU64::new(0),
-        }
-    }
-}
-
 pub struct EndpointMetrics {
     num_buckets: usize,
-    lines_per_shard: usize,
-    shards: [EndpointShard; NUM_SHARDS],
-    bucket_lines: Box<[BucketLine]>,
+    counters: ShardedCounters,
 }
 
 impl EndpointMetrics {
     pub fn new_with_buckets(num_bounds: usize) -> Self {
         let num_buckets = num_bounds + 1;
-        let lines_per_shard = num_buckets.div_ceil(8).max(1);
-        let total_lines = lines_per_shard * NUM_SHARDS;
-        let mut v = Vec::with_capacity(total_lines);
-        for _ in 0..total_lines {
-            v.push(BucketLine::zeroed());
-        }
         Self {
             num_buckets,
-            lines_per_shard,
-            shards: std::array::from_fn(|_| EndpointShard::new()),
-            bucket_lines: v.into_boxed_slice(),
+            counters: ShardedCounters::new(num_buckets),
         }
     }
 
@@ -360,26 +354,21 @@ impl EndpointMetrics {
         elapsed_us: u64,
         bucket: usize,
     ) {
-        let s = &self.shards[shard_idx];
-        s.statuses.record(status);
-        s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
-        let line_idx = shard_idx * self.lines_per_shard + (bucket >> 3);
-        self.bucket_lines[line_idx].0[bucket & 7].fetch_add(1, Ordering::Relaxed);
+        let shard = self.counters.shard(shard_idx);
+        let class = match status {
+            100..=499 => usize::from(status / 100) - 1,
+            _ => 4,
+        };
+        shard[0].0[class].fetch_add(1, Ordering::Relaxed);
+        shard[0].0[SUM].fetch_add(elapsed_us, Ordering::Relaxed);
+        shard[1 + (bucket >> 3)].0[bucket & 7].fetch_add(1, Ordering::Relaxed);
     }
 
     fn totals(&self) -> ([u64; 5], u64, Vec<u64>) {
-        let mut status_totals = [0u64; 5];
-        let mut lat = 0u64;
-        let mut buckets = vec![0u64; self.num_buckets];
-        for (shard_idx, s) in self.shards.iter().enumerate() {
-            s.statuses.add_into(&mut status_totals);
-            lat += s.latency_sum_us.load(Ordering::Relaxed);
-            let base = shard_idx * self.lines_per_shard;
-            for (i, b) in buckets.iter_mut().enumerate() {
-                *b += self.bucket_lines[base + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
-            }
-        }
-        (status_totals, lat, buckets)
+        let (head, buckets) = self.counters.totals(self.num_buckets);
+        let mut classes = [0u64; 5];
+        classes.copy_from_slice(&head[..SUM]);
+        (classes, head[SUM], buckets)
     }
 }
 
@@ -1697,6 +1686,9 @@ mod tests {
         let m = Metrics::with_latency_buckets(&[0.01, 0.1]);
         let ep = m.register_endpoint("GET", "/v1/items");
         let b0 = m.register_backend("GET", "/v1/items", 0);
+
+        assert!(ep.counters.lines.get().is_none(), "nothing allocated yet");
+        assert_eq!(b0.snapshot(), (0, vec![0; 3]));
 
         // 5ms (<= 0.01) and 50ms (<= 0.1)
         m.record_response(200, 5_000, Some(&ep));

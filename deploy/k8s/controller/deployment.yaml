@@ -58,6 +58,9 @@ spec:
             - --http-listen=0.0.0.0:8080
             - --admin-listen=0.0.0.0:9090
             - --https-redirect
+            # Ports of the Service below. Gateway listeners on other ports are not reachable from outside.
+            - --gateway-http-ports=80
+            - --gateway-https-ports=443
             - --controller-name=axle.io/gateway-controller
             - --ingress-class=axle
             - --log-format=json

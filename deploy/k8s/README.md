@@ -43,6 +43,7 @@ Key flags (run `axle kube --help` for the complete list):
 - `--controller-name` / `--ingress-class`: Match `GatewayClass.spec.controllerName` (`axle.io/gateway-controller`) and `IngressClass.metadata.name` (`axle`).
 - `--namespace <NS>`: Restrict watching to a single namespace (defaults to cluster-wide).
 - `--gateway-http-ports <PORT,...>` / `--gateway-https-ports <PORT,...>`: Ports outside of the pod that reach the plain-HTTP and the HTTPS listener. Only `Gateway` listeners on these ports are programmed. See [Gateway listener ports](#gateway-listener-ports).
+- `--gateway-namespaces <NS,...>`: Namespaces whose Gateways are used (default all). Whoever may create or edit a Gateway there is trusted with all hostnames, so set this in clusters that several teams share. See [Who owns a hostname](#who-owns-a-hostname).
 - `--allow-ingress-on-gateway-hosts`: Let Ingresses of any namespace add paths and certificates to hostnames that belong to a Gateway (off by default). See [Who owns a hostname](#who-owns-a-hostname).
 - `--default-backend-ingress <NS/NAME>`: The Ingress whose `spec.defaultBackend` answers unmatched requests for all hosts.
 - `--max-namespace-bytes <SIZE>` (default `32Mi`) / `--max-namespace-routes <N>` (default `2000`): What the objects of one namespace may occupy. See [Limits](#limits).
@@ -108,31 +109,47 @@ Or attach standard Kubernetes `Ingress` resources with `spec.ingressClassName: a
 
 ### Who owns a hostname
 
-All Gateways and Ingresses share the same listeners of Axle, so these rules decide which namespace may serve a hostname. What they refuse is logged once per object as `Kubernetes object is not fully used`, with the reason.
+All Gateways and Ingresses share the same listeners of Axle, so these rules decide which namespace may serve a hostname. The narrowest pattern decides, and HTTP and HTTPS are looked at separately unless stated otherwise. What is refused is logged once per object as `Kubernetes object is not fully used`, with the reason.
+
+> **Whoever may create or edit a Gateway is trusted with all hostnames.** Kubernetes does not record when a hostname was added to an object, so an old Gateway can claim any name later, and a name is free while its Gateway is recreated. In a cluster with namespaces that do not trust each other, set `--gateway-namespaces` to those that may have Gateways. Gateways elsewhere then report `Accepted: False` with reason `NamespaceNotAllowed`.
 
 **Gateways**
 
-- A listener owns its `hostname`, including everything under a wildcard. If a listener of another namespace names a hostname that an older Gateway owns already, or one under its wildcard, it gets `Accepted: False` and `Conflicted: True` with reason `HostnameConflict`. A wider hostname than that of an older Gateway is fine, but does not include the narrower one.
-- A listener without `hostname` does not own all hostnames, but those of the routes attached to it. A route without `hostnames` on such a listener owns the requests for hostnames that nothing else uses. If Gateways of several namespaces have routes for the same hostname, the oldest Gateway gets it, and the others see `NoMatchingListenerHostname`.
-- A request is only matched against the routes of the most specific listener for its hostname, HTTP and HTTPS separately, and gets a `404` if none of them matches. It does not fall through to a wildcard listener or one without hostname. A route therefore does not attach with a hostname that belongs to a more specific listener.
-- If a Gateway has a listener for a hostname on only one of HTTP and HTTPS, no other namespace can serve it on the other one.
+- A listener owns its `hostname`, including all names under a wildcard. If an older Gateway in another namespace owns the hostname already, the listener gets `Accepted: False` and `Conflicted: True` with reason `HostnameConflict`. A wider hostname than one of an older Gateway is fine, but does not include the narrower one.
+- A listener without `hostname` owns exactly the hostnames of the valid routes attached to it. A wildcard there does not cover names that others use, and a route without `hostnames` only gets requests for names that nothing else uses. Routes in the namespace of the Gateway count with the age of the Gateway. Routes in other namespaces come after the listeners and own routes of all Gateways.
+- A request is only matched against the routes of the most specific listener for its hostname, and gets a `404` if none of them matches. It does not fall through to a wildcard listener or one without hostname.
+- Routes that a listener takes from several namespaces share its hostnames, as the Gateway API defines: the longest path wins, then the older route.
+- If a Gateway owns a hostname on only one of HTTP and HTTPS, no other namespace can serve it on the other one, as this would be enough to get a certificate for it.
 
 **Ingresses**
 
-- Gateways come first, no matter which object is older. Ingress rules and `spec.tls` hosts are refused for hostnames that a Gateway owns, including paths for ACME HTTP-01 challenges. If all rules of an Ingress are refused, it has no address in its status.
-- Exceptions are Ingresses in the namespace of the Gateway, and rules (not certificates, unless the Gateway has no HTTPS listener for the hostname) in a namespace that has an accepted route for exactly the same hostname. This lets cert-manager solve HTTP-01 challenges with an Ingress in these namespaces.
-- `--allow-ingress-on-gateway-hosts` turns this off. Then an Ingress of any namespace can take single paths and the certificate of a Gateway hostname.
-- Ingresses of different namespaces can share a host, as Kubernetes does not forbid it. Their paths are merged, the longest matching path wins, and for the same path the oldest Ingress does. For the certificate of a host, the oldest Ingress that names it in `spec.tls` wins, and an exact name wins over a wildcard. The first certificate of a listener or `spec.tls` entry without hostname, those of Gateways first, is also used for names without any certificate. **An Ingress of any namespace can therefore add a path to the host of another one, or replace a wildcard certificate for one host.** Use an admission policy to limit which hosts a namespace may use, or a Gateway.
+- Ingress rules are refused for hostnames that a Gateway owns, including paths for ACME HTTP-01 challenges. If all rules of an Ingress are refused, it has no address in its status.
+- Exceptions are Ingresses in the namespace of the Gateway, and in a namespace with an accepted route for exactly the same hostname, there on the protocols of this route. This lets cert-manager solve HTTP-01 challenges with an Ingress.
+- Between an Ingress and a route on a listener without `hostname`, where the route is not in the namespace of its Gateway, the older object keeps a hostname that both name. A wildcard of such a route does not take names from an older Ingress with a wider wildcard either.
+- `--allow-ingress-on-gateway-hosts` turns all this off. Then an Ingress of any namespace can take single paths and the certificate of a Gateway hostname.
+- Ingresses of different namespaces can share a host, as Kubernetes does not forbid it. Their paths are merged, the longest matching path wins, and for the same path the oldest Ingress does. **An Ingress of any namespace can therefore add a path to the host of another one, or serve a single host under its wildcard.** Use an admission policy to limit which hosts a namespace may use, or a Gateway.
 - A request for a host that has rules is not matched against rules without `host`, nor against a wildcard host, unless all rules for both hosts are from the same namespace. Rules without `host` answer for hosts that nothing else uses.
 - `spec.defaultBackend` answers unmatched requests for the hosts in the rules of the same Ingress. Only the Ingress that `--default-backend-ingress` names answers for all hosts, except for those of Gateways. If its Service has no ready endpoints, the answer is `503`.
 
-To keep a hostname safe, give listeners a `hostname` and limit `allowedRoutes`, and grant the creation of Gateways only to those who may claim hostnames.
+**Certificates**
+
+- The certificate for a hostname comes from whoever serves it: the listener, or else `spec.tls` of the Ingresses in the namespace of its oldest rule, by `hosts` or by the names in the certificate.
+- `spec.tls` for other names is only used if no Gateway serves them, and no older Ingress of another namespace has a rule for them. This still allows one Ingress with a wildcard certificate for the hosts of all namespaces, if it is older than theirs.
+- The first certificate of a listener or `spec.tls` entry without hostname, those of Gateways first, is also used for names without any certificate.
+
+**What a namespace without Gateways can take from others.** One that can only create Ingresses, HTTPRoutes, Services and Secrets cannot take requests or certificates that Axle serves for older objects of others, except:
+
+- paths of a host that both use in Ingresses, or names under the wildcard, or the missing `host`, of an Ingress
+- names under the wildcard, or the missing `hostnames`, of a route on a listener without `hostname`
+- paths of a hostname on a listener that takes routes from both namespaces
+
+An older object that is edited later counts as older. To keep a hostname safe in any case, give listeners a `hostname`, and limit `allowedRoutes`.
 
 ### Gateway listener ports
 
 Axle has one plain-HTTP and one HTTPS listener, and does not know which ports of a `Service` lead there. A `Gateway` listener on any other port gets `Accepted: False` with reason `PortUnavailable`, since it would otherwise be served on the public port.
 
-- By default, HTTP listeners may use port 80 or the port of the HTTP listener of Axle, and HTTPS listeners 443 or the port of `--listen`. That fits the manifests here (`80 -> 8080`, `443 -> 8443`) and running without a `Service`.
+- By default, HTTP listeners may use port 80 or the port of the HTTP listener of Axle, and HTTPS listeners 443 or the port of `--listen`. This suits running without a `Service`. The manifests here only allow 80 and 443, as 8080 and 8443 are likely to be meant for internal listeners.
 - A Gateway that uses both ports of a protocol gets only 80 or 443, because Axle cannot tell requests to them apart.
 - With another mapping, such as a `Service` port 8888 or a `NodePort`, list all ports that lead to Axle: `--gateway-http-ports=80,8888`. This replaces the defaults, and listeners on all these ports are served on all of them.
 
