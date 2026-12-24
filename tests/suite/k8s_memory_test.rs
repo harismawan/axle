@@ -1186,6 +1186,40 @@ fn pairs(c: &mut Cases) {
             make: Box::new(make),
         });
     }
+    // As much as possible of everything that is kept for each route, and Secrets for the rest.
+    c.together(
+        &[
+            "IngressRule.host",
+            "HttpIngressPath.path",
+            "axle.io/add-prefix",
+            "Secret.data",
+        ],
+        |limits| {
+            let mut objects: Objects = (0..limits.routes)
+                .map(|i| {
+                    let mut ingress = Ingress.object(i, 1);
+                    ingress["spec"]["rules"][0]["host"] = json!(hostname(i, 250));
+                    each(&mut ingress, PATHS, |_, p| {
+                        p["path"] = json!(format!("/{}", text(i, 1000)));
+                    });
+                    annotate(
+                        &mut ingress,
+                        "axle.io/add-prefix",
+                        format!("/{}", text(1, 1000)),
+                    );
+                    annotate(&mut ingress, "axle.io/rate-limit-rps", "10".into());
+                    (Ingress, ingress)
+                })
+                .collect();
+            let names: Vec<String> = (0..240).map(|i| hostname(i, 250)).collect();
+            objects.extend(fill(limits, Secret, |i| {
+                let mut secret = Secret.object(i, 1);
+                secret["data"] = certificate(&names, 1)["data"].take();
+                secret
+            }));
+            objects
+        },
+    );
     // Names of certificates, and hosts that are served with them.
     c.together(&["Secret.data", "IngressSpec.tls"], |limits| {
         let mut objects = Vec::new();
@@ -1391,6 +1425,8 @@ struct Measured {
     /// Peaks in MiB: after the first load, with a second configuration next to the first one, and after
     /// all objects were read again.
     peaks: [f64; 3],
+    /// What it holds after that.
+    kept: f64,
     log: String,
     routes: usize,
 }
@@ -1518,7 +1554,15 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
     });
     std::fs::write(&kubeconfig, config.to_string()).map_err(|e| e.to_string())?;
     let (http_port, admin_port) = (free_port(), free_port());
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_axle"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axle"));
+    if traffic == Traffic::None {
+        // Give back what is freed at once, to see what is kept.
+        command
+            .env("MIMALLOC_PURGE_DELAY", "0")
+            .env("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+            .env("MIMALLOC_ABANDONED_PAGE_PURGE", "1");
+    }
+    let child = command
         .args(["kube", "--no-leader-election", "--log-level=warn", "--tls"])
         .args(["--listen=127.0.0.1:0", "--allow-loopback-endpoints"])
         .arg(format!("--http-listen=127.0.0.1:{http_port}"))
@@ -1527,20 +1571,24 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
         .arg(format!("--kubeconfig={}", kubeconfig.display()))
         .arg(format!("--max-namespace-bytes={}", limits.bytes))
         .arg(format!("--max-namespace-routes={}", limits.routes))
-        // The counters of a route have a part for each thread, up to this many.
-        .env("TOKIO_WORKER_THREADS", "16")
+        // The counters of a route have a part for each thread, up to 16.
+        .env(
+            "TOKIO_WORKER_THREADS",
+            if traffic == Traffic::None { "2" } else { "16" },
+        )
         .stdout(std::fs::File::create(&log).map_err(|e| e.to_string())?)
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
     let child = Child(child, [kubeconfig, log]);
     let status = format!("/proc/{}/status", child.0.id());
-    let peak = || {
+    let memory = |field: &str| {
         let status = std::fs::read_to_string(&status).map_err(|_| "the process ended")?;
-        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+        let line = status.lines().find_map(|l| l.strip_prefix(field));
         let kib: f64 = line.unwrap().trim_end_matches("kB").trim().parse().unwrap();
         Ok::<f64, String>(kib / 1024.0)
     };
+    let peak = || memory("VmHWM:");
     api.observe(1).await?;
     let mut scrapes = tokio::task::JoinSet::new();
     let mut waiting = Vec::new();
@@ -1567,7 +1615,10 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(is_enough(), "requests do not reach the backend");
+        if !is_enough() {
+            let arrived = arrived.load(Ordering::Relaxed);
+            return Err(format!("only {arrived} requests reached the backend"));
+        }
         for _ in 0..2 {
             scrapes.spawn(async move { while scrape(admin_port).await.is_ok() {} });
         }
@@ -1590,19 +1641,39 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
     }
     api.observe(3).await?;
     let third = peak()?;
+    // Until the allocator has given back what was only needed for a moment.
+    let mut kept = memory("RssAnon:")?;
+    if traffic == Traffic::None {
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let now = memory("RssAnon:")?;
+            if now > kept - 0.2 {
+                break;
+            }
+            kept = now;
+        }
+    }
     let routes = match traffic {
         Traffic::None => 0,
         _ => scrape(admin_port).await.map_err(|e| e.to_string())?,
     };
     Ok(Measured {
         peaks: [first, second, third],
+        kept,
         log: std::fs::read_to_string(&child.1[1]).map_err(|e| e.to_string())?,
         routes,
     })
 }
 
-/// Measure all cases, `slots` at a time. Returns the peaks with their names, the highest first.
-async fn measure_all(limits: Limits, traffic: Traffic, slots: usize) -> Vec<([f64; 3], String)> {
+/// Measure all cases, `slots` at a time. A case can have more `attempts`, because what the allocator does
+/// not give back differs, and only adds to what is really kept.
+async fn check_all(
+    limits: Limits,
+    traffic: Traffic,
+    slots: usize,
+    attempts: usize,
+    is_allowed: impl Fn(&Measured) -> bool + Copy + Send + 'static,
+) {
     let filter = std::env::var("AXLE_MEMORY_FILTER").unwrap_or_default();
     let slots = Arc::new(Semaphore::new(slots));
     let mut running = tokio::task::JoinSet::new();
@@ -1613,48 +1684,54 @@ async fn measure_all(limits: Limits, traffic: Traffic, slots: usize) -> Vec<([f6
             let _slot = slots.acquire_owned().await.unwrap();
             let make = case.make;
             let objects = tokio::task::spawn_blocking(move || make(limits)).await;
-            let start = Instant::now();
-            let measured = measure(limits, objects.unwrap(), traffic).await;
-            let measured = measured.unwrap_or_else(|e| panic!("{}: {e}", case.name));
-            let name = format!("{} ({:.0?})", case.name, start.elapsed());
-            let [first, second, third] = measured.peaks;
-            println!("{third:6.0} MiB (load {first:.0}, reload {second:.0})  {name}");
-            (measured.peaks, name)
+            let objects = objects.unwrap();
+            for _ in 0..attempts {
+                let start = Instant::now();
+                let measured = measure(limits, objects.clone(), traffic).await;
+                let name = format!("{} ({:.0?})", case.name, start.elapsed());
+                match &measured {
+                    Ok(measured) => {
+                        let ([first, second, third], kept) = (measured.peaks, measured.kept);
+                        let peaks = format!("{third:.0} MiB (load {first:.0}, reload {second:.0})");
+                        println!("{peaks}, {kept:.1} kept  {name}");
+                    }
+                    Err(reason) => println!("FAILED {name}: {reason}"),
+                }
+                if measured.is_ok_and(|measured| is_allowed(&measured)) {
+                    return None;
+                }
+            }
+            Some(case.name)
         });
     }
-    let mut results = Vec::new();
+    let mut over = Vec::new();
     while let Some(result) = running.join_next().await {
-        results.push(result.unwrap());
+        over.extend(result.unwrap());
     }
-    results.sort_by(|(a, _), (b, _)| b[2].total_cmp(&a[2]));
-    results
+    assert!(over.is_empty(), "failed or too much: {over:#?}");
 }
 
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
-/// With small limits, so that it is fast. The memory for each byte and route that a namespace may have
-/// is about the same as with the usual ones.
+/// With small limits, so that it is fast. What only matters for a moment, such as buffers for reading, is
+/// as large as usual then, so this is about what is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_field_takes_about_what_it_is_charged_for() {
-    const SHARE: usize = 16;
-    let limits = DEFAULT.divided_by(SHARE);
+    let limits = DEFAULT.divided_by(16);
     let idle = measure(limits, Vec::new(), Traffic::None)
         .await
         .unwrap()
-        .peaks[2];
-    let results = measure_all(limits, Traffic::None, 2 * cores().min(8)).await;
-    println!("idle {idle:.0} MiB");
-    let over = results
-        .iter()
-        .filter(|(peaks, _)| peaks[2] - idle > MAX_SMALL_MIB);
-    let over: Vec<&String> = over.map(|(_, name)| name).collect();
-    assert!(over.is_empty(), "more than {MAX_SMALL_MIB} MiB: {over:#?}");
+        .kept;
+    println!("idle {idle:.1} MiB");
+    let max = idle + MAX_KEPT_MIB;
+    let slots = 2 * cores().min(8);
+    check_all(limits, Traffic::None, slots, 6, move |m| m.kept <= max).await;
 }
 
-/// What a namespace may take on top of an idle process in the test with small limits.
-const MAX_SMALL_MIB: f64 = 40.0;
+/// For 2 MiB of objects, 1 MiB of settings and 312 routes.
+const MAX_KEPT_MIB: f64 = 29.0;
 
 /// Takes about ten minutes. For the numbers in `deploy/k8s/README.md`:
 /// `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`
@@ -1667,10 +1744,8 @@ async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest(
         .unwrap()
         .peaks[2];
     println!("idle {idle:.0} MiB");
-    let results = measure_all(DEFAULT, Traffic::WaitingAndScrapes(1000), 4).await;
-    let over = results.iter().filter(|(peaks, _)| peaks[2] > MANIFEST_MIB);
-    let over: Vec<&String> = over.map(|(_, name)| name).collect();
-    assert!(over.is_empty(), "more than {MANIFEST_MIB} MiB: {over:#?}");
+    let traffic = Traffic::WaitingAndScrapes(1000);
+    check_all(DEFAULT, traffic, 4, 1, |m| m.peaks[2] <= MANIFEST_MIB).await;
 }
 
 /// Objects as they are usual, of which a large namespace has many.
