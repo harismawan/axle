@@ -435,7 +435,8 @@ async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
 
     // Wait until controller reconciles endpoints & TLS secret
     for _ in 0..80 {
-        if !handles.state_holder.load().config.endpoints.is_empty()
+        if handles.state_holder.load().metrics.is_ready()
+            && !handles.state_holder.load().config.endpoints.is_empty()
             && !api.status_patches().is_empty()
         {
             break;
@@ -745,7 +746,8 @@ async fn k8s_gateway_api_httproute_weights_filters_referencegrant_and_410_relist
     let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
 
     for _ in 0..80 {
-        if !handles.state_holder.load().config.endpoints.is_empty()
+        if handles.state_holder.load().metrics.is_ready()
+            && !handles.state_holder.load().config.endpoints.is_empty()
             && api.status_patches().len() >= 3
         {
             break;
@@ -1553,7 +1555,8 @@ async fn k8s_gateway_fase3_header_query_matching_request_mirror_and_grpcroute() 
     let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
 
     for _ in 0..80 {
-        if handles.state_holder.load().config.endpoints.len() >= 6
+        if handles.state_holder.load().metrics.is_ready()
+            && handles.state_holder.load().config.endpoints.len() >= 6
             && api.status_patches().len() >= 4
         {
             break;
@@ -2374,13 +2377,15 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
         })
         .await;
     };
-    // How often the changes of the busy namespace are used.
-    next_state().await;
-    let start = std::time::Instant::now();
-    for _ in 0..3 {
+    // How often the changes of the busy namespace are used, once its pauses have reached their full length.
+    for _ in 0..5 {
         next_state().await;
     }
-    let interval = start.elapsed() / 3;
+    let start = std::time::Instant::now();
+    for _ in 0..2 {
+        next_state().await;
+    }
+    let interval = start.elapsed() / 2;
 
     let mut slowest = Duration::ZERO;
     for address in 1..=4 {

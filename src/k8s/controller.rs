@@ -714,17 +714,24 @@ impl Changes {
 }
 
 /// Keeps a namespace that changes its objects without pause from occupying the CPU with reconciles.
-/// Its changes have to wait, but not those of others.
+/// Its changes have to wait longer each time, but not those of others.
 struct ReconcilePace {
     max_pause: Duration,
-    paused: HashMap<String, Instant>,
+    quiet_time: Duration,
+    paused: HashMap<String, Paused>,
     not_before: Instant,
+}
+
+struct Paused {
+    until: Instant,
+    pause: Duration,
 }
 
 impl Default for ReconcilePace {
     fn default() -> Self {
         Self {
             max_pause: Duration::from_secs(5),
+            quiet_time: Duration::from_secs(10),
             paused: HashMap::new(),
             not_before: Instant::now(),
         }
@@ -734,8 +741,9 @@ impl Default for ReconcilePace {
 impl ReconcilePace {
     /// Reconciles for one namespace take at most one part in this many of the time.
     const PAUSE_FACTOR: u32 = 4;
-    /// The longest pause for a namespace that did not cause the last reconciles.
-    const MAX_SHARED_PAUSE: Duration = Duration::from_millis(250);
+    /// The longest pause for a namespace that did not cause the last reconciles. It doubles with each one
+    /// that has changes of this namespace, so that a rollout is not taken for a busy namespace at once.
+    const FIRST_PAUSE: Duration = Duration::from_millis(250);
 
     /// Wait until there are changes, and it is time to reconcile them. Returns their namespaces.
     async fn wait(&mut self, changes: &Changes, debounce: Duration) -> HashSet<String> {
@@ -765,18 +773,25 @@ impl ReconcilePace {
     fn start(&self, pending: &PendingChanges, debounce: Duration) -> Option<Instant> {
         let since = pending.since?;
         let namespaces = pending.namespaces.iter();
-        let allowed = namespaces.map(|ns| self.paused.get(ns).copied().unwrap_or(since));
+        let allowed = namespaces.map(|ns| self.paused.get(ns).map_or(since, |paused| paused.until));
         Some(allowed.min()?.max(since + debounce).max(self.not_before))
     }
 
     fn finished(&mut self, started: Instant, namespaces: HashSet<String>) {
         let now = Instant::now();
-        let pause = ((now - started) * Self::PAUSE_FACTOR).min(self.max_pause);
-        self.not_before = now + pause.min(Self::MAX_SHARED_PAUSE);
-        self.paused.retain(|_, until| *until > now);
+        let longest = ((now - started) * Self::PAUSE_FACTOR).min(self.max_pause);
+        self.not_before = now + longest.min(Self::FIRST_PAUSE);
+        let quiet_time = self.quiet_time;
+        self.paused
+            .retain(|_, paused| now < paused.until + quiet_time);
         // Nobody but the operator changes cluster-scoped objects.
-        let paused = namespaces.into_iter().filter(|ns| !ns.is_empty());
-        self.paused.extend(paused.map(|ns| (ns, now + pause)));
+        for namespace in namespaces.into_iter().filter(|ns| !ns.is_empty()) {
+            let last = self.paused.get(&namespace);
+            let doubled = last.map_or(Duration::ZERO, |paused| paused.pause * 2);
+            let pause = doubled.max(Self::FIRST_PAUSE).min(longest);
+            let until = now + pause;
+            self.paused.insert(namespace, Paused { until, pause });
+        }
     }
 }
 
@@ -1506,7 +1521,8 @@ endpoints:
         let ms = Duration::from_millis;
         let changes = Changes::default();
         let mut pace = ReconcilePace {
-            max_pause: ms(1500),
+            max_pause: ms(1000),
+            quiet_time: ms(300),
             ..Default::default()
         };
         let waited = async |pace: &mut ReconcilePace, namespaces: &[&str]| {
@@ -1522,12 +1538,18 @@ endpoints:
         };
         assert!(waited(&mut pace, &["busy"]).await.0 < ms(100));
 
-        // A reconcile took a second, for a change in `busy`.
+        // Each reconcile takes a second, and has a change of `busy`. The first ones of a rollout do not
+        // wait long.
         let long = || Instant::now() - Duration::from_secs(1);
-        pace.finished(long(), set(&["busy"]));
-        let (time, changed) = waited(&mut pace, &["busy", "other"]).await;
-        assert!((ms(240)..ms(600)).contains(&time), "{time:?}");
-        assert_eq!(changed, set(&["busy", "other"]));
+        for pause in [250, 500, 1000, 1000] {
+            pace.finished(long(), set(&["busy"]));
+            let (time, changed) = waited(&mut pace, &["busy"]).await;
+            assert!(
+                (ms(pause - 10)..ms(pause + 230)).contains(&time),
+                "{pause}: {time:?}"
+            );
+            assert_eq!(changed, set(&["busy"]));
+        }
 
         pace.finished(long(), set(&["busy"]));
         let other = async {
@@ -1538,12 +1560,22 @@ endpoints:
         assert!((ms(390)..ms(700)).contains(&time), "{time:?}");
         assert_eq!(changed, set(&["busy", "other"]));
 
+        // After a quiet time it starts again.
         pace.finished(long(), set(&["busy"]));
-        assert!(waited(&mut pace, &["busy"]).await.0 >= ms(1400));
+        tokio::time::sleep(ms(1400)).await;
+        pace.finished(long(), set(&["busy"]));
+        let (time, _) = waited(&mut pace, &["busy"]).await;
+        assert!((ms(240)..ms(480)).contains(&time), "{time:?}");
 
         // A change that was reconciled leaves nothing behind.
         pace.finished(Instant::now(), set(&["busy"]));
         let again = tokio::time::timeout(ms(50), pace.wait(&changes, ms(1))).await;
         assert!(again.is_err());
+
+        // Quick reconciles are not held up at all.
+        for _ in 0..5 {
+            pace.finished(Instant::now(), set(&["busy"]));
+            assert!(waited(&mut pace, &["busy"]).await.0 < ms(100));
+        }
     }
 }
