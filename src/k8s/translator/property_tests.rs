@@ -857,6 +857,19 @@ impl<'a> Claims<'a> {
 
     /// Whether the documentation allows that the answer to a request becomes another one.
     fn allows(&self, scheme: &str, host: &str, was: Option<&Answer>, is: Option<&Answer>) -> bool {
+        let is_granted = |is: &Answer| {
+            let mut uses = self.granted.iter();
+            uses.any(|u| (&u.object, &u.pattern, u.scheme) == (&is.object, &is.pattern, scheme))
+        };
+        // The default backend answers for what a route or Ingress without host leaves.
+        let mut own = self
+            .granted
+            .iter()
+            .filter(|u| u.ns == ATTACKER && matches(&u.pattern, host));
+        let has_only_the_rest = own.all(|u| u.pattern.is_empty());
+        if has_only_the_rest && was.is_some_and(|was| was.object == "default") {
+            return is.is_some_and(is_granted);
+        }
         if self.is_of_attacker(host) {
             return true;
         }
@@ -864,10 +877,6 @@ impl<'a> Claims<'a> {
             return true;
         }
         let is_own = is.is_some_and(|is| is.object.starts_with(&format!("Ingress {ATTACKER}/")));
-        let is_granted = |is: &Answer| {
-            let mut uses = self.granted.iter();
-            uses.any(|u| (&u.object, &u.pattern, u.scheme) == (&is.object, &is.pattern, scheme))
-        };
         if self.blocks_routes(host) && (!is_own || is.is_some_and(is_granted)) {
             return true;
         }
