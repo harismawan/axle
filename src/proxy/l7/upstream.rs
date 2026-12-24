@@ -194,7 +194,7 @@ pub(crate) fn populate_upstream_headers<
         let _ = out_hdrs.try_insert(name.clone(), value.clone());
     }
     // Gateway API RequestHeaderModifier.add headers append to existing client values.
-    for (name, value) in &ctx.backend.add_headers {
+    for (name, value) in ctx.backend.add_headers.iter() {
         if is_hop_by_hop_header(name.as_str()) {
             continue;
         }

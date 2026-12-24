@@ -303,9 +303,10 @@ fn common<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
 
 /// The object of an endpoint, from what [`Choices::ingress`] and [`Choices::route`] set.
 fn origin(ep: &EndpointConfig) -> String {
-    match &ep.cors {
+    let shared = ep.shared.as_ref().unwrap();
+    match &shared.cors {
         Some(cors) => cors.allow_origins[0].replace("http://", "Ingress "),
-        None => ep.request_headers["x-origin"].clone(),
+        None => shared.request_headers["x-origin"].clone(),
     }
 }
 
@@ -796,7 +797,9 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
                 r["namespace"] == gateway_ns && r["sectionName"] == json!(parent.section_name)
             });
             let (accepted, reason) = find_condition(&status.unwrap()["conditions"], "Accepted");
-            if ["UnsupportedValue", "RouteLimitExceeded"].contains(&reason.as_str()) {
+            // One that a limit refuses says so, and nothing about single hostnames.
+            let is_refused = out.has_issue(&object, "of its namespace");
+            if is_refused || ["UnsupportedValue", "RouteLimitExceeded"].contains(&reason.as_str()) {
                 continue;
             }
             let usable = |l: &&GatewayListener| {

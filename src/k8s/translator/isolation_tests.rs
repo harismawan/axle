@@ -2183,18 +2183,77 @@ fn routes_are_limited_per_namespace() {
 }
 
 #[test]
-fn large_settings_and_new_address_lists_count_as_more_routes() {
-    let plain = EndpointConfig {
-        hosts: vec!["a.example.com".into(), "b.example.com".into()],
-        ..Default::default()
-    };
-    assert_eq!(endpoint_routes(&plain), 2);
-    let mut large = plain.clone();
-    large
-        .request_headers
-        .insert("x".into(), "v".repeat(10 * ROUTE_SETTINGS_BYTES));
-    assert_eq!(endpoint_routes(&large), 12);
+fn settings_are_shared_and_count_against_a_limit() {
+    let values: Vec<Value> = (0..50)
+        .map(|i| json!({ "name": format!("x-{i}"), "value": "v".repeat(100) }))
+        .collect();
+    let filter =
+        json!({ "type": "RequestHeaderModifier", "requestHeaderModifier": { "add": values } });
+    let paths = (0..100).map(|i| json!({ "path": { "value": format!("/{i}") } }));
+    let origins: Vec<String> = (0..50)
+        .map(|i| format!("http://{i}.{}", "o".repeat(100)))
+        .collect();
+    let (key, route) = object(json!({
+        "metadata": { "name": "r", "namespace": "a", "creationTimestamp": time(50) },
+        "spec": {
+            "parentRefs": [parent("a")],
+            "hostnames": ["r.example.com"],
+            "rules": [{
+                "matches": paths.collect::<Vec<_>>(),
+                "filters": [filter],
+                "backendRefs": [{ "name": "app", "port": 80 }]
+            }]
+        }
+    }));
+    let (ingress_key, ingress) = object(json!({
+        "metadata": { "name": "i", "namespace": "a", "creationTimestamp": time(60),
+            "annotations": { "axle.io/cors-allow-origins": origins.join(",") } },
+        "spec": { "ingressClassName": "axle",
+            "rules": rules(&vec![("i.example.com", "/"); 1]) }
+    }));
+    let mut cluster = Cluster::new().services(&["a"]).gateway(
+        "a",
+        1,
+        json!([listener("web", "HTTP", "", "Same")]),
+    );
+    cluster.snap.http_routes.insert(key, route);
+    cluster.snap.ingresses.insert(ingress_key, ingress);
+    let config = cluster.translate().out.config;
+    assert_eq!(config.endpoints.len(), 101);
+    let shared: BTreeSet<_> = config
+        .endpoints
+        .iter()
+        .map(|ep| Arc::as_ptr(ep.shared.as_ref().unwrap()))
+        .collect();
+    assert_eq!(shared.len(), 2, "one for the route and one for the Ingress");
 
+    // About 10 KB for the headers, 15 KB for the origins, and 6 KB for the paths.
+    for (bytes, route_fits, ingress_fits) in
+        [(50, true, true), (30, true, false), (10, false, false)]
+    {
+        cluster.ctrl.max_namespace_bytes = bytes * 1024 * SETTINGS_SHARE;
+        let out = cluster.translate();
+        let reason = "has settings that do not fit into --max-namespace-bytes";
+        assert_eq!(
+            out.has_issue("HTTPRoute a/r", reason),
+            !route_fits,
+            "{bytes}"
+        );
+        assert_eq!(
+            out.has_issue("Ingress a/i", reason),
+            !ingress_fits,
+            "{bytes}"
+        );
+        let expected = match route_fits {
+            true => accepted(),
+            false => ("False".into(), "RouteLimitExceeded".into()),
+        };
+        assert_eq!(out.route_accepted("a", "r"), expected);
+    }
+}
+
+#[test]
+fn routes_to_one_service_share_its_addresses() {
     let mut cluster = Cluster::new().services(&["a"]);
     let addresses: Vec<Value> = (0..640)
         .map(|i| json!({ "addresses": [format!("10.1.{}.{}", i / 250, i % 250 + 1)] }))
@@ -2207,20 +2266,18 @@ fn large_settings_and_new_address_lists_count_as_more_routes() {
     cluster.snap.endpoint_slices.insert(key, slice);
     let hosts: Vec<(&str, &str)> = vec![("h.example.com", "/a"), ("h.example.com", "/b")];
     cluster = cluster.ingress("a", "i", json!({ "rules": rules(&hosts) }));
-    cluster.ctrl.max_namespace_routes = 12;
     let config = cluster.translate().out.config;
     let list = |i: usize| config.endpoints[i].backends[0].hosts.shared_id();
     assert_eq!(config.endpoints[0].backends[0].hosts.len(), 640);
-    assert_eq!(
-        list(0),
-        list(1),
-        "routes to one Service share its addresses"
-    );
+    assert_eq!(list(0), list(1));
 
-    cluster.ctrl.max_namespace_routes = 11;
+    cluster.ctrl.max_namespace_bytes = 60 * 1024 * SETTINGS_SHARE;
     let out = cluster.translate();
     assert_eq!(out.out.config.endpoints[0].static_status, Some(503));
-    assert!(out.has_issue("Ingress a/i", "its Services do not fit"));
+    assert!(out.has_issue(
+        "Ingress a/i",
+        "a Service of it has settings that do not fit"
+    ));
 }
 
 #[test]

@@ -3,7 +3,7 @@ use super::*;
 pub struct CompiledBackend {
     pub hosts: Arc<[String]>,
     /// Pre-computed lock-free smooth weighted schedule (`None` when all host weights are equal).
-    weighted_schedule: Option<Box<WeightedSchedule>>,
+    weighted_schedule: Option<Arc<WeightedSchedule>>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
     static_uris: Option<Vec<Uri>>,
     rr_counter: AtomicUsize,
@@ -17,7 +17,7 @@ pub struct CompiledBackend {
     pub deny: Option<FieldTree>,
     pub mapping: Vec<CompiledMapping>,
     pub extra_headers: Arc<[(HeaderName, HeaderValue)]>,
-    pub add_headers: Vec<(HeaderName, HeaderValue)>,
+    pub add_headers: Arc<[(HeaderName, HeaderValue)]>,
     pub remove_request_headers: Arc<[HeaderName]>,
     pub on_error: ErrorStrategy,
     pub fallback: Option<serde_json::Value>,
@@ -63,7 +63,7 @@ pub struct BackendCompileCtx<'a> {
     pub ep_id: &'a EndpointId,
     pub ep_metrics_key: &'a Arc<str>,
     pub merged_ep_req_headers: &'a Arc<[(HeaderName, HeaderValue)]>,
-    pub ep_add_req_headers: &'a [(HeaderName, HeaderValue)],
+    pub ep_add_req_headers: &'a Arc<[(HeaderName, HeaderValue)]>,
     pub ep_remove_req_headers: &'a Arc<[HeaderName]>,
     pub registry: &'a Metrics,
     pub cluster: Option<&'a Arc<ClusterHandle>>,
@@ -122,22 +122,20 @@ impl CompiledBackend {
         let registry = ctx.registry;
         let cluster = ctx.cluster;
         let backend_idx = backend_slot.stable_index();
-        let hosts = Arc::clone(
-            carryover
-                .host_lists
-                .entry(cfg.hosts.shared_id())
-                .or_insert_with(|| {
-                    cfg.hosts
-                        .iter()
-                        .map(|h| h.url().trim_end_matches('/').to_string())
-                        .collect()
-                }),
-        );
-        let weights: Vec<u32> = cfg.hosts.iter().map(|h| h.weight().max(1)).collect();
-        let weighted_schedule = match WeightedSchedule::from_weights(&weights) {
-            WeightedSchedule::Uniform => None,
-            non_uniform => Some(Box::new(non_uniform)),
-        };
+        let weights = || cfg.hosts.iter().map(|h| h.weight().max(1));
+        let (hosts, weighted_schedule) = carryover
+            .host_lists
+            .entry(cfg.hosts.shared_id())
+            .or_insert_with(|| {
+                let urls = cfg.hosts.iter().map(|h| h.url().trim_end_matches('/'));
+                let schedule = WeightedSchedule::from_weights(&weights().collect::<Vec<_>>());
+                let schedule = match schedule {
+                    WeightedSchedule::Uniform => None,
+                    non_uniform => Some(Arc::new(non_uniform)),
+                };
+                (urls.map(str::to_string).collect(), schedule)
+            })
+            .clone();
 
         let method_override = match &cfg.method {
             Some(m) => Some(
@@ -156,7 +154,7 @@ impl CompiledBackend {
             insert_header_map(&mut merged_req, &cfg.extra_headers, "extra header")?;
             merged_req.into_iter().collect()
         };
-        let add_headers: Vec<(HeaderName, HeaderValue)> = ep_add_req_headers.to_vec();
+        let add_headers = Arc::clone(ep_add_req_headers);
 
         // Pre-merge global + endpoint + backend `remove_request_headers` (deduplicated)
         let remove_request_headers = if cfg.remove_request_headers.is_empty() {
@@ -246,7 +244,7 @@ impl CompiledBackend {
                 .as_ref()
                 .map(|(m, r)| (m.as_str(), r.as_str())),
         );
-        let static_uris = if !url_template.has_params() {
+        let static_uris = if !url_template.has_params() && !cfg.resolve_uris_late {
             let mut uris = Vec::with_capacity(hosts.len());
             for h in hosts.iter() {
                 let rendered = url_template.render(h, &[], None);
@@ -436,6 +434,7 @@ impl CompiledBackend {
                 LbStrategy::LeastConnections | LbStrategy::Hrw
             ) {
             let pool_id = (ep_id.clone(), backend_idx);
+            let weights: Vec<u32> = weights().collect();
             let fp = HealthPoolFingerprint::from_backend(&hosts, &weights, cfg);
             let pool = reuse_or_init_fingerprinted(
                 pool_id,

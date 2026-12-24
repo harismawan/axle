@@ -117,6 +117,16 @@ impl<'a> ListenerNames<'a> {
         Some(name.clone())
     }
 
+    /// How many other hostnames have to be looked at for a route on this listener.
+    fn related(&self, namespace: &'a str, listener: &GatewayListener) -> usize {
+        let (Some(protocol), Ok(host)) = (listener_protocol(listener), listener_host(listener))
+        else {
+            return 0;
+        };
+        let narrower = self.narrower.get(&(namespace, host.clone()));
+        self.stand_ins(namespace, protocol, host).len() + narrower.map_or(0, Vec::len)
+    }
+
     fn stand_ins(
         &self,
         namespace: &'a str,
@@ -467,8 +477,11 @@ fn check_listener(
         ctx.issue(&object, state.message.clone());
     }
     let cert_names: usize = state.certs.iter().map(|c| c.dns_names.len()).sum();
-    if !ctx.charge(&gw_key.namespace, 1 + cert_names / ROUTE_NAMES) {
-        let message = "does not fit into --max-namespace-routes of its namespace";
+    let cost = Cost {
+        routes: 1 + cert_names / ROUTE_NAMES,
+        ..Cost::default()
+    };
+    if let Err(message) = ctx.charge(&gw_key.namespace, cost) {
         ctx.issue(&object, message);
         state.reject("RouteLimitExceeded", message);
     }
@@ -833,19 +846,58 @@ impl<'a> GatewayTranslateState<'a> {
             .map(|(key, gw)| (key, *gw))
     }
 
-    /// The Gateways of ours that a route refers to, with the listeners that would take it.
+    /// The Gateways of ours that a route refers to, with the listeners that would take it, and what it
+    /// takes to compare their hostnames. If the namespace has no room for this, there are no listeners.
     pub(super) fn candidates(
         &self,
+        ctx: &TranslatorCtx<'_>,
+        names: &ListenerNames<'_>,
         route: &RouteIdentity<'_>,
         parent_refs: &'a [ParentReference],
-    ) -> Vec<ParentCandidate<'a>> {
-        parent_refs
-            .iter()
-            .filter_map(|parent_ref| {
-                let (key, gw) = self.parent(parent_ref, route.ns)?;
-                Some(self.candidate(route, parent_ref, key, gw))
-            })
-            .collect()
+    ) -> (Vec<ParentCandidate<'a>>, Result<(), &'static str>) {
+        let parents = parent_refs.iter().filter_map(|parent_ref| {
+            let (gateway, gw) = self.parent(parent_ref, route.ns)?;
+            let candidate = ParentCandidate {
+                gateway: gateway.clone(),
+                age: sort_meta_key(&gw.metadata),
+                parent_ref,
+                listeners: Vec::new(),
+                reason: "RouteLimitExceeded",
+                lost_hosts: HashSet::new(),
+            };
+            Some((candidate, gw))
+        });
+        let parents: Vec<_> = parents.collect();
+        let mut listeners = 0;
+        for (parent, gw) in &parents {
+            let selected = self.selected_listeners(parent.parent_ref, &parent.gateway, gw);
+            for (listener, _) in selected {
+                listeners += 1 + names.related(&parent.gateway.namespace, listener);
+            }
+        }
+        let mut charged = ctx.charge(
+            route.ns,
+            Cost {
+                pairs: listeners * route.hostnames.len().max(1),
+                ..Cost::default()
+            },
+        );
+        let add_listeners = |(mut parent, gw): (ParentCandidate<'a>, &'a Gateway)| {
+            if charged.is_ok() {
+                self.add_listeners(route, &mut parent, gw);
+                // Kept until all routes were read.
+                let hosts = parent.listeners.iter().flat_map(|l| &l.hosts);
+                let bytes = hosts.flatten().map(|host| text_bytes(host)).sum();
+                charged = ctx.charge(route.ns, Cost::bytes(bytes));
+                if charged.is_err() {
+                    parent.listeners = Vec::new();
+                    parent.reason = "RouteLimitExceeded";
+                }
+            }
+            parent
+        };
+        let parents = parents.into_iter().map(add_listeners).collect();
+        (parents, charged)
     }
 
     /// The accepted listeners that a `parentRef` is for.
@@ -866,22 +918,15 @@ impl<'a> GatewayTranslateState<'a> {
         })
     }
 
-    fn candidate(
+    fn add_listeners(
         &self,
         route: &RouteIdentity<'_>,
-        parent_ref: &'a ParentReference,
-        gw_key: &ResourceKey,
+        candidate: &mut ParentCandidate<'a>,
         gw: &'a Gateway,
-    ) -> ParentCandidate<'a> {
-        let mut candidate = ParentCandidate {
-            gateway: gw_key.clone(),
-            age: sort_meta_key(&gw.metadata),
-            parent_ref,
-            listeners: Vec::new(),
-            reason: "NoMatchingParent",
-            lost_hosts: HashSet::new(),
-        };
-        for (listener, state) in self.selected_listeners(parent_ref, gw_key, gw) {
+    ) {
+        let gw_key = candidate.gateway.clone();
+        candidate.reason = "NoMatchingParent";
+        for (listener, state) in self.selected_listeners(candidate.parent_ref, &gw_key, gw) {
             // Fail closed on listeners without a usable certificate, so that routes are never served
             // under an unrelated one.
             let has_certs = state.refs_ok;
@@ -910,7 +955,6 @@ impl<'a> GatewayTranslateState<'a> {
                 });
             }
         }
-        candidate
     }
 }
 
@@ -942,7 +986,7 @@ fn attach_route<'a>(
         let gw = gw_state.by_key[&parent.gateway];
         for (listener, _) in gw_state.selected_listeners(parent.parent_ref, &parent.gateway, gw) {
             // One more than can be told, as nothing limits what a route asks for in vain.
-            if lost.len() > unreported {
+            if lost.len() > unreported || rules.exceeded.is_some() {
                 break;
             }
             let cause = exclusion_cause(namespace, &parent.gateway.name, listener, &identity);

@@ -1044,6 +1044,7 @@ pub(super) fn merge_header_layers(
             remove_request: request.remove.into_iter().collect(),
             set_response: response.set.into_iter().collect(),
             remove_response: response.remove.into_iter().collect(),
+            ..Default::default()
         }),
     }))
 }

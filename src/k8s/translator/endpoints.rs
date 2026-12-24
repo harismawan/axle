@@ -34,8 +34,8 @@ pub(super) enum BackendResolveErr {
     MixedProtocols,
     /// All backendRefs resolved and were permitted, but every backendRef has `weight == 0`.
     AllZeroWeight,
-    /// The namespace of the route has no room for another list of addresses.
-    OverLimit,
+    /// The namespace of the route has no room for another list of addresses, by this limit.
+    OverLimit(&'static str),
     StatusReason(&'static str),
 }
 
@@ -142,9 +142,8 @@ pub(super) fn resolve_service_endpoints(
     }
     let resolved = lookup_service_endpoints(ctx, q);
     if let Ok(service) = &resolved {
-        if !ctx.charge_addresses(route_ns, service.hosts.len()) {
-            return Err(BackendResolveErr::OverLimit);
-        }
+        ctx.charge(route_ns, Cost::bytes(address_bytes(&service.hosts)))
+            .map_err(BackendResolveErr::OverLimit)?;
     }
     ctx.services.borrow_mut().insert(key, resolved.clone());
     resolved

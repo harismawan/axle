@@ -770,7 +770,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         Some(("/".to_string(), "/v2".to_string()))
     );
     assert_eq!(
-        root_ep.extra_response_headers,
+        root_ep.shared.as_ref().unwrap().add_response_headers,
         vec![
             ("set-cookie".to_string(), "a=1; Path=/".to_string()),
             ("set-cookie".to_string(), "b=2; Path=/".to_string()),

@@ -2,7 +2,7 @@ use super::endpoints::{resolve_ingress_backend, tls_secret, BackendResolveErr};
 use super::hosts::Server;
 use super::routes::StagedMatch;
 use super::*;
-use crate::k8s::types::{IngressRule, IngressSpec, IngressTls};
+use crate::k8s::types::{IngressSpec, IngressTls};
 
 /// An Ingress that fits into the limits, before it is known which of its hosts it may serve.
 pub(super) struct UsableIngress<'a> {
@@ -124,12 +124,10 @@ pub(super) fn select_ingresses<'a>(
             continue;
         }
         // Counted for the whole Ingress, so that it is used completely or not at all.
-        let is_over_limit = !ctx.charge(ns, ingress_routes(ctx, ingress, spec, ns));
-        if is_over_limit {
-            ctx.issue(
-                &object,
-                "does not fit into --max-namespace-routes of its namespace",
-            );
+        let charged = ctx.charge(ns, ingress_cost(ctx, ingress, spec, ns));
+        let is_over_limit = charged.is_err();
+        if let Err(limit) = charged {
+            ctx.issue(&object, limit);
             if !ctx.charge_refused_hosts(ns, spec.rules.len()) {
                 selected.refused.push(ingress);
                 continue;
@@ -168,21 +166,29 @@ pub(super) fn select_ingresses<'a>(
     selected
 }
 
-/// What an Ingress counts as in [`TranslatorCtx::charge`].
-fn ingress_routes(
-    ctx: &TranslatorCtx<'_>,
-    ingress: &Ingress,
-    spec: &IngressSpec,
-    ns: &str,
-) -> usize {
-    let settings: usize = ingress.metadata.annotations.values().map(String::len).sum();
-    // A rule without paths still needs an entry for its host.
-    let paths = |r: &IngressRule| r.http.as_ref().map_or(1, |h| h.paths.len().max(1));
-    let paths: usize = spec.rules.iter().map(paths).sum();
-    let defaults = match &spec.default_backend {
-        Some(_) => spec.rules.len(),
-        None => 0,
-    };
+/// What an Ingress costs in [`TranslatorCtx::charge`].
+fn ingress_cost(ctx: &TranslatorCtx<'_>, ingress: &Ingress, spec: &IngressSpec, ns: &str) -> Cost {
+    let annotations = &ingress.metadata.annotations;
+    let prefix = |key: &str| annotations.get(key).map_or(0, |prefix| text_bytes(prefix));
+    let for_each_path = prefix("axle.io/strip-prefix") + prefix("axle.io/add-prefix");
+    let path_bytes = |host: usize, path: &str| host + text_bytes(path) + for_each_path;
+
+    let mut cost = Cost::default();
+    for rule in &spec.rules {
+        let host = rule.host.as_deref().map_or(0, text_bytes);
+        let paths = rule.http.as_ref().map_or(&[][..], |http| &http.paths);
+        for path in paths {
+            let path = path.path.as_deref().unwrap_or("/");
+            cost = cost + Cost::route(path_bytes(host, path));
+        }
+        // A rule without paths still needs an entry for its host.
+        if paths.is_empty() {
+            cost = cost + Cost::route(host);
+        }
+        if spec.default_backend.is_some() {
+            cost = cost + Cost::route(path_bytes(host, "/"));
+        }
+    }
     let cert_names = |tls: &IngressTls| {
         let secret = tls.secret_name.as_deref().unwrap_or("");
         let cert = tls_secret(ctx.snapshot, ns, secret);
@@ -190,7 +196,20 @@ fn ingress_routes(
             .max(tls.hosts.len())
     };
     let names: usize = spec.tls.iter().map(cert_names).sum();
-    (paths + defaults) * (1 + settings / ROUTE_SETTINGS_BYTES) + names.div_ceil(ROUTE_NAMES)
+    let shared = ingress_shared_settings(annotations);
+    cost + Cost {
+        routes: names.div_ceil(ROUTE_NAMES),
+        bytes: shared.map_or(0, |shared| shared_bytes(&shared)),
+        pairs: 0,
+    }
+}
+
+fn ingress_shared_settings(annotations: &BTreeMap<String, String>) -> Option<SharedSettings> {
+    let cors = parse_ingress_cors(annotations)?;
+    Some(SharedSettings {
+        cors: Some(cors),
+        ..Default::default()
+    })
 }
 
 /// Add the routes and certificates of the Ingresses.
@@ -260,7 +279,7 @@ struct IngressSettings<'a> {
     timeout: Option<Duration>,
     max_body_bytes: Option<usize>,
     rate_limit: Option<RateLimitConfig>,
-    cors: Option<CorsConfig>,
+    shared: Option<Arc<SharedSettings>>,
 }
 
 impl<'a> IngressSettings<'a> {
@@ -289,7 +308,7 @@ impl<'a> IngressSettings<'a> {
             ),
             max_body_bytes,
             rate_limit: parse_ingress_rate_limit(annotations),
-            cors: parse_ingress_cors(annotations),
+            shared: ingress_shared_settings(annotations).map(Arc::new),
         }
     }
 }
@@ -420,11 +439,8 @@ fn add_routes<'a>(
             continue;
         }
         let resolved = resolve_ingress_backend(ctx, ns, backend, annotations);
-        if matches!(resolved, Err(BackendResolveErr::OverLimit)) {
-            ctx.issue(
-                object,
-                "its Services do not fit into --max-namespace-routes of its namespace",
-            );
+        if let Err(BackendResolveErr::OverLimit(limit)) = &resolved {
+            ctx.issue(object, format!("a Service of it {limit}"));
         }
         let (backends, static_status) = match resolved {
             Ok(b) => (vec![b], None),
@@ -438,7 +454,7 @@ fn add_routes<'a>(
             method: "ANY".to_string(),
             timeout: settings.timeout,
             max_body_bytes: settings.max_body_bytes,
-            cors: settings.cors.clone(),
+            shared: settings.shared.clone(),
             output_encoding: OutputEncoding::NoOp,
             input_headers: Some(vec!["*".to_string()]),
             input_query_strings: Some(vec!["*".to_string()]),

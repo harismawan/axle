@@ -91,12 +91,7 @@ pub(super) fn parse_query_param_matches(
 
 #[derive(Default)]
 pub(super) struct ParsedRouteFilters {
-    pub(super) req_set_headers: HashMap<String, String>,
-    pub(super) req_add_headers: Vec<(String, String)>,
-    pub(super) req_remove_headers: Vec<String>,
-    pub(super) resp_set_headers: HashMap<String, String>,
-    pub(super) resp_add_headers: Vec<(String, String)>,
-    pub(super) resp_remove_headers: Vec<String>,
+    pub(super) shared: SharedSettings,
     pub(super) redirect: Option<RedirectConfig>,
     pub(super) rewrite_hostname: Option<String>,
     pub(super) rewrite_replace_full: Option<String>,
@@ -220,9 +215,9 @@ fn apply_common_route_filter(
             state.saw_req_hdr_mod = true;
             apply_header_modifier(
                 filter.req_hdr_mod,
-                &mut out.req_set_headers,
-                &mut out.req_add_headers,
-                &mut out.req_remove_headers,
+                &mut out.shared.request_headers,
+                &mut out.shared.add_request_headers,
+                &mut out.shared.remove_request_headers,
             )?;
             Ok(true)
         }
@@ -233,9 +228,9 @@ fn apply_common_route_filter(
             state.saw_resp_hdr_mod = true;
             apply_header_modifier(
                 filter.resp_hdr_mod,
-                &mut out.resp_set_headers,
-                &mut out.resp_add_headers,
-                &mut out.resp_remove_headers,
+                &mut out.shared.set_response_headers,
+                &mut out.shared.add_response_headers,
+                &mut out.shared.remove_response_headers,
             )?;
             Ok(true)
         }

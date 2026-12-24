@@ -860,12 +860,6 @@ endpoints:
         ep_h1.backends[0].http1_only = true;
         assert_ne!(fp(&ep_h1), base_fp);
 
-        let mut ep_extra_resp = ep_base.clone();
-        ep_extra_resp
-            .extra_response_headers
-            .push(("Set-Cookie".into(), "a=1".into()));
-        assert_ne!(fp(&ep_extra_resp), base_fp);
-
         // Compression filter fields must affect EndpointCacheFingerprint
         let mut ep_comp_excl = ep_base.clone();
         ep_comp_excl.compression = Some(CompressionConfig {

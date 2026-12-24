@@ -1124,13 +1124,6 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());
     };
-    let update_pairs = |h: &mut Sha256, pairs: &[(String, String)]| {
-        h.update((pairs.len() as u64).to_be_bytes());
-        for (k, v) in pairs {
-            update_str(h, k);
-            update_str(h, v);
-        }
-    };
     let update_json = |h: &mut Sha256, bytes: &[u8]| {
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(bytes);
@@ -1150,9 +1143,17 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         }
     };
     hasher.update((cfg.endpoints.len() as u64).to_be_bytes());
+    let mut shared_digests = HashMap::new();
     for ep in &cfg.endpoints {
-        update_pairs(&mut hasher, &ep.extra_add_request_headers);
-        update_pairs(&mut hasher, &ep.extra_response_headers);
+        if let Some(shared) = &ep.shared {
+            let digest = shared_digests.entry(Arc::as_ptr(shared));
+            let digest = *digest.or_insert_with(|| {
+                // By a map with an order.
+                let json = serde_json::to_value(&**shared).unwrap_or_default();
+                Sha256::digest(json.to_string().as_bytes())
+            });
+            hasher.update(digest);
+        }
         update_backends(&mut hasher, &ep.backends);
         // `fallback_backends` and `extra_mirrors` are `#[serde(skip)]` on `EndpointConfig`, so
         // hash both their full serialized contents and their `replace_prefix` fields.
@@ -1286,23 +1287,25 @@ endpoints:
         let base_fp = config_fingerprint(&base).expect("base fp");
 
         let mut with_req_add = base.clone();
-        with_req_add.endpoints[0]
-            .extra_add_request_headers
-            .push(("X-Added".into(), "v1".into()));
+        with_req_add.endpoints[0].shared = Some(Arc::new(crate::config::SharedSettings {
+            add_request_headers: vec![("X-Added".into(), "v1".into())],
+            ..Default::default()
+        }));
         assert_ne!(
             config_fingerprint(&with_req_add).expect("req add fp"),
             base_fp,
-            "extra_add_request_headers must affect config_fingerprint"
+            "added request headers must affect config_fingerprint"
         );
 
         let mut with_resp_add = base.clone();
-        with_resp_add.endpoints[0]
-            .extra_response_headers
-            .push(("X-Resp-Added".into(), "v1".into()));
+        with_resp_add.endpoints[0].shared = Some(Arc::new(crate::config::SharedSettings {
+            add_response_headers: vec![("X-Added".into(), "v1".into())],
+            ..Default::default()
+        }));
         assert_ne!(
             config_fingerprint(&with_resp_add).expect("resp add fp"),
             base_fp,
-            "extra_response_headers must affect config_fingerprint"
+            "added response headers must affect config_fingerprint"
         );
 
         let mut with_replace = base.clone();

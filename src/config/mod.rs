@@ -1710,18 +1710,12 @@ pub struct EndpointConfig {
     /// Static headers appended to outbound upstream requests for this endpoint (Gateway API `RequestHeaderModifier.add`)
     #[serde(default)]
     pub add_request_headers: HashMap<String, String>,
-    /// Multi-valued headers appended to outbound upstream requests (preserves duplicate names such as `Cookie`/`X-*` from Gateway API `RequestHeaderModifier.add`)
-    #[serde(skip)]
-    pub extra_add_request_headers: Vec<(String, String)>,
     /// Incoming client headers stripped before forwarding upstream for this endpoint (merged with global `remove_request_headers`)
     #[serde(default)]
     pub remove_request_headers: Vec<String>,
     /// Static headers appended to every response from this endpoint (merged over global `response_headers`)
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
-    /// Multi-valued headers appended to every response (preserves duplicate names such as multiple `Set-Cookie` headers from Gateway API `ResponseHeaderModifier.add`)
-    #[serde(skip)]
-    pub extra_response_headers: Vec<(String, String)>,
     /// Static headers set/overwritten on every response from this endpoint (merged over global `set_response_headers`)
     #[serde(default)]
     pub set_response_headers: HashMap<String, String>,
@@ -1772,6 +1766,22 @@ pub struct EndpointConfig {
     /// Not part of response cache fingerprints, so not for endpoints with `cache_ttl`.
     #[serde(skip)]
     pub precompiled: compiled::PrecompiledParts,
+    /// The same, but compiled with the gateway, once for all endpoints that share them.
+    #[serde(skip)]
+    pub shared: Option<Arc<SharedSettings>>,
+}
+
+/// Settings that a control plane gives to many endpoints, such as those for all matches of a route.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SharedSettings {
+    pub request_headers: HashMap<String, String>,
+    /// These can have several entries with the same name, such as `Set-Cookie`.
+    pub add_request_headers: Vec<(String, String)>,
+    pub remove_request_headers: Vec<String>,
+    pub set_response_headers: HashMap<String, String>,
+    pub add_response_headers: Vec<(String, String)>,
+    pub remove_response_headers: Vec<String>,
+    pub cors: Option<CorsConfig>,
 }
 
 fn default_method() -> String {
@@ -1798,10 +1808,8 @@ impl Default for EndpointConfig {
             input_query_strings: None,
             request_headers: HashMap::new(),
             add_request_headers: HashMap::new(),
-            extra_add_request_headers: Vec::new(),
             remove_request_headers: Vec::new(),
             response_headers: HashMap::new(),
-            extra_response_headers: Vec::new(),
             set_response_headers: HashMap::new(),
             remove_response_headers: Vec::new(),
             cache_ttl: None,
@@ -1818,6 +1826,7 @@ impl Default for EndpointConfig {
             backends: Vec::new(),
             fallback_backends: Vec::new(),
             precompiled: Default::default(),
+            shared: None,
         }
     }
 }
@@ -2342,6 +2351,10 @@ pub struct BackendConfig {
     /// preserving exact `/` and trailing-slash semantics.
     #[serde(skip)]
     pub replace_prefix: Option<(String, String)>,
+    /// Do not keep the URI of a fixed `url_pattern` for each host, but build it for each request. For
+    /// control planes, whose users can combine many routes with many hosts.
+    #[serde(skip)]
+    pub resolve_uris_late: bool,
     /// Optional HTTP method override (defaults to incoming request method)
     #[serde(default)]
     pub method: Option<String>,
@@ -2448,6 +2461,7 @@ impl Default for BackendConfig {
             strip_prefix: None,
             add_prefix: None,
             replace_prefix: None,
+            resolve_uris_late: false,
             method: None,
             timeout: None,
             group: None,

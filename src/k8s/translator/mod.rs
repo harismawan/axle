@@ -17,7 +17,7 @@ use crate::config::validate::{canonical_route_protocols, is_valid_path_prefix, R
 use crate::config::{
     normalize_route_host, BackendConfig, CorsConfig, EndpointConfig, GatewayConfig, HeaderMatch,
     HostEntry, HostList, ListenerProtocol, MirrorConfig, OutputEncoding, PathType, QueryParamMatch,
-    RateLimitConfig, RateLimitStrategy, RedirectConfig,
+    RateLimitConfig, RateLimitStrategy, RedirectConfig, SharedSettings,
 };
 use crate::k8s::client::percent_encode_component;
 use crate::k8s::tls_secret::{normalize_sni_host, TlsCert};
@@ -104,12 +104,8 @@ const MAX_INGRESS_RETRIES: u32 = 10;
 const MAX_ISSUES_PER_OBJECT: usize = 20;
 /// Characters kept of an issue, which can quote values of any length.
 const MAX_ISSUE_CHARS: usize = 256;
-/// Bytes of settings that one route may bring along before it counts as more than one.
-const ROUTE_SETTINGS_BYTES: usize = 4096;
 /// Names of certificates that count as one route.
 const ROUTE_NAMES: usize = 16;
-/// Addresses in a new upstream list that count as one route.
-const ROUTE_ADDRESSES: usize = 64;
 
 pub(super) struct TranslatorCtx<'a> {
     pub(super) snapshot: &'a KubeSnapshot,
@@ -117,8 +113,8 @@ pub(super) struct TranslatorCtx<'a> {
     pub(super) slices_by_svc: HashMap<(String, String), Vec<&'a EndpointSlice>>,
     /// Resolved Service ports, so that all routes to one share its address list.
     services: RefCell<HashMap<endpoints::ServiceKey, endpoints::ServiceResult>>,
-    /// Routes compiled so far, by namespace.
-    routes_used: RefCell<HashMap<String, usize>>,
+    /// Counted so far, by namespace.
+    used: RefCell<HashMap<String, Cost>>,
     /// Hosts kept of Ingresses beyond the limit, by namespace.
     refused_hosts: RefCell<HashMap<String, usize>>,
     issues: RefCell<BTreeMap<String, BTreeSet<String>>>,
@@ -143,91 +139,165 @@ impl TranslatorCtx<'_> {
         }
     }
 
-    /// Count `routes` against the limit of the namespace, unless they exceed it.
-    pub(super) fn charge(&self, namespace: &str, routes: usize) -> bool {
-        self.charge_to(&self.routes_used, namespace, routes)
-    }
-
-    /// The same for hosts of Ingresses that do not fit, which have as much room again.
-    pub(super) fn charge_refused_hosts(&self, namespace: &str, hosts: usize) -> bool {
-        self.charge_to(&self.refused_hosts, namespace, hosts)
-    }
-
-    fn charge_to(
-        &self,
-        used: &RefCell<HashMap<String, usize>>,
-        namespace: &str,
-        amount: usize,
-    ) -> bool {
-        let mut used = used.borrow_mut();
+    /// Count something against the limits of the namespace, or tell which one it exceeds.
+    pub(super) fn charge(&self, namespace: &str, cost: Cost) -> Result<(), &'static str> {
+        let mut used = self.used.borrow_mut();
         let used = used.entry(namespace.to_string()).or_default();
-        let total = used.saturating_add(amount);
-        if total > self.ctrl.max_namespace_routes {
-            return false;
+        let total = *used + cost;
+        if total.routes > self.ctrl.max_namespace_routes {
+            return Err("does not fit into --max-namespace-routes of its namespace");
+        }
+        if total.bytes > self.ctrl.max_namespace_bytes / SETTINGS_SHARE {
+            return Err("has settings that do not fit into --max-namespace-bytes of its namespace");
+        }
+        if total.pairs > self.ctrl.max_namespace_routes.saturating_mul(ROUTE_PAIRS) {
+            return Err("has too many hostnames and listeners to compare for its namespace");
         }
         *used = total;
-        true
+        Ok(())
     }
 
-    pub(super) fn refund(&self, namespace: &str, routes: usize) {
-        if let Some(used) = self.routes_used.borrow_mut().get_mut(namespace) {
-            *used = used.saturating_sub(routes);
+    /// Count hosts of Ingresses that do not fit, for which there is as much room again.
+    pub(super) fn charge_refused_hosts(&self, namespace: &str, hosts: usize) -> bool {
+        let mut used = self.refused_hosts.borrow_mut();
+        let used = used.entry(namespace.to_string()).or_default();
+        let fits = *used + hosts <= self.ctrl.max_namespace_routes;
+        if fits {
+            *used += hosts;
         }
+        fits
     }
 
-    /// Count a list of upstream addresses that is not shared with a route counted before.
-    pub(super) fn charge_addresses(&self, namespace: &str, addresses: usize) -> bool {
-        self.charge(namespace, addresses / ROUTE_ADDRESSES)
+    pub(super) fn refund(&self, namespace: &str, cost: Cost) {
+        if let Some(used) = self.used.borrow_mut().get_mut(namespace) {
+            used.routes -= cost.routes;
+            used.bytes -= cost.bytes;
+        }
     }
 }
 
-/// What an endpoint counts as in [`TranslatorCtx::charge`]: one route per host, and more if its
-/// settings are unusually large.
-pub(super) fn endpoint_routes(ep: &EndpointConfig) -> usize {
-    let map = |m: &HashMap<String, String>| m.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
-    let pairs = |p: &[(String, String)]| p.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
-    let list = |l: &[String]| l.iter().map(String::len).sum::<usize>();
+/// The part of `--max-namespace-bytes` that routes may take for their settings, which are kept in other
+/// forms than in the objects, and for a while twice while the configuration is replaced.
+const SETTINGS_SHARE: usize = 4;
+
+/// Pairs of hostnames and listeners for each route of `--max-namespace-routes`, which only cost time. A
+/// route for a Gateway with 64 listeners has a few hundred.
+const ROUTE_PAIRS: usize = 1000;
+
+/// What counts against the limits of a namespace. Nothing is free because it is short, as everything
+/// can be there for each of thousands of routes.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cost {
+    pub(super) routes: usize,
+    pub(super) bytes: usize,
+    /// Hostnames of routes that are compared with those of listeners.
+    pub(super) pairs: usize,
+}
+
+impl std::ops::Add for Cost {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self {
+            routes: self.routes.saturating_add(other.routes),
+            bytes: self.bytes.saturating_add(other.bytes),
+            pairs: self.pairs.saturating_add(other.pairs),
+        }
+    }
+}
+
+impl Cost {
+    pub(super) fn bytes(bytes: usize) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn route(bytes: usize) -> Self {
+        Self {
+            routes: 1,
+            bytes,
+            pairs: 0,
+        }
+    }
+}
+
+/// A text with the memory around it.
+fn text_bytes(text: &str) -> usize {
+    text.len() + 40
+}
+
+fn optional_bytes<'a>(texts: impl IntoIterator<Item = &'a Option<String>>) -> usize {
+    texts.into_iter().flatten().map(|t| text_bytes(t)).sum()
+}
+
+fn pair_bytes((name, value): (&String, &String)) -> usize {
+    text_bytes(name) + text_bytes(value)
+}
+
+/// Addresses of a new upstream list, which are kept as configured and as compiled.
+pub(super) fn address_bytes(hosts: &HostList) -> usize {
+    hosts.iter().map(|host| 2 * text_bytes(host.url())).sum()
+}
+
+/// The table that spreads requests over weighted addresses has a place for each unit of weight, up to a
+/// limit.
+pub(super) fn schedule_bytes(hosts: &HostList) -> usize {
+    const MAX_PLACES: usize = 4096;
+    let weights = hosts.iter().map(|host| host.weight() as usize);
+    2 * weights.fold(0, usize::saturating_add).min(MAX_PLACES) + 8 * hosts.len()
+}
+
+/// What the settings of an endpoint take, without those that it shares.
+pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
     let backend = |b: &BackendConfig| {
-        [
-            &b.url_pattern,
-            &b.strip_prefix,
-            &b.add_prefix,
-            &b.host_header,
-        ]
-        .into_iter()
-        .flatten()
-        .map(String::len)
-        .sum::<usize>()
-            + b.replace_prefix
-                .as_ref()
-                .map_or(0, |(from, to)| from.len() + to.len())
+        let BackendConfig {
+            url_pattern,
+            strip_prefix,
+            add_prefix,
+            host_header,
+            replace_prefix,
+            ..
+        } = b;
+        optional_bytes([url_pattern, strip_prefix, add_prefix, host_header])
+            + replace_prefix
+                .iter()
+                .map(|(a, b)| pair_bytes((a, b)))
+                .sum::<usize>()
     };
-    let settings = map(&ep.request_headers)
-        + map(&ep.set_response_headers)
-        + pairs(&ep.extra_add_request_headers)
-        + pairs(&ep.extra_response_headers)
-        + list(&ep.remove_request_headers)
-        + list(&ep.remove_response_headers)
-        + ep.match_headers
-            .iter()
-            .map(|m| m.name.len() + m.value.len())
-            .sum::<usize>()
-        + ep.match_query_params
-            .iter()
-            .map(|m| m.name.len() + m.value.len())
-            .sum::<usize>()
-        + ep.cors.as_ref().map_or(0, |c| list(&c.allow_origins))
+    let headers = ep.match_headers.iter().map(|m| (&m.name, &m.value));
+    let params = ep.match_query_params.iter().map(|m| (&m.name, &m.value));
+    let redirect = ep.redirect.iter();
+    text_bytes(&ep.path)
+        + headers.chain(params).map(pair_bytes).sum::<usize>()
         + ep.backends.iter().map(backend).sum::<usize>()
-        + ep.mirror.as_ref().map_or(0, |m| backend(&m.backend))
-        + ep.path.len();
-    // A fixed upstream path is rendered for every address.
-    let fixed_paths = ep
-        .backends
-        .iter()
-        .filter(|b| b.url_pattern.is_some())
-        .map(|b| b.hosts.len() / ROUTE_ADDRESSES)
-        .sum::<usize>();
-    ep.hosts.len().max(1) + settings / ROUTE_SETTINGS_BYTES + fixed_paths
+        + ep.mirror.iter().map(|m| backend(&m.backend)).sum::<usize>()
+        + redirect
+            .map(|r| optional_bytes([&r.scheme, &r.hostname, &r.path, &r.replace_prefix]))
+            .sum::<usize>()
+}
+
+/// What settings take that several endpoints share.
+pub(super) fn shared_bytes(shared: &SharedSettings) -> usize {
+    let SharedSettings {
+        request_headers,
+        add_request_headers,
+        remove_request_headers,
+        set_response_headers,
+        add_response_headers,
+        remove_response_headers,
+        cors,
+    } = shared;
+    let maps = request_headers.iter().chain(set_response_headers);
+    let lists = add_request_headers.iter().chain(add_response_headers);
+    let names = remove_request_headers.iter().chain(remove_response_headers);
+    let origins = cors.iter().flat_map(|cors| &cors.allow_origins);
+    maps.map(pair_bytes).sum::<usize>()
+        + lists.map(|(k, v)| pair_bytes((k, v))).sum::<usize>()
+        + names
+            .chain(origins)
+            .map(|n| 2 * text_bytes(n))
+            .sum::<usize>()
 }
 
 #[derive(Default)]
@@ -278,7 +348,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         ctrl,
         slices_by_svc,
         services: RefCell::default(),
-        routes_used: RefCell::default(),
+        used: RefCell::default(),
         refused_hosts: RefCell::default(),
         issues: RefCell::default(),
     };

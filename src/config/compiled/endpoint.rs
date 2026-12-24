@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::SharedSettings;
 
 /// Canonical endpoint identity: `(sorted_normalized_hosts, uppercase_method, path)`.
 pub type EndpointId = (Vec<String>, String, String);
@@ -97,7 +98,7 @@ pub struct CompiledEndpoint {
     pub cache_serves_byte_ranges: bool,
     pub input_query_strings: QueryFilter,
     pub remove_request_headers: Arc<[HeaderName]>,
-    pub response_headers: Vec<(HeaderName, HeaderValue)>,
+    pub response_headers: Arc<[(HeaderName, HeaderValue)]>,
     pub set_response_headers: Arc<[(HeaderName, HeaderValue)]>,
     pub remove_response_headers: Arc<[HeaderName]>,
     pub cache: Option<Arc<ResponseCache>>,
@@ -179,7 +180,7 @@ impl CompiledEndpoint {
             }
         }
         if !self.response_headers.is_empty() {
-            for (k, v) in &self.response_headers {
+            for (k, v) in self.response_headers.iter() {
                 let _ = headers.try_append(k.clone(), v.clone());
             }
         }
@@ -190,9 +191,59 @@ impl CompiledEndpoint {
 #[derive(Default)]
 pub struct StaticHeaders {
     pub set_request: Arc<[(HeaderName, HeaderValue)]>,
+    pub add_request: Arc<[(HeaderName, HeaderValue)]>,
     pub remove_request: Arc<[HeaderName]>,
     pub set_response: Arc<[(HeaderName, HeaderValue)]>,
+    pub add_response: Arc<[(HeaderName, HeaderValue)]>,
     pub remove_response: Arc<[HeaderName]>,
+}
+
+fn header_pairs<'a>(
+    pairs: impl Iterator<Item = (&'a String, &'a String)>,
+    label: &str,
+) -> Result<Arc<[(HeaderName, HeaderValue)]>, ConfigError> {
+    let compile = |(k, v): (&String, &String)| {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| ConfigError::Compile(format!("invalid {label} '{k}': {e}")))?;
+        let value = HeaderValue::from_str(v)
+            .map_err(|e| ConfigError::Compile(format!("invalid {label} value for '{k}': {e}")))?;
+        Ok((name, value))
+    };
+    pairs.map(compile).collect()
+}
+
+/// Both lists after each other, without a copy if one of them is empty.
+fn joined_pairs(
+    first: Arc<[(HeaderName, HeaderValue)]>,
+    second: Option<&Arc<[(HeaderName, HeaderValue)]>>,
+) -> Arc<[(HeaderName, HeaderValue)]> {
+    match second.filter(|second| !second.is_empty()) {
+        None => first,
+        Some(second) if first.is_empty() => Arc::clone(second),
+        Some(second) => first.iter().chain(second.iter()).cloned().collect(),
+    }
+}
+
+impl StaticHeaders {
+    fn compile(cfg: &SharedSettings) -> Result<Self, ConfigError> {
+        let pairs = |map: &HashMap<String, String>, label| {
+            let mut headers = HashMap::with_capacity(map.len());
+            insert_header_map(&mut headers, map, label)?;
+            Ok::<_, ConfigError>(headers.into_iter().collect())
+        };
+        let list = |list: &[(String, String)], label| {
+            header_pairs(list.iter().map(|(k, v)| (k, v)), label)
+        };
+        let names = |list, label| merge_header_names(list, &[], None, label);
+        Ok(Self {
+            set_request: pairs(&cfg.request_headers, "request header")?,
+            add_request: list(&cfg.add_request_headers, "add_request_headers")?,
+            remove_request: names(&cfg.remove_request_headers, "remove_request_headers")?,
+            set_response: pairs(&cfg.set_response_headers, "set_response_headers")?,
+            add_response: list(&cfg.add_response_headers, "response header")?,
+            remove_response: names(&cfg.remove_response_headers, "remove_response_headers")?,
+        })
+    }
 }
 
 /// Endpoint settings compiled once by a control plane and shared by the endpoints that use them.
@@ -246,7 +297,32 @@ pub struct CarryoverState<'a> {
     pub file_stamps: FileStamps,
     /// Compiled upstream lists by [`HostList::shared_id`](crate::config::HostList), whose config
     /// outlives this state.
-    pub host_lists: HashMap<usize, Arc<[String]>>,
+    pub host_lists: HashMap<usize, CompiledHosts>,
+    /// The same for [`SharedSettings`], by their address.
+    pub shared_settings: HashMap<usize, PrecompiledParts>,
+}
+
+/// An upstream list with the schedule for its weights.
+pub type CompiledHosts = (Arc<[String]>, Option<Arc<WeightedSchedule>>);
+
+impl CarryoverState<'_> {
+    fn shared_settings(
+        &mut self,
+        cfg: &Arc<SharedSettings>,
+    ) -> Result<PrecompiledParts, ConfigError> {
+        let id = Arc::as_ptr(cfg) as usize;
+        if let Some(parts) = self.shared_settings.get(&id) {
+            return Ok(parts.clone());
+        }
+        let cors = cfg.cors.as_ref().map(CompiledCors::compile).transpose()?;
+        let parts = PrecompiledParts {
+            headers: Some(Arc::new(StaticHeaders::compile(cfg)?)),
+            cors: cors.map(Arc::new),
+            compression: None,
+        };
+        self.shared_settings.insert(id, parts.clone());
+        Ok(parts)
+    }
 }
 
 /// Registry of stateful components owned by a `CompiledGateway`, used to carry unchanged
@@ -562,11 +638,15 @@ impl CompiledEndpoint {
         let cache_max_bytes = cfg.cache_max_bytes.unwrap_or(defaults.cache_max_bytes);
         let access_log = cfg.access_log.unwrap_or(defaults.access_log);
 
-        let precompiled_headers = cfg.precompiled.headers.as_deref();
+        let shared = match &cfg.shared {
+            Some(shared) => Some(carryover.shared_settings(shared)?),
+            None => None,
+        };
+        let precompiled = shared.as_ref().unwrap_or(&cfg.precompiled);
+        let precompiled_headers = precompiled.headers.as_deref();
         let compression = match &cfg.compression {
-            None if cfg.precompiled.compression.is_some() => {
-                let precompiled = cfg.precompiled.compression.clone();
-                precompiled.filter(|c| c.enabled)
+            None if precompiled.compression.is_some() => {
+                precompiled.compression.clone().filter(|c| c.enabled)
             }
             Some(c) if c.enabled => Some(CompiledCompression::compile(c)),
             Some(_) => None, // explicitly disabled on endpoint
@@ -574,7 +654,7 @@ impl CompiledEndpoint {
         };
 
         let cors = match &cfg.cors {
-            None if cfg.precompiled.cors.is_some() => cfg.precompiled.cors.clone(),
+            None if precompiled.cors.is_some() => precompiled.cors.clone(),
             Some(c) if c.disabled => None,
             Some(c) => Some(Arc::new(CompiledCors::compile(c)?)),
             None => defaults.cors.cloned(),
@@ -648,44 +728,23 @@ impl CompiledEndpoint {
             "remove_request_headers",
         )?;
 
-        let mut add_request_headers: Vec<(HeaderName, HeaderValue)> =
-            Vec::with_capacity(cfg.add_request_headers.len() + cfg.extra_add_request_headers.len());
-        for (k, v) in cfg
-            .add_request_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .chain(
-                cfg.extra_add_request_headers
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
-            )
-        {
-            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid add_request_headers '{k}': {e}"))
-            })?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid add_request_headers value: {e}"))
-            })?;
-            add_request_headers.push((hn, hv));
-        }
+        let add_request_headers = joined_pairs(
+            header_pairs(cfg.add_request_headers.iter(), "add_request_headers")?,
+            precompiled_headers.map(|h| &h.add_request),
+        );
 
         // Merge global response_headers with endpoint response_headers (endpoint wins on same key, case-insensitive)
-        let mut response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
+        let response_headers = merge_header_maps(
             defaults.response_headers,
             &cfg.response_headers,
             None,
             "global response header",
             "response header",
-        )?
-        .to_vec();
-        for (k, v) in &cfg.extra_response_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| ConfigError::Compile(format!("invalid response header '{k}': {e}")))?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid response header value for '{k}': {e}"))
-            })?;
-            response_headers.push((hn, hv));
-        }
+        )?;
+        let response_headers = joined_pairs(
+            response_headers,
+            precompiled_headers.map(|h| &h.add_response),
+        );
 
         // Merge global set_response_headers with endpoint set_response_headers (endpoint wins)
         let set_response_headers = merge_header_maps(

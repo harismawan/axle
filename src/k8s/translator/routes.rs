@@ -44,44 +44,66 @@ pub(super) struct RouteRuleAccumulator {
     pub(super) rule_validation_error: Option<&'static str>,
     /// Endpoints without hosts and protocol, which depend on the listeners of the route.
     pub(super) staged_endpoints: Vec<EndpointConfig>,
-    /// For how many hosts each of them is wanted.
-    hosts: usize,
-    /// Routes charged to the namespace.
-    charged: usize,
+    /// What the hostnames cost for each of them.
+    hosts: Cost,
+    /// Counted against the limits of the namespace.
+    charged: Cost,
+    /// Which limit left no room.
+    pub(super) exceeded: Option<&'static str>,
 }
 
-/// Status reason of a route that `--max-namespace-routes` leaves no room for.
+/// Status reason of a route that the limits of its namespace leave no room for.
 const ROUTE_LIMIT_EXCEEDED: &str = "RouteLimitExceeded";
 
 impl RouteRuleAccumulator {
-    fn new(hosts: usize) -> Self {
+    fn new(hosts: Cost) -> Self {
         Self {
             all_refs_resolved: true,
             ref_error_reason: "ResolvedRefs",
             rule_validation_error: None,
             staged_endpoints: Vec::new(),
             hosts,
-            charged: 0,
+            charged: Cost::default(),
+            exceeded: None,
         }
     }
 
-    fn charge(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, routes: usize) -> bool {
-        if !ctx.charge(route_ns, routes) {
-            self.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
-            return false;
+    fn exceed(&mut self, limit: &'static str) {
+        self.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
+        self.exceeded = Some(limit);
+    }
+
+    fn charge(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, cost: Cost) -> bool {
+        match ctx.charge(route_ns, cost) {
+            Ok(()) => self.charged = self.charged + cost,
+            Err(limit) => self.exceed(limit),
         }
-        self.charged += routes;
-        true
+        self.exceeded.is_none()
     }
 
     /// Returns false if the namespace has no room, in which case the route is rejected.
     fn stage(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, ep: EndpointConfig) -> bool {
-        let routes = endpoint_routes(&ep).saturating_mul(self.hosts);
-        let fits = self.charge(ctx, route_ns, routes);
+        let fits = self.charge(ctx, route_ns, Cost::bytes(endpoint_bytes(&ep)) + self.hosts);
         if fits {
             self.staged_endpoints.push(ep);
         }
         fits
+    }
+
+    /// The settings that all matches of a rule share, or `None` if there is no room.
+    fn share(
+        &mut self,
+        ctx: &TranslatorCtx<'_>,
+        route_ns: &str,
+        filters: &mut ParsedRouteFilters,
+    ) -> Option<Option<Arc<SharedSettings>>> {
+        let shared = std::mem::take(&mut filters.shared);
+        let bytes = shared_bytes(&shared);
+        if bytes == 0 {
+            return Some(None);
+        }
+        let fits = self.charge(ctx, route_ns, Cost::bytes(bytes));
+        fits.then(|| Some(Arc::new(shared)))
     }
 }
 
@@ -109,7 +131,7 @@ fn stage_route<'a>(
     parent_refs: &'a [ParentReference],
     stage_rules: impl FnOnce(&mut RouteRuleAccumulator),
 ) -> Option<StagedRoute<'a>> {
-    let parents = gw_state.candidates(&identity, parent_refs);
+    let (parents, charged) = gw_state.candidates(ctx, names, &identity, parent_refs);
     if parents.is_empty() {
         emit_detached_route_status_cleanup(
             identity.meta,
@@ -132,24 +154,29 @@ fn stage_route<'a>(
         }
     }
 
-    let mut rules = RouteRuleAccumulator::new(hosts.len());
+    let names = hosts.iter().flat_map(|(_, host)| host);
+    let host_cost = Cost {
+        routes: hosts.len(),
+        bytes: names.map(|name| text_bytes(name)).sum(),
+        pairs: 0,
+    };
+    let mut rules = RouteRuleAccumulator::new(host_cost);
     if identity.over_limit.is_some() {
         rules.rule_validation_error = Some("UnsupportedValue");
+    } else if let Err(limit) = charged {
+        rules.exceed(limit);
     } else if !hosts.is_empty() {
         stage_rules(&mut rules);
         if rules.staged_endpoints.is_empty() && rules.rule_validation_error.is_none() {
-            rules.charge(ctx, identity.ns, hosts.len());
+            rules.charge(ctx, identity.ns, host_cost);
         }
     }
     if rules.rule_validation_error.is_some() {
         rules.staged_endpoints = Vec::new();
         ctx.refund(identity.ns, rules.charged);
     }
-    if rules.rule_validation_error == Some(ROUTE_LIMIT_EXCEEDED) {
-        ctx.issue(
-            &identity.object(),
-            "does not fit into --max-namespace-routes of its namespace",
-        );
+    if let Some(limit) = rules.exceeded {
+        ctx.issue(&identity.object(), limit);
     }
     Some(StagedRoute {
         identity,
@@ -215,7 +242,7 @@ pub(super) fn stage_http_routes<'a>(
                             .get_or_insert("UnsupportedValue");
                         continue;
                     }
-                    let parsed_filters = match parse_http_route_filters(&rule.filters) {
+                    let mut parsed_filters = match parse_http_route_filters(&rule.filters) {
                         Ok(f) => f,
                         Err(reason) => {
                             ctx.issue(&object, format!("unsupported filter: {reason}"));
@@ -256,6 +283,9 @@ pub(super) fn stage_http_routes<'a>(
                         continue;
                     };
 
+                    let Some(shared) = rule_acc.share(ctx, route_ns, &mut parsed_filters) else {
+                        return;
+                    };
                     let default_matches = [crate::k8s::types::HttpRouteMatch::default()];
                     let matches = if rule.matches.is_empty() {
                         &default_matches[..]
@@ -380,12 +410,7 @@ pub(super) fn stage_http_routes<'a>(
                             output_encoding: OutputEncoding::NoOp,
                             input_headers: Some(vec!["*".to_string()]),
                             input_query_strings: Some(vec!["*".to_string()]),
-                            request_headers: parsed_filters.req_set_headers.clone(),
-                            extra_add_request_headers: parsed_filters.req_add_headers.clone(),
-                            remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                            extra_response_headers: parsed_filters.resp_add_headers.clone(),
-                            set_response_headers: parsed_filters.resp_set_headers.clone(),
-                            remove_response_headers: parsed_filters.resp_remove_headers.clone(),
+                            shared: shared.clone(),
                             redirect: parsed_filters.redirect.clone(),
                             static_status,
                             mirror: mirror_opt.clone(),
@@ -434,7 +459,7 @@ pub(super) fn stage_grpc_routes<'a>(
                             .get_or_insert("UnsupportedValue");
                         continue;
                     }
-                    let parsed_filters = match parse_grpc_route_filters(&rule.filters) {
+                    let mut parsed_filters = match parse_grpc_route_filters(&rule.filters) {
                         Ok(f) => f,
                         Err(reason) => {
                             ctx.issue(&object, format!("unsupported filter: {reason}"));
@@ -460,6 +485,9 @@ pub(super) fn stage_grpc_routes<'a>(
                         continue;
                     };
 
+                    let Some(shared) = rule_acc.share(ctx, route_ns, &mut parsed_filters) else {
+                        return;
+                    };
                     let default_matches = [crate::k8s::types::GrpcRouteMatch::default()];
                     let matches = if rule.matches.is_empty() {
                         &default_matches[..]
@@ -537,12 +565,7 @@ pub(super) fn stage_grpc_routes<'a>(
                             output_encoding: OutputEncoding::NoOp,
                             input_headers: Some(vec!["*".to_string()]),
                             input_query_strings: Some(vec!["*".to_string()]),
-                            request_headers: parsed_filters.req_set_headers.clone(),
-                            extra_add_request_headers: parsed_filters.req_add_headers.clone(),
-                            remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                            extra_response_headers: parsed_filters.resp_add_headers.clone(),
-                            set_response_headers: parsed_filters.resp_set_headers.clone(),
-                            remove_response_headers: parsed_filters.resp_remove_headers.clone(),
+                            shared: shared.clone(),
                             static_status,
                             mirror: resolved_mirror.clone(),
                             backends: resolved_backend.clone().into_iter().collect(),
@@ -594,8 +617,8 @@ fn resolve_rule_backends_and_mirror(
                     .get_or_insert("UnsupportedValue");
                 return None;
             }
-            Err(BackendResolveErr::OverLimit) => {
-                rule_acc.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
+            Err(BackendResolveErr::OverLimit(limit)) => {
+                rule_acc.exceed(limit);
                 return None;
             }
             Err(BackendResolveErr::StatusReason(reason)) => {
@@ -622,8 +645,8 @@ fn resolve_rule_backends_and_mirror(
                     .get_or_insert("UnsupportedValue");
                 None
             }
-            Err(BackendResolveErr::OverLimit) => {
-                rule_acc.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
+            Err(BackendResolveErr::OverLimit(limit)) => {
+                rule_acc.exceed(limit);
                 None
             }
             Err(BackendResolveErr::StatusReason(reason)) => {
@@ -646,6 +669,7 @@ fn apply_path_rewrite(
     raw_path: &str,
     parsed_filters: &ParsedRouteFilters,
 ) {
+    backend.resolve_uris_late = true;
     if let Some(rep_prefix) = &parsed_filters.rewrite_replace_prefix {
         // Use dedicated Gateway API `ReplacePrefixMatch` semantics so `/` and trailing-slash
         // replacements behave per spec without collapsing trailing slashes via `normalize_prefix`.
@@ -881,7 +905,7 @@ fn resolve_route_backend(
                     saw_zero_weight_valid = true;
                 }
             }
-            Err(err @ (BackendResolveErr::MixedProtocols | BackendResolveErr::OverLimit)) => {
+            Err(err @ (BackendResolveErr::MixedProtocols | BackendResolveErr::OverLimit(_))) => {
                 return Err(err);
             }
             Err(BackendResolveErr::AllZeroWeight) => {
@@ -915,11 +939,11 @@ fn resolve_route_backend(
     let hosts = match per_svc.as_slice() {
         [(hosts, _, _)] => hosts.clone(),
         _ => {
-            let addresses = per_svc.iter().map(|(hosts, _, _)| hosts.len()).sum();
-            if !ctx.charge_addresses(spec.route_ns, addresses) {
-                return Err(BackendResolveErr::OverLimit);
-            }
-            weighted_hosts(&per_svc)
+            let hosts = weighted_hosts(&per_svc);
+            let cost = Cost::bytes(address_bytes(&hosts) + schedule_bytes(&hosts));
+            ctx.charge(spec.route_ns, cost)
+                .map_err(BackendResolveErr::OverLimit)?;
+            hosts
         }
     };
 
