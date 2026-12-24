@@ -1,8 +1,10 @@
 //! Decoding of LIST pages and WATCH lines. The buffers can hold Secrets, so they are cleared when
 //! dropped, and errors never quote the content.
 
-use crate::k8s::limits::json_len;
-use crate::k8s::types::{KubeList, KubeObject, KubeStatusObj, ListMeta, ObjectMeta, ResourceKey};
+use crate::k8s::limits::measure;
+use crate::k8s::types::{
+    entries, KubeList, KubeObject, KubeStatusObj, ListMeta, ObjectMeta, ResourceKey,
+};
 use crate::util::zeroize_bytes;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -82,17 +84,36 @@ impl LineSplitter {
     }
 }
 
-/// An object reduced by [`KubeObject::bound`], and its size before that.
+/// An object reduced by [`KubeObject::bound`].
 pub struct Decoded<T> {
     pub item: T,
+    /// Taken out of the object, as it changes with every write.
+    pub resource_version: Option<String>,
+    /// What the object holds in memory, as JSON.
     pub bytes: usize,
+    /// Hash of what was read, before anything was dropped.
+    pub hash: u64,
 }
 
-impl<T: KubeObject> Decoded<T> {
-    pub(super) fn new(mut item: T) -> Self {
-        let bytes = json_len(&item);
-        item.bound();
-        Self { item, bytes }
+impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        entries::start_object();
+        let mut item = T::deserialize(deserializer)?;
+        let resource_version = item.meta_mut().resource_version.take();
+        let (mut bytes, hash) = measure(&item);
+        match entries::object_is_over() {
+            true => item.empty("has more than 20000 list entries"),
+            false => item.bound(),
+        }
+        if item.meta().over_limit.is_some() {
+            bytes = measure(&item).0;
+        }
+        Ok(Self {
+            item,
+            resource_version,
+            bytes,
+            hash,
+        })
     }
 }
 
@@ -109,9 +130,12 @@ fn describe(err: &serde_json::Error) -> String {
 pub(super) fn decode_page<T: KubeObject>(
     body: &[u8],
 ) -> Result<(ListMeta, Vec<Decoded<T>>), String> {
-    let list: KubeList<T> = serde_json::from_slice(body).map_err(|e| describe(&e))?;
-    let items = list.items.into_iter().map(Decoded::new).collect();
-    Ok((list.metadata, items))
+    let (list, is_over) = entries::limited(|| serde_json::from_slice(body));
+    if is_over {
+        return Err("has too many list entries".into());
+    }
+    let list: KubeList<Decoded<T>> = list.map_err(|e| describe(&e))?;
+    Ok((list.metadata, list.items))
 }
 
 /// What can be told about a LIST page of one object that cannot be decoded as a whole: how to go on,
@@ -164,8 +188,10 @@ pub(super) fn decode_event<T: KubeObject>(line: &WatchLine, complete: bool) -> W
             let reason = if line.truncated {
                 "is too large".to_string()
             } else {
-                match serde_json::from_slice::<EventObject<T>>(bytes) {
-                    Ok(event) => return WatchEvent::Apply(Decoded::new(event.object)),
+                let event =
+                    entries::limited(|| serde_json::from_slice::<EventObject<Decoded<T>>>(bytes));
+                match event.0 {
+                    Ok(event) => return WatchEvent::Apply(event.object),
                     Err(e) => describe(&e),
                 }
             };
@@ -271,7 +297,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Peek<'_, 'de, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::k8s::types::{Secret, Service};
+    use crate::k8s::types::{Ingress, Secret, Service};
     use crate::util::CLEARED_BYTES;
 
     fn line(text: &str, truncated: bool) -> WatchLine {
@@ -370,5 +396,56 @@ mod tests {
             WatchEvent::Error(s) if s.code == Some(500)
         ));
         assert!(matches!(decode("{"), WatchEvent::Malformed(_)));
+    }
+
+    #[test]
+    fn lists_with_too_many_entries_are_not_collected() {
+        let ingress = |entries: usize| {
+            let tls = vec!["{}"; entries].join(",");
+            format!(r#"{{"metadata":{{"name":"i"}},"spec":{{"tls":[{tls}]}}}}"#)
+        };
+        let page = |items: &[String]| format!(r#"{{"items":[{}]}}"#, items.join(","));
+        let decode = |body: &str| decode_page::<Ingress>(body.as_bytes()).map(|(_, items)| items);
+
+        let items = decode(&page(&[ingress(100_000), ingress(1000)])).unwrap();
+        assert_eq!(
+            items[0].item.metadata.over_limit,
+            Some("has more than 20000 list entries")
+        );
+        assert!(items[0].bytes < 1000, "charged for what is left");
+        assert_eq!(items[1].item.metadata.over_limit, None);
+        assert_eq!(items[1].item.spec.as_ref().unwrap().tls.len(), 1000);
+
+        assert!(decode(&page(&vec![ingress(50_000); 5])).is_err());
+        let one = line(
+            &format!(r#"{{"type":"ADDED","object":{}}}"#, ingress(400_000)),
+            false,
+        );
+        let WatchEvent::Apply(decoded) = decode_event::<Ingress>(&one, true) else {
+            panic!("expected the object");
+        };
+        assert!(decoded.item.metadata.over_limit.is_some());
+        // Outside of a response nothing is counted.
+        let direct: Ingress = serde_json::from_str(&ingress(30_000)).unwrap();
+        assert_eq!(direct.spec.unwrap().tls.len(), 30_000);
+    }
+
+    #[test]
+    fn the_hash_tells_whether_an_object_changed() {
+        let hash = |text: &str| {
+            let WatchEvent::Apply(d) = decode_event::<Service>(&line(text, false), true) else {
+                panic!("expected the object");
+            };
+            (d.hash, d.resource_version)
+        };
+        let event = |rv: u32, port: u32| {
+            format!(
+                r#"{{"type":"MODIFIED","object":{{"metadata":{{"name":"s","resourceVersion":"{rv}","labels":{{"x":"{rv}"}}}},"spec":{{"ports":[{{"port":{port}}}]}}}}}}"#
+            )
+        };
+        let (first, rv) = hash(&event(1, 80));
+        assert_eq!(rv.as_deref(), Some("1"));
+        assert_eq!(hash(&event(2, 80)).0, first);
+        assert_ne!(hash(&event(3, 81)).0, first);
     }
 }

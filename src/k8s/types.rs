@@ -1,6 +1,6 @@
 use crate::k8s::limits::*;
 use crate::k8s::tls_secret::TlsCert;
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,6 +19,91 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Stops reading the lists of an object that has too many entries, before they take many times the
+/// memory of their JSON. Only active while [`crate::k8s::decode`] reads a response.
+pub(super) mod entries {
+    use crate::k8s::limits::{MAX_OBJECT_ENTRIES, MAX_PAGE_ENTRIES};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static OF_OBJECT: Cell<usize> = const { Cell::new(0) };
+        static OF_PAGE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Run `decode` with the limits. The result also tells whether the page exceeded its own.
+    pub(in crate::k8s) fn limited<R>(decode: impl FnOnce() -> R) -> (R, bool) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTIVE.set(false);
+            }
+        }
+        let _reset = Reset;
+        ACTIVE.set(true);
+        OF_OBJECT.set(0);
+        OF_PAGE.set(0);
+        let result = decode();
+        (result, OF_PAGE.get() > MAX_PAGE_ENTRIES)
+    }
+
+    pub(in crate::k8s) fn start_object() {
+        OF_OBJECT.set(0);
+    }
+
+    pub(in crate::k8s) fn object_is_over() -> bool {
+        ACTIVE.get() && OF_OBJECT.get() > MAX_OBJECT_ENTRIES
+    }
+
+    /// Count one more entry. False if it must not be kept.
+    pub(super) fn count() -> bool {
+        if !ACTIVE.get() {
+            return true;
+        }
+        OF_OBJECT.set(OF_OBJECT.get() + 1);
+        OF_PAGE.set(OF_PAGE.get() + 1);
+        OF_OBJECT.get() <= MAX_OBJECT_ENTRIES && OF_PAGE.get() <= MAX_PAGE_ENTRIES
+    }
+}
+
+/// A list that may be `null`, as far as [`entries`] allows.
+fn deserialize_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Items<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Items<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            loop {
+                if entries::count() {
+                    match seq.next_element()? {
+                        Some(item) => items.push(item),
+                        None => return Ok(items),
+                    }
+                } else if seq.next_element::<IgnoredAny>()?.is_none() {
+                    return Ok(items);
+                }
+            }
+        }
+    }
+    deserializer.deserialize_option(Items(PhantomData))
 }
 
 /// Selects the map entries worth keeping, so that the others are never copied out of a response.
@@ -251,7 +336,7 @@ pub struct Service {
 pub struct ServiceSpec {
     #[serde(default, rename = "clusterIP")]
     pub cluster_ip: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub ports: Vec<ServicePort>,
     #[serde(default, rename = "type")]
     pub service_type: Option<String>,
@@ -324,16 +409,16 @@ pub struct EndpointSlice {
     pub metadata: ObjectMeta,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub address_type: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub endpoints: Vec<EndpointSliceEndpoint>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub ports: Vec<EndpointSlicePort>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EndpointSliceEndpoint {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub addresses: Vec<String>,
     #[serde(default)]
     pub conditions: Option<EndpointConditions>,
@@ -395,16 +480,16 @@ pub struct IngressSpec {
     pub ingress_class_name: Option<String>,
     #[serde(default)]
     pub default_backend: Option<IngressBackend>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub tls: Vec<IngressTls>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub rules: Vec<IngressRule>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngressTls {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub hosts: Vec<String>,
     #[serde(default)]
     pub secret_name: Option<String>,
@@ -422,7 +507,7 @@ pub struct IngressRule {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpIngressRuleValue {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub paths: Vec<HttpIngressPath>,
 }
 
@@ -490,7 +575,7 @@ pub struct Gateway {
 pub struct GatewaySpec {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub gateway_class_name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub listeners: Vec<GatewayListener>,
 }
 
@@ -513,7 +598,7 @@ pub struct GatewayListener {
 pub struct GatewayTlsConfig {
     #[serde(default)]
     pub mode: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub certificate_refs: Vec<SecretObjectReference>,
 }
 
@@ -534,7 +619,7 @@ pub struct SecretObjectReference {
 pub struct AllowedRoutes {
     #[serde(default)]
     pub namespaces: Option<RouteNamespaces>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub kinds: Vec<RouteGroupKind>,
 }
 
@@ -568,18 +653,18 @@ pub struct HttpRoute {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpRouteStatus {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub parents: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpRouteSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub parent_refs: Vec<ParentReference>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub hostnames: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub rules: Vec<HttpRouteRule>,
 }
 
@@ -602,11 +687,11 @@ pub struct ParentReference {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpRouteRule {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub matches: Vec<HttpRouteMatch>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub filters: Vec<HttpRouteFilter>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub backend_refs: Vec<HttpBackendRef>,
     #[serde(default)]
     pub timeouts: Option<HttpRouteTimeouts>,
@@ -619,9 +704,9 @@ pub struct HttpRouteMatch {
     pub path: Option<HttpPathMatch>,
     #[serde(default)]
     pub method: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub headers: Vec<HttpHeaderMatch>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub query_params: Vec<HttpQueryParamMatch>,
 }
 
@@ -707,11 +792,11 @@ pub struct Fraction {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpHeaderFilter {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub set: Vec<HttpHeader>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub add: Vec<HttpHeader>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub remove: Vec<String>,
 }
 
@@ -758,6 +843,15 @@ pub struct HttpPathModifier {
     pub replace_prefix_match: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UnsupportedFilter;
+
+impl<'de> Deserialize<'de> for UnsupportedFilter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IgnoredAny::deserialize(deserializer).map(|_| Self)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpBackendRef {
@@ -772,9 +866,9 @@ pub struct HttpBackendRef {
     pub port: Option<u16>,
     #[serde(default)]
     pub weight: Option<u32>,
-    /// Captured so unsupported per-backendRef filters fail closed instead of being silently dropped.
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub filters: Vec<serde_json::Value>,
+    /// Only counted, so that unsupported filters fail closed instead of being silently dropped.
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub filters: Vec<UnsupportedFilter>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -800,22 +894,22 @@ pub struct GrpcRoute {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrpcRouteSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub parent_refs: Vec<ParentReference>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub hostnames: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub rules: Vec<GrpcRouteRule>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrpcRouteRule {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub matches: Vec<GrpcRouteMatch>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub filters: Vec<GrpcRouteFilter>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub backend_refs: Vec<HttpBackendRef>,
 }
 
@@ -824,7 +918,7 @@ pub struct GrpcRouteRule {
 pub struct GrpcRouteMatch {
     #[serde(default)]
     pub method: Option<GrpcMethodMatch>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub headers: Vec<HttpHeaderMatch>,
 }
 
@@ -865,9 +959,9 @@ pub struct ReferenceGrant {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceGrantSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub from: Vec<ReferenceGrantFrom>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub to: Vec<ReferenceGrantTo>,
 }
 
@@ -926,116 +1020,161 @@ pub trait KubeObject:
     Serialize + serde::de::DeserializeOwned + Default + Send + Sync + 'static
 {
     fn meta(&self) -> &ObjectMeta;
+    fn meta_mut(&mut self) -> &mut ObjectMeta;
 
-    /// Drop what is not needed after decoding. An object beyond a cap of [`crate::k8s::limits`]
-    /// keeps only what is needed to report that, and `meta().over_limit` tells the reason.
-    fn bound(&mut self) {}
+    /// Which cap of [`crate::k8s::limits`] the object exceeds.
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Keep only what tells whose object this is, to report in its status that it is not used.
+    fn clear(&mut self);
+
+    fn empty(&mut self, reason: &'static str) {
+        self.clear();
+        self.meta_mut().over_limit = Some(reason);
+    }
+
+    /// Drop what is not needed after decoding, and everything of an object beyond a cap.
+    fn bound(&mut self) {
+        if let Some(reason) = self.exceeded_cap() {
+            self.empty(reason);
+        }
+    }
 }
 
-macro_rules! impl_kube_object {
-    ($($ty:ty $(=> $bound:expr)?),* $(,)?) => {
-        $(
-            impl KubeObject for $ty {
-                #[inline]
-                fn meta(&self) -> &ObjectMeta {
-                    &self.metadata
-                }
-                $(
-                    fn bound(&mut self) {
-                        let bound: fn(&mut $ty) = $bound;
-                        bound(self);
-                    }
-                )?
+macro_rules! kube_object {
+    ($ty:ty { $($methods:tt)* }) => {
+        impl KubeObject for $ty {
+            #[inline]
+            fn meta(&self) -> &ObjectMeta {
+                &self.metadata
             }
-        )*
+            #[inline]
+            fn meta_mut(&mut self) -> &mut ObjectMeta {
+                &mut self.metadata
+            }
+            $($methods)*
+        }
     };
 }
 
-impl_kube_object!(
-    Service => |s| {
-        if s.spec.as_ref().is_some_and(|spec| spec.ports.len() > MAX_SERVICE_PORTS) {
-            s.spec = None;
-            s.metadata.over_limit = Some("has more than 1000 ports");
-        }
-    },
-    Secret => |s| {
-        let _ = s.tls();
-        s.clear_data();
-    },
-    EndpointSlice => |s| {
-        if s.endpoints.len() > MAX_SLICE_ENDPOINTS || s.ports.len() > MAX_SLICE_PORTS {
-            s.endpoints = Vec::new();
-            s.ports = Vec::new();
-            s.metadata.over_limit = Some("has more than 1000 endpoints or ports");
-        }
-    },
-    IngressClass,
-    Ingress => |ing| {
-        let Some(spec) = &mut ing.spec else {
-            return;
-        };
-        let paths: usize = spec
-            .rules
-            .iter()
-            .map(|r| r.http.as_ref().map_or(1, |h| h.paths.len().max(1)))
-            .sum();
+kube_object!(Service {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        let ports = self.spec.as_ref().map_or(0, |spec| spec.ports.len());
+        (ports > MAX_SERVICE_PORTS).then_some("has more than 1000 ports")
+    }
+    fn clear(&mut self) {
+        self.spec = None;
+    }
+});
+
+kube_object!(Secret {
+    fn clear(&mut self) {
+        self.clear_data();
+        self.tls = OnceLock::from(Err("does not fit into the limits for objects"));
+    }
+    fn bound(&mut self) {
+        let _ = self.tls();
+        self.clear_data();
+    }
+});
+
+kube_object!(EndpointSlice {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        (self.endpoints.len() > MAX_SLICE_ENDPOINTS || self.ports.len() > MAX_SLICE_PORTS)
+            .then_some("has more than 1000 endpoints or ports")
+    }
+    fn clear(&mut self) {
+        self.endpoints = Vec::new();
+        self.ports = Vec::new();
+    }
+});
+
+kube_object!(IngressClass {
+    fn clear(&mut self) {}
+});
+
+kube_object!(GatewayClass {
+    fn clear(&mut self) {}
+});
+
+kube_object!(Ingress {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        let spec = self.spec.as_ref()?;
+        let paths = |r: &IngressRule| r.http.as_ref().map_or(1, |h| h.paths.len().max(1));
         let tls_hosts: usize = spec.tls.iter().map(|t| t.hosts.len()).sum();
-        let reason = if paths > MAX_INGRESS_PATHS {
-            "has more than 1000 paths"
+        if spec.rules.iter().map(paths).sum::<usize>() > MAX_INGRESS_PATHS {
+            Some("has more than 1000 paths")
         } else if spec.tls.len() > MAX_INGRESS_TLS_ENTRIES || tls_hosts > MAX_INGRESS_TLS_ENTRIES {
-            "has more than 1000 spec.tls entries or hosts"
+            Some("has more than 1000 spec.tls entries or hosts")
         } else {
-            return;
-        };
-        spec.rules = Vec::new();
-        spec.tls = Vec::new();
-        spec.default_backend = None;
-        ing.metadata.over_limit = Some(reason);
-    },
-    GatewayClass,
-    Gateway => |gw| {
-        let listeners = &mut gw.spec.listeners;
-        let reason = if listeners.len() > MAX_GATEWAY_LISTENERS {
-            "has more than 64 listeners"
-        } else if listeners.iter().any(|l| {
-            l.tls
-                .as_ref()
-                .is_some_and(|t| t.certificate_refs.len() > MAX_LISTENER_CERTIFICATE_REFS)
-        }) {
-            "has a listener with more than 64 certificateRefs"
+            None
+        }
+    }
+    fn clear(&mut self) {
+        if let Some(spec) = &mut self.spec {
+            spec.rules = Vec::new();
+            spec.tls = Vec::new();
+            spec.default_backend = None;
+        }
+    }
+});
+
+kube_object!(Gateway {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        let listeners = &self.spec.listeners;
+        let refs = |l: &GatewayListener| l.tls.as_ref().map_or(0, |t| t.certificate_refs.len());
+        if listeners.len() > MAX_GATEWAY_LISTENERS {
+            Some("has more than 64 listeners")
+        } else if listeners.iter().any(|l| refs(l) > MAX_LISTENER_CERTIFICATE_REFS) {
+            Some("has a listener with more than 64 certificateRefs")
         } else {
-            return;
-        };
-        *listeners = Vec::new();
-        gw.metadata.over_limit = Some(reason);
-    },
-    HttpRoute => |route| {
-        let matches = route.spec.rules.iter().map(|r| r.matches.len());
-        let refs = route.spec.rules.iter().map(|r| r.backend_refs.len());
-        if let Some(reason) = route_over_limit(&route.spec.parent_refs, &route.spec.hostnames, matches, refs) {
-            route.spec.rules = Vec::new();
-            route.spec.hostnames = Vec::new();
-            route.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
-            route.metadata.over_limit = Some(reason);
+            None
         }
-    },
-    GrpcRoute => |route| {
-        let matches = route.spec.rules.iter().map(|r| r.matches.len());
-        let refs = route.spec.rules.iter().map(|r| r.backend_refs.len());
-        if let Some(reason) = route_over_limit(&route.spec.parent_refs, &route.spec.hostnames, matches, refs) {
-            route.spec.rules = Vec::new();
-            route.spec.hostnames = Vec::new();
-            route.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
-            route.metadata.over_limit = Some(reason);
-        }
-    },
-    ReferenceGrant => |grant| {
-        if grant.spec.from.len() > MAX_GRANT_ENTRIES || grant.spec.to.len() > MAX_GRANT_ENTRIES {
-            grant.spec = ReferenceGrantSpec::default();
-            grant.metadata.over_limit = Some("has more than 64 from or to entries");
-        }
-    },
-);
+    }
+    fn clear(&mut self) {
+        self.spec.listeners = Vec::new();
+    }
+});
+
+kube_object!(HttpRoute {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        let spec = &self.spec;
+        let matches = spec.rules.iter().map(|r| r.matches.len());
+        let refs = spec.rules.iter().map(|r| r.backend_refs.len());
+        route_over_limit(&spec.parent_refs, &spec.hostnames, matches, refs)
+    }
+    fn clear(&mut self) {
+        self.spec.rules = Vec::new();
+        self.spec.hostnames = Vec::new();
+        self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
+    }
+});
+
+kube_object!(GrpcRoute {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        let spec = &self.spec;
+        let matches = spec.rules.iter().map(|r| r.matches.len());
+        let refs = spec.rules.iter().map(|r| r.backend_refs.len());
+        route_over_limit(&spec.parent_refs, &spec.hostnames, matches, refs)
+    }
+    fn clear(&mut self) {
+        self.spec.rules = Vec::new();
+        self.spec.hostnames = Vec::new();
+        self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
+    }
+});
+
+kube_object!(ReferenceGrant {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        (self.spec.from.len() > MAX_GRANT_ENTRIES || self.spec.to.len() > MAX_GRANT_ENTRIES)
+            .then_some("has more than 64 from or to entries")
+    }
+    fn clear(&mut self) {
+        self.spec = ReferenceGrantSpec::default();
+    }
+});
 
 fn route_over_limit(
     parent_refs: &[ParentReference],

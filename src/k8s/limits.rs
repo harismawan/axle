@@ -29,6 +29,11 @@ pub const MAX_SLICE_ENDPOINTS: usize = 1000;
 pub const MAX_SLICE_PORTS: usize = 1000;
 pub const MAX_GRANT_ENTRIES: usize = 64;
 
+/// List entries of one object, nested ones included, that are decoded at all.
+pub const MAX_OBJECT_ENTRIES: usize = 20_000;
+/// The same for one LIST page. A page with more is asked for again with fewer objects.
+pub const MAX_PAGE_ENTRIES: usize = 200_000;
+
 /// Default for `--max-namespace-routes`.
 pub const DEFAULT_NAMESPACE_ROUTES: usize = 2000;
 /// Default for `--max-namespace-bytes`.
@@ -37,21 +42,24 @@ pub const DEFAULT_NAMESPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Counted for each object on top of its size, for its key and the maps around it.
 const OBJECT_OVERHEAD_BYTES: usize = 512;
 
-/// Size as JSON without building it.
-pub fn json_len<T: serde::Serialize>(value: &T) -> usize {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
+/// Size as JSON without building it, and a hash of it to recognize an unchanged object.
+pub fn measure<T: serde::Serialize>(value: &T) -> (usize, u64) {
+    #[derive(Default)]
+    struct Measure(usize, std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for Measure {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            use std::hash::Hasher as _;
             self.0 += buf.len();
+            self.1.write(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let mut counter = Counter(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
+    let mut measure = Measure::default();
+    let _ = serde_json::to_writer(&mut measure, value);
+    (measure.0, std::hash::Hasher::finish(&measure.1))
 }
 
 /// Bytes held per namespace, over all watched kinds.

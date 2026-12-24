@@ -771,7 +771,7 @@ where
         let Some((objects, admission)) = &mut self.pending else {
             return;
         };
-        for Decoded { item, bytes } in items {
+        for Decoded { item, bytes, .. } in items {
             let key = ResourceKey::from_meta(item.meta());
             if admission.admit(&key, bytes) {
                 objects.insert(key, Arc::new(item));
@@ -796,7 +796,7 @@ where
 
     fn event(&mut self, action: WatchAction<T>) {
         let (key, item) = match action {
-            WatchAction::Apply(Decoded { item, bytes }) => {
+            WatchAction::Apply(Decoded { item, bytes, .. }) => {
                 let key = ResourceKey::from_meta(item.meta());
                 let admitted = self.admission.admit(&key, bytes);
                 (key, admitted.then(|| Arc::new(item)))
@@ -1186,7 +1186,12 @@ endpoints:
             let mut item = Ingress::default();
             item.metadata.namespace = Some(ns.into());
             item.metadata.name = Some(name.into());
-            Decoded { item, bytes }
+            Decoded {
+                item,
+                resource_version: None,
+                bytes,
+                hash: bytes as u64,
+            }
         };
         let names = || -> Vec<String> {
             let snapshot = snapshot.read();

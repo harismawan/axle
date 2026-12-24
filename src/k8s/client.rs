@@ -51,6 +51,8 @@ pub enum KubeError {
         message: String,
     },
     Decode(String),
+    /// The response did not arrive completely in time.
+    Timeout,
     /// The response is longer than this many bytes.
     TooLarge(usize),
     Shutdown,
@@ -63,6 +65,7 @@ impl fmt::Display for KubeError {
             Self::Http(s) => write!(f, "k8s http error: {s}"),
             Self::Api { status, message } => write!(f, "k8s api error ({status}): {message}"),
             Self::Decode(s) => write!(f, "k8s decode error: {s}"),
+            Self::Timeout => write!(f, "k8s response body read timed out"),
             Self::TooLarge(max) => write!(f, "k8s response exceeds {max} bytes"),
             Self::Shutdown => write!(f, "k8s client shutting down"),
         }
@@ -187,6 +190,8 @@ pub struct KubeClient {
     base_url: String,
     token: Arc<TokenSource>,
     client: K8sHttpClient,
+    /// For one page of a LIST.
+    page_timeout: Duration,
 }
 
 impl fmt::Debug for KubeClient {
@@ -458,6 +463,7 @@ impl KubeClient {
             base_url,
             token: Arc::new(token),
             client,
+            page_timeout: REQUEST_TIMEOUT,
         })
     }
 
@@ -567,7 +573,7 @@ impl KubeClient {
         match deadline {
             Some(dl) => tokio::time::timeout_at(dl, read_fut)
                 .await
-                .map_err(|_| KubeError::Http("response body read timed out".into()))?,
+                .map_err(|_| KubeError::Timeout)?,
             None => read_fut.await,
         }
     }
@@ -686,13 +692,14 @@ impl KubeClient {
         let mut continue_token: Option<String> = None;
         let mut seen_tokens = HashSet::new();
 
+        let page_timeout = self.page_timeout;
         for _ in 0..MAX_LIST_REQUESTS {
             let mut url = format!("{resource_path}{sep}limit={limit}");
             if let Some(token) = &continue_token {
                 url.push_str("&continue=");
                 url.push_str(&percent_encode_component(token));
             }
-            let deadline = Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
+            let deadline = Some(tokio::time::Instant::now() + page_timeout);
             let resp = self
                 .send_request_with_auth_retry_deadline(
                     Method::GET,
@@ -703,9 +710,15 @@ impl KubeClient {
                 )
                 .await?;
             let status = resp.status();
-            let (body, complete) =
-                Self::read_capped_body(resp.into_body(), MAX_OBJECT_RESPONSE_BYTES, deadline)
-                    .await?;
+            let read =
+                Self::read_capped_body(resp.into_body(), MAX_OBJECT_RESPONSE_BYTES, deadline).await;
+            let (body, complete) = match read {
+                Err(KubeError::Timeout) if limit > 1 => {
+                    limit = (limit / 4).max(1);
+                    continue;
+                }
+                read => read?,
+            };
             if !status.is_success() {
                 return Err(KubeError::Api {
                     status,
@@ -1088,7 +1101,7 @@ impl KubeClient {
                         };
                         match event {
                             WatchEvent::Apply(decoded) => {
-                                advance(&mut rv, decoded.item.meta().resource_version.as_deref());
+                                advance(&mut rv, decoded.resource_version.as_deref());
                                 saw_event = true;
                                 sink.event(WatchAction::Apply(decoded));
                             }
@@ -1566,5 +1579,136 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = watch_task.await;
         srv_task.abort();
+    }
+
+    #[derive(Default)]
+    struct Collected {
+        pending: Vec<String>,
+        done: Vec<Vec<String>>,
+    }
+
+    impl WatchSink<ReferenceGrant> for &mut Collected {
+        fn start_list(&mut self) {
+            self.pending.clear();
+        }
+        fn page(&mut self, items: Vec<Decoded<ReferenceGrant>>) {
+            let names = items.into_iter().map(|d| d.item.metadata.name.unwrap());
+            self.pending.extend(names);
+        }
+        fn finish_list(&mut self) {
+            self.done.push(std::mem::take(&mut self.pending));
+        }
+        fn event(&mut self, _: WatchAction<ReferenceGrant>) {}
+    }
+
+    /// Answers every request with what `answer` returns for its `limit` and `continue`. A body that
+    /// is `None` never arrives.
+    async fn list_server(
+        answer: impl Fn(usize, Option<usize>) -> (u16, Option<String>) + Send + Sync + 'static,
+    ) -> KubeClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let answer = Arc::clone(&answer);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let param = |name: &str| {
+                        let value = query.split('&').find_map(|p| p.strip_prefix(name));
+                        value.map(|v| v.parse::<usize>().unwrap())
+                    };
+                    let (status, body) = answer(param("limit=").unwrap(), param("continue="));
+                    let frames = futures_util::stream::unfold(body, |body| async move {
+                        match body {
+                            Some(body) if body.is_empty() => None,
+                            Some(body) => {
+                                let frame = Frame::data(Bytes::from(body));
+                                Some((Ok::<_, std::io::Error>(frame), Some(String::new())))
+                            }
+                            None => std::future::pending().await,
+                        }
+                    });
+                    let body = http_body_util::StreamBody::new(frames);
+                    let response = http::Response::builder().status(status).body(body);
+                    std::future::ready(response)
+                });
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        KubeClient::from_config(KubeClientConfig {
+            base_url: format!("http://{addr}"),
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            insecure_skip_tls_verify: false,
+            bearer_token: None,
+            bearer_token_file: None,
+        })
+        .unwrap()
+    }
+
+    fn page_of(names: std::ops::Range<usize>, next: Option<usize>) -> Option<String> {
+        let items: Vec<_> = names
+            .map(|i| serde_json::json!({ "metadata": { "name": i.to_string() } }))
+            .collect();
+        let next = next.map_or(String::new(), |n| n.to_string());
+        let metadata = serde_json::json!({ "resourceVersion": "7", "continue": next });
+        Some(serde_json::json!({ "metadata": metadata, "items": items }).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_page_that_takes_too_long_is_asked_for_in_smaller_parts() {
+        let mut client = list_server(|limit, from| {
+            let from = from.unwrap_or(0);
+            let end = (from + limit).min(300);
+            match limit > 125 {
+                true => (200, None),
+                false => (200, page_of(from..end, (end < 300).then_some(end))),
+            }
+        })
+        .await;
+        client.page_timeout = Duration::from_millis(300);
+        let mut sink = Collected::default();
+        let rv = client
+            .list_into("/grants", &mut &mut sink, &mut HashSet::new())
+            .await;
+        assert_eq!(rv.unwrap(), "7");
+        assert_eq!(sink.done[0].len(), 300);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_expires_between_pages_starts_again() {
+        let expired = AtomicBool::new(false);
+        let client = list_server(move |_, from| match from {
+            None => (200, page_of(0..2, Some(2))),
+            Some(_) if !expired.swap(true, Ordering::AcqRel) => (410, Some("{}".into())),
+            Some(_) => (200, page_of(2..3, None)),
+        })
+        .await;
+        let mut sink = Collected::default();
+        let mut list = async || {
+            let mut skipped = HashSet::new();
+            client
+                .list_into("/grants", &mut &mut sink, &mut skipped)
+                .await
+        };
+        assert!(matches!(
+            list().await,
+            Err(KubeError::Api {
+                status: StatusCode::GONE,
+                ..
+            })
+        ));
+        assert!(list().await.is_ok());
+        assert_eq!(
+            sink.done,
+            [["0", "1", "2"]],
+            "nothing of the first attempt is kept"
+        );
     }
 }
