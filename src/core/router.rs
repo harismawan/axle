@@ -684,18 +684,17 @@ fn std_method_idx(method: &Method) -> Option<usize> {
 /// Zero-hash inline map for the 7 standard HTTP methods with a cold `HashMap` fallback for
 /// extension methods (e.g. `PROPFIND`, `MKCOL`). Eliminates SipHash per request on `MethodRouter`.
 struct MethodMap<T> {
-    std_slots: [Option<T>; 7],
+    /// Most hosts have no routes for single methods.
+    std_slots: Option<Box<[Option<T>; 7]>>,
     #[allow(clippy::box_collection)]
     other: Option<Box<HashMap<Method, T>>>,
-    len: usize,
 }
 
 impl<T> Default for MethodMap<T> {
     fn default() -> Self {
         Self {
-            std_slots: std::array::from_fn(|_| None),
+            std_slots: None,
             other: None,
-            len: 0,
         }
     }
 }
@@ -703,16 +702,13 @@ impl<T> Default for MethodMap<T> {
 impl<T> MethodMap<T> {
     #[inline(always)]
     fn is_empty(&self) -> bool {
-        self.len == 0
+        self.std_slots.is_none() && self.other.is_none()
     }
 
     #[inline(always)]
     fn get(&self, method: &Method) -> Option<&T> {
-        if self.len == 0 {
-            return None;
-        }
         if let Some(idx) = std_method_idx(method) {
-            return self.std_slots[idx].as_ref();
+            return self.std_slots.as_ref()?[idx].as_ref();
         }
         self.other.as_deref().and_then(|m| m.get(method))
     }
@@ -722,26 +718,17 @@ impl<T> MethodMap<T> {
         T: Default,
     {
         if let Some(idx) = std_method_idx(&method) {
-            return self.std_slots[idx].get_or_insert_with(|| {
-                self.len += 1;
-                T::default()
-            });
+            let slots = self.std_slots.get_or_insert_with(Default::default);
+            return slots[idx].get_or_insert_with(T::default);
         }
-        let map = self.other.get_or_insert_with(|| Box::new(HashMap::new()));
-        match map.entry(method) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                self.len += 1;
-                e.insert(T::default())
-            }
-        }
+        self.other
+            .get_or_insert_with(Default::default)
+            .entry(method)
+            .or_default()
     }
 
     fn for_each<'a>(&'a self, mut f: impl FnMut(&'a Method, &'a T)) {
-        if self.len == 0 {
-            return;
-        }
-        for (idx, slot) in self.std_slots.iter().enumerate() {
+        for (idx, slot) in self.std_slots.iter().flat_map(|s| s.iter()).enumerate() {
             if let Some(v) = slot {
                 f(&STD_METHODS[idx], v);
             }
@@ -1186,9 +1173,10 @@ impl MethodRouter {
 /// Per-listener-protocol routing table partitioned by exact host, wildcard suffix, and unscoped default.
 #[derive(Default)]
 struct RouterTable {
-    exact_hosts: FastMap<String, MethodRouter>,
+    /// Boxed, as a map has up to twice as many slots as entries.
+    exact_hosts: FastMap<String, Box<MethodRouter>>,
     /// Keyed by lowercase suffix after `*.` (e.g. `"example.com"` for `"*.example.com"`).
-    wildcard_hosts: FastMap<String, MethodRouter>,
+    wildcard_hosts: FastMap<String, Box<MethodRouter>>,
     min_wildcard_suffix_len: usize,
     max_wildcard_suffix_len: usize,
     default_routes: MethodRouter,
@@ -1206,8 +1194,8 @@ impl RouterTable {
         endpoints: impl Iterator<Item = &'a Arc<CompiledEndpoint>>,
         scopes: Option<&BTreeMap<Option<String>, HostScope>>,
     ) -> Result<Self, ConfigError> {
-        let mut exact_hosts: FastMap<String, MethodRouter> = FastMap::default();
-        let mut wildcard_hosts: FastMap<String, MethodRouter> = FastMap::default();
+        let mut exact_hosts: FastMap<String, Box<MethodRouter>> = FastMap::default();
+        let mut wildcard_hosts: FastMap<String, Box<MethodRouter>> = FastMap::default();
         let mut default_routes = MethodRouter::default();
 
         for ep in endpoints {
@@ -2535,5 +2523,10 @@ endpoints:
         assert!(router
             .default_backend_for(true, Some("empty.example.com"))
             .is_some());
+    }
+
+    #[test]
+    fn a_host_with_one_route_stays_small() {
+        assert!(std::mem::size_of::<MethodRouter>() <= 640);
     }
 }
