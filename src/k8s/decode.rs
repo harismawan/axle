@@ -1,7 +1,7 @@
 //! Decoding of LIST pages and WATCH lines. The buffers can hold Secrets, so they are cleared when
 //! dropped, and errors never quote the content.
 
-use crate::k8s::limits::{measure, Footprint};
+use crate::k8s::limits::{content_hash, Footprint};
 use crate::k8s::types::{
     entries, KubeList, KubeObject, KubeStatusObj, ListMeta, ObjectMeta, ResourceKey,
 };
@@ -97,24 +97,16 @@ impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
         entries::start_object();
         let mut item = T::deserialize(deserializer)?;
         let resource_version = item.meta_mut().resource_version.take();
-        let (mut bytes, hash) = measure(&item);
+        let hash = content_hash(&item);
         match entries::object_is_over() {
             true => item.empty("has more than 20000 list entries"),
             false => item.bound(),
         }
-        if item.meta().over_limit.is_some() {
-            bytes = measure(&item).0;
-        }
-        let derived = item.derived_bytes();
+        let footprint = Footprint::of(&item, hash);
         Ok(Self {
             item,
             resource_version,
-            footprint: Footprint {
-                bytes: bytes
-                    .saturating_add(T::OVERHEAD_BYTES)
-                    .saturating_add(derived),
-                hash,
-            },
+            footprint,
         })
     }
 }
@@ -418,7 +410,7 @@ mod tests {
         assert_eq!(items[1].item.metadata.over_limit, None);
         assert_eq!(items[1].item.spec.as_ref().unwrap().tls.len(), 1000);
 
-        assert!(decode(&page(&vec![ingress(50_000); 5])).is_err());
+        assert!(decode(&page(&vec![ingress(50_000); 10])).is_err());
         let one = line(
             &format!(r#"{{"type":"ADDED","object":{}}}"#, ingress(400_000)),
             false,

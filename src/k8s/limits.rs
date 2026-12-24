@@ -31,8 +31,9 @@ pub const MAX_GRANT_ENTRIES: usize = 64;
 
 /// List entries of one object, nested ones included, that are decoded at all.
 pub const MAX_OBJECT_ENTRIES: usize = 20_000;
-/// The same for one LIST page. A page with more is asked for again with fewer objects.
-pub const MAX_PAGE_ENTRIES: usize = 200_000;
+/// What the list entries of one LIST page may take, as the page is decoded as a whole before anything is
+/// refused. One with more is asked for again with fewer objects.
+pub const MAX_PAGE_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default for `--max-namespace-routes`.
 pub const DEFAULT_NAMESPACE_ROUTES: usize = 5000;
@@ -40,33 +41,32 @@ pub const DEFAULT_NAMESPACE_ROUTES: usize = 5000;
 pub const DEFAULT_NAMESPACE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Objects of one kind and namespace that are kept without content after they did not fit, so that
-/// their status tells it, and how large they may be together as JSON.
+/// their status tells it, and how much memory they may take together.
 pub const MAX_STUBS: usize = 200;
-pub const MAX_STUB_BYTES: usize = 256 * 1024;
+pub const MAX_STUB_BYTES: usize = 512 * 1024;
 
 /// Objects of one kind and namespace that did not fit and are known by name. More are only noticed.
 const MAX_REFUSED_KNOWN: usize = 1000;
 /// Room that is worth a new LIST if more objects than that did not fit.
 const ROOM_FOR_UNKNOWN_BYTES: usize = 64 * 1024;
 
-/// Size as JSON without building it, and a hash of it to recognize an unchanged object.
-pub fn measure<T: serde::Serialize>(value: &T) -> (usize, u64) {
+/// A hash of the JSON, without building it, to recognize an unchanged object.
+pub fn content_hash<T: serde::Serialize>(value: &T) -> u64 {
     #[derive(Default)]
-    struct Measure(usize, std::collections::hash_map::DefaultHasher);
-    impl std::io::Write for Measure {
+    struct JsonHasher(std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for JsonHasher {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             use std::hash::Hasher as _;
-            self.0 += buf.len();
-            self.1.write(buf);
+            self.0.write(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let mut measure = Measure::default();
-    let _ = serde_json::to_writer(&mut measure, value);
-    (measure.0, std::hash::Hasher::finish(&measure.1))
+    let mut hasher = JsonHasher::default();
+    let _ = serde_json::to_writer(&mut hasher, value);
+    std::hash::Hasher::finish(&hasher.0)
 }
 
 /// Bytes held per namespace, over all watched kinds.
@@ -119,7 +119,7 @@ pub enum Admitted {
     No,
 }
 
-/// Size and hash of an object as decoded.
+/// Memory of an object with all that comes with it, and a hash of its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Footprint {
     pub bytes: usize,
@@ -127,10 +127,14 @@ pub struct Footprint {
 }
 
 impl Footprint {
-    pub fn of<T: KubeObject>(item: &T) -> Self {
-        let (bytes, hash) = measure(item);
+    /// `hash` is that of the object as it was received.
+    pub fn of<T: KubeObject>(item: &T, hash: u64) -> Self {
+        /// The maps around the object, which hold its name a few times.
+        const ENTRY_BYTES: usize = 512;
+        let names = 4 * item.meta().name.as_deref().map_or(0, str::len);
+        let object = std::mem::size_of::<T>() + item.heap_bytes();
         Self {
-            bytes: bytes + T::OVERHEAD_BYTES + item.derived_bytes(),
+            bytes: object + ENTRY_BYTES + names + item.derived_bytes(),
             hash,
         }
     }

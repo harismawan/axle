@@ -1,4 +1,5 @@
 use crate::k8s::limits::*;
+use crate::k8s::retained::Retained;
 use crate::k8s::tls_secret::TlsCert;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -24,7 +25,7 @@ where
 /// Stops reading the lists of an object that has too many entries, before they take many times the
 /// memory of their JSON. Only active while [`crate::k8s::decode`] reads a response.
 pub(super) mod entries {
-    use crate::k8s::limits::{MAX_OBJECT_ENTRIES, MAX_PAGE_ENTRIES};
+    use crate::k8s::limits::{MAX_OBJECT_ENTRIES, MAX_PAGE_ENTRY_BYTES};
     use std::cell::Cell;
 
     thread_local! {
@@ -46,7 +47,7 @@ pub(super) mod entries {
         OF_OBJECT.set(0);
         OF_PAGE.set(0);
         let result = decode();
-        (result, OF_PAGE.get() > MAX_PAGE_ENTRIES)
+        (result, OF_PAGE.get() > MAX_PAGE_ENTRY_BYTES)
     }
 
     pub(in crate::k8s) fn start_object() {
@@ -57,14 +58,14 @@ pub(super) mod entries {
         ACTIVE.get() && OF_OBJECT.get() > MAX_OBJECT_ENTRIES
     }
 
-    /// Count one more entry. False if it must not be kept.
-    pub(super) fn count() -> bool {
+    /// Count one more entry of this type. False if it must not be kept.
+    pub(super) fn count<T>() -> bool {
         if !ACTIVE.get() {
             return true;
         }
         OF_OBJECT.set(OF_OBJECT.get() + 1);
-        OF_PAGE.set(OF_PAGE.get() + 1);
-        OF_OBJECT.get() <= MAX_OBJECT_ENTRIES && OF_PAGE.get() <= MAX_PAGE_ENTRIES
+        OF_PAGE.set(OF_PAGE.get() + size_of::<T>());
+        OF_OBJECT.get() <= MAX_OBJECT_ENTRIES && OF_PAGE.get() <= MAX_PAGE_ENTRY_BYTES
     }
 }
 
@@ -92,10 +93,13 @@ where
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut items = Vec::new();
             loop {
-                if entries::count() {
+                if entries::count::<T>() {
                     match seq.next_element()? {
                         Some(item) => items.push(item),
-                        None => return Ok(items),
+                        None => {
+                            items.shrink_to_fit();
+                            return Ok(items);
+                        }
                     }
                 } else if seq.next_element::<IgnoredAny>()?.is_none() {
                     return Ok(items);
@@ -118,14 +122,29 @@ impl KeepKey for UsedLabels {
     }
 }
 
+/// All annotations that Axle reads. Others are not kept, so they have to be listed here.
+pub const USED_ANNOTATIONS: &[&str] = &[
+    "axle.io/add-prefix",
+    "axle.io/backend-protocol",
+    "axle.io/cors-allow-origins",
+    "axle.io/max-body-bytes",
+    "axle.io/preserve-host",
+    "axle.io/rate-limit-burst",
+    "axle.io/rate-limit-rps",
+    "axle.io/rate-limit-strategy",
+    "axle.io/retries",
+    "axle.io/strip-prefix",
+    "axle.io/timeout",
+    "ingressclass.kubernetes.io/is-default-class",
+    "kubernetes.io/ingress.class",
+];
+
 /// Leaves out `kubectl.kubernetes.io/last-applied-configuration`, which repeats the whole object
 /// including the values of a Secret.
 struct UsedAnnotations;
 impl KeepKey for UsedAnnotations {
     fn keep(key: &str) -> bool {
-        key.starts_with("axle.io/")
-            || key == "kubernetes.io/ingress.class"
-            || key == "ingressclass.kubernetes.io/is-default-class"
+        USED_ANNOTATIONS.contains(&key)
     }
 }
 
@@ -367,7 +386,7 @@ pub struct Secret {
     #[serde(default, deserialize_with = "deserialize_kept::<_, TlsFiles>")]
     pub data: BTreeMap<String, String>,
     #[serde(skip)]
-    tls: OnceLock<Result<Arc<TlsCert>, &'static str>>,
+    pub(super) tls: OnceLock<Result<Arc<TlsCert>, &'static str>>,
 }
 
 impl Secret {
@@ -1037,13 +1056,10 @@ pub struct LeaseSpec {
 
 /// A watched Kubernetes object.
 pub trait KubeObject:
-    Serialize + serde::de::DeserializeOwned + Default + Send + Sync + 'static
+    Serialize + serde::de::DeserializeOwned + Default + Retained + Send + Sync + 'static
 {
-    /// Counted against the budget of a namespace on top of the size as JSON, for the maps around the
-    /// object and for the status that is written for it.
-    const OVERHEAD_BYTES: usize = 512;
-
-    /// Counted on top of that for what is worked out from the content.
+    /// Counted against the budget of a namespace on top of the memory of the object, for what is worked
+    /// out from its content, such as its status.
     fn derived_bytes(&self) -> usize {
         0
     }
@@ -1085,7 +1101,7 @@ pub trait KubeObject:
     }
 }
 
-/// What the status for another `parentRef` or listener takes, which repeats names from the object and
+/// What the status for a `parentRef` or listener takes, which repeats names from the object and
 /// comes with the times of its conditions.
 const STATUS_ENTRY_BYTES: usize = 2048;
 
@@ -1116,8 +1132,6 @@ kube_object!(Service {
 });
 
 kube_object!(Secret {
-    const OVERHEAD_BYTES: usize = 2048;
-
     fn clear(&mut self) {
         self.clear_data();
         self.tls = OnceLock::from(Err("does not fit into the limits for objects"));
@@ -1153,8 +1167,6 @@ kube_object!(GatewayClass {
 });
 
 kube_object!(Ingress {
-    const OVERHEAD_BYTES: usize = 2048;
-
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = self.spec.as_ref()?;
         let paths = |r: &IngressRule| r.http.as_ref().map_or(1, |h| h.paths.len().max(1));
@@ -1177,10 +1189,8 @@ kube_object!(Ingress {
 });
 
 kube_object!(Gateway {
-    const OVERHEAD_BYTES: usize = 4096;
-
     fn derived_bytes(&self) -> usize {
-        self.spec.listeners.len().saturating_sub(1) * STATUS_ENTRY_BYTES
+        self.spec.listeners.len() * STATUS_ENTRY_BYTES
     }
 
     fn exceeded_cap(&self) -> Option<&'static str> {
@@ -1200,8 +1210,6 @@ kube_object!(Gateway {
 });
 
 kube_object!(HttpRoute {
-    const OVERHEAD_BYTES: usize = 4096;
-
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
@@ -1214,7 +1222,7 @@ kube_object!(HttpRoute {
         self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
     }
     fn derived_bytes(&self) -> usize {
-        self.spec.parent_refs.len().saturating_sub(1) * STATUS_ENTRY_BYTES
+        self.spec.parent_refs.len() * STATUS_ENTRY_BYTES
     }
     fn take_own_status(&mut self, controller_name: &str) -> bool {
         HttpRouteStatus::take_own(&mut self.status, controller_name)
@@ -1226,8 +1234,6 @@ kube_object!(HttpRoute {
 });
 
 kube_object!(GrpcRoute {
-    const OVERHEAD_BYTES: usize = 4096;
-
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
@@ -1240,7 +1246,7 @@ kube_object!(GrpcRoute {
         self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
     }
     fn derived_bytes(&self) -> usize {
-        self.spec.parent_refs.len().saturating_sub(1) * STATUS_ENTRY_BYTES
+        self.spec.parent_refs.len() * STATUS_ENTRY_BYTES
     }
     fn take_own_status(&mut self, controller_name: &str) -> bool {
         HttpRouteStatus::take_own(&mut self.status, controller_name)
@@ -1386,7 +1392,7 @@ mod tests {
         let parents = vec![serde_json::json!({ "name": "gw" }); 32];
         let spec = serde_json::json!({ "parentRefs": parents, "rules": [] });
         let route: HttpRoute = bounded(serde_json::json!({ "metadata": {}, "spec": spec }));
-        assert_eq!(route.derived_bytes(), 31 * STATUS_ENTRY_BYTES);
+        assert_eq!(route.derived_bytes(), 32 * STATUS_ENTRY_BYTES);
     }
 
     #[test]

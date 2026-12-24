@@ -1,7 +1,7 @@
 use crate::config::GatewayConfig;
 use crate::k8s::client::{percent_encode_component, Decoded, KubeClient, WatchAction, WatchSink};
 use crate::k8s::leader::{format_rfc3339_utc, run_leader_election};
-use crate::k8s::limits::{measure, Admission, Admitted, Footprint, NamespaceBudget};
+use crate::k8s::limits::{content_hash, Admission, Admitted, Footprint, NamespaceBudget};
 use crate::k8s::translator::{
     translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch, TRANSITION_TIME_PLACEHOLDER,
 };
@@ -912,7 +912,7 @@ where
 fn ignore_own_status<T: KubeObject>(decoded: &mut Decoded<T>, controller_name: &str) -> bool {
     let has_own = decoded.item.take_own_status(controller_name);
     if has_own {
-        decoded.footprint = Footprint::of(&decoded.item);
+        decoded.footprint = Footprint::of(&decoded.item, content_hash(&decoded.item));
         decoded.item.mark_own_status(controller_name);
     }
     has_own
@@ -921,7 +921,8 @@ fn ignore_own_status<T: KubeObject>(decoded: &mut Decoded<T>, controller_name: &
 /// What is left of an object that does not fit, unless there is too much of it.
 fn stub<T: KubeObject>(admission: &mut Admission, key: &ResourceKey, mut item: T) -> Option<T> {
     item.empty(REFUSED);
-    admission.keep_stub(key, measure(&item).0).then_some(item)
+    let bytes = Footprint::of(&item, 0).bytes;
+    admission.keep_stub(key, bytes).then_some(item)
 }
 
 const REFUSED: &str = "does not fit into --max-namespace-bytes of its namespace";
@@ -1537,20 +1538,20 @@ endpoints:
             sink.event(WatchAction::Apply(decoded));
             let snapshot = ctx.snapshot.read();
             let kept = snapshot.ingresses.values();
-            let bytes: usize = kept.clone().map(|ing| measure(&**ing).0).sum();
+            let bytes: usize = kept.clone().map(|ing| Footprint::of(&**ing, 0).bytes).sum();
             (kept.len(), bytes)
         };
         for name in (0..1500).rev() {
             let (kept, bytes) = apply(name, "axle");
             assert!(
-                kept <= 200 && bytes <= 256 * 1024,
+                kept <= 200 && bytes <= crate::k8s::limits::MAX_STUB_BYTES,
                 "{kept} objects, {bytes}"
             );
         }
         assert_eq!(apply(2000, "axle").0, 200);
         for name in 0..1500 {
             let (_, bytes) = apply(name, &large);
-            assert!(bytes <= 256 * 1024, "{bytes}");
+            assert!(bytes <= crate::k8s::limits::MAX_STUB_BYTES, "{bytes}");
         }
     }
 
