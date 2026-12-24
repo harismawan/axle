@@ -1522,7 +1522,7 @@ async fn spawn_mock_k8s_api(
                                                 "metadata":{"name":"bench-gw","namespace":"bench","generation":1},
                                                 "spec":{
                                                     "gatewayClassName":"axle",
-                                                    "listeners":[{"name":"http","hostname":"k8s.example.com","port":8080,"protocol":"HTTP","allowedRoutes":{"namespaces":{"from":"All"}}}]
+                                                    "listeners":[{"name":"http","hostname":"k8s.example.com","port":80,"protocol":"HTTP","allowedRoutes":{"namespaces":{"from":"All"}}}]
                                                 }
                                             }]))
                                         }
