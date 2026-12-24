@@ -743,21 +743,26 @@ fn compile_redirect_regex(
         http::StatusCode::FOUND
     };
     Ok(Arc::new(CompiledRedirectRegex {
-        regex: compile_regex(&rr.regex, &rr.regex)?,
-        replacement: rr.replacement.clone(),
+        replacer: compile_replacer(&rr.regex, &rr.replacement)?,
         status,
     }))
 }
 
 /// Compile `pattern`, naming it `configured` in errors.
 fn compile_regex(pattern: &str, configured: &str) -> Result<SimpleRegex, String> {
-    SimpleRegex::new(pattern).map_err(|e| {
-        format!(
-            "invalid regex '{}': {}",
-            clip(configured, 128),
-            clip(&e, 256)
-        )
-    })
+    SimpleRegex::new(pattern).map_err(|e| invalid_regex(configured, &e))
+}
+
+fn compile_replacer(pattern: &str, replacement: &str) -> Result<RegexReplacer, String> {
+    RegexReplacer::new(pattern, replacement).map_err(|e| invalid_regex(pattern, &e))
+}
+
+fn invalid_regex(pattern: &str, error: &str) -> String {
+    format!(
+        "invalid regex '{}': {}",
+        clip(pattern, 128),
+        clip(error, 256)
+    )
 }
 
 /// Header changes made by one `headers` middleware, or by several applied in order.
@@ -1094,10 +1099,10 @@ fn compile_path_ops(mw: &TraefikHttpMiddleware) -> Result<Arc<[Arc<CompiledPathO
     }
 
     if let Some(rpr) = &mw.replace_path_regex {
-        ops.push(CompiledPathOp::ReplacePathRegex {
-            regex: compile_regex(&rpr.regex, &rpr.regex)?,
-            replacement: rpr.replacement.clone(),
-        });
+        ops.push(CompiledPathOp::ReplacePathRegex(compile_replacer(
+            &rpr.regex,
+            &rpr.replacement,
+        )?));
     }
     Ok(ops.into_iter().map(Arc::new).collect())
 }

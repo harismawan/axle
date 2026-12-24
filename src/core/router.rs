@@ -8,6 +8,14 @@ use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
+#[cfg(feature = "pangolin")]
+use crate::regex_engine::RegexBudget;
+
+/// Matching a request against the regexes of the routers takes too much work, so its route is unknown.
+/// Holds the status to answer with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutingLimit(pub http::StatusCode);
+
 /// Borrowed per-request inputs for [`Router::find_traefik_route`].
 #[cfg(feature = "pangolin")]
 #[derive(Clone, Copy)]
@@ -19,6 +27,24 @@ pub struct TraefikRouteQuery<'a> {
     pub headers: &'a HeaderMap,
     pub query: Option<&'a str>,
     pub client_ip: std::net::IpAddr,
+}
+
+#[cfg(feature = "pangolin")]
+#[cold]
+fn routing_limit(router: &str, is_headers: bool) -> RoutingLimit {
+    static WARN_THROTTLE: crate::util::LogThrottle = crate::util::LogThrottle::new(60);
+    if let Some(suppressed) = WARN_THROTTLE.should_log() {
+        tracing::warn!(
+            router = %router,
+            is_headers,
+            suppressed,
+            "matching a request against the regexes of the routers takes too much work; rejecting it"
+        );
+    }
+    RoutingLimit(match is_headers {
+        true => http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        false => http::StatusCode::URI_TOO_LONG,
+    })
 }
 
 /// Immutable operator-configured routing map using a per-instance randomly-seeded 64-bit
@@ -1493,10 +1519,17 @@ impl Router {
     /// Match an incoming request against Traefik v3 dynamic rules (honoring priority, listener
     /// protocol, Host/HostRegexp, Path/PathPrefix/PathRegexp, ClientIP, Headers, Method, Query).
     ///
+    /// An error if that takes more work than `budget` allows, so that the route is unknown. Use the
+    /// same one if a request is matched twice.
+    ///
     /// Uses O(1) exact-host indexing merged in priority order with fallback rules, and decodes
     /// `%2F` / strips `:port` / canonicalizes `client_ip` once per request.
     #[cfg(feature = "pangolin")]
-    pub fn find_traefik_route<'a>(&'a self, q: &TraefikRouteQuery<'a>) -> Option<RouteMatch<'a>> {
+    pub fn find_traefik_route<'a>(
+        &'a self,
+        q: &TraefikRouteQuery<'a>,
+        budget: &RegexBudget,
+    ) -> Result<Option<RouteMatch<'a>>, RoutingLimit> {
         let index = if q.is_tls {
             &self.traefik_https_idx
         } else {
@@ -1506,33 +1539,40 @@ impl Router {
         let host_bucket: &[usize] = clean_host.and_then(|h| index.lookup_host(h)).unwrap_or(&[]);
         let fallback: &[usize] = &index.fallback;
         if host_bucket.is_empty() && fallback.is_empty() {
-            return None;
+            return Ok(None);
         }
         let effective_path = crate::pangolin::rule::decode_encoded_slashes(q.path);
-        let eff_path_ref = effective_path.as_ref();
-        let canon_ip = q.client_ip.to_canonical();
+        let input = crate::pangolin::rule::RuleInput {
+            host: clean_host,
+            method: q.method,
+            path: effective_path.as_ref(),
+            headers: q.headers,
+            query: q.query,
+            client_ip: q.client_ip.to_canonical(),
+            budget,
+        };
+        let try_route = |route_idx: usize| {
+            let r = &self.traefik_routes[route_idx];
+            let is_match = r.rule.matches_prepared(&input);
+            if budget.is_exhausted() {
+                return Err(routing_limit(&r.name, budget.is_spent_on_headers()));
+            }
+            Ok(is_match.then(|| RouteMatch {
+                endpoint: &r.endpoint,
+                params: SmallVec::new(),
+                head_fallback_to_get: false,
+            }))
+        };
 
         // Fast path: when there are no hostless/HostRegexp fallback rules (common case), iterate
         // the exact-host bucket directly without merge logic.
         if fallback.is_empty() {
             for &route_idx in host_bucket {
-                let r = &self.traefik_routes[route_idx];
-                if r.rule.matches_prepared(
-                    clean_host,
-                    q.method,
-                    eff_path_ref,
-                    q.headers,
-                    q.query,
-                    canon_ip,
-                ) {
-                    return Some(RouteMatch {
-                        endpoint: &r.endpoint,
-                        params: SmallVec::new(),
-                        head_fallback_to_get: false,
-                    });
+                if let Some(found) = try_route(route_idx)? {
+                    return Ok(Some(found));
                 }
             }
-            return None;
+            return Ok(None);
         }
 
         // Both slices hold strictly ascending indices into priority-sorted `self.traefik_routes`,
@@ -1561,23 +1601,11 @@ impl Router {
                 j += 1;
                 b
             };
-            let r = &self.traefik_routes[route_idx];
-            if r.rule.matches_prepared(
-                clean_host,
-                q.method,
-                eff_path_ref,
-                q.headers,
-                q.query,
-                canon_ip,
-            ) {
-                return Some(RouteMatch {
-                    endpoint: &r.endpoint,
-                    params: SmallVec::new(),
-                    head_fallback_to_get: false,
-                });
+            if let Some(found) = try_route(route_idx)? {
+                return Ok(Some(found));
             }
         }
-        None
+        Ok(None)
     }
 
     #[inline]
@@ -1611,19 +1639,25 @@ impl Router {
     }
 
     /// Returns `true` when `raw_host` matches any configured exact or wildcard host tier.
-    pub fn host_is_configured(&self, raw_host: &str) -> bool {
+    /// An error if finding out takes too much work.
+    pub fn host_is_configured(&self, raw_host: &str) -> Result<bool, RoutingLimit> {
         #[cfg(feature = "pangolin")]
         if !self.traefik_routes.is_empty() {
-            return self
-                .traefik_routes
-                .iter()
-                .any(|r| r.rule.matches_host_only(raw_host));
+            let budget = RegexBudget::default();
+            for r in &self.traefik_routes {
+                match r.rule.matches_host_only(raw_host, &budget) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(_) => return Err(routing_limit(&r.name, false)),
+                }
+            }
+            return Ok(false);
         }
-        self.http.host_is_configured(raw_host)
+        Ok(self.http.host_is_configured(raw_host)
             || self
                 .https
                 .as_ref()
-                .is_some_and(|t| t.host_is_configured(raw_host))
+                .is_some_and(|t| t.host_is_configured(raw_host)))
     }
 
     /// Return the configured catch-all `default_backend` (used only after explicit routes and 405 checks).

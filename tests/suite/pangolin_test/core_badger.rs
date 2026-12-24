@@ -1671,7 +1671,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
     let unanchored = axle::pangolin::regex::SimpleRegex::new("a+b+c+d+e+f+g+needle").unwrap();
     let big_haystack = "z".repeat(8192);
     let t0 = std::time::Instant::now();
-    assert!(!unanchored.is_match(&big_haystack));
+    assert!(!unanchored.is_match_within(&big_haystack, &axle::regex_engine::RegexBudget::default()));
     assert!(
         t0.elapsed() < Duration::from_secs(1),
         "unanchored regex on 8 KiB input took too long: {:?}",
@@ -1681,9 +1681,12 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         axle::pangolin::regex::SimpleRegex::new("((((){1000}){1000}){1000})").is_err(),
         "nested empty repeats must fail compile step cap"
     );
-    let star_a = axle::pangolin::regex::SimpleRegex::new("a*").unwrap();
+    let star_a = axle::pangolin::regex::RegexReplacer::new("a*", "X").unwrap();
     assert_eq!(
-        star_a.replace_all("ab", "X").unwrap().as_deref(),
+        star_a
+            .replace_all("ab", &axle::regex_engine::RegexBudget::default())
+            .unwrap()
+            .as_deref(),
         Some("XbX")
     );
 

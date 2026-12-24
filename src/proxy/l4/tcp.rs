@@ -1,7 +1,7 @@
 use crate::proxy::l4::proxy_protocol::{encode_proxy_header, ProxyProtocolOutVersion};
 use crate::proxy::l4::L4Weights;
+use crate::util::IpSet;
 use arc_swap::ArcSwap;
-use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -306,7 +306,7 @@ impl TcpInFlightLimiter {
 #[derive(Debug, Clone)]
 pub enum CompiledTcpMiddleware {
     /// Allow only client IPs matching at least one canonicalized CIDR (fail-closed if empty).
-    IpAllowList(Arc<[IpNet]>),
+    IpAllowList(Arc<IpSet>),
     /// Bound concurrent connections per client IP with RAII Drop guard.
     InFlightConn(Arc<TcpInFlightLimiter>),
     /// Fail-closed sentinel for unknown, unresolved, or misconfigured TCP middlewares.
@@ -337,7 +337,7 @@ pub fn enforce_tcp_middlewares(
         match mw {
             CompiledTcpMiddleware::RejectAll => return None,
             CompiledTcpMiddleware::IpAllowList(nets) => {
-                if nets.is_empty() || !nets.iter().any(|n| n.contains(&canonical)) {
+                if !nets.contains(canonical) {
                     return None;
                 }
             }
@@ -1217,6 +1217,35 @@ pub struct MatchedPassthroughCtx<'a> {
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
+/// The first of `routes`, which are sorted by priority, that matches a connection. An error if that
+/// takes too much work: the route is unknown then, and the connection has to be closed.
+#[cfg(feature = "pangolin")]
+pub(crate) fn find_tcp_route<'a>(
+    routes: &'a [TcpRoute],
+    sni: Option<&str>,
+    client_ip: IpAddr,
+) -> Result<Option<&'a TcpRoute>, crate::regex_engine::RegexLimit> {
+    static WARN_THROTTLE: crate::util::LogThrottle = crate::util::LogThrottle::new(60);
+    let budget = crate::regex_engine::RegexBudget::default();
+    for route in routes {
+        match route.rule.matches_within(sni, client_ip, &budget) {
+            Ok(true) => return Ok(Some(route)),
+            Ok(false) => {}
+            Err(limit) => {
+                if let Some(suppressed) = WARN_THROTTLE.should_log() {
+                    warn!(
+                        router = %route.router_name,
+                        suppressed,
+                        "matching a TCP connection against the regexes of the routers takes too much work; closing it"
+                    );
+                }
+                return Err(limit);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Forward a connection already matched on the HTTPS (`websecure`) listener to a TCP TLS
 /// passthrough backend, enforcing its TCP middlewares, optional outbound PROXY protocol header,
 /// verbatim ClientHello replay, and non-blocking L4 access log emission.
@@ -1356,11 +1385,13 @@ async fn serve_multi_router_tcp_conn(
         (None, Vec::new())
     };
 
-    let Some(route) = snap
-        .routes
-        .iter()
-        .find(|r| r.rule.matches(sni.as_deref(), peer_addr.ip()))
-    else {
+    let Ok(matching) = find_tcp_route(&snap.routes, sni.as_deref(), peer_addr.ip()) else {
+        if let Some(ref m) = runtime.metrics {
+            m.record_l4_tcp_error();
+        }
+        return;
+    };
+    let Some(route) = matching else {
         debug!(
             peer = %peer_addr,
             listen = %local_addr,
@@ -1949,7 +1980,11 @@ mod tests {
         let weights = |w: u32| Some(Arc::new(L4Weights::new(vec![w, 1])));
         let rule =
             |raw: &str| Arc::new(crate::pangolin::tcp_rule::TraefikTcpRule::parse(raw).unwrap());
-        let allow = |net: &str| CompiledTcpMiddleware::IpAllowList([net.parse().unwrap()].into());
+        let allow = |net: &str| {
+            CompiledTcpMiddleware::IpAllowList(Arc::new(
+                [net.parse().unwrap()].into_iter().collect(),
+            ))
+        };
         let auth = |ca: &str, require| TcpRouteTlsAuth::ClientAuth {
             ca_entries: [ca.to_string()].into(),
             require,

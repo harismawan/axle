@@ -1,6 +1,7 @@
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use crate::proxy::l7::{full_body, ProxyBody};
+use crate::util::IpSet;
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE,
@@ -124,8 +125,8 @@ pub struct CompiledBadger {
     access_token_id_header: Option<HeaderName>,
     access_token_header: Option<HeaderName>,
     disable_forward_auth: bool,
-    trust_ips: Vec<IpNet>,
-    cf_ips: Vec<IpNet>,
+    trust_ips: IpSet,
+    cf_ips: IpSet,
     custom_ip_header: Option<HeaderName>,
     real_ip_header: Option<HeaderName>,
     remote_user_id_header: HeaderName,
@@ -360,8 +361,8 @@ impl CompiledBadger {
             access_token_id_header: parse_opt_header_name(cfg.access_token_id_header.as_deref())?,
             access_token_header: parse_opt_header_name(cfg.access_token_header.as_deref())?,
             disable_forward_auth: cfg.disable_forward_auth,
-            trust_ips,
-            cf_ips,
+            trust_ips: trust_ips.into_iter().collect(),
+            cf_ips: cf_ips.into_iter().collect(),
             custom_ip_header: parse_opt_header_name(cfg.custom_ip_header.as_deref())?,
             real_ip_header: parse_opt_header_name(cfg.real_ip_header.as_deref())?,
             remote_user_id_header: parse_header_name(
@@ -401,13 +402,12 @@ impl CompiledBadger {
     #[inline]
     fn is_trusted_ip(&self, ip: IpAddr) -> bool {
         let canon = ip.to_canonical();
-        self.trust_ips.iter().any(|net| net.contains(&canon))
-            || self.cf_ips.iter().any(|net| net.contains(&canon))
+        self.trust_ips.contains(canon) || self.cf_ips.contains(canon)
     }
 
     fn is_cloudflare_ip(&self, ip: IpAddr) -> bool {
         let canon = ip.to_canonical();
-        self.cf_ips.iter().any(|net| net.contains(&canon))
+        self.cf_ips.contains(canon)
     }
 
     /// Extract the real client IP from a single-IP (`CF-Connecting-IP`) or multi-hop
@@ -425,7 +425,7 @@ impl CompiledBadger {
     fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> ResolvedClientIp {
         let canon_peer = peer_ip.to_canonical();
         let is_cf = self.is_cloudflare_ip(canon_peer);
-        let is_explicit_trust = self.trust_ips.iter().any(|net| net.contains(&canon_peer));
+        let is_explicit_trust = self.trust_ips.contains(canon_peer);
         let is_trusted = is_cf || is_explicit_trust;
         if is_explicit_trust {
             if let Some(custom_hdr) = &self.custom_ip_header {

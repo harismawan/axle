@@ -2,14 +2,14 @@
 
 use super::{parse_canonical_ip_net, CompiledIpStrategy};
 use crate::pangolin::traefik_types::TraefikIpAllowList;
+use crate::util::IpSet;
 use http::header::HeaderMap;
 use http::StatusCode;
-use ipnet::IpNet;
 use std::net::IpAddr;
 
 #[derive(Debug, Clone)]
 pub struct CompiledIpAllowList {
-    source_range: Vec<IpNet>,
+    source_range: IpSet,
     ip_strategy: CompiledIpStrategy,
     reject_status_code: StatusCode,
 }
@@ -19,10 +19,10 @@ impl CompiledIpAllowList {
         if cfg.source_range.is_empty() {
             return Err("ipAllowList sourceRange must not be empty".to_string());
         }
-        let mut source_range = Vec::with_capacity(cfg.source_range.len());
-        for raw in &cfg.source_range {
-            source_range.push(parse_canonical_ip_net(raw)?);
-        }
+        let source_range = cfg.source_range.iter();
+        let source_range = source_range
+            .map(|raw| parse_canonical_ip_net(raw))
+            .collect::<Result<IpSet, _>>()?;
         let ip_strategy = CompiledIpStrategy::compile(cfg.ip_strategy.as_ref())?;
         let reject_status_code = match cfg.reject_status_code {
             Some(code) => StatusCode::from_u16(code)
@@ -51,7 +51,7 @@ impl CompiledIpAllowList {
         else {
             return Err(self.reject_status_code);
         };
-        if self.source_range.iter().any(|net| net.contains(&ip)) {
+        if self.source_range.contains(ip) {
             Ok(())
         } else {
             Err(self.reject_status_code)

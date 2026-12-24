@@ -2098,10 +2098,17 @@ async fn serve_stream_with_optional_tls<S>(
             // SNI so non-TLS plaintext, 0-byte EOF, malformed records, and timed-out connections
             // never match passthrough rules (including `!HostSNI(...)`) and fall through to TLS termination.
             if let Some(sni_host) = sni.as_deref() {
-                if let Some(route) = routes
-                    .iter()
-                    .find(|r| r.rule.matches(Some(sni_host), ctx.peer_addr.ip()))
-                {
+                let client_ip = ctx.peer_addr.ip();
+                let Ok(route) =
+                    crate::proxy::l4::tcp::find_tcp_route(&routes, Some(sni_host), client_ip)
+                else {
+                    let st = ctx.holder.load();
+                    if st.config.server.metrics_enabled {
+                        st.metrics.record_l4_tcp_error();
+                    }
+                    return;
+                };
+                if let Some(route) = route {
                     let (access_log, passthrough_metrics) = {
                         let st = ctx.holder.load();
                         let m = st

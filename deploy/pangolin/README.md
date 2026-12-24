@@ -58,12 +58,28 @@ Limits on single settings (all routers):
 | `forwardAuth` `authResponseHeaders`, `authRequestHeaders` and `addAuthCookiesToResponse` | 1024 entries in total per router, counting repeated middlewares each time | Router answers `500` |
 | Path after any rewrite | 65,534 bytes | Request is answered with `414` |
 | `redirectRegex` target | 4 times the length of the requested URL, but at least 65,536 bytes | Request is answered with `414` |
+| Regexes and `Query` rules when finding the route | See [below](#regex-limits) | Request is answered with `414`, or `431` if header values took most of the work; a TCP connection is closed |
+| Regexes that rewrite the path, and `redirectRegex` | See [below](#regex-limits) | Request is answered with `414` |
+| `authResponseHeadersRegex` of `forwardAuth` | See [below](#regex-limits) | Request is answered with `431` if the client's header names take too much work, with `502` if those of the auth server do |
+| `replacePathRegex` and `redirectRegex` `replacement` | References to 64 different groups. A letter or digit outside ASCII directly after `$1` or `$name` is invalid, write `${1}` or `${name}` | Router answers `500` |
 | `rateLimit` `sourceCriterion.requestHeaderName` | 256 bytes | Router answers `500` |
 | `Host` set through `customRequestHeaders` | 260 bytes | Ignored, the client's `Host` is forwarded |
 | `healthCheck.hostname`, `Host` in `healthCheck.headers` | 260 bytes | Ignored |
 | `healthCheck.path` | 2048 bytes | No active health check |
 | `healthCheck.method` | 32 bytes | Ignored, `GET` is used |
 | `healthCheck.headers` | 8 KiB, counting 32 bytes extra per entry | Further entries are skipped |
+
+Replacements follow Go's `Regexp.Expand`, as in Traefik: `$name` takes all letters, digits and underscores that follow, so `$1abc` means `${1abc}`, which is empty unless a group has that name. Write `${1}abc` instead.
+
+### Regex Limits
+
+Matching takes one step of about 2 to 3 ns for each alternative a regex follows at each character, and more for characters outside ASCII. A request that needs more steps than this is rejected, because it is not known which router it belongs to or what its path becomes; no other router is tried. The first time, and then at most once a minute, a warning names the router whose regex reached the limit.
+
+- **Finding the route** of a request may take 40 million steps for all routers tried, about 0.1 s. A CORS preflight to a router without a CORS policy of its own is matched twice, once for the requested method and once as `OPTIONS`, within the same limit. Steps beyond 10 per byte of input, which simple regexes such as `/admin` (3), `.*\.php` (7) or `(?i)bot|crawler|spider` (9) do not need, are limited to 4 million in total. So 500 routers with such regexes can handle an 8 KiB path or header, while a single regex like `(a{1000}){4}b` fails on a path of a few KiB.
+- **Rewriting the path** with all `replacePathRegex` and `stripPrefixRegex` middlewares of a router, and `redirectRegex`, may take 4 million steps each, about 40 ms at most.
+- **Checking the `Origin`** against `accessControlAllowOriginListRegex` may take 4 million steps. An origin that needs more is not allowed, but the request is not rejected. The two checks for `authResponseHeadersRegex` have the same limit.
+
+If ordinary requests reach the limit, put `Host(...)` in the rule, so that only routers for that host are tried, anchor the regexes with `^`, or use `PathPrefix`.
 
 ## Not Supported
 
@@ -89,7 +105,8 @@ Limits on single settings (all routers):
 - While a client CA file is missing or invalid, its hosts and routes reject connections. They accept them again at the next check after the file is back.
 - Server certificates (`tls.certificates`, `tls.stores.default.defaultCertificate`) whose new files are missing, unreadable, or do not match do not take effect. The certificate that was loaded from the same paths before stays in use. If the configuration now names other paths, the certificates that were removed in the same change stay in use, with a logged warning, until all of the new files can be loaded or are no longer configured. Every other valid certificate, from a file, `--static-cert` or ACME, takes precedence over them, for the names it covers and as the default, until it expires itself. To stop using a certificate at once, for example because its key has leaked, remove it in a change of its own. A default of the store that stays configured as an ordinary certificate remains the default until the new one can be loaded. The files are checked again every `--poll-interval`, whether or not the Pangolin server answers.
 - When a certificate in use expires while another valid one is loaded, the served certificates are chosen again within one `--poll-interval`, without the expired one: names that only it covered get the default certificate, or are rejected with `sniStrict`. If no loaded certificate is valid, expiry changes nothing by itself.
-- An ACME certificate is ordered as soon as a changed configuration leaves a host that has a `certResolver` without a file certificate. If the file certificate expires instead, it is ordered within an hour at the latest. A replaced certificate that is still in use counts for the hosts it is served for until 24 hours before it expires, but not for hosts that another valid certificate covers, so an ACME certificate that took precedence over it is renewed as usual.
+- An ACME certificate is ordered as soon as a changed configuration leaves a host that has a `certResolver` without a file certificate, or when that certificate expires. A replaced certificate that is still in use counts for the hosts it is served for until 24 hours or a third of its lifetime, whichever is shorter, before it expires, but not for hosts that another valid certificate covers, so an ACME certificate that took precedence over it is renewed as usual.
+- ACME certificates are renewed 30 days before they expire, or when a third of their lifetime is left if that is later (a 6-day certificate after 4 days). Certificates that become due within the next hour, or within a 24th of their lifetime if that is less, are renewed along with the first one that is due. Failed orders are retried after 1 minute, then at growing intervals of up to an hour. Hosts without a valid certificate come first, those whose orders have not failed before the others, and their certificates are used as soon as each of these groups is done, before the renewals start. A certificate that is already due when it is issued is ordered again after half of the time it has left, but after an hour at the latest. With less than 10 minutes left, the delay starts at a minute and doubles each time instead. Hosts covered by a wildcard certificate that has just been issued are not ordered separately.
 - A TCP or UDP router that lists several entry points resolving to the same port is bound to that port once.
 - Warnings about invalid configuration quote shortened values. Up to 8 different middleware problems are logged per reload for each router and protocol, followed by the number not shown. Problems in `tls.options`, `headers` entries and `healthCheck` settings are logged once, not once per router.
 

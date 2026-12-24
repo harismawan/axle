@@ -8,7 +8,7 @@ use crate::proxy::l7::client::{
     parse_connection_headers, ParsedUpstreamTls, UpstreamBody, UpstreamClient, UpstreamProtocolMode,
 };
 use crate::proxy::l7::{full_body, ProxyBody};
-use crate::regex_engine::SimpleRegex;
+use crate::regex_engine::{RegexBudget, RegexLimit, SimpleRegex};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{Method, Request, Response, StatusCode, Uri};
@@ -277,19 +277,42 @@ impl CompiledForwardAuth {
 
     /// Collect all incoming headers that must be stripped before forwarding upstream
     /// (anti-spoofing for `authResponseHeaders` and `authResponseHeadersRegex`).
-    fn collect_spoofable_headers(&self, incoming: &HeaderMap) -> Vec<HeaderName> {
+    /// An error if checking them takes too much work.
+    fn collect_spoofable_headers(
+        &self,
+        incoming: &HeaderMap,
+    ) -> Result<Vec<HeaderName>, RegexLimit> {
         let mut out = self.auth_response_headers.to_vec();
         if let Some(re) = &self.auth_response_headers_regex {
+            let budget = RegexBudget::small();
             for name in incoming.keys() {
                 if !is_hop_by_hop_or_framing(name.as_str())
-                    && re.is_match(name.as_str())
+                    && re.is_match_within(name.as_str(), &budget)
                     && !out.contains(name)
                 {
                     out.push(name.clone());
                 }
             }
+            if budget.is_exhausted() {
+                return Err(RegexLimit::TooMuchWork);
+            }
         }
-        out
+        Ok(out)
+    }
+
+    /// Without knowing which headers `authResponseHeadersRegex` matches, the service could get spoofed
+    /// ones, or miss those of the auth server.
+    #[cold]
+    fn reject_expensive_names(&self, status: StatusCode) -> ForwardAuthOutcome {
+        if let Some(suppressed) = self.warn_throttle.should_log() {
+            warn!(
+                status = status.as_u16(),
+                suppressed,
+                "matching header names against authResponseHeadersRegex takes too much work; failing closed"
+            );
+        }
+        let message = "matching header names takes too much work";
+        ForwardAuthOutcome::Respond(crate::proxy::l7::error_json(status, message))
     }
 
     pub async fn execute(
@@ -457,13 +480,17 @@ impl CompiledForwardAuth {
         if status.is_success() {
             drop(resp_body);
 
+            let Ok(spoofable) = self.collect_spoofable_headers(effective_headers) else {
+                return self.reject_expensive_names(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            };
             let mut mutation = ForwardAuthMutation {
-                remove_request_headers: self.collect_spoofable_headers(effective_headers),
+                remove_request_headers: spoofable,
                 set_request_headers: Vec::new(),
                 append_response_headers: Vec::new(),
             };
 
             let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
+            let budget = RegexBudget::small();
             for (name, val) in resp_parts.headers.iter() {
                 if is_hop_by_hop_or_framing(name.as_str())
                     || resp_conn_nominated.iter().any(|c| c == name)
@@ -474,12 +501,16 @@ impl CompiledForwardAuth {
                 let allowed_regex = self
                     .auth_response_headers_regex
                     .as_ref()
-                    .is_some_and(|re| re.is_match(name.as_str()));
+                    .is_some_and(|re| re.is_match_within(name.as_str(), &budget));
                 if allowed_exact || allowed_regex {
                     mutation
                         .set_request_headers
                         .push((name.clone(), val.clone()));
                 }
+            }
+
+            if budget.is_exhausted() {
+                return self.reject_expensive_names(StatusCode::BAD_GATEWAY);
             }
 
             if !self.add_auth_cookies_to_response.is_empty() {

@@ -26,6 +26,7 @@ use crate::pangolin::traefik_types::{
     TraefikPassTlsClientCertInfo,
 };
 pub(crate) use crate::util::is_hop_by_hop_or_framing;
+use crate::util::{IpSet, ZeroizingBytes};
 use http::header::{HeaderMap, HeaderName};
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -37,13 +38,15 @@ pub(crate) const MAX_USERS_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Safely read a bounded regular file from disk: opens with `O_NONBLOCK` on Unix so named pipes
 /// (FIFOs) never hang `open(2)`, verifies `meta.is_file()` (rejecting `/dev/zero`, FIFOs, sockets,
-/// and directories), and caps reads at `max_bytes`.
+/// and directories), and caps reads at `max_bytes`. The contents are cleared when dropped.
 pub(crate) fn read_bounded_regular_file(
     path: &Path,
     label: &str,
     max_bytes: u64,
-) -> Result<Vec<u8>, String> {
-    crate::util::read_bounded_regular_file(path, label, max_bytes, true).map_err(|e| e.to_string())
+) -> Result<ZeroizingBytes, String> {
+    crate::util::read_bounded_regular_file(path, label, max_bytes, true)
+        .map(ZeroizingBytes::new)
+        .map_err(|e| e.to_string())
 }
 
 /// Load trimmed htpasswd-style user entries from inline `users` plus an optional `@file`-only
@@ -69,7 +72,7 @@ pub(crate) fn load_users_entries(
             ));
         }
         let bytes = read_bounded_regular_file(Path::new(uf), &file_label, MAX_USERS_FILE_BYTES)?;
-        let text = String::from_utf8(bytes)
+        let text = std::str::from_utf8(&bytes)
             .map_err(|_| format!("{file_label} '{uf}' is not valid UTF-8"))?;
         for line in text.lines() {
             let trimmed = line.trim();
@@ -140,7 +143,7 @@ pub(crate) fn parse_canonical_ip_net(raw: &str) -> Result<IpNet, String> {
 pub enum CompiledIpStrategy {
     Default,
     Depth(usize),
-    ExcludedIps(std::sync::Arc<[IpNet]>),
+    ExcludedIps(std::sync::Arc<IpSet>),
 }
 
 impl CompiledIpStrategy {
@@ -154,11 +157,10 @@ impl CompiledIpStrategy {
             }
         }
         if !cfg.excluded_ips.is_empty() {
-            let mut nets = Vec::with_capacity(cfg.excluded_ips.len());
-            for raw in &cfg.excluded_ips {
-                nets.push(parse_canonical_ip_net(raw)?);
-            }
-            return Ok(Self::ExcludedIps(nets.into()));
+            let excluded = cfg.excluded_ips.iter();
+            let excluded = excluded.map(|raw| parse_canonical_ip_net(raw));
+            let excluded = excluded.collect::<Result<IpSet, _>>()?;
+            return Ok(Self::ExcludedIps(excluded.into()));
         }
         Ok(Self::Default)
     }
@@ -204,7 +206,7 @@ impl CompiledIpStrategy {
                 None
             }
             Self::ExcludedIps(excluded) => {
-                if !(is_l7_trusted || excluded.iter().any(|net| net.contains(&canon_peer))) {
+                if !(is_l7_trusted || excluded.contains(canon_peer)) {
                     return Some(canon_peer);
                 }
                 for hv in headers.get_all("x-forwarded-for").iter().rev() {
@@ -217,7 +219,7 @@ impl CompiledIpStrategy {
                             return None;
                         }
                         let ip = trimmed.parse::<IpAddr>().ok()?.to_canonical();
-                        if !excluded.iter().any(|net| net.contains(&ip)) {
+                        if !excluded.contains(ip) {
                             return Some(ip);
                         }
                     }
@@ -446,5 +448,19 @@ mod tests {
             )),
             "d174ab98d277d9f5a5611c2c9f419d9f"
         );
+    }
+
+    #[test]
+    fn contents_of_users_files_are_cleared() {
+        use crate::util::CLEARED_BYTES;
+        let path = std::env::temp_dir().join(format!("axle_users_{}", std::process::id()));
+        for (contents, is_ok) in [(&b"# x\nu:$apr1$x$y\n"[..], true), (b"u:\xff", false)] {
+            std::fs::write(&path, contents).unwrap();
+            let before = CLEARED_BYTES.get();
+            let entries = load_users_entries(&[], path.to_str(), true, "basicAuth");
+            assert_eq!(entries.is_ok(), is_ok);
+            assert_eq!(CLEARED_BYTES.get() - before, contents.len());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

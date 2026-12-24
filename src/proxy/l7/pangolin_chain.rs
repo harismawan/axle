@@ -6,7 +6,7 @@ use crate::config::compiled::{CompiledEndpoint, CompiledPangolinEndpoint};
 use crate::middleware::auth::ClientCertIdentity;
 use crate::middleware::traefik_http::grpc_web;
 use crate::middleware::traefik_http::in_flight::InFlightGuard;
-use crate::regex_engine::OutputTooLong;
+use crate::regex_engine::{RegexBudget, RegexLimit};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
@@ -67,7 +67,27 @@ pub(super) enum PangolinChainOutcome {
 }
 
 #[cold]
-fn too_long_response(endpoint: &CompiledEndpoint, message: &str) -> PangolinChainOutcome {
+/// `too_long` is the message for an overlong result.
+fn too_long_response(
+    endpoint: &CompiledEndpoint,
+    limit: RegexLimit,
+    too_long: &str,
+) -> PangolinChainOutcome {
+    let message = match limit {
+        RegexLimit::OutputTooLong => too_long,
+        RegexLimit::TooMuchWork => {
+            static WARN_THROTTLE: crate::util::LogThrottle = crate::util::LogThrottle::new(60);
+            if let Some(suppressed) = WARN_THROTTLE.should_log() {
+                let router = endpoint.pangolin.as_ref().map(|p| p.router_name.as_str());
+                tracing::warn!(
+                    router = router.unwrap_or(""),
+                    suppressed,
+                    "the regexes that rewrite the URI take too much work for a request; rejecting it"
+                );
+            }
+            "rewriting the request URI takes too much work"
+        }
+    };
     let mut resp = error_json(StatusCode::URI_TOO_LONG, message);
     endpoint.apply_response_headers(resp.headers_mut());
     PangolinChainOutcome::Respond(resp)
@@ -625,9 +645,13 @@ pub(super) async fn execute_pangolin_chain(
                 _ => std::borrow::Cow::Borrowed(path),
             };
             let full_url = format!("{incoming_scheme}://{req_host}{pq}");
+            let budget = RegexBudget::small();
             for rr in &pg.redirect_regexes {
-                let Ok(redirect) = rr.evaluate(&full_url, pq.as_ref()) else {
-                    return too_long_response(endpoint, "redirect target too long");
+                let redirect = match rr.evaluate(&full_url, pq.as_ref(), &budget) {
+                    Ok(redirect) => redirect,
+                    Err(limit) => {
+                        return too_long_response(endpoint, limit, "redirect target too long");
+                    }
                 };
                 if let Some((status, location)) = redirect {
                     let mut resp = Response::builder()
@@ -700,7 +724,7 @@ pub(super) async fn execute_pangolin_chain(
         Ok(Some(rewritten)) => {
             pangolin_ov.get_or_insert_with(Box::default).path = Some(rewritten);
         }
-        Err(OutputTooLong) => return too_long_response(endpoint, "rewritten path too long"),
+        Err(limit) => return too_long_response(endpoint, limit, "rewritten path too long"),
     }
 
     PangolinChainOutcome::Continue {

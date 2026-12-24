@@ -23,6 +23,7 @@ use crate::server::{
     run_server_thread_per_core, serve_traefik_api_with_listener, TlsAcceptorHolder,
 };
 use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
+use crate::util::ZeroizingBytes;
 use arc_swap::ArcSwap;
 use http::header::{HeaderValue, AUTHORIZATION};
 use http::{Method, Request};
@@ -539,7 +540,8 @@ pub fn spawn_pangolin_reconciler(
             // Read dynamic_config file OR directory once off the event loop (no TOCTOU double-read).
             // On transient read errors of any file (e.g. non-atomic editor save), keep the previous
             // live snapshot instead of wiping `@file` dashboard/mTLS/L4/middleware state.
-            let static_files: Option<Vec<(String, Vec<u8>)>> = match &cfg.dynamic_config_path {
+            let static_files: Option<Vec<(String, ZeroizingBytes)>> = match &cfg.dynamic_config_path
+            {
                 Some(path) => {
                     let p = path.clone();
                     match tokio::task::spawn_blocking(move || read_dynamic_config_source(&p)).await
@@ -812,10 +814,10 @@ pub fn spawn_pangolin_reconciler(
 
 /// Read `--dynamic-config` whether it points to a single YAML file or a directory of
 /// `.yml`/`.yaml` files (recursively bounded by depth, file count, and byte size, sorted
-/// deterministically by normalized relative path).
+/// deterministically by normalized relative path). The contents are cleared when dropped.
 pub fn read_dynamic_config_source(
     path: &std::path::Path,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
+) -> Result<Vec<(String, ZeroizingBytes)>, String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("failed to stat dynamic config '{}': {e}", path.display()))?;
     if meta.is_dir() {
@@ -916,7 +918,7 @@ fn collect_yaml_files_recursive(
 
 fn build_file_provider_config(
     cfg: &PangolinControllerConfig,
-    files: Option<&[(String, Vec<u8>)]>,
+    files: Option<&[(String, ZeroizingBytes)]>,
 ) -> Result<TraefikDynamicConfig, String> {
     let mut base = TraefikDynamicConfig::default();
 
@@ -1241,12 +1243,18 @@ mod tests {
         std::fs::write(tmp.join(".hidden.yml"), "http: {}").unwrap();
         std::fs::write(sub.join("03-nested.yml"), "http:\n  services: {}\n").unwrap();
 
+        let cleared = crate::util::CLEARED_BYTES.get();
         let files = read_dynamic_config_source(&tmp).unwrap();
         let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
             vec!["01-first.yml", "02-second.yaml", "nested/03-nested.yml"]
         );
+        let size: usize = files.iter().map(|(_, contents)| contents.len()).sum();
+        drop(files);
+        drop(read_dynamic_config_source(&sub.join("03-nested.yml")).unwrap());
+        let single = "http:\n  services: {}\n".len();
+        assert_eq!(crate::util::CLEARED_BYTES.get() - cleared, size + single);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

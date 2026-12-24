@@ -3,7 +3,7 @@ use crate::proxy::l4::L4Weights;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-fn compile_tcp_ip_allow_list(source_range: &[String]) -> Result<Arc<[IpNet]>, String> {
+fn compile_tcp_ip_allow_list(source_range: &[String]) -> Result<Arc<IpSet>, String> {
     if source_range.is_empty() {
         return Err("ipAllowList/ipWhiteList has empty sourceRange".into());
     }
@@ -22,7 +22,8 @@ fn compile_tcp_ip_allow_list(source_range: &[String]) -> Result<Arc<[IpNet]>, St
                 ))
             }
         })
-        .collect()
+        .collect::<Result<IpSet, _>>()
+        .map(Arc::new)
 }
 
 pub(super) fn compile_tcp_middlewares(

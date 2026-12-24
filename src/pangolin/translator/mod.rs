@@ -52,7 +52,7 @@ use crate::middleware::traefik_http::secure_headers::{CompiledSecureHeaders, Sec
 use crate::middleware::traefik_http::{
     parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
 };
-use crate::pangolin::regex::SimpleRegex;
+use crate::pangolin::regex::{RegexReplacer, SimpleRegex};
 use crate::pangolin::rule::{DomainSet, RuleSyntax, TraefikRule};
 use crate::pangolin::tcp_rule::TraefikTcpRule;
 use crate::pangolin::traefik_types::{
@@ -69,6 +69,7 @@ use crate::proxy::l4::udp::UdpTargetSet;
 use crate::proxy::l4::L4DesiredState;
 use crate::tls::TcpRouteTlsAuth;
 use crate::util::canonicalize_ip_net;
+use crate::util::IpSet;
 use ipnet::IpNet;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};

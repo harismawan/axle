@@ -1,6 +1,6 @@
 use crate::config::ConfigError;
+use crate::util::IpSet;
 use http::header::{AsHeaderName, HeaderMap};
-use ipnet::IpNet;
 use std::net::IpAddr;
 
 /// Result of walking a multi-value/comma-separated IP forwarding header right-to-left.
@@ -55,19 +55,19 @@ pub(crate) fn walk_ip_header_rtl<K: AsHeaderName>(
 
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxies {
-    nets: Vec<IpNet>,
+    nets: IpSet,
 }
 
 impl TrustedProxies {
     pub fn compile(entries: &[String]) -> Result<Self, ConfigError> {
-        let mut nets = Vec::with_capacity(entries.len());
-        for raw in entries {
-            let net = crate::util::parse_canonical_ip_net(raw).ok_or_else(|| {
+        let nets = entries.iter().map(|raw| {
+            crate::util::parse_canonical_ip_net(raw).ok_or_else(|| {
                 ConfigError::Compile(format!("invalid trusted_proxies entry '{raw}'"))
-            })?;
-            nets.push(net);
-        }
-        Ok(Self { nets })
+            })
+        });
+        Ok(Self {
+            nets: nets.collect::<Result<_, _>>()?,
+        })
     }
 
     #[inline]
@@ -77,8 +77,7 @@ impl TrustedProxies {
 
     #[inline]
     pub fn is_trusted(&self, ip: IpAddr) -> bool {
-        let canonical = ip.to_canonical();
-        self.nets.iter().any(|net| net.contains(&canonical))
+        self.nets.contains(ip.to_canonical())
     }
 
     /// Resolve the real client IP safely:

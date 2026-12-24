@@ -56,7 +56,8 @@ use crate::proxy::l7::passthrough::{
     WsUpgradeMode,
 };
 use crate::proxy::l7::upstream::{UpstreamRequestCtx, UpstreamRuntime};
-use crate::router::RouteMatch;
+use crate::regex_engine::RegexBudget;
+use crate::router::{RouteMatch, RoutingLimit};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, ALT_SVC,
@@ -687,7 +688,13 @@ async fn handle_request_parts(
 
         // Prevent open redirects when all configured routes are host-scoped: only redirect known hosts
         if state.router.has_host_routes() && !state.router.has_unscoped_routes() {
-            let known_host = validated_host.is_some_and(|h| state.router.host_is_configured(h));
+            let known_host = match validated_host.map(|h| state.router.host_is_configured(h)) {
+                Some(Ok(known)) => known,
+                Some(Err(limit)) => {
+                    return Ok(finish_guard.finish_early(routing_limit_response(limit), None));
+                }
+                None => false,
+            };
             if !known_host {
                 return Ok(finish_guard.finish_early(
                     error_json(StatusCode::NOT_FOUND, "endpoint not found"),
@@ -725,6 +732,7 @@ async fn handle_request_parts(
     // Handle CORS preflight honoring per-endpoint CORS & rate_limit overrides (including `cors.disabled: true`).
     // Only intercept OPTIONS requests carrying an `Origin` header (and either `Access-Control-Request-Method`
     // or no explicit OPTIONS endpoint), so non-CORS OPTIONS requests route normally.
+    let regex_budget = RegexBudget::default();
     if parts.method == Method::OPTIONS && parts.headers.contains_key(ORIGIN) {
         let req_host = if state.router.has_host_routes() {
             validated_host
@@ -758,18 +766,23 @@ async fn handle_request_parts(
             let preflight_ep = {
                 #[cfg(feature = "pangolin")]
                 if has_traefik {
-                    state
-                        .router
-                        .find_traefik_route(&crate::router::TraefikRouteQuery {
-                            is_tls,
-                            host: req_host,
-                            method: req_method.as_ref().unwrap_or(&Method::OPTIONS),
-                            path,
-                            headers: &parts.headers,
-                            query: parts.uri.query(),
-                            client_ip,
-                        })
-                        .map(|m| m.endpoint)
+                    let query = crate::router::TraefikRouteQuery {
+                        is_tls,
+                        host: req_host,
+                        method: req_method.as_ref().unwrap_or(&Method::OPTIONS),
+                        path,
+                        headers: &parts.headers,
+                        query: parts.uri.query(),
+                        client_ip,
+                    };
+                    match state.router.find_traefik_route(&query, &regex_budget) {
+                        Ok(found) => found.map(|m| m.endpoint),
+                        Err(limit) => {
+                            let resp =
+                                reject_unroutable(state, client_ip, &parts.headers, limit).await;
+                            return Ok(finish_guard.finish_early(resp, None));
+                        }
+                    }
                 } else {
                     state.router.find_for_preflight_protocol(
                         is_tls,
@@ -886,9 +899,8 @@ async fn handle_request_parts(
         let pre_matched = {
             #[cfg(feature = "pangolin")]
             if state.router.has_traefik_routes() {
-                state
-                    .router
-                    .find_traefik_route(&crate::router::TraefikRouteQuery {
+                state.router.find_traefik_route(
+                    &crate::router::TraefikRouteQuery {
                         is_tls,
                         host: req_host,
                         method: routing_method,
@@ -896,30 +908,34 @@ async fn handle_request_parts(
                         headers: &parts.headers,
                         query: parts.uri.query(),
                         client_ip,
-                    })
+                    },
+                    &regex_budget,
+                )
             } else {
-                state.router.find_for_request(
+                Ok(state.router.find_for_request(
                     is_tls,
                     req_host,
                     routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
-                )
+                ))
             }
             #[cfg(not(feature = "pangolin"))]
-            state.router.find_for_request(
+            Ok(state.router.find_for_request(
                 is_tls,
                 req_host,
                 routing_method,
                 path,
                 &parts.headers,
                 parts.uri.query(),
-            )
+            ))
         };
         #[cfg(feature = "pangolin")]
         let router_tracing_off = pre_matched
             .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
             .and_then(|m| m.endpoint.pangolin.as_deref())
             .is_some_and(|p| p.observability.tracing_off);
         #[cfg(not(feature = "pangolin"))]
@@ -959,6 +975,8 @@ async fn handle_request_parts(
             let server_addr = server_addr_owned.as_deref().unwrap_or("");
             let route_template = pre_matched
                 .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
                 .map(|m| m.endpoint.path.as_str())
                 .or_else(|| {
                     if state.router.default_backend().is_some()
@@ -1024,7 +1042,7 @@ async fn handle_request_parts(
     } else {
         dispatch_request(
             state,
-            PreMatch::Unresolved,
+            PreMatch::Unresolved(regex_budget),
             &parts,
             body,
             &dispatch_ctx,
@@ -1076,18 +1094,8 @@ async fn handle_request_parts(
             };
             #[cfg(feature = "pangolin")]
             let fallback_ep = if state.router.has_traefik_routes() {
-                state
-                    .router
-                    .find_traefik_route(&crate::router::TraefikRouteQuery {
-                        is_tls,
-                        host: req_host,
-                        method: &parts.method,
-                        path,
-                        headers: &parts.headers,
-                        query: parts.uri.query(),
-                        client_ip,
-                    })
-                    .map(|m| m.endpoint)
+                // Its rules were tried already, without a result.
+                None
             } else {
                 state
                     .router
@@ -1298,9 +1306,32 @@ fn finalize_buffered_response(
     resp
 }
 
+fn routing_limit_response(limit: RoutingLimit) -> Response<ProxyBody> {
+    let message = "matching this request against the routes takes too much work";
+    error_json(limit.0, message)
+}
+
+/// Answer a request whose route is unknown, within the global rate limit.
+async fn reject_unroutable(
+    state: &GatewayState,
+    client_ip: IpAddr,
+    headers: &HeaderMap,
+    limit: RoutingLimit,
+) -> Response<ProxyBody> {
+    if let Some(rl) = &state.config.global_rate_limit {
+        let limited = enforce_pre_auth_rate_limit(rl, client_ip, headers, &state.metrics, None);
+        if let Some(resp) = limited.await {
+            return resp;
+        }
+    }
+    routing_limit_response(limit)
+}
+
 enum PreMatch<'a> {
-    Unresolved,
-    Resolved(Option<RouteMatch<'a>>),
+    /// With what is left for finding the route.
+    Unresolved(RegexBudget),
+    /// An error if matching the rules takes too much work, so that the route is unknown.
+    Resolved(Result<Option<RouteMatch<'a>>, RoutingLimit>),
 }
 
 /// Out-of-line boxed helper for async-IO auth (JWKS/introspection) or `jwt_claim` rate limiting
@@ -1504,7 +1535,8 @@ async fn dispatch_request<'a>(
     };
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
-        PreMatch::Unresolved => {
+        #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))]
+        PreMatch::Unresolved(regex_budget) => {
             let req_host = if state.router.has_host_routes() {
                 ctx.validated_host
             } else {
@@ -1512,9 +1544,8 @@ async fn dispatch_request<'a>(
             };
             #[cfg(feature = "pangolin")]
             if state.router.has_traefik_routes() {
-                state
-                    .router
-                    .find_traefik_route(&crate::router::TraefikRouteQuery {
+                state.router.find_traefik_route(
+                    &crate::router::TraefikRouteQuery {
                         is_tls: ctx.is_tls,
                         host: req_host,
                         method: routing_method,
@@ -1522,31 +1553,37 @@ async fn dispatch_request<'a>(
                         headers: &parts.headers,
                         query: parts.uri.query(),
                         client_ip: ctx.client_ip,
-                    })
+                    },
+                    &regex_budget,
+                )
             } else {
-                state.router.find_for_request(
+                Ok(state.router.find_for_request(
                     ctx.is_tls,
                     req_host,
                     routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
-                )
+                ))
             }
             #[cfg(not(feature = "pangolin"))]
-            state.router.find_for_request(
+            Ok(state.router.find_for_request(
                 ctx.is_tls,
                 req_host,
                 routing_method,
                 path,
                 &parts.headers,
                 parts.uri.query(),
-            )
+            ))
         }
     };
     let matched = match matched_opt {
-        Some(m) => m,
-        None => {
+        Ok(Some(m)) => m,
+        Err(limit) => {
+            let resp = reject_unroutable(state, ctx.client_ip, &parts.headers, limit).await;
+            return (resp, None);
+        }
+        Ok(None) => {
             let req_host = if state.router.has_host_routes() {
                 ctx.validated_host
             } else {

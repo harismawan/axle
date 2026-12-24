@@ -13,11 +13,18 @@ fn test_tcp_rule_parsing_matching_priority_and_acme_domains() {
         "(HostSNI(`pg.example.com`) || HostSNIRegexp(`^[^.]+\\.pg\\.example\\.com$`)) && ClientIP(`10.20.0.0/16`, `2001:db8::/32`) && !ClientIP(`10.20.30.99`)",
     )
     .unwrap();
-    assert!(r1.matches(Some("PG.EXAMPLE.COM."), ip_v4));
-    assert!(r1.matches(Some("shard1.pg.example.com"), ip_mapped));
-    assert!(r1.matches(Some("shard2.pg.example.com"), ip_v6));
-    assert!(!r1.matches(Some("pg.example.com"), "10.20.30.99".parse().unwrap()));
-    assert!(!r1.matches(None, ip_v4));
+    let matches = |sni: Option<&str>, ip| {
+        let budget = axle::regex_engine::RegexBudget::default();
+        r1.matches_within(sni, ip, &budget).unwrap()
+    };
+    assert!(matches(Some("PG.EXAMPLE.COM."), ip_v4));
+    assert!(matches(Some("shard1.pg.example.com"), ip_mapped));
+    assert!(matches(Some("shard2.pg.example.com"), ip_v6));
+    assert!(!matches(
+        Some("pg.example.com"),
+        "10.20.30.99".parse().unwrap()
+    ));
+    assert!(!matches(None, ip_v4));
     assert_eq!(
         r1.extract_domains(),
         vec!["pg.example.com", "*.pg.example.com"]

@@ -241,6 +241,7 @@ mod client_ca_rotation;
 mod core_badger;
 mod crowdsec_geoblock_api;
 mod middlewares_services;
+mod regex_limits;
 mod routing_http;
 mod server_cert_rotation;
 mod tcp_l4;
