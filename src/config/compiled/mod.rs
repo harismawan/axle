@@ -709,9 +709,9 @@ impl CompiledGateway {
         ))
     }
 
-    /// The same settings with a single endpoint and no state to carry over.
+    /// The same settings without any endpoint or state to carry over.
     #[cfg(feature = "k8s")]
-    pub(crate) fn with_only(&self, endpoint: &Arc<CompiledEndpoint>) -> Self {
+    pub(crate) fn without_endpoints(&self) -> Self {
         Self {
             name: self.name.clone(),
             server: self.server.clone(),
@@ -733,7 +733,7 @@ impl CompiledGateway {
             global_rate_limit: self.global_rate_limit.clone(),
             global_cache_budget: Arc::clone(&self.global_cache_budget),
             default_backend: None,
-            endpoints: vec![Arc::clone(endpoint)],
+            endpoints: Vec::new(),
             l4: self.l4.clone(),
             any_access_log: self.any_access_log,
             #[cfg(feature = "pangolin")]

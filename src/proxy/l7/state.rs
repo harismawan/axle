@@ -2,6 +2,8 @@ use super::client::{self, ShardedUpstreamClient, UpstreamClient};
 use super::fast_http1::{FastPoolConfig, FastPoolHandle};
 use super::fast_http2::{FastHttp2Config, FastHttp2PoolHandle};
 use crate::cluster::ClusterHandle;
+#[cfg(feature = "k8s")]
+use crate::config::compiled::CompiledEndpoint;
 use crate::config::compiled::{CompiledGateway, HostOverride, PoolConfigFingerprint};
 use crate::config::{ConfigError, GatewayConfig};
 use crate::metrics::Metrics;
@@ -66,7 +68,7 @@ pub struct GatewayState {
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     pub(super) swr_lifecycle: SwrLifecycle,
     #[cfg(feature = "k8s")]
-    slow_routes: Option<Box<SlowRoutes>>,
+    single_routes: Option<Box<SingleRoutes>>,
     /// Runtime `Alt-Svc` header populated when the HTTP/3 UDP listener binds (supports `:0` ports).
     pub bound_http3_alt_svc: Arc<arc_swap::ArcSwap<Option<HeaderValue>>>,
     #[cfg(feature = "pangolin")]
@@ -88,85 +90,179 @@ pub struct GatewayState {
     pub acme_manager: Option<Arc<crate::acme::manager::AcmeManager>>,
 }
 
-/// Endpoints whose requests may take long, by their address, each with a state that only has this one.
+/// Lets a request keep only its own route in memory.
 ///
-/// A request keeps the state it was routed with alive. Where any user can cause new states and slow
-/// requests, as with `axle kube`, waiting requests would otherwise keep all routes of many past
-/// states in memory.
+/// A request holds the state it is handled with until it is answered. Where any user can cause new
+/// states and slow requests, as with `axle kube`, waiting requests would otherwise keep all routes of
+/// many replaced states.
 #[cfg(feature = "k8s")]
-struct SlowRoutes(std::collections::HashMap<usize, std::sync::OnceLock<Option<Arc<GatewayState>>>>);
+struct SingleRoutes {
+    /// The state without its routes.
+    shared: Arc<GatewayState>,
+    /// A router for each endpoint alone, by the address of the endpoint, built by its first request.
+    routers: std::collections::HashMap<usize, std::sync::OnceLock<Option<Arc<Router>>>>,
+}
 
-/// Requests of endpoints with at most this timeout may keep the whole state.
-#[cfg(feature = "k8s")]
-const SLOW_ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// What a request keeps in memory until it is answered. Chosen for each connection, so that
+/// [`OwnRoute`] costs nothing where it is not used.
+pub(crate) trait RequestState: Send + Sync + 'static {
+    /// Whether to load the state before the body of an HTTP/3 request is read, which can take longer than
+    /// any route, and not afterwards.
+    const KEEP_WHILE_READING: bool;
 
-#[cfg(feature = "k8s")]
-impl GatewayState {
-    /// Prepare for [`Self::for_request`].
-    pub(crate) fn separate_slow_routes(&mut self) {
-        let slow: std::collections::HashMap<_, _> = self
-            .config
-            .endpoints
-            .iter()
-            .filter(|ep| ep.timeout > SLOW_ROUTE_TIMEOUT)
-            .map(|ep| (Arc::as_ptr(ep) as usize, Default::default()))
-            .collect();
-        self.slow_routes = (!slow.is_empty()).then(|| Box::new(SlowRoutes(slow)));
-    }
-
-    /// The state to serve a request with, which is a small one if its route may be slow.
-    #[inline]
-    pub(crate) fn for_request(
-        self: Arc<Self>,
+    fn new(
+        state: Arc<GatewayState>,
         is_tls: bool,
         method: &http::Method,
         uri: &http::Uri,
         headers: &http::HeaderMap,
-    ) -> Arc<Self> {
-        match &self.slow_routes {
-            None => self,
-            Some(slow) => match self.slow_route(slow, is_tls, method, uri, headers) {
-                Some(small) => small,
-                None => self,
+    ) -> Self;
+    fn state(&self) -> &GatewayState;
+    fn router(&self) -> &Router;
+}
+
+impl RequestState for Arc<GatewayState> {
+    const KEEP_WHILE_READING: bool = true;
+
+    #[inline(always)]
+    fn new(
+        state: Arc<GatewayState>,
+        _is_tls: bool,
+        _method: &http::Method,
+        _uri: &http::Uri,
+        _headers: &http::HeaderMap,
+    ) -> Self {
+        state
+    }
+
+    #[inline(always)]
+    fn state(&self) -> &GatewayState {
+        self
+    }
+
+    #[inline(always)]
+    fn router(&self) -> &Router {
+        &self.router
+    }
+}
+
+/// A state and, if that has no routes, a router for this request.
+#[cfg(feature = "k8s")]
+pub(crate) struct OwnRoute {
+    state: Arc<GatewayState>,
+    router: Option<Arc<Router>>,
+}
+
+#[cfg(feature = "k8s")]
+impl RequestState for OwnRoute {
+    const KEEP_WHILE_READING: bool = false;
+
+    /// Match the request, and drop all routes that it does not need. The router that is left gives the
+    /// same answers for this request. One that matches no route is answered at once, and keeps them.
+    fn new(
+        state: Arc<GatewayState>,
+        is_tls: bool,
+        method: &http::Method,
+        uri: &http::Uri,
+        headers: &http::HeaderMap,
+    ) -> Self {
+        let single = state.single_routes.as_deref().and_then(|single| {
+            let router = state.single_router(single, is_tls, method, uri, headers)?;
+            Some((Arc::clone(&single.shared), router))
+        });
+        match single {
+            Some((state, router)) => Self {
+                state,
+                router: Some(router),
+            },
+            None => Self {
+                state,
+                router: None,
             },
         }
     }
 
-    fn slow_route(
+    fn state(&self) -> &GatewayState {
+        &self.state
+    }
+
+    fn router(&self) -> &Router {
+        self.router.as_deref().unwrap_or(&self.state.router)
+    }
+}
+
+#[cfg(feature = "k8s")]
+impl GatewayState {
+    /// Prepare for [`OwnRoute`].
+    pub(crate) fn separate_routes(&mut self) {
+        let endpoints = self.config.all_endpoints();
+        self.single_routes = Some(Box::new(SingleRoutes {
+            routers: endpoints
+                .map(|ep| (Arc::as_ptr(ep) as usize, Default::default()))
+                .collect(),
+            shared: Arc::new(self.without_routes()),
+        }));
+    }
+
+    pub(crate) fn has_separate_routes(&self) -> bool {
+        self.single_routes.is_some()
+    }
+
+    fn single_router(
         &self,
-        slow: &SlowRoutes,
+        single: &SingleRoutes,
         is_tls: bool,
         method: &http::Method,
         uri: &http::Uri,
         headers: &http::HeaderMap,
-    ) -> Option<Arc<Self>> {
-        // Preflight requests look for the route of another method.
-        if *method == http::Method::OPTIONS {
-            return None;
-        }
-        let method = match *method == http::Method::CONNECT {
+    ) -> Option<Arc<Router>> {
+        use http::header::{ACCESS_CONTROL_REQUEST_METHOD, ORIGIN};
+        let host = super::headers::validated_request_host(headers, uri).ok()?;
+        let routing_method = match *method == http::Method::CONNECT {
             true => &http::Method::GET,
             false => method,
         };
-        let host = super::headers::validated_request_host(headers, uri).ok()?;
+        let (path, query) = (uri.path(), uri.query());
         let matched =
             self.router
-                .find_for_request(is_tls, host, method, uri.path(), headers, uri.query())?;
-        let endpoint = matched.endpoint;
-        let small = slow.0.get(&(Arc::as_ptr(endpoint) as usize))?;
-        small
-            .get_or_init(|| self.with_only(endpoint).ok().map(Arc::new))
-            .clone()
+                .find_for_request(is_tls, host, routing_method, path, headers, query);
+        let is_default = matched.is_none();
+        let endpoint = match matched {
+            Some(matched) => matched.endpoint,
+            None => {
+                let default = self.router.default_backend_for(is_tls, host)?;
+                let methods = self
+                    .router
+                    .allowed_methods_for_request(is_tls, host, path, headers, query);
+                methods.is_empty().then_some(default)?
+            }
+        };
+        let build = |other: Option<&Arc<CompiledEndpoint>>| {
+            let own = (!is_default).then_some(endpoint);
+            let endpoints: Vec<_> = other.into_iter().chain(own).collect();
+            let default = is_default.then(|| Arc::clone(endpoint));
+            let router = Router::for_any_host(&endpoints, default);
+            router.ok().map(Arc::new)
+        };
+        if *method == http::Method::OPTIONS && headers.contains_key(ORIGIN) {
+            // The settings for a preflight request can be those of another route.
+            let requested = headers.get(ACCESS_CONTROL_REQUEST_METHOD);
+            let requested = requested.and_then(|v| http::Method::from_bytes(v.as_bytes()).ok());
+            let preflight =
+                self.router
+                    .find_for_preflight_protocol(is_tls, host, path, requested.as_ref());
+            if let Some(preflight) = preflight.filter(|ep| !Arc::ptr_eq(ep, endpoint)) {
+                return build(Some(preflight));
+            }
+        }
+        let router = single.routers.get(&(Arc::as_ptr(endpoint) as usize))?;
+        router.get_or_init(|| build(None)).clone()
     }
 
-    fn with_only(
-        &self,
-        endpoint: &Arc<crate::config::compiled::CompiledEndpoint>,
-    ) -> Result<Self, ConfigError> {
-        let config = self.config.with_only(endpoint);
-        Ok(Self {
-            router: Router::build(&config.endpoints)?,
-            config,
+    fn without_routes(&self) -> Self {
+        Self {
+            config: self.config.without_endpoints(),
+            router: Router::empty(),
             client: self.client.clone(),
             h1_client: self.h1_client.clone(),
             h2_client: self.h2_client.clone(),
@@ -179,7 +275,7 @@ impl GatewayState {
             pool_fingerprint: self.pool_fingerprint.clone(),
             pool_bg_tasks: Default::default(),
             swr_lifecycle: SwrLifecycle::new(),
-            slow_routes: None,
+            single_routes: None,
             bound_http3_alt_svc: Arc::clone(&self.bound_http3_alt_svc),
             #[cfg(feature = "pangolin")]
             acme_challenges: self.acme_challenges.clone(),
@@ -197,7 +293,7 @@ impl GatewayState {
             traefik_api_snapshot: self.traefik_api_snapshot.clone(),
             #[cfg(feature = "pangolin")]
             acme_manager: self.acme_manager.clone(),
-        })
+        }
     }
 }
 
@@ -540,7 +636,7 @@ impl GatewayState {
             pool_bg_tasks,
             swr_lifecycle: SwrLifecycle::new(),
             #[cfg(feature = "k8s")]
-            slow_routes: None,
+            single_routes: None,
             bound_http3_alt_svc: prev
                 .map(|p| Arc::clone(&p.bound_http3_alt_svc))
                 .unwrap_or_else(|| Arc::new(arc_swap::ArcSwap::from_pointee(None))),
@@ -606,5 +702,109 @@ impl GatewayState {
         state.acme_challenges = acme_challenges;
         state.per_host_tls = per_host_tls;
         Ok(state)
+    }
+}
+
+#[cfg(all(test, feature = "k8s"))]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, HeaderValue, Method, Uri};
+
+    /// Everything that is asked about one request, as addresses of endpoints.
+    fn answers(router: &Router, method: &Method, uri: &Uri, headers: &HeaderMap) -> [usize; 4] {
+        let address =
+            |ep: Option<&Arc<CompiledEndpoint>>| ep.map_or(0, |ep| Arc::as_ptr(ep) as usize);
+        let host = super::super::headers::validated_request_host(headers, uri).unwrap();
+        let host = host.filter(|_| router.has_host_routes());
+        let (path, query) = (uri.path(), uri.query());
+        let found = router.find_for_request(false, host, method, path, headers, query);
+        let found = address(found.map(|found| found.endpoint));
+        let requested = headers.get("access-control-request-method");
+        let requested = requested.map(|v| Method::from_bytes(v.as_bytes()).unwrap());
+        let preflight = match headers.contains_key("origin") && *method == Method::OPTIONS {
+            true => router.find_for_preflight_protocol(false, host, path, requested.as_ref()),
+            false => None,
+        };
+        let allowed = router.allowed_methods_for_request(false, host, path, headers, query);
+        let is_unmatched = found == 0 && allowed.is_empty();
+        let default = router
+            .default_backend_for(false, host)
+            .filter(|_| is_unmatched);
+        [
+            found,
+            address(preflight),
+            address(default),
+            usize::from(found == 0 && !is_unmatched),
+        ]
+    }
+
+    #[test]
+    fn a_request_gets_the_same_answers_from_its_own_route_alone() {
+        crate::tls::ensure_crypto_provider();
+        let backends = r#"backends: [{ hosts: ["http://127.0.0.1:9000"] }]"#;
+        let yaml = format!(
+            r#"
+default_backend: {{ hosts: ["http://127.0.0.1:9000"] }}
+endpoints:
+  - {{ hosts: ["a.example.com"], path: /, path_type: prefix, {backends} }}
+  - {{ hosts: ["a.example.com"], path: /api, path_type: prefix, method: GET, {backends} }}
+  - {{ hosts: ["a.example.com"], path: /api, path_type: prefix, method: OPTIONS, {backends} }}
+  - {{ hosts: ["a.example.com", "*.example.com"], path: /x, path_type: exact, method: POST, {backends} }}
+  - {{ hosts: ["a.example.com"], path: /x, path_type: exact, method: POST, match_headers: [{{ name: x-v, value: "2" }}], {backends} }}
+  - {{ hosts: ["b.example.com"], path: /api, path_type: prefix, method: PUT, match_headers: [{{ name: x-v, value: "2" }}], {backends} }}
+  - {{ path: /any, path_type: prefix, {backends} }}
+"#
+        );
+        let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+        let mut state = GatewayState::from_config_for_check(&cfg).unwrap();
+        state.separate_routes();
+        let state = Arc::new(state);
+
+        let methods = [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS];
+        let origins = [
+            None,
+            Some(None),
+            Some(Some("GET")),
+            Some(Some("POST")),
+            Some(Some("PUT")),
+        ];
+        let mut separate = 0;
+        for host in ["a.example.com", "b.example.com", "c.org"] {
+            for path in ["/", "/api/1", "/x", "/any"] {
+                for (method, origin) in methods
+                    .iter()
+                    .flat_map(|m| origins.iter().map(move |o| (m, o)))
+                {
+                    for version in ["1", "2"] {
+                        let uri: Uri = path.parse().unwrap();
+                        let mut headers = HeaderMap::new();
+                        headers.insert("host", HeaderValue::from_static(host));
+                        headers.insert("x-v", HeaderValue::from_static(version));
+                        if let Some(requested) = origin {
+                            headers.insert("origin", HeaderValue::from_static("http://o"));
+                            if let Some(requested) = requested {
+                                let requested = HeaderValue::from_static(requested);
+                                headers.insert("access-control-request-method", requested);
+                            }
+                        }
+                        let own = OwnRoute::new(Arc::clone(&state), false, method, &uri, &headers);
+                        let expected = answers(&state.router, method, &uri, &headers);
+                        let context = format!("{method} {host}{path} {headers:?}");
+                        assert_eq!(
+                            answers(own.router(), method, &uri, &headers),
+                            expected,
+                            "{context}"
+                        );
+                        // Only what is answered at once keeps the other routes.
+                        let [found, _, default, _] = expected;
+                        let is_separate = !std::ptr::eq(own.state(), &*state);
+                        assert_eq!(is_separate, found != 0 || default != 0, "{context}");
+                        assert!(!is_separate || own.state().config.endpoints.is_empty());
+                        separate += usize::from(is_separate);
+                    }
+                }
+            }
+        }
+        assert!(separate > 300, "{separate}");
     }
 }

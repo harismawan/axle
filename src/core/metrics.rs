@@ -12,6 +12,12 @@ pub const DEFAULT_LATENCY_BUCKETS_SECS: [f64; 10] =
 /// Number of cache-line-aligned shards to eliminate cross-core false sharing on hot counters.
 const NUM_SHARDS: usize = 16;
 
+/// Shards of the counters that every route has, of which there can be many: one for each worker
+/// thread, as a power of two up to [`NUM_SHARDS`].
+fn route_shards(workers: usize) -> usize {
+    workers.next_power_of_two().min(NUM_SHARDS)
+}
+
 static NEXT_SHARD_ID: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -137,12 +143,11 @@ impl AlignedBuckets {
 
 /// Counters of one route or backend: per shard a line of [`SUM`] and status classes, and then the
 /// latency buckets, all cache-line aligned so that shards never share a line.
-///
-/// Allocated by the first request. A route has several KiB of them, and most routes of a large
-/// configuration never see a request.
 struct ShardedCounters {
     lines_per_shard: usize,
-    lines: OnceLock<Box<[BucketLine]>>,
+    /// Number of shards, less one.
+    shard_mask: usize,
+    lines: Box<[BucketLine]>,
 }
 
 /// Position of the latency sum in the first line of a shard, after the five status classes.
@@ -150,28 +155,30 @@ const SUM: usize = 5;
 
 impl ShardedCounters {
     fn new(num_buckets: usize) -> Self {
+        static SHARDS: OnceLock<usize> = OnceLock::new();
+        let shards = *SHARDS.get_or_init(|| route_shards(crate::server::worker_count()));
+        let lines_per_shard = 1 + num_buckets.div_ceil(8).max(1);
         Self {
-            lines_per_shard: 1 + num_buckets.div_ceil(8).max(1),
-            lines: OnceLock::new(),
+            lines_per_shard,
+            shard_mask: shards - 1,
+            lines: (0..lines_per_shard * shards)
+                .map(|_| BucketLine::zeroed())
+                .collect(),
         }
     }
 
-    /// The lines of one shard.
+    /// The lines of the shard for a thread.
     #[inline]
-    fn shard(&self, shard: usize) -> &[BucketLine] {
-        let lines = self.lines.get_or_init(|| {
-            let total = self.lines_per_shard * NUM_SHARDS;
-            (0..total).map(|_| BucketLine::zeroed()).collect()
-        });
-        &lines[shard * self.lines_per_shard..][..self.lines_per_shard]
+    fn shard(&self, thread_shard: usize) -> &[BucketLine] {
+        let start = (thread_shard & self.shard_mask) * self.lines_per_shard;
+        &self.lines[start..][..self.lines_per_shard]
     }
 
     /// Totals of the first line, and of each bucket.
     fn totals(&self, num_buckets: usize) -> ([u64; 8], Vec<u64>) {
         let mut head = [0u64; 8];
         let mut buckets = vec![0u64; num_buckets];
-        let lines = self.lines.get().map_or(&[][..], |lines| lines);
-        for shard in lines.chunks_exact(self.lines_per_shard) {
+        for shard in self.lines.chunks_exact(self.lines_per_shard) {
             for (total, counter) in head.iter_mut().zip(&shard[0].0) {
                 *total += counter.load(Ordering::Relaxed);
             }
@@ -1682,13 +1689,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routes_have_a_shard_for_each_worker() {
+        let shards = [0, 1, 2, 3, 8, 9, 16, 64].map(route_shards);
+        assert_eq!(shards, [1, 1, 2, 4, 8, 16, 16, 16]);
+    }
+
+    #[test]
     fn renders_custom_bucket_endpoint_and_backend_histograms() {
         let m = Metrics::with_latency_buckets(&[0.01, 0.1]);
         let ep = m.register_endpoint("GET", "/v1/items");
         let b0 = m.register_backend("GET", "/v1/items", 0);
-
-        assert!(ep.counters.lines.get().is_none(), "nothing allocated yet");
-        assert_eq!(b0.snapshot(), (0, vec![0; 3]));
 
         // 5ms (<= 0.01) and 50ms (<= 0.1)
         m.record_response(200, 5_000, Some(&ep));

@@ -2279,8 +2279,10 @@ async fn slow_requests_do_not_keep_replaced_routes_alive() {
     let mut requests = Vec::new();
     for generation in 1..=15 {
         let current = Arc::downgrade(&holder.load_full());
+        // The attacker chooses the method.
+        let method = [Method::GET, Method::OPTIONS, Method::DELETE][generation % 3].clone();
         let request = client
-            .get(format!("http://{addr}/x"))
+            .request(method, format!("http://{addr}/x"))
             .header("Host", "slow.example.com")
             .header("Origin", format!("https://{}.example.com", generation - 1))
             .send();

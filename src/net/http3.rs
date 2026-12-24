@@ -7,7 +7,9 @@
 
 use crate::middleware::auth::ClientCertIdentity;
 use crate::net::client_auth::{AcceptedClient, ConnectionHandle};
-use crate::proxy::l7::{handle_h3_request, ip_to_header_value, GatewayState, IncomingReqBody};
+use crate::proxy::l7::{
+    handle_h3_request, ip_to_header_value, GatewayState, IncomingReqBody, RequestState,
+};
 use crate::server::TlsAcceptorHolder;
 use crate::tls::{
     build_quinn_server_config_with_token_key, generate_quic_token_key, QuicTransportSettings,
@@ -239,6 +241,8 @@ pub async fn serve_http3_listener(
     conn_semaphore: Arc<Semaphore>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    #[cfg(feature = "k8s")]
+    let separate_routes = state_holder.load().has_separate_routes();
     let (conn_stop_tx, _) = watch::channel(false);
     // Pre-seed per-worker local cache from `shared_quic` so the very first connection reuses the
     // exact `quinn::ServerConfig` (and `token_key`) bound on `endpoint`. Keeping a strong
@@ -378,8 +382,18 @@ pub async fn serve_http3_listener(
                 };
                 conn_tasks.spawn(async move {
                     let _conn_permit = conn_permit;
-                    serve_h3_connection(connecting, hs_permit, st_holder, conn_cfg, conn_stop_rx)
-                        .await;
+                    #[cfg(feature = "k8s")]
+                    if separate_routes {
+                        let conn = serve_h3_connection::<crate::proxy::l7::OwnRoute>(
+                            connecting, hs_permit, st_holder, conn_cfg, conn_stop_rx,
+                        );
+                        Box::pin(conn).await;
+                        return;
+                    }
+                    serve_h3_connection::<Arc<GatewayState>>(
+                        connecting, hs_permit, st_holder, conn_cfg, conn_stop_rx,
+                    )
+                    .await;
                 });
             }
         }
@@ -411,7 +425,7 @@ struct H3ConnConfig {
     max_field_section_size: usize,
 }
 
-async fn serve_h3_connection(
+async fn serve_h3_connection<S: RequestState>(
     connecting: quinn::Connecting,
     hs_permit: tokio::sync::OwnedSemaphorePermit,
     state_holder: Arc<ArcSwap<GatewayState>>,
@@ -622,10 +636,10 @@ async fn serve_h3_connection(
                         Ok(Some(resolver)) => {
                             served_any_stream = true;
                             if inline_slot.is_none() {
-                                inline_slot.set(Some(handle_h3_stream_inner(resolver, &ctx)));
+                                inline_slot.set(Some(handle_h3_stream_inner::<S>(resolver, &ctx)));
                             } else {
                                 let c = Arc::clone(&ctx);
-                                stream_tasks.spawn(handle_h3_stream(resolver, c));
+                                stream_tasks.spawn(handle_h3_stream::<S>(resolver, c));
                             }
                         }
                         Ok(None) => {
@@ -676,10 +690,10 @@ async fn serve_h3_connection(
                         served_any_stream = true;
                         active_since_tick = true;
                         if inline_slot.is_none() {
-                            inline_slot.set(Some(handle_h3_stream_inner(resolver, &ctx)));
+                            inline_slot.set(Some(handle_h3_stream_inner::<S>(resolver, &ctx)));
                         } else {
                             let c = Arc::clone(&ctx);
-                            stream_tasks.spawn(handle_h3_stream(resolver, c));
+                            stream_tasks.spawn(handle_h3_stream::<S>(resolver, c));
                         }
                     }
                     Ok(None) => {
@@ -811,14 +825,14 @@ async fn finish_h3_inline_trailers(
     }
 }
 
-async fn handle_h3_stream(
+async fn handle_h3_stream<S: RequestState>(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     ctx: Arc<H3ConnCtx>,
 ) {
-    handle_h3_stream_inner(resolver, &ctx).await;
+    handle_h3_stream_inner::<S>(resolver, &ctx).await;
 }
 
-async fn handle_h3_stream_inner(
+async fn handle_h3_stream_inner<S: RequestState>(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     ctx: &H3ConnCtx,
 ) {
@@ -976,10 +990,15 @@ async fn handle_h3_stream_inner(
         rx
     };
 
-    // Do not keep the state while the client sends its body, which can take longer than any route.
+    // `load_full()` rather than holding an `arc_swap::Guard` across `.await`, so that multiplexed
+    // HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast debt slots.
+    let state = S::KEEP_WHILE_READING.then(|| ctx.state_holder.load_full());
     const INLINE_H3_BODY_LIMIT: usize = 64 * 1024;
-    let inline_body_cap =
-        INLINE_H3_BODY_LIMIT.min(ctx.state_holder.load().config.server.max_body_bytes);
+    let max_body_bytes = match &state {
+        Some(state) => state.config.server.max_body_bytes,
+        None => ctx.state_holder.load().config.server.max_body_bytes,
+    };
+    let inline_body_cap = INLINE_H3_BODY_LIMIT.min(max_body_bytes);
 
     let req_body = if should_probe_empty_body(&parts, declared_cl) {
         // Probe the receive stream inline using `timeout_fast` (zero timer-wheel / `clock_gettime`
@@ -1205,16 +1224,15 @@ async fn handle_h3_stream_inner(
         IncomingReqBody::Channel(rx)
     };
 
-    // `load_full()` rather than holding an `arc_swap::Guard` across `.await`, so that multiplexed
-    // HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast debt slots.
-    let state = ctx.state_holder.load_full();
-    #[cfg(feature = "k8s")]
-    let state = state.for_request(true, &parts.method, &parts.uri, &parts.headers);
+    let state = state.unwrap_or_else(|| ctx.state_holder.load_full());
+    let held = S::new(state, true, &parts.method, &parts.uri, &parts.headers);
+    let state = held.state();
     let write_timeout = state.config.server.write_timeout;
     let idle_timeout = state.config.server.idle_timeout;
     let is_head = parts.method == http::Method::HEAD;
 
     let conn_ctx = crate::proxy::l7::RequestConnCtx {
+        router: held.router(),
         peer_addr,
         peer_ip_header: &ctx.peer_ip_header,
         is_tls: true,
@@ -1230,8 +1248,8 @@ async fn handle_h3_stream_inner(
         ws_tracker: None,
         check_ws_upgrade: false,
     };
-    let Ok(resp) = handle_h3_request(&state, parts, req_body, &conn_ctx).await;
-    drop(state);
+    let Ok(resp) = handle_h3_request(state, parts, req_body, &conn_ctx).await;
+    drop(held);
 
     // Strip forbidden HTTP/1.1 hop-by-hop headers in-place to avoid allocating/cloning a HeaderMap.
     let (mut resp_parts, resp_body) = resp.into_parts();

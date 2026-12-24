@@ -684,17 +684,18 @@ fn std_method_idx(method: &Method) -> Option<usize> {
 /// Zero-hash inline map for the 7 standard HTTP methods with a cold `HashMap` fallback for
 /// extension methods (e.g. `PROPFIND`, `MKCOL`). Eliminates SipHash per request on `MethodRouter`.
 struct MethodMap<T> {
-    /// Most hosts have no routes for single methods.
-    std_slots: Option<Box<[Option<T>; 7]>>,
+    std_slots: [Option<T>; 7],
     #[allow(clippy::box_collection)]
     other: Option<Box<HashMap<Method, T>>>,
+    len: usize,
 }
 
 impl<T> Default for MethodMap<T> {
     fn default() -> Self {
         Self {
-            std_slots: None,
+            std_slots: std::array::from_fn(|_| None),
             other: None,
+            len: 0,
         }
     }
 }
@@ -702,13 +703,16 @@ impl<T> Default for MethodMap<T> {
 impl<T> MethodMap<T> {
     #[inline(always)]
     fn is_empty(&self) -> bool {
-        self.std_slots.is_none() && self.other.is_none()
+        self.len == 0
     }
 
     #[inline(always)]
     fn get(&self, method: &Method) -> Option<&T> {
+        if self.len == 0 {
+            return None;
+        }
         if let Some(idx) = std_method_idx(method) {
-            return self.std_slots.as_ref()?[idx].as_ref();
+            return self.std_slots[idx].as_ref();
         }
         self.other.as_deref().and_then(|m| m.get(method))
     }
@@ -718,17 +722,26 @@ impl<T> MethodMap<T> {
         T: Default,
     {
         if let Some(idx) = std_method_idx(&method) {
-            let slots = self.std_slots.get_or_insert_with(Default::default);
-            return slots[idx].get_or_insert_with(T::default);
+            return self.std_slots[idx].get_or_insert_with(|| {
+                self.len += 1;
+                T::default()
+            });
         }
-        self.other
-            .get_or_insert_with(Default::default)
-            .entry(method)
-            .or_default()
+        let map = self.other.get_or_insert_with(|| Box::new(HashMap::new()));
+        match map.entry(method) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.len += 1;
+                e.insert(T::default())
+            }
+        }
     }
 
     fn for_each<'a>(&'a self, mut f: impl FnMut(&'a Method, &'a T)) {
-        for (idx, slot) in self.std_slots.iter().flat_map(|s| s.iter()).enumerate() {
+        if self.len == 0 {
+            return;
+        }
+        for (idx, slot) in self.std_slots.iter().enumerate() {
             if let Some(v) = slot {
                 f(&STD_METHODS[idx], v);
             }
@@ -747,7 +760,8 @@ impl<T> MethodMap<T> {
 struct MethodRouter {
     exact_by_method: MethodMap<FastMap<String, RouteSlot>>,
     exact_any_method: FastMap<String, RouteSlot>,
-    by_method: MethodMap<TemplateRouter>,
+    /// Boxed, as most hosts have no routes for single methods, and this is most of their size.
+    by_method: MethodMap<Box<TemplateRouter>>,
     any_method: Option<TemplateRouter>,
     prefix_by_method: MethodMap<PrefixMap>,
     prefix_any_method: PrefixMap,
@@ -1173,10 +1187,9 @@ impl MethodRouter {
 /// Per-listener-protocol routing table partitioned by exact host, wildcard suffix, and unscoped default.
 #[derive(Default)]
 struct RouterTable {
-    /// Boxed, as a map has up to twice as many slots as entries.
-    exact_hosts: FastMap<String, Box<MethodRouter>>,
+    exact_hosts: FastMap<String, MethodRouter>,
     /// Keyed by lowercase suffix after `*.` (e.g. `"example.com"` for `"*.example.com"`).
-    wildcard_hosts: FastMap<String, Box<MethodRouter>>,
+    wildcard_hosts: FastMap<String, MethodRouter>,
     min_wildcard_suffix_len: usize,
     max_wildcard_suffix_len: usize,
     default_routes: MethodRouter,
@@ -1194,8 +1207,8 @@ impl RouterTable {
         endpoints: impl Iterator<Item = &'a Arc<CompiledEndpoint>>,
         scopes: Option<&BTreeMap<Option<String>, HostScope>>,
     ) -> Result<Self, ConfigError> {
-        let mut exact_hosts: FastMap<String, Box<MethodRouter>> = FastMap::default();
-        let mut wildcard_hosts: FastMap<String, Box<MethodRouter>> = FastMap::default();
+        let mut exact_hosts: FastMap<String, MethodRouter> = FastMap::default();
+        let mut wildcard_hosts: FastMap<String, MethodRouter> = FastMap::default();
         let mut default_routes = MethodRouter::default();
 
         for ep in endpoints {
@@ -1497,17 +1510,7 @@ impl Router {
         let has_protocol_scoped = endpoints.iter().any(|ep| ep.listener_protocol.is_some());
         if !has_protocol_scoped && http_scopes == https_scopes {
             let http = RouterTable::build(endpoints.iter(), http_scopes)?;
-            return Ok(Self {
-                http,
-                https: None,
-                default_backend,
-                #[cfg(feature = "pangolin")]
-                traefik_routes: Vec::new(),
-                #[cfg(feature = "pangolin")]
-                traefik_http_idx: TraefikProtocolIndex::default(),
-                #[cfg(feature = "pangolin")]
-                traefik_https_idx: TraefikProtocolIndex::default(),
-            });
+            return Ok(Self::from_tables(http, None, default_backend));
         }
 
         let http = RouterTable::build(
@@ -1522,9 +1525,17 @@ impl Router {
                 .filter(|ep| ep.listener_protocol != Some(ListenerProtocol::Http)),
             https_scopes,
         )?;
-        Ok(Self {
+        Ok(Self::from_tables(http, Some(https), default_backend))
+    }
+
+    fn from_tables(
+        http: RouterTable,
+        https: Option<RouterTable>,
+        default_backend: Option<Arc<CompiledEndpoint>>,
+    ) -> Self {
+        Self {
             http,
-            https: Some(https),
+            https,
             default_backend,
             #[cfg(feature = "pangolin")]
             traefik_routes: Vec::new(),
@@ -1532,7 +1543,25 @@ impl Router {
             traefik_http_idx: TraefikProtocolIndex::default(),
             #[cfg(feature = "pangolin")]
             traefik_https_idx: TraefikProtocolIndex::default(),
-        })
+        }
+    }
+
+    #[cfg(feature = "k8s")]
+    pub(crate) fn empty() -> Self {
+        Self::from_tables(RouterTable::default(), None, None)
+    }
+
+    /// For requests whose host and protocol were matched already.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn for_any_host(
+        endpoints: &[&Arc<CompiledEndpoint>],
+        default_backend: Option<Arc<CompiledEndpoint>>,
+    ) -> Result<Self, ConfigError> {
+        let mut table = RouterTable::default();
+        for endpoint in endpoints {
+            table.default_routes.insert(endpoint, None)?;
+        }
+        Ok(Self::from_tables(table, None, default_backend))
     }
 
     /// Build a router backed by priority-sorted Traefik v3 rules (used by `axle pangolin`).
@@ -2527,6 +2556,6 @@ endpoints:
 
     #[test]
     fn a_host_with_one_route_stays_small() {
-        assert!(std::mem::size_of::<MethodRouter>() <= 640);
+        assert!(std::mem::size_of::<MethodRouter>() <= 1200);
     }
 }

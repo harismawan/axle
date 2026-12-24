@@ -1,7 +1,7 @@
 use crate::config::{GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
 use crate::net::client_auth::{AcceptedClient, ClientSocket, ConnectionHandle};
-use crate::proxy::l7::{handle_admin_request, ip_to_header_value, GatewayState};
+use crate::proxy::l7::{handle_admin_request, ip_to_header_value, GatewayState, RequestState};
 use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
 pub use crate::tls::build_tls_acceptor;
 use arc_swap::ArcSwap;
@@ -513,6 +513,8 @@ enum ListenerMode {
 }
 
 struct ServeConnParams {
+    #[cfg(feature = "k8s")]
+    separate_routes: bool,
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     is_tls: bool,
@@ -530,11 +532,29 @@ struct ServeConnParams {
 async fn serve_connection_bounded<I>(
     stream: I,
     params: ServeConnParams,
+    conn_shutdown: watch::Receiver<bool>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    #[cfg(feature = "k8s")]
+    if params.separate_routes {
+        let conn = serve_connection::<I, crate::proxy::l7::OwnRoute>(stream, params, conn_shutdown);
+        Box::pin(conn).await;
+        return;
+    }
+    serve_connection::<I, Arc<GatewayState>>(stream, params, conn_shutdown).await;
+}
+
+async fn serve_connection<I, S: RequestState>(
+    stream: I,
+    params: ServeConnParams,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let ServeConnParams {
+        #[cfg(feature = "k8s")]
+            separate_routes: _,
         holder,
         peer_addr,
         is_tls,
@@ -568,8 +588,7 @@ async fn serve_connection_bounded<I>(
         // `.await` points (avoids overflowing `arc_swap`'s 8 per-thread fast debt slots under
         // HTTP/1.1 concurrency or HTTP/2 multiplexing).
         let st = holder.load_full();
-        #[cfg(feature = "k8s")]
-        let st = st.for_request(is_tls, req.method(), req.uri(), req.headers());
+        let held = S::new(st, is_tls, req.method(), req.uri(), req.headers());
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();
@@ -591,6 +610,7 @@ async fn serve_connection_bounded<I>(
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
                     let conn_ctx = crate::proxy::l7::RequestConnCtx {
+                        router: held.router(),
                         peer_addr,
                         peer_ip_header: &peer_ip_hdr,
                         is_tls,
@@ -606,18 +626,18 @@ async fn serve_connection_bounded<I>(
                         ws_tracker: ws_tracker.as_ref(),
                         check_ws_upgrade: ws_tracker.is_some(),
                     };
-                    match crate::proxy::l7::handle_request(&st, req, &conn_ctx).await {
+                    match crate::proxy::l7::handle_request(held.state(), req, &conn_ctx).await {
                         Ok(r) => r,
                         Err(never) => match never {},
                     }
                 }
-                ListenerMode::Admin => match handle_admin_request(&st, req).await {
+                ListenerMode::Admin => match handle_admin_request(held.state(), req).await {
                     Ok(r) => r,
                     Err(never) => match never {},
                 },
                 #[cfg(feature = "pangolin")]
                 ListenerMode::TraefikApi => {
-                    match crate::proxy::l7::handle_traefik_api_request(&st, req).await {
+                    match crate::proxy::l7::handle_traefik_api_request(held.state(), req).await {
                         Ok(r) => r,
                         Err(never) => match never {},
                     }
@@ -1536,12 +1556,7 @@ pub async fn run_server_thread_per_core(
             return run_server_with_tls_holder(state_holder, tls_holder, shutdown).await;
         }
 
-        let available = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .max(1);
-        let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
-        let num_workers = resolve_worker_count(env_workers.as_deref(), available);
+        let num_workers = worker_count();
 
         let mut pub_listeners = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
@@ -2078,6 +2093,8 @@ impl Drop for ActiveConnMetricGuard {
 }
 
 struct TlsStreamServeCtx {
+    #[cfg(feature = "k8s")]
+    separate_routes: bool,
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
@@ -2232,6 +2249,8 @@ async fn serve_stream_with_tls_inner<S>(
     S: AsyncRead + AsyncWrite + ClientSocket + Unpin + Send + 'static,
 {
     let TlsStreamServeCtx {
+        #[cfg(feature = "k8s")]
+        separate_routes,
         holder,
         peer_addr,
         local_addr: _,
@@ -2432,6 +2451,8 @@ async fn serve_stream_with_tls_inner<S>(
         serve_connection_bounded(
             tls_stream,
             ServeConnParams {
+                #[cfg(feature = "k8s")]
+                separate_routes,
                 holder,
                 peer_addr,
                 is_tls: true,
@@ -2452,6 +2473,8 @@ async fn serve_stream_with_tls_inner<S>(
         serve_connection_bounded(
             stream,
             ServeConnParams {
+                #[cfg(feature = "k8s")]
+                separate_routes,
                 holder,
                 peer_addr,
                 is_tls: false,
@@ -2487,6 +2510,9 @@ async fn serve_listener_inner(
     let tcp_nodelay = initial.config.server.tcp_nodelay;
     let shutdown_timeout = initial.config.server.shutdown_timeout;
     let tls_handshake_timeout = initial.config.server.tls_handshake_timeout;
+    #[cfg(feature = "k8s")]
+    let separate_routes =
+        initial.has_separate_routes() && matches!(mode, ListenerMode::Public { .. });
     let proxy_protocol =
         initial.config.server.proxy_protocol && matches!(mode, ListenerMode::Public { .. });
     let conn_timeouts = ConnTimeouts {
@@ -2665,6 +2691,8 @@ async fn serve_listener_inner(
                 serve_stream_with_optional_tls(
                     prefixed,
                     TlsStreamServeCtx {
+                        #[cfg(feature = "k8s")]
+                        separate_routes,
                         holder,
                         peer_addr: effective_peer,
                         local_addr: conn_local_addr,
@@ -2683,6 +2711,8 @@ async fn serve_listener_inner(
                 serve_stream_with_optional_tls(
                     stream,
                     TlsStreamServeCtx {
+                        #[cfg(feature = "k8s")]
+                        separate_routes,
                         holder,
                         peer_addr,
                         local_addr: conn_local_addr,
@@ -2713,6 +2743,13 @@ async fn serve_listener_inner(
 
     info!("axle gateway stopped cleanly");
     Ok(())
+}
+
+/// Number of threads that serve requests.
+pub(crate) fn worker_count() -> usize {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
+    resolve_worker_count(env_workers.as_deref(), available)
 }
 
 pub(crate) fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {

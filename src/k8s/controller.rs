@@ -91,6 +91,7 @@ pub fn spawn_kube_reconciler(
     // Reflect the live dynamic TLS listener in `startup_tls_enabled` so subsequent reconciles
     // (`GatewayState::from_config_reloading`) preserve `--https-redirect` even when `server.tls` is `None`.
     initial_state.config.startup_tls_enabled = tls_mode;
+    initial_state.separate_routes();
     // Gate `/__ready` (503) until initial core + primary resource LISTs have synced and reconciled
     initial_state.metrics.set_ready(false);
     initial_state.metrics.set_controller_kind("k8s");
@@ -374,7 +375,7 @@ pub fn spawn_kube_reconciler(
                 let new_cfg = translated.config;
                 let compile_res = tokio::task::spawn_blocking(move || {
                     let mut state = GatewayState::from_config_reloading(&new_cfg, &current)?;
-                    state.separate_slow_routes();
+                    state.separate_routes();
                     Ok::<_, crate::config::ConfigError>(state)
                 })
                 .await;
