@@ -989,7 +989,40 @@ fn what_an_owner_adds_is_served_as_without_others() {
         let (mut cluster, mut attacked) = choices.clusters((5, 25), (35, 20));
         cluster.ctrl.max_namespace_routes = 5000;
         attacked.ctrl.max_namespace_routes = 5000;
+        // Everybody can use a hostname over both protocols.
+        let is_shared = choices.one_in(2);
+        if is_shared {
+            let shared = json!([
+                listener("l0", "HTTP", "", "All"),
+                listener("l1", "HTTPS", "", "All")
+            ]);
+            for cluster in [&mut cluster, &mut attacked] {
+                let key = ResourceKey::new("infra", "gw");
+                let gw = Arc::make_mut(cluster.snap.gateways.get_mut(&key).unwrap());
+                gw.spec.listeners = serde_json::from_value(shared.clone()).unwrap();
+                for l in &mut gw.spec.listeners {
+                    let refs = l.tls.iter_mut().flat_map(|tls| &mut tls.certificate_refs);
+                    refs.for_each(|r| r.name = "s0".into());
+                }
+            }
+        }
         let host = choices.of(&["a.x.org", "c.a.x.org", "*.x.org", "*.org"]);
+        let one_of_both = |choices: &mut Choices| {
+            let section = choices.of(&["l0", "l1"]);
+            json!({ "name": "gw", "namespace": "infra", "sectionName": section })
+        };
+        if is_shared {
+            // The attacker names the same one, in both ways.
+            let mut route = choices.route(ATTACKER, "same".into(), (35, 20), false);
+            route["spec"]["hostnames"] = json!([host]);
+            route["spec"]["parentRefs"] = json!([one_of_both(choices)]);
+            let mut ingress = choices.ingress(ATTACKER, "same".into(), (35, 20));
+            ingress["spec"]["rules"] = rules(&[(host, "/same")]);
+            let (key, route) = object(route);
+            attacked.snap.http_routes.insert(key, route);
+            let (key, ingress) = object(ingress);
+            attacked.snap.ingresses.insert(key, ingress);
+        }
         let mut objects = Vec::new();
         for (name, path, second) in [("first", "/first", 1), ("added", "/added", 59)] {
             let is_ingress = choices.one_in(2);
@@ -1005,6 +1038,9 @@ fn what_an_owner_adds_is_served_as_without_others() {
                     route["spec"]["hostnames"] = json!([host]);
                     let path = json!({ "type": "PathPrefix", "value": path });
                     route["spec"]["rules"][0]["matches"] = json!([{ "path": path }]);
+                    if is_shared {
+                        route["spec"]["parentRefs"] = json!([one_of_both(choices)]);
+                    }
                     route
                 }
             };

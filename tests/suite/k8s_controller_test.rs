@@ -2570,6 +2570,12 @@ async fn http3_and_websocket_requests_keep_only_their_own_route() {
 
 #[tokio::test]
 async fn no_status_is_written_from_an_incomplete_snapshot() {
+    for leader_election in [true, false] {
+        check_status_of_an_incomplete_snapshot(leader_election).await;
+    }
+}
+
+async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let api = MockKubeApi::new();
     let gateway_api = "/apis/gateway.networking.k8s.io/v1";
@@ -2610,7 +2616,7 @@ async fn no_status_is_written_from_an_incomplete_snapshot() {
 
     let cfg = KubeControllerConfig {
         mode: KubeMode::Gateway,
-        leader_election: true,
+        leader_election,
         lease_namespace: "axle-system".into(),
         reconcile_debounce: Duration::from_millis(5),
         ..Default::default()
@@ -2623,7 +2629,8 @@ async fn no_status_is_written_from_an_incomplete_snapshot() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(api.status_patches().is_empty());
     assert!(api.leases.lock().is_empty());
-    assert!(!handles.is_leader.load(std::sync::atomic::Ordering::Acquire));
+    let is_leader = &handles.is_leader;
+    assert!(!leader_election || !is_leader.load(std::sync::atomic::Ordering::Acquire));
 
     gate_tx.send(true).unwrap();
     let path = format!("{gateway_api}/namespaces/infra/httproutes/r/status");
@@ -2635,6 +2642,6 @@ async fn no_status_is_written_from_an_incomplete_snapshot() {
         let accepted = &body["status"]["parents"][0]["conditions"][0];
         assert_eq!(accepted["status"], "True", "{body}");
     }
-    assert!(!api.leases.lock().is_empty());
+    assert_eq!(!api.leases.lock().is_empty(), leader_election);
     let _ = stop.send(true);
 }
