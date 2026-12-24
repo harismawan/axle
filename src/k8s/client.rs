@@ -65,7 +65,7 @@ impl fmt::Display for KubeError {
             Self::Http(s) => write!(f, "k8s http error: {s}"),
             Self::Api { status, message } => write!(f, "k8s api error ({status}): {message}"),
             Self::Decode(s) => write!(f, "k8s decode error: {s}"),
-            Self::Timeout => write!(f, "k8s response body read timed out"),
+            Self::Timeout => write!(f, "k8s request timed out"),
             Self::TooLarge(max) => write!(f, "k8s response exceeds {max} bytes"),
             Self::Shutdown => write!(f, "k8s client shutting down"),
         }
@@ -521,7 +521,7 @@ impl KubeClient {
             let resp = match deadline {
                 Some(dl) => tokio::time::timeout_at(dl, fut)
                     .await
-                    .map_err(|_| KubeError::Http(format!("request timed out: {path_and_query}")))?
+                    .map_err(|_| KubeError::Timeout)?
                     .map_err(|e| {
                         KubeError::Http(format!("request failed ({path_and_query}): {e}"))
                     })?,
@@ -700,19 +700,24 @@ impl KubeClient {
                 url.push_str(&percent_encode_component(token));
             }
             let deadline = Some(tokio::time::Instant::now() + page_timeout);
-            let resp = self
-                .send_request_with_auth_retry_deadline(
-                    Method::GET,
-                    &url,
-                    None,
-                    Bytes::new(),
-                    deadline,
-                )
-                .await?;
-            let status = resp.status();
-            let read =
-                Self::read_capped_body(resp.into_body(), MAX_OBJECT_RESPONSE_BYTES, deadline).await;
-            let (body, complete) = match read {
+            let read = async {
+                let resp = self
+                    .send_request_with_auth_retry_deadline(
+                        Method::GET,
+                        &url,
+                        None,
+                        Bytes::new(),
+                        deadline,
+                    )
+                    .await?;
+                let status = resp.status();
+                let body = resp.into_body();
+                let (body, complete) =
+                    Self::read_capped_body(body, MAX_OBJECT_RESPONSE_BYTES, deadline).await?;
+                Ok((status, body, complete))
+            };
+            // The API server can take as long to collect a page as to send it.
+            let (status, body, complete) = match read.await {
                 Err(KubeError::Timeout) if limit > 1 => {
                     limit = (limit / 4).max(1);
                     continue;
@@ -1602,7 +1607,7 @@ mod tests {
     }
 
     /// Answers every request with what `answer` returns for its `limit` and `continue`. A body that
-    /// is `None` never arrives.
+    /// is `None` never arrives, and with the status 0 not even the headers do.
     async fn list_server(
         answer: impl Fn(usize, Option<usize>) -> (u16, Option<String>) + Send + Sync + 'static,
     ) -> KubeClient {
@@ -1630,8 +1635,12 @@ mod tests {
                         }
                     });
                     let body = http_body_util::StreamBody::new(frames);
-                    let response = http::Response::builder().status(status).body(body);
-                    std::future::ready(response)
+                    async move {
+                        if status == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        http::Response::builder().status(status).body(body)
+                    }
                 });
                 tokio::spawn(async move {
                     let _ = http1::Builder::new()
@@ -1663,22 +1672,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_that_takes_too_long_is_asked_for_in_smaller_parts() {
-        let mut client = list_server(|limit, from| {
-            let from = from.unwrap_or(0);
-            let end = (from + limit).min(300);
-            match limit > 125 {
-                true => (200, None),
-                false => (200, page_of(from..end, (end < 300).then_some(end))),
-            }
-        })
-        .await;
-        client.page_timeout = Duration::from_millis(300);
-        let mut sink = Collected::default();
-        let rv = client
-            .list_into("/grants", &mut &mut sink, &mut HashSet::new())
+        for slow_status in [200, 0] {
+            let mut client = list_server(move |limit, from| {
+                let from = from.unwrap_or(0);
+                let end = (from + limit).min(300);
+                match limit > 125 {
+                    true => (slow_status, None),
+                    false => (200, page_of(from..end, (end < 300).then_some(end))),
+                }
+            })
             .await;
-        assert_eq!(rv.unwrap(), "7");
-        assert_eq!(sink.done[0].len(), 300);
+            client.page_timeout = Duration::from_millis(300);
+            let mut sink = Collected::default();
+            let rv = client
+                .list_into("/grants", &mut &mut sink, &mut HashSet::new())
+                .await;
+            assert_eq!(rv.unwrap(), "7");
+            assert_eq!(sink.done[0].len(), 300);
+        }
     }
 
     #[tokio::test]
