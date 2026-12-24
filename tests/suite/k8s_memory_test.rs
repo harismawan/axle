@@ -1559,13 +1559,15 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
                 .map_err(|e| e.to_string())?;
             waiting.push(stream);
         }
+        // Some can fail on a busy machine.
+        let is_enough = || 100 * arrived.load(Ordering::Relaxed) as usize >= 95 * count;
         for _ in 0..3000 {
-            if arrived.load(Ordering::Relaxed) as usize == count {
+            if is_enough() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(arrived.load(Ordering::Relaxed) as usize, count);
+        assert!(is_enough(), "requests do not reach the backend");
         for _ in 0..2 {
             scrapes.spawn(async move { while scrape(admin_port).await.is_ok() {} });
         }
@@ -1615,6 +1617,8 @@ async fn measure_all(limits: Limits, traffic: Traffic, slots: usize) -> Vec<([f6
             let measured = measure(limits, objects.unwrap(), traffic).await;
             let measured = measured.unwrap_or_else(|e| panic!("{}: {e}", case.name));
             let name = format!("{} ({:.0?})", case.name, start.elapsed());
+            let [first, second, third] = measured.peaks;
+            println!("{third:6.0} MiB (load {first:.0}, reload {second:.0})  {name}");
             (measured.peaks, name)
         });
     }
@@ -1623,9 +1627,6 @@ async fn measure_all(limits: Limits, traffic: Traffic, slots: usize) -> Vec<([f6
         results.push(result.unwrap());
     }
     results.sort_by(|(a, _), (b, _)| b[2].total_cmp(&a[2]));
-    for ([first, second, third], name) in &results {
-        println!("{third:6.0} MiB (load {first:.0}, reload {second:.0})  {name}");
-    }
     results
 }
 

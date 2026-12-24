@@ -135,7 +135,8 @@ pub fn spawn_kube_reconciler(
                 let _ = le_shutdown.wait_for(|stop| *stop).await;
             };
             tokio::select! {
-                _ = synced_rx.wait_for(|synced| *synced) => {}
+                // Fails if the reconciler ended without it, so that only the end is left to wait for.
+                Ok(_) = synced_rx.wait_for(|synced| *synced) => {}
                 _ = stopped => return,
             }
             run_leader_election(

@@ -1,7 +1,8 @@
 //! Which certificate a TLS client gets for a hostname.
 //!
-//! It is that of the namespace that serves the hostname. If this has none, it is the oldest one that
-//! contains the hostname, so that nobody can replace it later.
+//! It is that of the namespace that serves the hostname, and for one of a route on a listener without
+//! hostname, first the Gateway and then the namespace of the route. If they have none, it is the oldest
+//! one that contains the hostname, so that nobody can replace it later.
 
 use super::hosts::{tls_wildcard, Server};
 use super::*;
@@ -114,10 +115,16 @@ impl<'a> CertTable<'a> {
             let ingress = certs?.ingresses.find(name);
             ingress.or_else(|| certs?.ingress_names.find(name))
         });
+        // Whoever has the hostname by a route can only bring a certificate with an Ingress.
+        let of_route = || {
+            let namespace = server?.route?;
+            self.namespaces.get(namespace)?.ingress_names.find(name)
+        };
         let others = self.names.matches(name).into_iter().flatten();
         let oldest = || Some(&others.min_by_key(|(since, _)| *since)?.1);
         let first_unnamed = || gateway_certs?.first_unnamed.as_ref();
-        own.or_else(oldest)
+        own.or_else(of_route)
+            .or_else(oldest)
             .or_else(first_unnamed)
             .or(self.default.as_ref())
     }

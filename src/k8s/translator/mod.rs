@@ -456,13 +456,12 @@ fn is_core_group(g: &str) -> bool {
     g.is_empty() || g.eq_ignore_ascii_case("core")
 }
 
-/// Strictly validate any Kubernetes path value (route path, rewrite path, redirect path, prefix).
-/// Prevents SSRF via authority injection (`@host`), query/fragment smuggling, template brace
-/// interpretation, and CRLF / control-byte injection.
 /// The limit of the Gateway API, which Kubernetes does not have for Ingresses.
 const MAX_PATH_BYTES: usize = 1024;
 
-/// Why a path cannot be used.
+/// Why a path cannot be used, whether of a route, a rewrite, a redirect or a prefix. Prevents SSRF via
+/// authority injection (`@host`), query/fragment smuggling, template brace interpretation, and CRLF /
+/// control-byte injection.
 fn kube_path_error(path: &str) -> Option<String> {
     if path.len() > MAX_PATH_BYTES {
         let start = &path[..path.floor_char_boundary(64)];

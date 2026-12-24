@@ -956,6 +956,7 @@ fn what_a_newer_namespace_changes_is_documented() {
         tally.share(Exception::MatchOnSharedListener) < 2.0,
         "{tally:?}"
     );
+    assert!(tally.share(Exception::AllowedByOperator) < 0.5, "{tally:?}");
     let certificates = [Exception::NameUnderWildcard, Exception::AllowedByOperator]
         .map(|exception| tally.certificate_share(exception));
     assert!(certificates[0] < 4.0 && certificates[1] < 1.0, "{tally:?}");
@@ -987,7 +988,7 @@ fn an_older_object_takes_no_hostname_of_a_listener() {
 /// Whoever has a hostname can add paths to it, by an Ingress or a route, whatever others do meanwhile.
 #[test]
 fn what_an_owner_adds_is_served_as_without_others() {
-    let mut served = 0;
+    let (mut served, mut certificates) = (0, 0);
     for_seeds(2500, &[], |choices, context| {
         let (mut cluster, mut attacked) = choices.clusters((5, 25), (35, 20));
         cluster.ctrl.max_namespace_routes = 5000;
@@ -1067,6 +1068,11 @@ fn what_an_owner_adds_is_served_as_without_others() {
             let out = cluster.translate();
             SCHEMES.map(|scheme| out.answer(scheme, &host, &Method::GET, path))
         };
+        // Only one that is valid is a loss.
+        let certificate = |cluster: &Cluster| {
+            let cert = cluster.translate().certificates()(&host);
+            cert.filter(|cert| cluster.is_valid(cert, &host))
+        };
         let is_of = |answer: &Option<Answer>, name: &str| {
             let name = format!(" owner/{name}");
             answer.as_ref().is_some_and(|a| a.object.ends_with(&name))
@@ -1076,6 +1082,22 @@ fn what_an_owner_adds_is_served_as_without_others() {
         let owned = owned.iter().any(|answer| is_of(answer, "first"));
         add(&mut cluster, added);
         add(&mut attacked, added);
+        let serves_https = |(path, name)| is_of(&answers(&cluster, path)[1], name);
+        let is_https = [("/first", "first"), ("/added", "added")]
+            .into_iter()
+            .any(serves_https);
+        let is_protected = owned && !cluster.ctrl.allow_ingress_on_gateway_hosts;
+        if let Some(cert) = certificate(&cluster).filter(|_| is_protected && is_https) {
+            certificates += 1;
+            // With a route of others on an HTTPS listener, that of the Gateway comes first.
+            let with = certificate(&attacked);
+            let is_foreign = |cert: &String| cert.starts_with(&format!("{ATTACKER}/"));
+            assert!(
+                with.as_ref().is_some_and(|with| !is_foreign(with)),
+                "{context}: certificate of {host}\nwas {cert}\nis  {with:?}\n{:#?}",
+                attacked.describe()
+            );
+        }
         for (path, name) in [("/added", "added"), ("/first", "first")] {
             let (without, with) = (answers(&cluster, path), answers(&attacked, path));
             for i in 0..2 {
@@ -1092,7 +1114,10 @@ fn what_an_owner_adds_is_served_as_without_others() {
             }
         }
     });
-    assert!(served > 2000, "{served}");
+    assert!(
+        served > 2000 && certificates > 500,
+        "{served}, {certificates}"
+    );
 }
 
 impl Cluster {

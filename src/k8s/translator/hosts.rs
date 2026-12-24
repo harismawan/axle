@@ -372,6 +372,7 @@ impl HostOwners {
         ingress.or(Some(Server {
             by: Some(gateway),
             namespace: &gateway.namespace,
+            route: claim.map(|claim| claim.by.as_str()),
         }))
     }
 
@@ -439,6 +440,8 @@ pub(super) struct Server<'a> {
     /// `None` for Ingresses.
     pub(super) by: Option<&'a ResourceKey>,
     pub(super) namespace: &'a str,
+    /// Namespace of the first route for the hostname, if no listener names it.
+    pub(super) route: Option<&'a str>,
 }
 
 impl<'a> Server<'a> {
@@ -446,6 +449,7 @@ impl<'a> Server<'a> {
         Self {
             by: None,
             namespace,
+            route: None,
         }
     }
 }

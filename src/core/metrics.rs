@@ -42,19 +42,22 @@ fn bucket_index_us(bounds_us: &[u64], elapsed_us: u64) -> usize {
 /// Label of the endpoint, and which of its backends.
 type BackendKey = (Arc<str>, BackendSlot);
 
-/// Label of a route, router or service, which many series repeat. One of unusual length is cut, with a
-/// hash of all of it, so that different ones stay different.
+/// Label of a route, router or service, which many series repeat. Of one with an unusual length only the
+/// start with the first hostname and the end with the path are left, and a hash of all of it, so that
+/// different ones stay different.
 pub fn bounded_label(label: &str) -> std::borrow::Cow<'_, str> {
     use sha2::{Digest, Sha256};
     const MAX_BYTES: usize = 256;
-    const KEPT_BYTES: usize = 200;
+    const START_BYTES: usize = 120;
+    const END_BYTES: usize = 80;
     if label.len() <= MAX_BYTES {
         return label.into();
     }
-    let kept = &label[..label.floor_char_boundary(KEPT_BYTES)];
+    let start = &label[..label.floor_char_boundary(START_BYTES)];
+    let end = &label[label.ceil_char_boundary(label.len() - END_BYTES)..];
     let hash = Sha256::digest(label.as_bytes());
     let hash = u128::from_be_bytes(hash[..16].try_into().unwrap());
-    format!("{kept}...{hash:032x}").into()
+    format!("{start}...{end} [{hash:032x}]").into()
 }
 
 /// Escape a Prometheus text exposition 0.0.4 label value (`\`, `"`, `\n`); strips `\r`
@@ -1778,6 +1781,12 @@ mod tests {
             assert!((200..=240).contains(&label.len()), "{}", label.len());
             assert!(label.starts_with("GET /\u{e4}"));
         }
+        // The path is at the end.
+        let hosts: Vec<String> = (0..50).map(|i| format!("{i}.example.com")).collect();
+        let label = format!("GET {}/api/orders", hosts.join(","));
+        let label = bounded_label(&label);
+        assert!(label.starts_with("GET 0.example.com,1.example.com"));
+        assert!(label.contains("49.example.com/api/orders ["));
     }
 
     #[test]
