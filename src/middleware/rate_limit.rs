@@ -437,7 +437,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
             overflow_warn_count: AtomicU64::new(0),
             #[cfg(test)]
             on_sweep_visit: Mutex::new(None),
-            buckets: Arc::new(ShardedMap::with_capacity(max_buckets.min(1024))),
+            buckets: Arc::new(ShardedMap::new()),
             dirty: Mutex::new(Vec::new()),
             overflow: AtomicGcraBucket::new(
                 rate * overflow_multiplier as f64,
@@ -2180,6 +2180,21 @@ mod tests {
             past_50_days - 1_000,
             stale_ms
         ));
+    }
+
+    #[test]
+    fn unused_limiter_allocates_no_buckets() {
+        let limiter = RateLimiter::from_config(&RateLimitConfig {
+            per_second: 10.0,
+            strategy: RateLimitStrategy::Ip,
+            ..Default::default()
+        });
+        let RateLimiterInner::PerIp(table) = &limiter.inner else {
+            panic!("expected a per-IP limiter");
+        };
+        assert_eq!(table.buckets.allocated_capacity(), 0);
+        assert!(limiter.check("192.0.2.1".parse().unwrap()));
+        assert!(table.buckets.allocated_capacity() > 0);
     }
 
     #[test]

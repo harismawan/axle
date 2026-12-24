@@ -254,6 +254,11 @@ where
         self.len() == 0
     }
 
+    #[cfg(test)]
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().capacity()).sum()
+    }
+
     #[inline]
     pub fn get<Q>(&self, key: &Q) -> Option<Ref<'_, V>>
     where
