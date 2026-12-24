@@ -1551,14 +1551,14 @@ impl Router {
         Self::from_tables(RouterTable::default(), None, None)
     }
 
-    /// For requests whose host and protocol were matched already.
+    /// With at most one route, for requests whose host and protocol were matched already.
     #[cfg(feature = "k8s")]
     pub(crate) fn for_any_host(
-        endpoints: &[&Arc<CompiledEndpoint>],
+        endpoint: Option<&Arc<CompiledEndpoint>>,
         default_backend: Option<Arc<CompiledEndpoint>>,
     ) -> Result<Self, ConfigError> {
         let mut table = RouterTable::default();
-        for endpoint in endpoints {
+        if let Some(endpoint) = endpoint {
             table.default_routes.insert(endpoint, None)?;
         }
         Ok(Self::from_tables(table, None, default_backend))

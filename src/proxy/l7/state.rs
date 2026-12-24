@@ -2,8 +2,6 @@ use super::client::{self, ShardedUpstreamClient, UpstreamClient};
 use super::fast_http1::{FastPoolConfig, FastPoolHandle};
 use super::fast_http2::{FastHttp2Config, FastHttp2PoolHandle};
 use crate::cluster::ClusterHandle;
-#[cfg(feature = "k8s")]
-use crate::config::compiled::CompiledEndpoint;
 use crate::config::compiled::{CompiledGateway, HostOverride, PoolConfigFingerprint};
 use crate::config::{ConfigError, GatewayConfig};
 use crate::metrics::Metrics;
@@ -237,26 +235,29 @@ impl GatewayState {
                 methods.is_empty().then_some(default)?
             }
         };
-        let build = |other: Option<&Arc<CompiledEndpoint>>| {
-            let own = (!is_default).then_some(endpoint);
-            let endpoints: Vec<_> = other.into_iter().chain(own).collect();
-            let default = is_default.then(|| Arc::clone(endpoint));
-            let router = Router::for_any_host(&endpoints, default);
-            router.ok().map(Arc::new)
-        };
+        let default = || is_default.then(|| Arc::clone(endpoint));
         if *method == http::Method::OPTIONS && headers.contains_key(ORIGIN) {
-            // The settings for a preflight request can be those of another route.
+            // The settings for a preflight request can be those of another route, for another host
+            // pattern. Both keep their patterns, which decide between them.
             let requested = headers.get(ACCESS_CONTROL_REQUEST_METHOD);
             let requested = requested.and_then(|v| http::Method::from_bytes(v.as_bytes()).ok());
             let preflight =
                 self.router
                     .find_for_preflight_protocol(is_tls, host, path, requested.as_ref());
             if let Some(preflight) = preflight.filter(|ep| !Arc::ptr_eq(ep, endpoint)) {
-                return build(Some(preflight));
+                let own = (!is_default).then_some(endpoint);
+                let both: Vec<_> = [preflight].into_iter().chain(own).cloned().collect();
+                let router = Router::build_with_default_backend(&both, default());
+                return router.ok().map(Arc::new);
             }
         }
         let router = single.routers.get(&(Arc::as_ptr(endpoint) as usize))?;
-        router.get_or_init(|| build(None)).clone()
+        let build = || {
+            let own = (!is_default).then_some(endpoint);
+            let router = Router::for_any_host(own, default());
+            router.ok().map(Arc::new)
+        };
+        router.get_or_init(build).clone()
     }
 
     fn without_routes(&self) -> Self {
@@ -708,6 +709,7 @@ impl GatewayState {
 #[cfg(all(test, feature = "k8s"))]
 mod tests {
     use super::*;
+    use crate::config::compiled::CompiledEndpoint;
     use http::{HeaderMap, HeaderValue, Method, Uri};
 
     /// Everything that is asked about one request, as addresses of endpoints.
@@ -738,24 +740,8 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn a_request_gets_the_same_answers_from_its_own_route_alone() {
-        crate::tls::ensure_crypto_provider();
-        let backends = r#"backends: [{ hosts: ["http://127.0.0.1:9000"] }]"#;
-        let yaml = format!(
-            r#"
-default_backend: {{ hosts: ["http://127.0.0.1:9000"] }}
-endpoints:
-  - {{ hosts: ["a.example.com"], path: /, path_type: prefix, {backends} }}
-  - {{ hosts: ["a.example.com"], path: /api, path_type: prefix, method: GET, {backends} }}
-  - {{ hosts: ["a.example.com"], path: /api, path_type: prefix, method: OPTIONS, {backends} }}
-  - {{ hosts: ["a.example.com", "*.example.com"], path: /x, path_type: exact, method: POST, {backends} }}
-  - {{ hosts: ["a.example.com"], path: /x, path_type: exact, method: POST, match_headers: [{{ name: x-v, value: "2" }}], {backends} }}
-  - {{ hosts: ["b.example.com"], path: /api, path_type: prefix, method: PUT, match_headers: [{{ name: x-v, value: "2" }}], {backends} }}
-  - {{ path: /any, path_type: prefix, {backends} }}
-"#
-        );
-        let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    fn check_all_requests(yaml: &str) -> usize {
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
         let mut state = GatewayState::from_config_for_check(&cfg).unwrap();
         state.separate_routes();
         let state = Arc::new(state);
@@ -768,43 +754,88 @@ endpoints:
             Some(Some("POST")),
             Some(Some("PUT")),
         ];
+        let requests = methods
+            .iter()
+            .flat_map(|m| origins.iter().map(move |o| (m, o)));
         let mut separate = 0;
         for host in ["a.example.com", "b.example.com", "c.org"] {
             for path in ["/", "/api/1", "/x", "/any"] {
-                for (method, origin) in methods
-                    .iter()
-                    .flat_map(|m| origins.iter().map(move |o| (m, o)))
+                for ((method, origin), version) in
+                    requests.clone().flat_map(|r| [(r, "1"), (r, "2")])
                 {
-                    for version in ["1", "2"] {
-                        let uri: Uri = path.parse().unwrap();
-                        let mut headers = HeaderMap::new();
-                        headers.insert("host", HeaderValue::from_static(host));
-                        headers.insert("x-v", HeaderValue::from_static(version));
-                        if let Some(requested) = origin {
-                            headers.insert("origin", HeaderValue::from_static("http://o"));
-                            if let Some(requested) = requested {
-                                let requested = HeaderValue::from_static(requested);
-                                headers.insert("access-control-request-method", requested);
-                            }
+                    let uri: Uri = path.parse().unwrap();
+                    let mut headers = HeaderMap::new();
+                    headers.insert("host", HeaderValue::from_static(host));
+                    headers.insert("x-v", HeaderValue::from_static(version));
+                    if let Some(requested) = origin {
+                        headers.insert("origin", HeaderValue::from_static("http://o"));
+                        if let Some(requested) = requested {
+                            let requested = HeaderValue::from_static(requested);
+                            headers.insert("access-control-request-method", requested);
                         }
-                        let own = OwnRoute::new(Arc::clone(&state), false, method, &uri, &headers);
-                        let expected = answers(&state.router, method, &uri, &headers);
-                        let context = format!("{method} {host}{path} {headers:?}");
-                        assert_eq!(
-                            answers(own.router(), method, &uri, &headers),
-                            expected,
-                            "{context}"
-                        );
-                        // Only what is answered at once keeps the other routes.
-                        let [found, _, default, _] = expected;
-                        let is_separate = !std::ptr::eq(own.state(), &*state);
-                        assert_eq!(is_separate, found != 0 || default != 0, "{context}");
-                        assert!(!is_separate || own.state().config.endpoints.is_empty());
-                        separate += usize::from(is_separate);
                     }
+                    let own = OwnRoute::new(Arc::clone(&state), false, method, &uri, &headers);
+                    let expected = answers(&state.router, method, &uri, &headers);
+                    let context = format!("{method} {host}{path} {headers:?}\n{yaml}");
+                    assert_eq!(
+                        answers(own.router(), method, &uri, &headers),
+                        expected,
+                        "{context}"
+                    );
+                    // Only what is answered at once keeps the other routes.
+                    let [found, _, default, _] = expected;
+                    let is_separate = !std::ptr::eq(own.state(), &*state);
+                    assert_eq!(is_separate, found != 0 || default != 0, "{context}");
+                    assert!(!is_separate || own.state().config.endpoints.is_empty());
+                    separate += usize::from(is_separate);
                 }
             }
         }
-        assert!(separate > 300, "{separate}");
+        separate
+    }
+
+    #[test]
+    fn a_request_gets_the_same_answers_from_its_own_route_alone() {
+        crate::tls::ensure_crypto_provider();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut separate = 0;
+        for _ in 0..150 {
+            let mut routes = std::collections::BTreeMap::new();
+            for _ in 0..8 {
+                let host = ["a.example.com", "b.example.com", "*.example.com", ""][below(4)];
+                let path = ["/", "/api", "/api/1", "/x"][below(4)];
+                let path_type = ["exact", "prefix"][below(2)];
+                let method = ["ANY", "GET", "POST", "PUT", "OPTIONS"][below(5)];
+                let header = below(3) == 0;
+                routes.insert((host, path, path_type, method, header), ());
+            }
+            let backends = r#"backends: [{ hosts: ["http://127.0.0.1:9000"] }]"#;
+            let mut yaml = String::new();
+            if below(2) == 0 {
+                yaml.push_str("default_backend: { hosts: [\"http://127.0.0.1:9000\"] }\n");
+            }
+            yaml.push_str("endpoints:\n");
+            for (host, path, path_type, method, header) in routes.keys() {
+                let hosts = match host.is_empty() {
+                    true => String::new(),
+                    false => format!("hosts: [\"{host}\"], "),
+                };
+                let headers = match header {
+                    true => "match_headers: [{ name: x-v, value: \"2\" }], ",
+                    false => "",
+                };
+                yaml.push_str(&format!(
+                    "  - {{ {hosts}path: {path}, path_type: {path_type}, method: {method}, {headers}{backends} }}\n"
+                ));
+            }
+            separate += check_all_requests(&yaml);
+        }
+        assert!(separate > 30_000, "{separate}");
     }
 }
