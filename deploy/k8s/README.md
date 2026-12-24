@@ -15,7 +15,7 @@ Axle ships with an embedded, zero-external-dependency Kubernetes control plane e
 | `networking.k8s.io/v1` | `Ingress`, `IngressClass` | `Exact` / `Prefix` / `ImplementationSpecific` paths, `defaultBackend` for the hosts of the Ingress, multi-host TLS `Secret` SNI termination (including deferred SAN extraction for hostless TLS blocks), `axle.io/*` annotations (`timeout`, `max-body-bytes`, `backend-protocol`, `preserve-host`, `retries`, `strip-prefix`, `add-prefix`, `rate-limit-rps`, `rate-limit-burst`, `rate-limit-strategy`, `cors-allow-origins`) |
 | `gateway.networking.k8s.io/v1` | `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute` | Multi-listener HTTP/HTTPS + SNI TLS with listener isolation, `allowedRoutes.kinds` & `namespaces`, weighted canary `backendRefs`, `Exact` / `PathPrefix` path matching, header & query-parameter matching with Gateway API precedence, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect`, `URLRewrite`, `RequestMirror` fractional shadowing, `timeouts`, HTTP/2 `h2c`/`https` gRPC routing with trailer preservation |
 | `gateway.networking.k8s.io/v1beta1` | `ReferenceGrant` | Fail-closed cross-namespace authorization for backend `Service`s (including mirror targets) and TLS `Secret`s |
-| `v1` / `discovery.k8s.io/v1` / `coordination.k8s.io/v1` | `Service`, `EndpointSlice`, `Secret`, `Lease` | Direct Pod IP routing from ready `EndpointSlice` endpoints, automatic `https`/`h2c` detection (`appProtocol` / port name), in-memory PEM TLS rotation, leader-elected status publishing |
+| `v1` / `discovery.k8s.io/v1` / `coordination.k8s.io/v1` | `Service`, `EndpointSlice`, `Secret`, `Lease` | Direct Pod IP routing from ready `EndpointSlice` endpoints, automatic `https`/`h2c` detection (`appProtocol`), in-memory PEM TLS rotation, leader-elected status publishing |
 
 Missing Gateway API CRDs (HTTP `404`) are handled gracefully in `--mode=auto` (with periodic re-probing if CRDs are installed later).
 
@@ -109,41 +109,46 @@ Or attach standard Kubernetes `Ingress` resources with `spec.ingressClassName: a
 
 ### Who owns a hostname
 
-All Gateways and Ingresses share the same listeners of Axle, so these rules decide which namespace may serve a hostname. The narrowest pattern decides, and HTTP and HTTPS are looked at separately unless stated otherwise. What is refused is logged once per object as `Kubernetes object is not fully used`, with the reason.
+All Gateways and Ingresses share the same listeners of Axle, so these rules decide which namespace may serve a hostname. What is refused is logged once per object as `Kubernetes object is not fully used`, with the reason, and routes also list it in their status.
+
+1. **The narrowest pattern decides**: `a.example.com` before `*.example.com`, `*.com` and rules or routes without a hostname. A request that nothing matches there gets a `404`, and does not go on to a wider pattern of someone else.
+2. **The `hostname` of a Gateway listener belongs to the namespace of the Gateway**, with all names under a wildcard, and on HTTP and HTTPS alike.
+3. **Everything else belongs to the oldest object that names exactly this pattern**, whether an Ingress or a route on a listener without `hostname`. Between equally old ones, the namespace and name decide.
 
 > **Whoever may create or edit a Gateway is trusted with all hostnames.** Kubernetes does not record when a hostname was added to an object, so an old Gateway can claim any name later, and a name is free while its Gateway is recreated. In a cluster with namespaces that do not trust each other, set `--gateway-namespaces` to those that may have Gateways. Gateways elsewhere then report `Accepted: False` with reason `NamespaceNotAllowed`.
 
+> **Age is what `creationTimestamp` says.** An old object counts as old for hostnames that are added to it later, and an object that is deleted and created again counts as new, also when a tool such as Helm does it. Anyone who named the hostname in the meantime then has it.
+
 **Gateways**
 
-- A listener owns its `hostname`, including all names under a wildcard. If an older Gateway in another namespace owns the hostname already, the listener gets `Accepted: False` and `Conflicted: True` with reason `HostnameConflict`. A wider hostname than one of an older Gateway is fine, but does not include the narrower one.
-- A listener without `hostname` owns exactly the hostnames of the valid routes attached to it. A wildcard there does not cover names that others use, and a route without `hostnames` only gets requests for names that nothing else uses. Routes in the namespace of the Gateway count with the age of the Gateway. Routes in other namespaces come after the listeners and own routes of all Gateways.
-- A request is only matched against the routes of the most specific listener for its hostname, and gets a `404` if none of them matches. It does not fall through to a wildcard listener or one without hostname.
-- Routes that a listener takes from several namespaces share its hostnames, as the Gateway API defines: the longest path wins, then the older route.
-- If a Gateway owns a hostname on only one of HTTP and HTTPS, no other namespace can serve it on the other one, as this would be enough to get a certificate for it.
+- If an older Gateway in another namespace has the `hostname` of a listener, or a wildcard above it, the listener gets `Accepted: False` and `Conflicted: True` with reason `HostnameConflict`. A wider hostname is fine, but does not include the narrower one.
+- A new listener takes its names from Ingresses of any age, and from routes in other namespaces than their Gateway. **A new `*.com` therefore takes all names under `.com` that no other listener names**, except for exact hostnames of older routes in the namespace of their own Gateway.
+- If there is a listener for a `hostname` on only one protocol, the next wider listener serves it on the other one, but only with the routes that the narrower listener allows too. Otherwise a listener for plain HTTP that is open to all would be enough to get a certificate for a name that is not. This also applies to a redirect to HTTPS from another namespace: allow it on the HTTPS listeners as well, or keep it in the namespace of the Gateway.
+- A route counts from when both it and its Gateway exist. A route without `hostnames` only gets requests for names that nothing else uses, and leaves the paths it does not match to `--default-backend-ingress`.
+- Routes that a listener takes from several namespaces share its hostnames, as the Gateway API defines: the longest path wins, then the oldest object, whatever its kind.
+- A listener without a usable certificate serves nothing, but keeps its hostnames.
 
 **Ingresses**
 
-- Ingress rules are refused for hostnames that a Gateway owns, including paths for ACME HTTP-01 challenges. If all rules of an Ingress are refused, it has no address in its status.
-- Exceptions are Ingresses in the namespace of the Gateway, and in a namespace with an accepted route for exactly the same hostname, there on the protocols of this route. This lets cert-manager solve HTTP-01 challenges with an Ingress.
-- Between an Ingress and a route on a listener without `hostname`, where the route is not in the namespace of its Gateway, the older object keeps a hostname that both name. A wildcard of such a route does not take names from an older Ingress with a wider wildcard either.
-- `--allow-ingress-on-gateway-hosts` turns all this off. Then an Ingress of any namespace can take single paths and the certificate of a Gateway hostname.
-- Ingresses of different namespaces can share a host, as Kubernetes does not forbid it. Their paths are merged, the longest matching path wins, and for the same path the oldest Ingress does. **An Ingress of any namespace can therefore add a path to the host of another one, or serve a single host under its wildcard.** Use an admission policy to limit which hosts a namespace may use, or a Gateway.
-- A request for a host that has rules is not matched against rules without `host`, nor against a wildcard host, unless all rules for both hosts are from the same namespace. Rules without `host` answer for hosts that nothing else uses.
-- `spec.defaultBackend` answers unmatched requests for the hosts in the rules of the same Ingress. Only the Ingress that `--default-backend-ingress` names answers for all hosts, except for those of Gateways. If its Service has no ready endpoints, the answer is `503`.
+- Ingress rules are refused for hostnames that belong to a Gateway, including paths for ACME HTTP-01 challenges. If all rules of an Ingress are refused, it has no address in its status.
+- Exceptions are Ingresses in the namespace of the Gateway, or of the first route for the hostname if no listener names it, and in a namespace with another accepted route for exactly the same hostname, there on the protocols of this route. This lets cert-manager solve HTTP-01 challenges with an Ingress.
+- Ingresses of different namespaces can share a host, as Kubernetes does not forbid it. Their paths are merged, the longest matching path wins, and for the same path the oldest Ingress does. Use an admission policy to limit which hosts a namespace may use, or a Gateway.
+- A request for a host that has rules is only matched against a wildcard host if the oldest rules for both are from the same namespace, and never against rules without `host`. **A single path for `a.example.com` therefore takes this whole name from a wildcard of another namespace**, also if it is for a route on a listener without `hostname`.
+- `spec.defaultBackend` counts as a last path `/` for the hosts in the rules of the same Ingress. So the path `/` of a newer Ingress does not replace it, and that of an older one does. Only the Ingress that `--default-backend-ingress` names answers for all hosts, except for those of Gateways. If its Service has no ready endpoints, the answer is `503`.
+- `--allow-ingress-on-gateway-hosts` turns the protection of Gateways off. Then an Ingress of any namespace can take single paths and the certificate of a Gateway hostname.
 
 **Certificates**
 
-- The certificate for a hostname comes from whoever serves it: the listener, or else `spec.tls` of the Ingresses in the namespace of its oldest rule, by `hosts` or by the names in the certificate.
-- `spec.tls` for other names is only used if no Gateway serves them, and no older Ingress of another namespace has a rule for them. This still allows one Ingress with a wildcard certificate for the hosts of all namespaces, if it is older than theirs.
+- The certificate for a hostname comes from whoever has it: the listener, or else `spec.tls` of the Ingresses in the namespace of its oldest rule, by `hosts` or by the names in the certificate. Others who add paths cannot change it.
+- `spec.tls` for other names is only used if nobody else has served them, or a wildcard above them, for longer. This still allows one Ingress with a wildcard certificate for the hosts of all namespaces, if it is older than theirs.
 - The first certificate of a listener or `spec.tls` entry without hostname, those of Gateways first, is also used for names without any certificate.
 
-**What a namespace without Gateways can take from others.** One that can only create Ingresses, HTTPRoutes, Services and Secrets cannot take requests or certificates that Axle serves for older objects of others, except:
+**What a namespace without Gateways can take from others.** One that can only create Ingresses, routes, Services and Secrets cannot take requests or certificates that Axle serves for older objects of others, except:
 
-- paths of a host that both use in Ingresses, or names under the wildcard, or the missing `host`, of an Ingress
-- names under the wildcard, or the missing `hostnames`, of a route on a listener without `hostname`
-- paths of a hostname on a listener that takes routes from both namespaces
+- names under a wildcard, or under a missing hostname, of an Ingress or of a route on a listener without `hostname`
+- longer paths of a host that both use in Ingresses, or that is on a listener which takes routes from both namespaces
 
-An older object that is edited later counts as older. To keep a hostname safe in any case, give listeners a `hostname`, and limit `allowedRoutes`.
+To keep a hostname safe in any case, give listeners a `hostname`, and limit `allowedRoutes`.
 
 ### Gateway listener ports
 
@@ -170,19 +175,19 @@ An object beyond one of these limits is ignored as a whole. The reason is logged
 
 As a user can create any number of objects, there are two limits for all objects of a namespace together:
 
-- `--max-namespace-bytes` (`32Mi`) for the size of the objects, without labels, annotations and Secret keys that Axle does not use, and with 0.5 to 4 KiB on top of each. Those that do not fit are ignored. Which ones can differ between replicas, and once there is room again it takes up to five minutes until they are used.
-- `--max-namespace-routes` (`5000`) for the pairs of hostname and path that its Ingresses and routes add. Routes of Gateways count first, then Ingresses, the oldest ones first. A route that does not fit gets `Accepted: False` with reason `RouteLimitExceeded`. An Ingress that does not fit keeps the address in its status, so that DNS records which depend on it are not deleted, but its hosts get a `404`. These also count as one route each: a rule without paths, a listener, 16 names in `spec.tls` or in a certificate without `hosts`, 4 KiB of settings such as headers, and 64 addresses in a list that routes do not share with others.
+- `--max-namespace-bytes` (`32Mi`) for the size of the objects, without labels, annotations and Secret keys that Axle does not use, and with 0.5 to 4 KiB on top of each, and 64 bytes for each name in a certificate. Those that do not fit are ignored. Which ones can differ between replicas, and once there is room again it takes up to five minutes until they are used. Up to 200 of them for each kind, and 256 KiB together, are kept without their content to report this in their status. Hosts of ignored objects are not known, so requests for them can reach a wildcard of someone else.
+- `--max-namespace-routes` (`5000`) for the pairs of hostname and path that its Ingresses and routes add. Routes of Gateways count first, then Ingresses, the oldest ones first. A route that does not fit gets `Accepted: False` with reason `RouteLimitExceeded`. An Ingress that does not fit keeps the address in its status, so that DNS records which depend on it are not deleted, but its hosts get a `404`, up to as many of them as the limit. These also count as one route each: a rule without paths, a listener, 16 names in `spec.tls` or in a certificate without `hosts`, 4 KiB of settings such as headers, and 64 addresses in a list that routes do not share with others.
 
-Memory of `axle kube` with one namespace that uses all of this, and changes all of its routes without pause while requests wait for it (measured on x86-64, 40 MiB without any objects):
+Highest memory use of `axle kube`, measured on x86-64 with 40 MiB without any objects. The namespaces have 5000 hostnames each and fill the rest of their bytes with Secrets, and all of their routes change without pause in the last column:
 
 | Namespaces at the limits | Unchanged | Changing without pause |
 | --- | --- | --- |
-| 1 | 170 MiB | up to 290 MiB |
+| 1 | 200 MiB | 225 MiB |
 | 10 | 1.2 GiB | 1.5 GiB |
 
-The memory limit of 512 MiB in the manifest is enough for one such namespace. There is no limit over all namespaces, so with more that are not trusted, raise it by about 150 MiB for each, lower the limits, or set a `ResourceQuota` (`count/secrets`, `count/services`, `count/ingresses.networking.k8s.io`).
+Each request that waits for an answer adds up to 70 KiB, most of it for its two connections. The memory limit of 512 MiB in the manifest is enough for one such namespace and some thousand waiting requests. There is no limit over all namespaces, so with more that are not trusted, raise it by about 150 MiB for each, lower the limits, or set a `ResourceQuota` (`count/secrets`, `count/services`, `count/ingresses.networking.k8s.io`).
 
-Changes are applied at once after a quiet time. If they go on without pause, Axle waits four times as long as the last one took, and at most five seconds, so a namespace can delay those of others by this much. A request of a route with a timeout above five seconds only keeps this route in memory after it was replaced, not all of them.
+Changes are applied at once after a quiet time. If a namespace changes its objects without pause, its next changes wait four times as long as the last update took, and at most five seconds. Those of other namespaces wait at most 0.25 seconds longer than an update takes. A request only keeps its own route in memory while it waits for an answer, not all routes of the configuration it came in with.
 
 ---
 
