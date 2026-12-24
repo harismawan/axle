@@ -1,4 +1,7 @@
 use crate::config::{normalize_route_host, ClientAuthMode, TlsConfig};
+use crate::net::client_auth::ClientAuth;
+#[cfg(feature = "pangolin")]
+use crate::net::client_auth::ClientAuthPolicy;
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
@@ -7,8 +10,6 @@ use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Once, OnceLock, Weak};
-#[cfg(feature = "pangolin")]
-use std::time::{Duration, Instant};
 use tokio_rustls::TlsAcceptor;
 
 pub(crate) use crate::util::ZeroizingBytes;
@@ -63,7 +64,7 @@ pub(crate) fn read_bounded_private_key_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(meta) = crate::core::storage::metadata(path) {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 tracing::warn!(
@@ -820,35 +821,84 @@ pub fn build_tls_acceptor_with_resolver(
     )
 }
 
+type CaFileContents = Result<Arc<Vec<u8>>, String>;
+
 /// Contents of local client CA files. Each file is read once, on first use, so a change check and
 /// the verifiers built after it always see the same contents.
 #[derive(Default)]
 #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
-pub(crate) struct ClientCaFiles(std::cell::RefCell<HashMap<String, CaFileContents>>);
-
-type CaFileContents = Result<Arc<Vec<u8>>, String>;
+pub(crate) struct ClientCaFiles<'a> {
+    read: std::cell::RefCell<HashMap<String, CaFileContents>>,
+    /// Used for files whose storage does not answer.
+    last_known: HashMap<String, Arc<Vec<u8>>>,
+    /// Used instead of reading any file.
+    loaded: Option<&'a HashMap<String, CaFileContents>>,
+}
 
 #[cfg(feature = "pangolin")]
-impl ClientCaFiles {
+impl ClientCaFiles<'_> {
+    /// Read the files again, but go on with `last_known` contents where the storage does not answer.
+    pub(crate) fn with_last_known(last_known: HashMap<String, Arc<Vec<u8>>>) -> Self {
+        Self {
+            last_known,
+            ..Default::default()
+        }
+    }
+
     fn read(&self, path: &str) -> CaFileContents {
-        if let Some(contents) = self.0.borrow().get(path) {
+        if let Some(loaded) = self.loaded {
+            let unknown = || Err(format!("mTLS CA file '{path}' could not be read"));
+            return loaded.get(path).cloned().unwrap_or_else(unknown);
+        }
+        if let Some(contents) = self.read.borrow().get(path) {
             return contents.clone();
         }
-        let contents = read_bounded_tls_file(path, "mTLS CA file", MAX_TLS_FILE_BYTES)
-            .map(Arc::new)
-            .map_err(|e| e.to_string());
-        self.0
+        let contents = match read_bounded_tls_file(path, "mTLS CA file", MAX_TLS_FILE_BYTES) {
+            Ok(contents) => Ok(Arc::new(contents)),
+            Err(e) => match self.last_known.get(path) {
+                Some(contents) if e.kind() == io::ErrorKind::TimedOut => Ok(Arc::clone(contents)),
+                _ => Err(e.to_string()),
+            },
+        };
+        self.read
             .borrow_mut()
             .insert(path.to_string(), contents.clone());
         contents
     }
 
-    /// Digest of a file's contents, `None` when it cannot be read.
-    pub(crate) fn digest(&self, path: &str) -> Option<[u8; 32]> {
-        use sha2::{Digest as _, Sha256};
-        self.read(path)
-            .ok()
-            .map(|bytes| Sha256::digest(&*bytes).into())
+    /// A file's contents, `None` when it cannot be read.
+    pub(crate) fn contents(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.read(path).ok()
+    }
+
+    /// The contents of `paths` and, for routes that are about to be replaced, of the files that were
+    /// known before.
+    pub(crate) fn all<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p String>,
+    ) -> HashMap<String, CaFileContents> {
+        let known = self.last_known.iter();
+        let known = known.map(|(path, contents)| (path.clone(), Ok(Arc::clone(contents))));
+        known
+            .chain(paths.map(|path| (path.clone(), self.read(path))))
+            .collect()
+    }
+}
+
+/// One generation of the TLS state of a gateway. TCP routes build theirs from it when they get their
+/// first connection. The client CAs are part of it, so that they are the same as for HTTPS.
+#[cfg(feature = "pangolin")]
+#[derive(Default)]
+pub struct TlsGeneration {
+    pub number: u64,
+    /// Contents of the client CA files, or why they could not be read.
+    pub(crate) client_cas: HashMap<String, CaFileContents>,
+}
+
+#[cfg(feature = "pangolin")]
+impl TlsGeneration {
+    pub(crate) fn client_ca(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.client_cas.get(path)?.as_ref().ok().cloned()
     }
 }
 
@@ -868,7 +918,7 @@ pub(crate) fn build_tls_acceptor_with_client_cas(
     resolver: Arc<SniCertResolver>,
     client_auth: Option<&crate::config::ClientAuthConfig>,
     opts: &TlsServerOptions,
-    ca_files: &ClientCaFiles,
+    ca_files: &ClientCaFiles<'_>,
 ) -> io::Result<TlsAcceptor> {
     let effective_resolver: Arc<dyn ResolvesServerCert> = if opts.fail_closed {
         Arc::new(RejectAllCertResolver)
@@ -889,6 +939,7 @@ pub(crate) fn build_tls_acceptor_with_client_cas(
     let mut policy_hash: u64 = 0;
     #[allow(unused_mut)]
     let mut default_mtls_policy_hash: u64 = 0;
+    let mut accepted_clients = ClientAuth::None;
     let mut server_cfg = match client_auth {
         Some(ca) if ca.mode != ClientAuthMode::None => {
             let ca_bytes =
@@ -936,6 +987,7 @@ pub(crate) fn build_tls_acceptor_with_client_cas(
                 )
             })?;
 
+            accepted_clients = ClientAuth::Verify(Arc::clone(&verifier) as _);
             builder
                 .with_client_cert_verifier(verifier)
                 .with_cert_resolver(effective_resolver)
@@ -944,6 +996,7 @@ pub(crate) fn build_tls_acceptor_with_client_cas(
             #[cfg(feature = "pangolin")]
             if opts.fail_closed {
                 default_mtls_policy_hash = REJECT_ALL_MTLS_POLICY_HASH;
+                accepted_clients = ClientAuth::Unavailable;
                 builder
                     .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
                     .with_cert_resolver(effective_resolver)
@@ -959,6 +1012,7 @@ pub(crate) fn build_tls_acceptor_with_client_cas(
                 } else {
                     let (verifier, ph) =
                         build_ca_entries_verifier(ca_entries, *require_cert, "default", ca_files);
+                    accepted_clients = client_auth_of(&verifier, ph);
                     default_mtls_policy_hash = if ph == REJECT_ALL_MTLS_POLICY_HASH {
                         REJECT_ALL_MTLS_POLICY_HASH
                     } else {
@@ -985,7 +1039,12 @@ pub(crate) fn build_tls_acceptor_with_client_cas(
 
     server_cfg.alpn_protocols = effective_alpn_protocols(opts);
     let arc_cfg = Arc::new(server_cfg);
-    register_tls_policy_hash(&arc_cfg, policy_hash, default_mtls_policy_hash);
+    register_tls_policy(
+        &arc_cfg,
+        policy_hash,
+        default_mtls_policy_hash,
+        accepted_clients,
+    );
     Ok(TlsAcceptor::from(arc_cfg))
 }
 
@@ -996,7 +1055,12 @@ pub(crate) fn build_rejecting_tls_acceptor(opts: &TlsServerOptions) -> TlsAccept
     let cfg = Arc::new(build_reject_all_server_config(effective_alpn_protocols(
         opts,
     )));
-    register_tls_policy_hash(&cfg, 0, REJECT_ALL_MTLS_POLICY_HASH);
+    register_tls_policy(
+        &cfg,
+        0,
+        REJECT_ALL_MTLS_POLICY_HASH,
+        ClientAuth::Unavailable,
+    );
     TlsAcceptor::from(cfg)
 }
 
@@ -1035,27 +1099,29 @@ impl QuicTransportSettings {
 /// workers) and compare `Weak::as_ptr` directly against `Arc::as_ptr` (safe against ABA because
 /// holding a `Weak` keeps `ArcInner`'s heap address reserved until `weak_count == 0`, and avoids
 /// atomic refcount RMWs on the shared `ServerConfig`).
-type TlsPolicyEntry = (Weak<rustls::ServerConfig>, u64, u64);
+type TlsPolicyEntry = (Weak<rustls::ServerConfig>, u64, u64, ClientAuth);
 static TLS_POLICY_HASHES: OnceLock<arc_swap::ArcSwap<Vec<TlsPolicyEntry>>> = OnceLock::new();
 static TLS_POLICY_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-fn register_tls_policy_hash(
+fn register_tls_policy(
     cfg: &Arc<rustls::ServerConfig>,
     listener_policy_hash: u64,
     default_mtls_policy_hash: u64,
+    client_auth: ClientAuth,
 ) {
     let table = TLS_POLICY_HASHES.get_or_init(|| arc_swap::ArcSwap::from_pointee(Vec::new()));
     let _write_guard = TLS_POLICY_WRITE_LOCK.lock();
     let cur = table.load();
     let mut next: Vec<TlsPolicyEntry> = cur
         .iter()
-        .filter(|(w, _, _)| w.strong_count() > 0)
+        .filter(|(w, _, _, _)| w.strong_count() > 0)
         .cloned()
         .collect();
     next.push((
         Arc::downgrade(cfg),
         listener_policy_hash,
         default_mtls_policy_hash,
+        client_auth,
     ));
     table.store(Arc::new(next));
 }
@@ -1068,12 +1134,24 @@ pub fn listener_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> 
     };
     let target = Arc::as_ptr(cfg);
     let entries = table.load();
-    for (w, h, _) in entries.iter().rev() {
+    for (w, h, _, _) in entries.iter().rev() {
         if std::ptr::eq(Weak::as_ptr(w), target) {
             return *h;
         }
     }
     0
+}
+
+/// What `cfg` wants from client certificates.
+pub(crate) fn client_auth_for_config(cfg: &Arc<rustls::ServerConfig>) -> ClientAuth {
+    let Some(table) = TLS_POLICY_HASHES.get() else {
+        return ClientAuth::None;
+    };
+    let entries = table.load();
+    let mut entries = entries.iter().rev();
+    entries
+        .find(|(w, ..)| std::ptr::eq(Weak::as_ptr(w), Arc::as_ptr(cfg)))
+        .map_or(ClientAuth::None, |(.., client_auth)| client_auth.clone())
 }
 
 /// Look up the Pangolin `tls.options.default.clientAuth` policy hash recorded for `cfg` when it
@@ -1086,7 +1164,7 @@ pub fn default_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> u
     };
     let target = Arc::as_ptr(cfg);
     let entries = table.load();
-    for (w, _, def_h) in entries.iter().rev() {
+    for (w, _, def_h, _) in entries.iter().rev() {
         if std::ptr::eq(Weak::as_ptr(w), target) {
             return *def_h;
         }
@@ -1286,7 +1364,7 @@ pub const DEFAULT_MTLS_POLICY_HASH: u64 = 0;
 
 /// Policy hash sentinel for `RejectAllClientCertVerifier` (fail-closed broken/missing CA).
 #[cfg(feature = "pangolin")]
-const REJECT_ALL_MTLS_POLICY_HASH: u64 = 1;
+pub(crate) const REJECT_ALL_MTLS_POLICY_HASH: u64 = 1;
 
 #[cfg(feature = "pangolin")]
 fn compute_mtls_policy_hash(cert_ders: &[Vec<u8>], require_cert: bool) -> u64 {
@@ -1332,7 +1410,7 @@ type SharedClientCertVerifier = Arc<dyn rustls::server::danger::ClientCertVerifi
 fn load_client_ca_verifier(
     ca_entries: &[String],
     require_cert: bool,
-    ca_files: &ClientCaFiles,
+    ca_files: &ClientCaFiles<'_>,
 ) -> Result<(SharedClientCertVerifier, u64), String> {
     let mut root_store = rustls::RootCertStore::empty();
     let mut cert_ders = Vec::new();
@@ -1366,12 +1444,22 @@ fn load_client_ca_verifier(
     Ok((verifier, policy_hash))
 }
 
+/// `verifier` as built by [`build_ca_entries_verifier`].
+#[cfg(feature = "pangolin")]
+fn client_auth_of(verifier: &SharedClientCertVerifier, policy_hash: u64) -> ClientAuth {
+    if policy_hash == REJECT_ALL_MTLS_POLICY_HASH {
+        ClientAuth::Unavailable
+    } else {
+        ClientAuth::Verify(Arc::clone(verifier))
+    }
+}
+
 #[cfg(feature = "pangolin")]
 fn build_ca_entries_verifier(
     ca_entries: &[String],
     require_cert: bool,
     host_label: &str,
-    ca_files: &ClientCaFiles,
+    ca_files: &ClientCaFiles<'_>,
 ) -> (SharedClientCertVerifier, u64) {
     load_client_ca_verifier(ca_entries, require_cert, ca_files).unwrap_or_else(|e| {
         tracing::warn!(
@@ -1467,10 +1555,17 @@ fn compute_per_host_options_policy_hash(opts: &TlsServerOptions, mtls_hash: Opti
 /// while surviving unrelated ACME server-certificate renewals.
 #[cfg(feature = "pangolin")]
 pub struct PerHostTlsConfig {
-    default_config: Arc<rustls::ServerConfig>,
-    default_policy_hash: u64,
-    exact_mtls: HashMap<String, (Arc<rustls::ServerConfig>, u64)>,
-    wildcard_mtls: HashMap<String, (Arc<rustls::ServerConfig>, u64)>,
+    default: HostTls,
+    exact_mtls: HashMap<String, HostTls>,
+    wildcard_mtls: HashMap<String, HostTls>,
+}
+
+/// TLS configuration of a host.
+#[cfg(feature = "pangolin")]
+pub(crate) struct HostTls {
+    pub(crate) config: Arc<rustls::ServerConfig>,
+    pub(crate) policy_hash: u64,
+    pub(crate) client_auth: ClientAuth,
 }
 
 #[cfg(feature = "pangolin")]
@@ -1522,7 +1617,7 @@ impl PerHostTlsConfig {
         resolver: Arc<SniCertResolver>,
         host_entries: &[PerHostTlsEntry],
         default_opts: &TlsServerOptions,
-        ca_files: &ClientCaFiles,
+        ca_files: &ClientCaFiles<'_>,
     ) -> Self {
         ensure_crypto_provider();
 
@@ -1553,12 +1648,14 @@ impl PerHostTlsConfig {
             make_resolver(default_opts)
         };
 
-        let (mut default_cfg, default_policy_hash) = if default_builder_failed {
+        let (mut default_cfg, default_policy_hash, default_client_auth) = if default_builder_failed
+        {
             (
                 default_builder
                     .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
                     .with_cert_resolver(default_res),
                 REJECT_ALL_MTLS_POLICY_HASH,
+                ClientAuth::Unavailable,
             )
         } else if let Some((ca_entries, require_cert)) = &default_opts.default_client_auth {
             if !*require_cert && ca_entries.is_empty() {
@@ -1567,10 +1664,12 @@ impl PerHostTlsConfig {
                         .with_no_client_auth()
                         .with_cert_resolver(default_res),
                     compute_default_policy_hash(default_opts, None),
+                    ClientAuth::None,
                 )
             } else {
                 let (verifier, ph) =
                     build_ca_entries_verifier(ca_entries, *require_cert, "default", ca_files);
+                let client_auth = client_auth_of(&verifier, ph);
                 let effective_ph = if ph == REJECT_ALL_MTLS_POLICY_HASH {
                     REJECT_ALL_MTLS_POLICY_HASH
                 } else {
@@ -1581,6 +1680,7 @@ impl PerHostTlsConfig {
                         .with_client_cert_verifier(verifier)
                         .with_cert_resolver(default_res),
                     effective_ph,
+                    client_auth,
                 )
             }
         } else {
@@ -1589,20 +1689,27 @@ impl PerHostTlsConfig {
                     .with_no_client_auth()
                     .with_cert_resolver(default_res),
                 compute_default_policy_hash(default_opts, None),
+                ClientAuth::None,
             )
         };
         default_cfg.alpn_protocols = effective_alpn_protocols(default_opts);
-        let default_config = Arc::new(default_cfg);
+        let default = HostTls {
+            config: Arc::new(default_cfg),
+            policy_hash: default_policy_hash,
+            client_auth: default_client_auth,
+        };
 
         let mut exact_mtls = HashMap::new();
         let mut wildcard_mtls = HashMap::new();
 
-        let compile_options = |entry: &PerHostTlsEntry| -> Option<(rustls::ServerConfig, u64)> {
+        type Compiled = (rustls::ServerConfig, u64, ClientAuth);
+        let compile_options = |entry: &PerHostTlsEntry| -> Option<Compiled> {
             let opts = &*entry.options;
             Some(if opts.fail_closed {
                 (
                     build_reject_all_server_config(effective_alpn_protocols(opts)),
                     REJECT_ALL_MTLS_POLICY_HASH,
+                    ClientAuth::Unavailable,
                 )
             } else {
                 match build_server_config_builder(opts) {
@@ -1615,6 +1722,7 @@ impl PerHostTlsConfig {
                         (
                             build_reject_all_server_config(effective_alpn_protocols(opts)),
                             REJECT_ALL_MTLS_POLICY_HASH,
+                            ClientAuth::Unavailable,
                         )
                     }
                     Ok(host_builder) => {
@@ -1626,7 +1734,7 @@ impl PerHostTlsConfig {
                             || opts.sni_strict != default_opts.sni_strict
                             || opts.alpn_protocols != default_opts.alpn_protocols;
 
-                        let (mut host_cfg, ph) =
+                        let (mut host_cfg, ph, client_auth) =
                             if let Some((ca_entries, require_cert)) = &opts.default_client_auth {
                                 if !*require_cert && ca_entries.is_empty() {
                                     // Only skip installing a per-host entry if it neither overrides
@@ -1641,6 +1749,7 @@ impl PerHostTlsConfig {
                                             .with_no_client_auth()
                                             .with_cert_resolver(host_res),
                                         compute_per_host_options_policy_hash(opts, None),
+                                        ClientAuth::None,
                                     )
                                 } else {
                                     let (verifier, mtls_ph) = build_ca_entries_verifier(
@@ -1649,6 +1758,7 @@ impl PerHostTlsConfig {
                                         &entry.host,
                                         ca_files,
                                     );
+                                    let client_auth = client_auth_of(&verifier, mtls_ph);
                                     let final_ph = if mtls_ph == REJECT_ALL_MTLS_POLICY_HASH {
                                         REJECT_ALL_MTLS_POLICY_HASH
                                     } else {
@@ -1663,6 +1773,7 @@ impl PerHostTlsConfig {
                                             .with_client_cert_verifier(verifier)
                                             .with_cert_resolver(host_res),
                                         final_ph,
+                                        client_auth,
                                     )
                                 }
                             } else {
@@ -1671,60 +1782,59 @@ impl PerHostTlsConfig {
                                         .with_no_client_auth()
                                         .with_cert_resolver(host_res),
                                     compute_per_host_options_policy_hash(opts, None),
+                                    ClientAuth::None,
                                 )
                             };
                         host_cfg.alpn_protocols = effective_alpn_protocols(opts);
-                        (host_cfg, ph)
+                        (host_cfg, ph, client_auth)
                     }
                 }
             })
         };
 
-        let mut compiled: HashMap<*const TlsServerOptions, Option<(rustls::ServerConfig, u64)>> =
-            HashMap::new();
+        let mut compiled: HashMap<*const TlsServerOptions, Option<Compiled>> = HashMap::new();
         for entry in host_entries {
             let norm = entry.host.trim().trim_end_matches('.').to_ascii_lowercase();
             if norm.is_empty() {
                 continue;
             }
-            let Some((shared_cfg, policy_hash)) = compiled
+            let Some((shared_cfg, policy_hash, client_auth)) = compiled
                 .entry(Arc::as_ptr(&entry.options))
                 .or_insert_with(|| compile_options(entry))
             else {
                 continue;
             };
-            let policy_hash = *policy_hash;
             let mut host_cfg = shared_cfg.clone();
             host_cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
-            let arc_cfg = Arc::new(host_cfg);
+            let host_tls = HostTls {
+                config: Arc::new(host_cfg),
+                policy_hash: *policy_hash,
+                client_auth: client_auth.clone(),
+            };
 
             if let Some(suffix) = norm.strip_prefix("*.") {
-                wildcard_mtls.insert(suffix.to_string(), (arc_cfg, policy_hash));
+                wildcard_mtls.insert(suffix.to_string(), host_tls);
             } else {
-                exact_mtls.insert(norm, (arc_cfg, policy_hash));
+                exact_mtls.insert(norm, host_tls);
             }
         }
 
         Self {
-            default_config,
-            default_policy_hash,
+            default,
             exact_mtls,
             wildcard_mtls,
         }
     }
 
     #[inline]
-    fn lookup_lower_ref(&self, lower: &str) -> (&Arc<rustls::ServerConfig>, u64) {
-        if let Some((cfg, policy)) =
-            lookup_exact_or_wildcard(&self.exact_mtls, &self.wildcard_mtls, lower)
-        {
-            return (cfg, *policy);
-        }
-        (&self.default_config, self.default_policy_hash)
+    fn lookup_lower_ref(&self, lower: &str) -> &HostTls {
+        lookup_exact_or_wildcard(&self.exact_mtls, &self.wildcard_mtls, lower)
+            .unwrap_or(&self.default)
     }
 
+    /// The configuration for a TLS handshake or request for this host.
     #[inline]
-    fn lookup_ref(&self, sni_or_host: Option<&str>) -> (&Arc<rustls::ServerConfig>, u64) {
+    pub(crate) fn lookup_ref(&self, sni_or_host: Option<&str>) -> &HostTls {
         if let Some(raw) = sni_or_host {
             let trimmed = crate::util::strip_host_port(raw);
             if !trimmed.is_empty()
@@ -1738,38 +1848,36 @@ impl PerHostTlsConfig {
                 }
             }
         }
-        (&self.default_config, self.default_policy_hash)
-    }
-
-    pub fn resolve_server_config_with_policy(
-        &self,
-        sni_or_host: Option<&str>,
-    ) -> (Arc<rustls::ServerConfig>, u64) {
-        let (cfg, policy) = self.lookup_ref(sni_or_host);
-        (Arc::clone(cfg), policy)
+        &self.default
     }
 
     pub fn resolve_server_config(&self, sni_or_host: Option<&str>) -> Arc<rustls::ServerConfig> {
-        Arc::clone(self.lookup_ref(sni_or_host).0)
+        Arc::clone(&self.lookup_ref(sni_or_host).config)
+    }
+
+    /// What a host wants from client certificates.
+    pub(crate) fn client_auth_policy(&self, sni: Option<&str>) -> ClientAuthPolicy {
+        let host = self.lookup_ref(sni);
+        (host.policy_hash, host.client_auth.clone())
     }
 
     #[inline]
     pub fn policy_hash_for_host(&self, sni_or_host: Option<&str>) -> u64 {
-        self.lookup_ref(sni_or_host).1
+        self.lookup_ref(sni_or_host).policy_hash
     }
 
     #[inline]
     pub fn default_policy_hash(&self) -> u64 {
-        self.default_policy_hash
+        self.default.policy_hash
     }
 
     /// Returns `true` if `negotiated_sni` and HTTP `req_host` resolve to the exact same TLS
     /// `ServerConfig` (prevents SNI/Host domain-fronting and cross-tenant mTLS CA bypasses).
     #[inline]
     pub fn configs_match(&self, negotiated_sni: Option<&str>, req_host: Option<&str>) -> bool {
-        let (a, _) = self.lookup_ref(negotiated_sni);
-        let (b, _) = self.lookup_ref(req_host);
-        Arc::ptr_eq(a, b)
+        let a = self.lookup_ref(negotiated_sni);
+        let b = self.lookup_ref(req_host);
+        Arc::ptr_eq(&a.config, &b.config)
     }
 
     /// Zero-allocation combined check verifying both SNI/Host config identity and handshake mTLS
@@ -1781,15 +1889,15 @@ impl PerHostTlsConfig {
         req_host: Option<&str>,
         handshake_policy: u64,
     ) -> bool {
-        let (sni_cfg, _) = self.lookup_ref(negotiated_sni);
-        let (host_cfg, host_policy) = self.lookup_ref(req_host);
-        Arc::ptr_eq(sni_cfg, host_cfg) && host_policy == handshake_policy
+        let sni = self.lookup_ref(negotiated_sni);
+        let host = self.lookup_ref(req_host);
+        Arc::ptr_eq(&sni.config, &host.config) && host.policy_hash == handshake_policy
     }
 
     pub fn has_mtls_hosts(&self) -> bool {
         !self.exact_mtls.is_empty()
             || !self.wildcard_mtls.is_empty()
-            || self.default_policy_hash != DEFAULT_MTLS_POLICY_HASH
+            || self.default.policy_hash != DEFAULT_MTLS_POLICY_HASH
     }
 }
 
@@ -1806,13 +1914,8 @@ impl ResolvesServerCert for DynamicSniCertResolver {
     }
 }
 
-/// How long TCP routes keep rejecting connections before a failed local CA file is read again.
-#[cfg(feature = "pangolin")]
-const CLIENT_CA_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Verifier parsed from one CA bundle, shared by the TCP routes that use the bundle and replaced
-/// when the TLS generation changes. A local file that cannot be loaded may be back in a moment, so
-/// it is tried again after [`CLIENT_CA_RETRY_INTERVAL`], but no more often.
+/// when the TLS generation changes.
 #[cfg(feature = "pangolin")]
 pub struct CaVerifierCell {
     loaded: parking_lot::Mutex<Option<LoadedClientCas>>,
@@ -1824,7 +1927,7 @@ pub struct CaVerifierCell {
 struct LoadedClientCas {
     tls_gen: u64,
     verifier: SharedClientCertVerifier,
-    retry_at: Option<Instant>,
+    policy_hash: u64,
 }
 
 #[cfg(feature = "pangolin")]
@@ -1841,42 +1944,37 @@ impl Default for CaVerifierCell {
 impl CaVerifierCell {
     fn get_or_load(
         &self,
-        tls_gen: u64,
+        tls: &TlsGeneration,
         ca_entries: &[String],
         require: bool,
         label: &str,
     ) -> LoadedClientCas {
         let mut loaded = self.loaded.lock();
-        if let Some(current) = loaded.as_ref().filter(|current| {
-            current.tls_gen == tls_gen && current.retry_at.is_none_or(|t| Instant::now() < t)
-        }) {
+        if let Some(current) = loaded.as_ref().filter(|c| c.tls_gen >= tls.number) {
             return current.clone();
         }
-        let ca_files = ClientCaFiles::default();
-        let (verifier, retry_at): (SharedClientCertVerifier, _) =
-            match load_client_ca_verifier(ca_entries, require, &ca_files) {
-                Ok((verifier, _)) => (verifier, None),
-                Err(e) => {
-                    if let Some(suppressed) = self.warn_throttle.should_log() {
-                        tracing::warn!(
-                            tls = label,
-                            error = %&e[..e.floor_char_boundary(256)],
-                            suppressed,
-                            "mTLS CA bundle invalid; rejecting TLS handshakes"
-                        );
-                    }
-                    let retry_at = ca_entries
-                        .iter()
-                        .any(|entry| !is_inline_pem(entry))
-                        .then(|| Instant::now() + CLIENT_CA_RETRY_INTERVAL);
-                    (Arc::new(RejectAllClientCertVerifier), retry_at)
+        let ca_files = ClientCaFiles {
+            loaded: Some(&tls.client_cas),
+            ..Default::default()
+        };
+        let (verifier, policy_hash): (SharedClientCertVerifier, _) =
+            load_client_ca_verifier(ca_entries, require, &ca_files).unwrap_or_else(|e| {
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    tracing::warn!(
+                        tls = label,
+                        error = %&e[..e.floor_char_boundary(256)],
+                        suppressed,
+                        "mTLS CA bundle invalid; rejecting TLS handshakes"
+                    );
                 }
-            };
+                let reject_all = Arc::new(RejectAllClientCertVerifier);
+                (reject_all, REJECT_ALL_MTLS_POLICY_HASH)
+            });
         loaded
             .insert(LoadedClientCas {
-                tls_gen,
+                tls_gen: tls.number,
                 verifier,
-                retry_at,
+                policy_hash,
             })
             .clone()
     }
@@ -1958,24 +2056,27 @@ impl ResolvesServerCert for StrictDynamicSniCertResolver {
 /// Build a `TlsAcceptor` for L4 raw TCP TLS termination (`passthrough: false`).
 /// Uses `default_opts` (versions, cipher suites, curves, `sniStrict`, `fail_closed`) and fails
 /// closed if `default_opts.fail_closed` is set or building the TLS provider fails.
-/// `default_cas` holds the parsed `tls.options.default` CA bundle for generation `tls_gen`.
-/// Also returns when to build the acceptor again, if a local CA file could not be loaded.
+/// `default_cas` holds the parsed `tls.options.default` CA bundle.
+/// Also returns what is wanted from client certificates.
 #[cfg(feature = "pangolin")]
-pub fn build_raw_tcp_tls_acceptor(
+pub(crate) fn build_raw_tcp_tls_acceptor(
     resolver: Arc<dyn ResolvesServerCert>,
     auth: &TcpRouteTlsAuth,
     default_opts: &TlsServerOptions,
     default_cas: &CaVerifierCell,
-    tls_gen: u64,
-) -> (TlsAcceptor, Option<Instant>) {
+    tls: &TlsGeneration,
+) -> (TlsAcceptor, ClientAuthPolicy) {
     ensure_crypto_provider();
-    let reject_all = || TlsAcceptor::from(Arc::new(build_reject_all_server_config(Vec::new())));
-    let mut retry_at = None;
+    let reject_all = || {
+        let config = build_reject_all_server_config(Vec::new());
+        let policy = (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable);
+        (TlsAcceptor::from(Arc::new(config)), policy)
+    };
     let builder = if default_opts.fail_closed {
         tracing::warn!(
             "raw TCP TLS default options are marked fail_closed; rejecting TLS handshakes"
         );
-        return (reject_all(), None);
+        return reject_all();
     } else {
         match build_server_config_builder(default_opts) {
             Ok(b) => b,
@@ -1984,47 +2085,21 @@ pub fn build_raw_tcp_tls_acceptor(
                     error = %e,
                     "invalid raw TCP TLS options; failing closed and rejecting TLS handshakes"
                 );
-                return (reject_all(), None);
+                return reject_all();
             }
         }
     };
-    let mut cfg = match auth {
-        TcpRouteTlsAuth::NoClientAuth => builder.with_no_client_auth().with_cert_resolver(resolver),
-        TcpRouteTlsAuth::FailClosed => builder
-            .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
-            .with_cert_resolver(Arc::new(RejectAllCertResolver)),
-        TcpRouteTlsAuth::ClientAuth {
-            ca_entries,
-            require,
-            verifier,
-        } => {
-            if !*require && ca_entries.is_empty() {
-                builder.with_no_client_auth().with_cert_resolver(resolver)
-            } else {
-                let loaded = verifier.get_or_load(tls_gen, ca_entries, *require, "tcp-route");
-                retry_at = loaded.retry_at;
-                builder
-                    .with_client_cert_verifier(loaded.verifier)
-                    .with_cert_resolver(resolver)
-            }
-        }
-        TcpRouteTlsAuth::InheritDefault => {
-            if let Some((ca_entries, require)) = &default_opts.default_client_auth {
-                if !*require && ca_entries.is_empty() {
-                    builder.with_no_client_auth().with_cert_resolver(resolver)
-                } else {
-                    let loaded =
-                        default_cas.get_or_load(tls_gen, ca_entries, *require, "tcp-default");
-                    retry_at = loaded.retry_at;
-                    builder
-                        .with_client_cert_verifier(loaded.verifier)
-                        .with_cert_resolver(resolver)
-                }
-            } else {
-                builder.with_no_client_auth().with_cert_resolver(resolver)
-            }
-        }
+    let (loaded, client_auth) = load_tcp_client_auth(auth, default_opts, default_cas, tls);
+    let resolver: Arc<dyn ResolvesServerCert> = match auth {
+        TcpRouteTlsAuth::FailClosed => Arc::new(RejectAllCertResolver),
+        _ => resolver,
     };
+    let mut cfg = match (loaded, &client_auth.1) {
+        (Some(loaded), _) => builder.with_client_cert_verifier(loaded.verifier),
+        (None, ClientAuth::None) => builder.with_no_client_auth(),
+        (None, _) => builder.with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier)),
+    }
+    .with_cert_resolver(resolver);
     cfg.alpn_protocols = default_opts
         .alpn_protocols
         .iter()
@@ -2032,7 +2107,98 @@ pub fn build_raw_tcp_tls_acceptor(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("acme-tls/1"))
         .map(|s| s.as_bytes().to_vec())
         .collect();
-    (TlsAcceptor::from(Arc::new(cfg)), retry_at)
+    (TlsAcceptor::from(Arc::new(cfg)), client_auth)
+}
+
+/// Where the CAs of a TCP route are, with their entries, whether a certificate is required, and a label.
+#[cfg(feature = "pangolin")]
+type TcpClientCas<'a> = (&'a CaVerifierCell, &'a [String], bool, &'static str);
+
+/// The client CAs of a TCP route, or its policy if that does not need any.
+#[cfg(feature = "pangolin")]
+fn tcp_client_cas<'a>(
+    auth: &'a TcpRouteTlsAuth,
+    options: &'a TlsServerOptions,
+    default_cas: &'a CaVerifierCell,
+) -> Result<TcpClientCas<'a>, ClientAuthPolicy> {
+    let none = Err((0, ClientAuth::None));
+    let (cell, ca_entries, require, label) = match auth {
+        TcpRouteTlsAuth::NoClientAuth => return none,
+        TcpRouteTlsAuth::FailClosed => {
+            return Err((REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable));
+        }
+        TcpRouteTlsAuth::ClientAuth {
+            ca_entries,
+            require,
+            verifier,
+        } => (&**verifier, &**ca_entries, *require, "tcp-route"),
+        TcpRouteTlsAuth::InheritDefault => match &options.default_client_auth {
+            Some((ca_entries, require)) => {
+                (default_cas, ca_entries.as_slice(), *require, "tcp-default")
+            }
+            None => return none,
+        },
+    };
+    if !require && ca_entries.is_empty() {
+        return none;
+    }
+    Ok((cell, ca_entries, require, label))
+}
+
+/// The client authentication of a TCP route, with the loaded CAs if it has any.
+#[cfg(feature = "pangolin")]
+fn load_tcp_client_auth(
+    auth: &TcpRouteTlsAuth,
+    options: &TlsServerOptions,
+    default_cas: &CaVerifierCell,
+    tls: &TlsGeneration,
+) -> (Option<LoadedClientCas>, ClientAuthPolicy) {
+    let (cell, ca_entries, require, label) = match tcp_client_cas(auth, options, default_cas) {
+        Ok(cas) => cas,
+        Err(policy) => return (None, policy),
+    };
+    let loaded = cell.get_or_load(tls, ca_entries, require, label);
+    let policy = (
+        loaded.policy_hash,
+        client_auth_of(&loaded.verifier, loaded.policy_hash),
+    );
+    (Some(loaded), policy)
+}
+
+/// What a TCP route wants from client certificates.
+#[cfg(feature = "pangolin")]
+pub(crate) fn tcp_client_auth_policy(
+    auth: &TcpRouteTlsAuth,
+    options: &TlsServerOptions,
+    default_cas: &CaVerifierCell,
+    tls: &TlsGeneration,
+) -> ClientAuthPolicy {
+    if options.fail_closed {
+        return (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable);
+    }
+    load_tcp_client_auth(auth, options, default_cas, tls).1
+}
+
+/// The hash of [`tcp_client_auth_policy`], or `None` if the CAs have not been parsed yet.
+#[cfg(feature = "pangolin")]
+pub(crate) fn tcp_client_auth_hash(
+    auth: &TcpRouteTlsAuth,
+    options: &TlsServerOptions,
+    default_cas: &CaVerifierCell,
+    tls: &TlsGeneration,
+) -> Option<u64> {
+    if options.fail_closed {
+        return Some(REJECT_ALL_MTLS_POLICY_HASH);
+    }
+    match tcp_client_cas(auth, options, default_cas) {
+        Ok((cell, ..)) => {
+            // Another thread may be parsing them right now.
+            let loaded = cell.loaded.try_lock()?;
+            let loaded = loaded.as_ref().filter(|c| c.tls_gen >= tls.number)?;
+            Some(loaded.policy_hash)
+        }
+        Err((hash, _)) => Some(hash),
+    }
 }
 
 #[cfg(test)]
@@ -2269,12 +2435,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (tcp_acc, _) = build_raw_tcp_tls_acceptor(
+        let (tcp_acc, ..) = build_raw_tcp_tls_acceptor(
             Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>,
             &TcpRouteTlsAuth::NoClientAuth,
             &alpn_opts,
             &CaVerifierCell::default(),
-            0,
+            &TlsGeneration::default(),
         );
         assert_eq!(
             tcp_acc.config().alpn_protocols,
@@ -2483,8 +2649,11 @@ mod tests {
             )
         };
         let (a, b) = (Some("a.example.com"), Some("b.example.com"));
-        let (a_cfg, a_policy) = per_host.resolve_server_config_with_policy(a);
-        let (b_cfg, b_policy) = per_host.resolve_server_config_with_policy(b);
+        let resolve = |host| {
+            let config = per_host.resolve_server_config(host);
+            (config, per_host.policy_hash_for_host(host))
+        };
+        let ((a_cfg, a_policy), (b_cfg, b_policy)) = (resolve(a), resolve(b));
         assert!(Arc::ptr_eq(
             a_cfg.crypto_provider(),
             b_cfg.crypto_provider()
@@ -2500,40 +2669,65 @@ mod tests {
     #[test]
     fn tcp_client_ca_bundle_is_parsed_once_per_tls_generation() {
         let cell = CaVerifierCell::default();
-        let load = |cell: &CaVerifierCell, tls_gen, cas: &[String]| {
-            cell.get_or_load(tls_gen, cas, true, "test")
+        let load = |cell: &CaVerifierCell, number, cas: &[String], files: &[(&str, &str)]| {
+            let contents = |(path, pem): &(&str, &str)| {
+                (path.to_string(), Ok(Arc::new(pem.as_bytes().to_vec())))
+            };
+            let tls = TlsGeneration {
+                number,
+                client_cas: files.iter().map(contents).collect(),
+            };
+            cell.get_or_load(&tls, cas, true, "test")
         };
         let same = |a: &LoadedClientCas, b: &LoadedClientCas| Arc::ptr_eq(&a.verifier, &b.verifier);
         let valid = [String::from_utf8(make_self_signed("ca.example.com").0).unwrap()];
-        let first = load(&cell, 1, &valid);
-        assert!(first.retry_at.is_none());
-        assert!(same(&first, &load(&cell, 1, &valid)));
-        assert!(!same(&first, &load(&cell, 2, &valid)));
+        let first = load(&cell, 1, &valid, &[]);
+        assert!(same(&first, &load(&cell, 1, &valid, &[])));
+        let second = load(&cell, 2, &valid, &[]);
+        assert!(!same(&first, &second));
+        assert!(same(&second, &load(&cell, 1, &valid, &[])), "outdated");
 
-        let broken = [valid[0].replace('M', "!")];
         let cell = CaVerifierCell::default();
-        let failed = load(&cell, 1, &broken);
-        assert!(
-            failed.retry_at.is_none(),
-            "an inline bundle cannot become valid"
-        );
-        assert!(same(&failed, &load(&cell, 1, &broken)));
+        let entry = ["/ca.pem".to_string()];
+        let rejects = |loaded: &LoadedClientCas| loaded.policy_hash == REJECT_ALL_MTLS_POLICY_HASH;
+        let failed = load(&cell, 1, &entry, &[("/other.pem", &valid[0])]);
+        assert!(rejects(&failed));
+        assert!(same(
+            &failed,
+            &load(&cell, 1, &entry, &[("/ca.pem", &valid[0])])
+        ));
+        assert!(!rejects(&load(&cell, 2, &entry, &[("/ca.pem", &valid[0])])));
+        assert!(rejects(&load(&cell, 3, &entry, &[("/ca.pem", "broken")])));
+    }
 
-        let path = std::env::temp_dir().join(format!("axle_ca_cell_{}.pem", std::process::id()));
-        let file = [path.to_str().unwrap().to_string()];
-        let cell = CaVerifierCell::default();
-        let failed = load(&cell, 1, &file);
-        let wait = failed.retry_at.expect("a file may become readable") - Instant::now();
-        assert!(wait <= CLIENT_CA_RETRY_INTERVAL);
-        std::fs::write(&path, &valid[0]).unwrap();
-        assert!(
-            same(&failed, &load(&cell, 1, &file)),
-            "the file must not be read again for every connection"
-        );
-        std::thread::sleep(wait);
-        let loaded = load(&cell, 1, &file);
-        assert!(loaded.retry_at.is_none() && !loaded.verifier.root_hint_subjects().is_empty());
-        let _ = std::fs::remove_file(&path);
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn the_client_auth_hash_of_a_tcp_route_is_known_once_its_cas_are_parsed() {
+        let auth = TcpRouteTlsAuth::ClientAuth {
+            ca_entries: [String::from_utf8(make_self_signed("ca.example.com").0).unwrap()].into(),
+            require: true,
+            verifier: Arc::default(),
+        };
+        let (options, default_cas) = (TlsServerOptions::default(), CaVerifierCell::default());
+        for number in 1..=2 {
+            let tls = TlsGeneration {
+                number,
+                ..Default::default()
+            };
+            let hash = || tcp_client_auth_hash(&auth, &options, &default_cas, &tls);
+            assert_eq!(hash(), None);
+            let (expected, _) = tcp_client_auth_policy(&auth, &options, &default_cas, &tls);
+            assert_eq!(hash(), Some(expected));
+        }
+        let tls = TlsGeneration::default();
+        for (auth, hash) in [
+            (TcpRouteTlsAuth::NoClientAuth, 0),
+            (TcpRouteTlsAuth::InheritDefault, 0),
+            (TcpRouteTlsAuth::FailClosed, REJECT_ALL_MTLS_POLICY_HASH),
+        ] {
+            let known = tcp_client_auth_hash(&auth, &options, &default_cas, &tls);
+            assert_eq!(known, Some(hash));
+        }
     }
 
     #[cfg(feature = "pangolin")]
@@ -2543,15 +2737,45 @@ mod tests {
         let entry = path.to_str().unwrap().to_string();
         std::fs::write(&path, make_self_signed("ca.example.com").0).unwrap();
         let files = ClientCaFiles::default();
-        assert!(files.digest(&entry).is_some());
+        assert!(files.contents(&entry).is_some());
         std::fs::remove_file(&path).unwrap();
         assert!(load_client_ca_verifier(std::slice::from_ref(&entry), true, &files).is_ok());
 
         let files = ClientCaFiles::default();
-        assert!(files.digest(&entry).is_none());
+        assert!(files.contents(&entry).is_none());
         std::fs::write(&path, make_self_signed("ca.example.com").0).unwrap();
         assert!(load_client_ca_verifier(std::slice::from_ref(&entry), true, &files).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn client_auth_of_a_host_is_that_of_the_most_specific_match() {
+        let ca = |name| String::from_utf8(make_self_signed(name).0).unwrap();
+        let options = |ca: String| TlsServerOptions {
+            default_client_auth: Some((vec![ca], true)),
+            ..Default::default()
+        };
+        let (exact, wildcard, default) = (ca("exact"), ca("wildcard"), ca("default"));
+        let policy = |hosts: &[(&str, &String)], host: &str| {
+            let entry = |(host, ca): &(&str, &String)| PerHostTlsEntry {
+                host: host.to_string(),
+                options: Arc::new(options(ca.to_string())),
+            };
+            let entries: Vec<_> = hosts.iter().map(entry).collect();
+            let tls = PerHostTlsConfig::build_with_per_host_options(
+                Arc::new(SniCertResolver::empty()),
+                &entries,
+                &options(default.clone()),
+            );
+            tls.client_auth_policy(Some(host)).0
+        };
+        let all = [("a.example.com", &exact), ("*.example.com", &wildcard)];
+        let hashes = ["a.example.com", "b.example.com", "example.org"].map(|h| policy(&all, h));
+        assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2] && hashes[0] != hashes[2]);
+        // A host that is removed gets the policy of what matches then.
+        assert_eq!(policy(&all[1..], "a.example.com"), hashes[1]);
+        assert_eq!(policy(&[], "a.example.com"), hashes[2]);
     }
 
     #[cfg(feature = "pangolin")]

@@ -145,7 +145,7 @@ impl Certs {
     }
 
     fn generation(&self) -> u64 {
-        self.manager.tls_generation().load(Ordering::SeqCst)
+        self.manager.tls_generation().load().number
     }
 }
 
@@ -1024,6 +1024,45 @@ async fn a_new_host_does_not_wait_for_hosts_whose_orders_failed() {
     let expected = [(BAD, false), (SLOW, false), (NEW, false), (BAD, true)];
     let expected = expected.map(|(host, is_served)| (host.to_string(), is_served));
     assert_eq!(*orders.read(), expected);
+}
+
+#[tokio::test]
+async fn a_host_added_during_renewals_comes_before_the_rest_of_them() {
+    const NEW: &str = "new.example.com";
+    let orders = Arc::new(RwLock::new(Vec::new()));
+    let seen = Arc::clone(&orders);
+    let on_order = move |host: &str| {
+        seen.write().push(host.to_string());
+        // Time to add another host.
+        let wait = if host == A { 2 } else { 0 };
+        (Duration::from_secs(wait), true)
+    };
+    let next = |_, host: &str| validity(host, Duration::ZERO, 24 * HOUR);
+    let (directory, issued, _stop_directory) = spawn_acme_ca_with(on_order, next).await;
+    let c = Certs::with("added", |config, _| {
+        config.enabled = true;
+        config.directory_url = directory;
+        for host in [A, B] {
+            store_acme_cert_as(config, host, &pair_valid(host, 97 * HOUR, 47 * HOUR));
+        }
+    });
+    c.configure_with_orders(&[], &[A, B]);
+    let _stop = start_worker(&c);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut is_added = false;
+    while issued.load(Ordering::SeqCst) < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}",
+            orders.read()
+        );
+        if !is_added && !orders.read().is_empty() {
+            is_added = true;
+            c.configure_with_orders(&[], &[A, B, NEW]);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*orders.read(), [A, NEW, B]);
 }
 
 #[tokio::test]

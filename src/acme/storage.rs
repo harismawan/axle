@@ -2,6 +2,7 @@
 //! validation, atomic 0600 file writes, and lenient migration import from Traefik's `acme.json`.
 
 use crate::acme::crypto::P256Key;
+use crate::core::storage::{self, Progress};
 use crate::tls::{ZeroizingBytes, MAX_TLS_FILE_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
@@ -121,7 +122,12 @@ pub struct AcmeStorage {
 
 impl AcmeStorage {
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
-        fs::create_dir_all(dir.join("certs"))?;
+        let certs_dir = dir.join("certs");
+        let create = {
+            let certs_dir = certs_dir.clone();
+            move |_: &Progress| fs::create_dir_all(&certs_dir)
+        };
+        storage::with_timeout(&certs_dir, create)?;
         Ok(Self { dir })
     }
 
@@ -132,12 +138,7 @@ impl AcmeStorage {
     pub fn load_or_create_account_key(&self) -> Result<P256Key, String> {
         let _lock = acquire_dir_lock(&self.dir);
         let path = self.dir.join("account.key");
-        match crate::util::read_bounded_regular_file(
-            &path,
-            "ACME account key",
-            MAX_TLS_FILE_BYTES as u64,
-            true,
-        ) {
+        match read_account_file(&path, "ACME account key") {
             Ok(raw) => {
                 let pem = ZeroizingBytes::new(raw);
                 return P256Key::from_pkcs8_pem(&pem);
@@ -249,13 +250,7 @@ impl AcmeStorage {
 
     pub fn load_account_meta(&self) -> Option<StoredAccountMeta> {
         let path = self.dir.join("account.json");
-        let bytes = crate::util::read_bounded_regular_file(
-            &path,
-            "ACME account metadata",
-            MAX_TLS_FILE_BYTES as u64,
-            true,
-        )
-        .ok()?;
+        let bytes = read_account_file(&path, "ACME account metadata").ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
@@ -292,23 +287,36 @@ impl AcmeStorage {
     }
 
     /// Load all valid certificates stored under `<dir>/certs/` (both atomic combined `*.pem`
-    /// bundles and legacy `*.crt` + `*.key` pairs).
-    pub fn load_all_certs(&self) -> Vec<StoredCert> {
+    /// bundles and legacy `*.crt` + `*.key` pairs). Fails if the storage does not answer: the
+    /// certificates that are missing then would be ordered again, or replaced by older ones.
+    pub fn load_all_certs(&self) -> std::io::Result<Vec<StoredCert>> {
+        fn unless_blocked<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(e),
+                result => Ok(result.ok()),
+            }
+        }
+        let read = |path: &Path, label| {
+            let limit = MAX_TLS_FILE_BYTES as u64;
+            unless_blocked(crate::util::read_bounded_regular_file(
+                path, label, limit, true,
+            ))
+        };
         let mut out = Vec::new();
         let certs_dir = self.dir.join("certs");
-        let Ok(entries) = fs::read_dir(&certs_dir) else {
-            return out;
+        let list = {
+            let certs_dir = certs_dir.clone();
+            move |progress: &Progress| {
+                let entries = fs::read_dir(&certs_dir)?.flatten();
+                let paths = entries.inspect(|_| progress.step()).map(|e| e.path());
+                Ok(paths.collect::<Vec<_>>())
+            }
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        let paths = unless_blocked(storage::with_timeout(&certs_dir, list))?;
+        for path in paths.unwrap_or_default() {
             match path.extension().and_then(|e| e.to_str()) {
                 Some("pem") => {
-                    let Ok(raw_bundle) = crate::util::read_bounded_regular_file(
-                        &path,
-                        "ACME cert bundle",
-                        MAX_TLS_FILE_BYTES as u64,
-                        true,
-                    ) else {
+                    let Some(raw_bundle) = read(&path, "ACME cert bundle")? else {
                         continue;
                     };
                     let bundle = ZeroizingBytes::new(raw_bundle);
@@ -328,22 +336,9 @@ impl AcmeStorage {
                 }
                 Some("crt") => {
                     let key_path = path.with_extension("key");
-                    if !key_path.exists() {
-                        continue;
-                    }
-                    let (Ok(cert_pem), Ok(key_pem_raw)) = (
-                        crate::util::read_bounded_regular_file(
-                            &path,
-                            "ACME cert file",
-                            MAX_TLS_FILE_BYTES as u64,
-                            true,
-                        ),
-                        crate::util::read_bounded_regular_file(
-                            &key_path,
-                            "ACME key file",
-                            MAX_TLS_FILE_BYTES as u64,
-                            true,
-                        ),
+                    let (Some(cert_pem), Some(key_pem_raw)) = (
+                        read(&path, "ACME cert file")?,
+                        read(&key_path, "ACME key file")?,
                     ) else {
                         continue;
                     };
@@ -360,13 +355,14 @@ impl AcmeStorage {
                 _ => {}
             }
         }
-        out
+        Ok(out)
     }
 
     /// Import existing Let's Encrypt certificates from Traefik's `acme.json` leniently per entry
     /// so one malformed entry never aborts migration of valid certificates. When multiple entries
     /// share the same main domain across resolvers, selects the certificate with the latest `notAfter`.
-    pub fn import_traefik_acme_json(&self, path: &Path) -> usize {
+    /// Fails if the storage does not answer.
+    pub fn import_traefik_acme_json(&self, path: &Path) -> std::io::Result<usize> {
         // Read-only migration import follows symlinks (e.g. Kubernetes Secret volume mounts)
         // while still bounding size and rejecting FIFOs/device nodes.
         let bytes = ZeroizingBytes::new(
@@ -377,20 +373,21 @@ impl AcmeStorage {
                 true,
             ) {
                 Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(e),
                 Err(e) => {
                     warn!(
                         path = %path.display(),
                         error = %e,
                         "failed to read Traefik acme.json for migration import"
                     );
-                    return 0;
+                    return Ok(0);
                 }
             },
         );
         let Ok(root) = serde_json::from_slice::<HashMap<String, serde_json::Value>>(&bytes) else {
             warn!(path = %path.display(), "failed to parse Traefik acme.json for migration import");
-            return 0;
+            return Ok(0);
         };
 
         // Pick the newest valid certificate per sanitized main domain deterministically.
@@ -433,21 +430,23 @@ impl AcmeStorage {
             }
         }
 
-        let existing_certs = self.load_all_certs();
+        let existing_certs = self.load_all_certs()?;
         let certs_dir = self.dir.join("certs");
 
         let mut imported = 0usize;
         for (base, (main, meta)) in best_by_base {
             // 1. Never overwrite a newer valid certificate already stored at the exact target path.
             let dest_pem = certs_dir.join(format!("{base}.pem"));
-            let dest_has_newer = crate::util::read_bounded_regular_file(
+            let dest = match crate::util::read_bounded_regular_file(
                 &dest_pem,
                 "stored ACME bundle",
                 MAX_TLS_FILE_BYTES as u64,
                 true,
-            )
-            .ok()
-            .is_some_and(|raw_bundle| {
+            ) {
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(e),
+                dest => dest.ok(),
+            };
+            let dest_has_newer = dest.is_some_and(|raw_bundle| {
                 let bundle = ZeroizingBytes::new(raw_bundle);
                 let (c_pem, k_pem_raw) = split_combined_pem(&bundle);
                 let k_pem = ZeroizingBytes::new(k_pem_raw);
@@ -484,7 +483,7 @@ impl AcmeStorage {
                 "imported existing TLS certificates from Traefik acme.json"
             );
         }
-        imported
+        Ok(imported)
     }
 
     /// Merge-preserving atomic write-back of active ACME certificates into Traefik's `acme.json`
@@ -838,10 +837,17 @@ fn build_traefik_cert_entry(
     })
 }
 
+fn read_account_file(path: &Path, label: &str) -> std::io::Result<Vec<u8>> {
+    let limit = MAX_TLS_FILE_BYTES as u64;
+    let read = || crate::util::read_bounded_regular_file(path, label, limit, true);
+    storage::retry_for(storage::PATIENCE_OF_RARE_READERS, read)
+}
+
 /// Open `path` directly without following symlinks or blocking on FIFOs/device nodes, verify it is
 /// a regular file, and read up to `max_bytes`. Returns `Ok(None)` when `path` does not exist.
 fn read_regular_file_capped(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
-    match crate::util::read_bounded_regular_file(path, "acme.json", max_bytes, false) {
+    let read = || crate::util::read_bounded_regular_file(path, "acme.json", max_bytes, false);
+    match storage::retry_for(storage::PATIENCE_OF_RARE_READERS, read) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -1201,12 +1207,12 @@ mod tests {
         let acme_path = dir.join("acme.json");
         fs::write(&acme_path, serde_json::to_vec(&acme_json).unwrap()).unwrap();
 
-        let imported = storage.import_traefik_acme_json(&acme_path);
+        let imported = storage.import_traefik_acme_json(&acme_path).unwrap();
         assert_eq!(imported, 1);
 
         // Re-importing when `domain.main` (`*.example.com`) != `SAN[0]` (`app.example.com`)
         // must recognize SAN coverage and skip overwriting (idempotent = 0).
-        assert_eq!(storage.import_traefik_acme_json(&acme_path), 0);
+        assert_eq!(storage.import_traefik_acme_json(&acme_path).unwrap(), 0);
 
         #[cfg(unix)]
         {
@@ -1219,7 +1225,7 @@ mod tests {
             assert_eq!(pem_mode, 0o600);
         }
 
-        let loaded = storage.load_all_certs();
+        let loaded = storage.load_all_certs().unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].sans.contains(&"app.example.com".to_string()));
         assert!(loaded[0].sans.contains(&"*.example.com".to_string()));
@@ -1363,8 +1369,8 @@ mod tests {
             }
         });
         fs::write(&acme_path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
-        assert_eq!(storage.import_traefik_acme_json(&acme_path), 1);
-        let loaded = storage.load_all_certs();
+        assert_eq!(storage.import_traefik_acme_json(&acme_path).unwrap(), 1);
+        let loaded = storage.load_all_certs().unwrap();
         assert_eq!(loaded.len(), 1);
         let refs: Vec<&StoredCert> = loaded.iter().collect();
         // Startup sync after import MUST be a no-op (no duplicate entry, no duplicate resolver key)
@@ -1552,9 +1558,9 @@ mod tests {
         // Round-trip re-import into a fresh AcmeStorage
         let import_dir = dir.join("reimport");
         let storage = AcmeStorage::new(import_dir.clone()).unwrap();
-        let count = storage.import_traefik_acme_json(&export_path);
+        let count = storage.import_traefik_acme_json(&export_path).unwrap();
         assert_eq!(count, 2);
-        let reloaded = storage.load_all_certs();
+        let reloaded = storage.load_all_certs().unwrap();
         assert_eq!(reloaded.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);

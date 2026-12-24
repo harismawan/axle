@@ -7,6 +7,8 @@ use crate::config::{
     L4Config, L4ProxyProtocolVersion, DEFAULT_L4_MAX_TCP_CONNECTIONS, DEFAULT_L4_MAX_UDP_SESSIONS,
     DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT, DEFAULT_L4_TCP_DRAIN_TIMEOUT,
 };
+#[cfg(feature = "pangolin")]
+use crate::net::client_auth::{ClientAuthPolicy, Policies};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use proxy_protocol::ProxyProtocolOutVersion;
@@ -392,6 +394,40 @@ pub struct L4Manager {
     udp_unverified_sem: Arc<Semaphore>,
     tcp: Mutex<HashMap<SocketAddr, RunningTcpPort>>,
     udp: Mutex<HashMap<SocketAddr, RunningUdpPort>>,
+    /// The TLS generation for which client certificates have been checked.
+    #[cfg(feature = "pangolin")]
+    checked_generation: AtomicU64,
+}
+
+/// The client authentication of TCP routes, by router name. The client CAs are those in use at that
+/// moment, so they are never older than those of a handshake. A tunnel of a router that is gone stays
+/// open, whatever its TLS options were.
+#[cfg(feature = "pangolin")]
+struct TcpPolicies {
+    routes: HashMap<String, tcp::TcpRoute>,
+    tls: Arc<ArcSwap<crate::tls::TlsGeneration>>,
+}
+
+#[cfg(feature = "pangolin")]
+impl TcpPolicies {
+    fn route(&self, router: Option<&str>) -> Option<&tcp::TcpRoute> {
+        self.routes.get(router?)
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl Policies for TcpPolicies {
+    fn policy(&self, router: Option<&str>) -> ClientAuthPolicy {
+        let policy = |route: &tcp::TcpRoute| route.client_auth_policy(&self.tls.load());
+        self.route(router).map(policy).unwrap_or_default()
+    }
+
+    fn known_hash(&self, router: Option<&str>) -> Option<u64> {
+        match self.route(router) {
+            Some(route) => route.client_auth_hash(&self.tls.load()),
+            None => Some(0),
+        }
+    }
 }
 
 /// Many ports may share one long server list, so only its start is logged for each of them.
@@ -486,7 +522,40 @@ impl L4Manager {
             udp_unverified_sem: Arc::new(Semaphore::new((max_udp / 2).max(1))),
             tcp: Mutex::new(HashMap::new()),
             udp: Mutex::new(HashMap::new()),
+            #[cfg(feature = "pangolin")]
+            checked_generation: AtomicU64::new(0),
         }
+    }
+
+    /// Close TCP tunnels whose client certificate is no longer accepted, if the client CAs have changed
+    /// since the last call. Changed routes are taken care of when they are reconciled.
+    #[cfg(feature = "pangolin")]
+    pub fn check_client_certificates(&self) {
+        let generation = self.runtime.tls_generation().number;
+        if self.checked_generation.swap(generation, Ordering::AcqRel) != generation {
+            self.runtime.client_connections.check_all();
+        }
+    }
+
+    #[cfg(all(test, feature = "pangolin"))]
+    pub(crate) fn runtime(&self) -> &L4RuntimeContext {
+        &self.runtime
+    }
+
+    #[cfg(all(test, feature = "pangolin"))]
+    pub(crate) fn routes_of_port(&self, port: u16) -> Arc<ArcSwap<TcpTargetSet>> {
+        let running = self.tcp.lock();
+        let mut ports = running.iter();
+        let port = ports.find(|(addr, _)| addr.port() == port);
+        Arc::clone(&port.unwrap().1.targets)
+    }
+
+    /// The hash of what a router that terminates TLS wants from client certificates, if anything.
+    #[cfg(all(test, feature = "pangolin"))]
+    pub(crate) fn client_auth_policy(&self, router: &str) -> Option<u64> {
+        let policies = self.runtime.client_connections.policies();
+        let (hash, _) = policies.policy(Some(router));
+        Some(hash).filter(|hash| *hash != 0)
     }
 
     /// Attach to pre-existing thread-per-core worker runtimes (e.g. `run_server_thread_per_core`'s
@@ -676,6 +745,32 @@ impl L4Manager {
             if self.shutting_down.load(Ordering::Acquire) {
                 return;
             }
+            let mut shared = crate::util::SharedEq::default();
+            // Kept until all have been compared, since `shared` identifies values by address.
+            let running: HashMap<_, _> = map
+                .iter()
+                .map(|(addr, port)| (*addr, port.targets.load_full()))
+                .collect();
+            let is_unchanged = |(addr, targets): &(&SocketAddr, &Arc<TcpTargetSet>)| {
+                let desired = desired_tcp.get(addr);
+                desired.is_some_and(|desired| targets.same_config(desired, &mut shared))
+            };
+            let unchanged: HashMap<_, _> = running.iter().filter(is_unchanged).collect();
+            // Before they are used, see `ClientConnections::add`.
+            #[cfg(feature = "pangolin")]
+            if unchanged.len() != running.len() || unchanged.len() != desired_tcp.len() {
+                let routes = desired_tcp.iter().flat_map(|(addr, desired)| {
+                    let running = unchanged.get(addr).map(|targets| &***targets);
+                    &running.unwrap_or(desired).routes
+                });
+                let routes = routes.filter(|route| route.tls_mode == tcp::TcpTlsMode::Terminate);
+                let routes = routes.map(|route| (route.router_name.clone(), route.clone()));
+                let policies = TcpPolicies {
+                    routes: routes.collect(),
+                    tls: self.runtime.tls_generation.clone().unwrap_or_default(),
+                };
+                self.runtime.client_connections.set_policies_from(policies);
+            }
             let to_remove: Vec<SocketAddr> = map
                 .keys()
                 .copied()
@@ -691,17 +786,12 @@ impl L4Manager {
                 }
             }
 
-            let mut shared = crate::util::SharedEq::default();
-            // Keeps replaced targets alive for `shared`, which identifies values by address.
-            let mut replaced = Vec::new();
             for (&addr, target_set) in desired_tcp {
                 let alive = map.get(&addr).is_some_and(|r| !r.task.is_finished());
                 if alive {
                     if let Some(running) = map.get(&addr) {
-                        let current = running.targets.load_full();
-                        if !current.same_config(target_set, &mut shared) {
+                        if !unchanged.contains_key(&addr) {
                             running.targets.store(Arc::new(target_set.clone()));
-                            replaced.push(current);
                             #[cfg(feature = "pangolin")]
                             if !target_set.routes.is_empty() {
                                 info!(listen = %addr, routes = target_set.routes.len(), "hot-swapped L4 TCP routes");

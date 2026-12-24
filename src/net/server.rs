@@ -1,5 +1,6 @@
 use crate::config::{GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
+use crate::net::client_auth::{AcceptedClient, ClientSocket, ConnectionHandle};
 use crate::proxy::l7::{handle_admin_request, ip_to_header_value, GatewayState};
 use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
 pub use crate::tls::build_tls_acceptor;
@@ -921,8 +922,31 @@ pub fn reload_state_from_file_with_tls(
     tls_holder: Option<&ArcSwap<Option<TlsAcceptor>>>,
     path: &Path,
 ) -> Result<Vec<&'static str>, crate::config::ConfigError> {
-    let new_cfg = GatewayConfig::from_file(path)?;
-    reload_state_from_config_with_tls(holder, tls_holder, &new_cfg)
+    use crate::core::storage::{retry_for, PATIENCE_OF_RARE_READERS};
+    retry_for(PATIENCE_OF_RARE_READERS, || {
+        let new_cfg = GatewayConfig::from_file(path)?;
+        reload_state_from_config_with_tls(holder, tls_holder, &new_cfg)
+    })
+}
+
+/// Repeat `load` for up to a minute while files that it reads are on storage that does not answer, which
+/// may just be slow to come up.
+pub fn wait_for_storage<T, E>(load: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    crate::core::storage::retry_for(crate::core::storage::PATIENCE_AT_STARTUP, load)
+}
+
+/// Like [`wait_for_storage`], for files that are read before logging is set up.
+pub fn wait_for_storage_before_logging<T, E>(load: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    let tell = |blocked: &[std::path::PathBuf]| {
+        for path in blocked {
+            eprintln!(
+                "warning: storage does not answer for '{}'; waiting for it",
+                path.display()
+            );
+        }
+    };
+    let limit = crate::core::storage::PATIENCE_AT_STARTUP;
+    crate::core::storage::retry_for_and_tell(limit, tell, load)
 }
 
 /// Reload a parsed `GatewayConfig` into an existing `ArcSwap<GatewayState>`, preserving metrics.
@@ -1008,6 +1032,11 @@ pub fn reload_state_from_config_with_tls(
     // with `421 Misdirected Request`.
     holder.store(Arc::new(new_state));
     if let (Some(th), Some(acceptor)) = (tls_holder, new_tls) {
+        let client_auth = crate::tls::client_auth_for_config(acceptor.config());
+        let policy = (reloaded_tls_mtls_hash.unwrap_or(0), client_auth);
+        let connections = Arc::clone(&holder.load().client_connections);
+        // First, so that handshakes with the new acceptor always find the policy for it.
+        connections.set_policies(move |_| policy.clone());
         th.store(Arc::new(Some(acceptor)));
         if let Some(tls_cfg) = &cfg.server.tls {
             let cert_count =
@@ -2066,7 +2095,7 @@ async fn serve_stream_with_optional_tls<S>(
         bool,
     >,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + ClientSocket + Unpin + Send + 'static,
 {
     #[cfg(not(feature = "pangolin"))]
     let _ = ctx.local_addr;
@@ -2198,7 +2227,7 @@ async fn serve_stream_with_tls_inner<S>(
     ctx: TlsStreamServeCtx,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + ClientSocket + Unpin + Send + 'static,
 {
     let TlsStreamServeCtx {
         holder,
@@ -2238,6 +2267,14 @@ async fn serve_stream_with_tls_inner<S>(
             crate::tls::default_mtls_policy_hash_for_config(tls.config());
         let handshake_listener_mtls_policy: u64 =
             crate::tls::listener_mtls_policy_hash_for_config(tls.config());
+        // Without either hash there is no client authentication, and nothing to look up.
+        let has_policy = handshake_listener_mtls_policy != 0;
+        #[cfg(feature = "pangolin")]
+        let has_policy =
+            has_policy || handshake_mtls_policy != crate::tls::DEFAULT_MTLS_POLICY_HASH;
+        #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))]
+        let mut asks_for_certificate =
+            has_policy && crate::tls::client_auth_for_config(tls.config()).asks_for_certificate();
 
         let tls_stream = {
             #[cfg(feature = "pangolin")]
@@ -2270,10 +2307,12 @@ async fn serve_stream_with_tls_inner<S>(
                         }
                     }
 
-                    let (cfg, policy_hash) = if let Some(ph) = per_host_tls {
-                        ph.resolve_server_config_with_policy(sni_owned.as_deref())
+                    let (cfg, policy_hash, is_asked) = if let Some(ph) = per_host_tls {
+                        let host = ph.lookup_ref(sni_owned.as_deref());
+                        let is_asked = host.client_auth.asks_for_certificate();
+                        (Arc::clone(&host.config), host.policy_hash, is_asked)
                     } else {
-                        (fallback_cfg, handshake_mtls_policy)
+                        (fallback_cfg, handshake_mtls_policy, asks_for_certificate)
                     };
                     let mut tls_s = start.into_stream(cfg).await?;
                     // Defense in depth: never route HTTP traffic if acme-tls/1 was ever negotiated.
@@ -2281,17 +2320,18 @@ async fn serve_stream_with_tls_inner<S>(
                         let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls_s).await;
                         return Ok(None);
                     }
-                    Ok(Some((tls_s, policy_hash)))
+                    Ok(Some((tls_s, policy_hash, is_asked)))
                 };
                 tokio::select! {
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
-                        Ok(Ok(Some((s, policy_hash)))) => {
+                        Ok(Ok(Some((s, policy_hash, is_asked)))) => {
                             let st = holder.load();
                             if st.config.server.metrics_enabled {
                                 st.metrics.record_tls_handshake(true);
                             }
                             handshake_mtls_policy = policy_hash;
+                            asks_for_certificate = is_asked;
                             s
                         }
                         Ok(Ok(None)) => return,
@@ -2347,6 +2387,30 @@ async fn serve_stream_with_tls_inner<S>(
         };
         #[cfg(feature = "pangolin")]
         let negotiated_sni: Option<Arc<str>> = tls_stream.get_ref().1.server_name().map(Arc::from);
+        let _open_connection = if asks_for_certificate {
+            let (stream, tls) = tls_stream.get_ref();
+            #[cfg(feature = "pangolin")]
+            let (name, policy) = match handshake_listener_mtls_policy {
+                0 => (negotiated_sni.clone(), handshake_mtls_policy),
+                policy => (None, policy),
+            };
+            #[cfg(not(feature = "pangolin"))]
+            let (name, policy) = (None, handshake_listener_mtls_policy);
+            let client = AcceptedClient {
+                peer: peer_addr,
+                name,
+                chain: tls.peer_certificates().unwrap_or_default().into(),
+                policy,
+            };
+            let handle = ConnectionHandle::tcp(stream.client_socket());
+            let connections = Arc::clone(&holder.load().client_connections);
+            let Some(guard) = connections.add(client, handle).await else {
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let client_cert = tls_stream
             .get_ref()
             .1
@@ -2664,6 +2728,125 @@ pub(crate) fn resolve_worker_count(env_val: Option<&str>, available: usize) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloads_set_the_policy_before_the_acceptor_that_belongs_to_it() {
+        let dir = std::env::temp_dir().join(format!("axle_policy_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let new_pair = || rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
+        let pair = new_pair();
+        std::fs::write(path("server.crt"), pair.cert.pem()).unwrap();
+        std::fs::write(path("server.key"), pair.signing_key.serialize_pem()).unwrap();
+        std::fs::write(path("ca.pem"), pair.cert.pem()).unwrap();
+        let config = serde_json::json!({
+            "version": 1,
+            "server": {
+                "listen": "127.0.0.1:0",
+                "tls": {
+                    "cert_path": path("server.crt"), "key_path": path("server.key"),
+                    "client_auth": { "mode": "required", "ca_file": path("ca.pem") }
+                }
+            },
+            "endpoints": [{ "path": "/", "static_status": 404 }]
+        });
+        let config = crate::config::GatewayConfig::from_yaml_str(&config.to_string()).unwrap();
+        let acceptor = build_tls_acceptor(config.server.tls.as_ref().unwrap()).unwrap();
+        let hash =
+            |tls: &TlsAcceptor| crate::tls::listener_mtls_policy_hash_for_config(tls.config());
+        let old = hash(&acceptor);
+        let tls = Arc::new(ArcSwap::from_pointee(Some(acceptor)));
+        let state = ArcSwap::from_pointee(GatewayState::from_config(&config).unwrap());
+        let in_use = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let connections = Arc::clone(&state.load().client_connections);
+        *connections.on_set.lock() = Some(Box::new({
+            let (tls, in_use) = (Arc::clone(&tls), Arc::clone(&in_use));
+            move || {
+                in_use
+                    .lock()
+                    .push(hash((*tls.load_full()).as_ref().unwrap()))
+            }
+        }));
+        std::fs::write(path("ca.pem"), new_pair().cert.pem()).unwrap();
+        reload_state_from_config_with_tls(&state, Some(&tls), &config).unwrap();
+        assert_eq!(*in_use.lock(), [old]);
+        assert_ne!(hash((*tls.load_full()).as_ref().unwrap()), old);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_waits_for_storage_that_is_slow_to_come_up() {
+        use crate::core::storage::hold;
+        let path = std::env::temp_dir().join(format!("axle_slow_start_{}", std::process::id()));
+        std::fs::write(&path, "version: 1\nendpoints: []\n").unwrap();
+        let load = || crate::config::GatewayConfig::from_file(&path).map_err(|e| e.to_string());
+        let expected = load().err();
+        let held = hold::hold(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(wait_for_storage(load).err(), expected);
+        release.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reloads_fail_if_their_files_do_not_answer() {
+        use crate::core::storage::hold;
+        let dir = std::env::temp_dir().join(format!("axle_reload_stall_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        std::fs::create_dir_all(path("site")).unwrap();
+        std::fs::create_dir_all(path("tls")).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
+        std::fs::write(path("tls/server.crt"), pair.cert.pem()).unwrap();
+        std::fs::write(path("tls/server.key"), pair.signing_key.serialize_pem()).unwrap();
+        std::fs::write(path("tls/ca.pem"), pair.cert.pem()).unwrap();
+        let config = serde_json::json!({
+            "version": 1,
+            "server": {
+                "listen": "127.0.0.1:0",
+                "tls": {
+                    "cert_path": path("tls/server.crt"), "key_path": path("tls/server.key"),
+                    "client_auth": { "mode": "required", "ca_file": path("tls/ca.pem") }
+                }
+            },
+            "endpoints": [{
+                "path": "/", "path_type": "prefix", "method": "GET",
+                "static_files": { "root": path("site") }
+            }]
+        });
+        let config_path = path("axle.yaml");
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let initial = crate::config::GatewayConfig::from_file(&config_path).unwrap();
+        let acceptor = build_tls_acceptor(initial.server.tls.as_ref().unwrap()).unwrap();
+        let tls = ArcSwap::from_pointee(Some(acceptor));
+        let state = ArcSwap::from_pointee(GatewayState::from_config(&initial).unwrap());
+        let reload =
+            || reload_state_from_file_with_tls(&state, Some(&tls), config_path.as_ref()).is_ok();
+        assert!(reload());
+        for name in [
+            "axle.yaml",
+            "site",
+            "tls/server.crt",
+            "tls/server.key",
+            "tls/ca.pem",
+        ] {
+            let running = state.load_full();
+            let held = hold::hold(path(name).as_ref());
+            assert!(!reload(), "{name}");
+            let is_valid = crate::config::GatewayConfig::from_file(&config_path).is_ok();
+            assert_eq!(is_valid, name.starts_with("tls/"), "{name}");
+            assert!(Arc::ptr_eq(&running, &state.load_full()), "{name}");
+            drop(held);
+            while hold::blocked_threads(&dir) > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(reload(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn h2_pairing_degrades_permanently_on_leftover_tracker() {

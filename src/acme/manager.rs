@@ -10,13 +10,14 @@ use crate::acme::storage::{
     export_traefik_acme_json, parse_cert_metadata, san_list_covers_domain, unix_now, AcmeStorage,
     StoredAccountMeta, StoredCert, RENEWAL_WINDOW,
 };
+use crate::core::storage;
 use crate::proxy::l7::client::UpstreamClient;
 use crate::server::TlsAcceptorHolder;
 use crate::tls::{
     build_rejecting_tls_acceptor, build_tls_acceptor_with_client_cas, local_client_ca_files,
     read_bounded_private_key_file, read_bounded_tls_file, same_host_tls_entries, ClientCaFiles,
-    PemCertEntry, PerHostTlsConfig, PerHostTlsEntry, SniCertResolver, TlsServerOptions,
-    MAX_TLS_FILE_BYTES,
+    PemCertEntry, PerHostTlsConfig, PerHostTlsEntry, SniCertResolver, TlsGeneration,
+    TlsServerOptions, MAX_TLS_FILE_BYTES,
 };
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -310,14 +311,21 @@ impl FileCerts {
     }
 }
 
-/// Client CA files and the digests of the contents the live TLS state was built from (`None` when a
-/// file could not be read).
-type TrackedClientCas = BTreeMap<String, Option<[u8; 32]>>;
+/// Read the client CA files again, or go on with what is in use of `configured` ones if the storage does
+/// not answer. What is left of others may be outdated.
+fn read_client_cas(configured: &BTreeSet<String>, live: &TlsGeneration) -> ClientCaFiles<'static> {
+    let in_use = configured.iter();
+    let in_use = in_use.filter_map(|path| Some((path.clone(), live.client_ca(path)?)));
+    ClientCaFiles::with_last_known(in_use.collect())
+}
 
-fn client_cas_changed(tracked: &TrackedClientCas, files: &ClientCaFiles) -> bool {
-    tracked
-        .iter()
-        .any(|(path, loaded)| files.digest(path) != *loaded)
+fn client_cas_changed(
+    configured: &BTreeSet<String>,
+    live: &TlsGeneration,
+    files: &ClientCaFiles<'_>,
+) -> bool {
+    let has_changed = |path: &String| files.contents(path) != live.client_ca(path);
+    configured.iter().any(has_changed)
 }
 
 type PerHostTlsCallback = Arc<dyn Fn(Option<Arc<PerHostTlsConfig>>) + Send + Sync>;
@@ -328,8 +336,7 @@ pub struct AcmeManager {
     challenge_store: Arc<AcmeChallengeStore>,
     tls_holder: TlsAcceptorHolder,
     sni_resolver: Arc<ArcSwap<SniCertResolver>>,
-    live_tls_options: Arc<ArcSwap<TlsServerOptions>>,
-    tls_gen: Arc<AtomicU64>,
+    tls_generation: Arc<ArcSwap<TlsGeneration>>,
     /// Keyed by unique cert fingerprint (`__static__:<fp>` for CLI static certs) to avoid SAN[0] collisions.
     certs: RwLock<BTreeMap<String, StoredCert>>,
     file_certs: RwLock<FileCerts>,
@@ -340,22 +347,24 @@ pub struct AcmeManager {
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
     host_tls_entries: RwLock<Vec<PerHostTlsEntry>>,
     tls_options: RwLock<TlsServerOptions>,
-    /// The local client CA files in use. Held while rebuilding the TLS state, so a slower rebuild
+    /// The configured local client CA files. Held while rebuilding the TLS state, so a slower rebuild
     /// cannot bring back CAs that a later one has dropped, and while replacing the settings a rebuild
     /// reads, so it never sees half of them. Always locked before the locks of those settings.
-    client_cas: Mutex<TrackedClientCas>,
+    client_cas: Mutex<BTreeSet<String>>,
     notify: Notify,
     on_tls_updated: RwLock<Option<PerHostTlsCallback>>,
     orders_ok: AtomicU64,
     orders_err: AtomicU64,
+    /// An export that failed at startup, for the worker.
+    due_export: Mutex<Option<DueExport>>,
 }
 
 impl AcmeManager {
-    pub fn new(
-        cfg: AcmeManagerConfig,
-        challenge_store: Arc<AcmeChallengeStore>,
-        tls_holder: TlsAcceptorHolder,
-    ) -> std::io::Result<Arc<Self>> {
+    /// The ACME storage, after importing from Traefik, and the certificates in it along with the static
+    /// one. Fails if the storage of any of these does not answer.
+    fn load_stored_certs(
+        cfg: &AcmeManagerConfig,
+    ) -> std::io::Result<(Option<AcmeStorage>, BTreeMap<String, StoredCert>)> {
         let storage = if cfg.tls_enabled && cfg.enabled {
             let st = AcmeStorage::new(cfg.storage_dir.clone())?;
             let traefik_path = cfg
@@ -369,9 +378,9 @@ impl AcmeManager {
                     .export_traefik_acme
                     .as_ref()
                     .is_some_and(|exp| paths_equivalent(exp, &traefik_path))
-                && !st.load_all_certs().is_empty();
-            if !skip_default_import && traefik_path.exists() {
-                st.import_traefik_acme_json(&traefik_path);
+                && !st.load_all_certs()?.is_empty();
+            if !skip_default_import {
+                st.import_traefik_acme_json(&traefik_path)?;
             }
             Some(st)
         } else {
@@ -380,7 +389,7 @@ impl AcmeManager {
 
         let mut initial_certs = BTreeMap::new();
         if let Some(ref st) = storage {
-            for cert in st.load_all_certs() {
+            for cert in st.load_all_certs()? {
                 if !cert.is_expired() {
                     initial_certs.insert(cert.fingerprint.clone(), cert);
                 }
@@ -412,12 +421,27 @@ impl AcmeManager {
                         }
                         Err(e) => warn!(error = %e, "failed to parse static TLS certificate"),
                     },
+                    (Err(e), _) | (_, Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        return Err(e);
+                    }
                     (Err(e), _) | (_, Err(e)) => {
                         warn!(error = %e, "failed to read static TLS cert/key files");
                     }
                 }
             }
         }
+        Ok((storage, initial_certs))
+    }
+
+    pub fn new(
+        cfg: AcmeManagerConfig,
+        challenge_store: Arc<AcmeChallengeStore>,
+        tls_holder: TlsAcceptorHolder,
+    ) -> std::io::Result<Arc<Self>> {
+        // None of this is read again later, so wait for storage that is slow to come up.
+        let (storage, initial_certs) = storage::retry_for(storage::PATIENCE_AT_STARTUP, || {
+            Self::load_stored_certs(&cfg)
+        })?;
 
         let mgr = Arc::new(Self {
             cfg,
@@ -425,8 +449,7 @@ impl AcmeManager {
             challenge_store,
             tls_holder,
             sni_resolver: Arc::new(ArcSwap::from_pointee(SniCertResolver::empty())),
-            live_tls_options: Arc::new(ArcSwap::from_pointee(TlsServerOptions::default())),
-            tls_gen: Arc::new(AtomicU64::new(0)),
+            tls_generation: Arc::default(),
             certs: RwLock::new(initial_certs),
             file_certs: RwLock::default(),
             live_until: AtomicU64::new(u64::MAX),
@@ -439,17 +462,19 @@ impl AcmeManager {
             on_tls_updated: RwLock::new(None),
             orders_ok: AtomicU64::new(0),
             orders_err: AtomicU64::new(0),
+            due_export: Mutex::default(),
         });
         if mgr.cfg.tls_enabled {
             mgr.rebuild_tls_acceptor();
-            mgr.sync_traefik_acme_json_blocking();
+            let mut is_exported = mgr.sync_traefik_acme_json_blocking();
             if mgr.cfg.enabled && mgr.has_active_acme_certs() {
                 let saved_kid = mgr
                     .storage
                     .as_ref()
                     .and_then(|s| s.load_account_meta())
                     .map(|m| m.kid);
-                mgr.maybe_export_traefik_acme(saved_kid.as_deref());
+                is_exported &= mgr.maybe_export_traefik_acme(saved_kid.as_deref());
+                *mgr.due_export.lock() = (!is_exported).then(|| DueExport::now(saved_kid));
             }
         }
         Ok(mgr)
@@ -501,36 +526,57 @@ impl AcmeManager {
             .unwrap_or_else(|| "letsencrypt".to_string())
     }
 
-    fn sync_traefik_acme_json_blocking(&self) {
+    /// Tells whether it succeeded, or there was nothing to do.
+    fn sync_traefik_acme_json_blocking(&self) -> bool {
         let Some(ref storage) = self.storage else {
-            return;
+            return true;
         };
         let active_acme = self.snapshot_active_acme_certs();
         if active_acme.is_empty() {
-            return;
+            return true;
         }
         let acme_json_path = storage.dir().join("acme.json");
         let refs: Vec<&StoredCert> = active_acme.iter().collect();
-        if let Err(e) = storage.sync_traefik_acme_json(&acme_json_path, &refs) {
+        let synced = storage.sync_traefik_acme_json(&acme_json_path, &refs);
+        if let Err(e) = &synced {
             warn!(
                 path = %acme_json_path.display(),
                 error = %e,
                 "failed to sync ACME certificates to Traefik acme.json"
             );
         }
+        synced.is_ok()
     }
 
-    async fn sync_and_export_traefik_acme_async(&self, account_kid: Option<String>) {
+    /// Bring `acme.json` files up to date if that is due, and set when to try it again if it fails.
+    async fn export_if_due(&self, due: &mut Option<DueExport>) {
+        let Some(DueExport { at, delay, kid }) = due else {
+            return;
+        };
+        if Instant::now() < *at {
+            return;
+        }
+        if self.sync_and_export_traefik_acme_async(kid.clone()).await {
+            *due = None;
+        } else {
+            *delay = (*delay * 2).clamp(FAILURE_BACKOFF_INITIAL, FAILURE_BACKOFF_MAX);
+            *at = Instant::now() + *delay;
+        }
+    }
+
+    /// Tells whether everything succeeded.
+    async fn sync_and_export_traefik_acme_async(&self, account_kid: Option<String>) -> bool {
         let storage = self.storage.clone();
         let export_path = self.cfg.export_traefik_acme.clone();
         if storage.is_none() && export_path.is_none() {
-            return;
+            return true;
         }
         let active_acme = self.snapshot_active_acme_certs();
         let default_res = self.default_export_resolver_name();
         let email = self.cfg.email.clone();
         let res = tokio::task::spawn_blocking(move || {
             let refs: Vec<&StoredCert> = active_acme.iter().collect();
+            let mut is_complete = true;
             let storage_acme_path = storage.as_ref().map(|st| st.dir().join("acme.json"));
             let export_same_as_storage = match (&storage_acme_path, &export_path) {
                 (Some(sp), Some(ep)) => paths_equivalent(sp, ep),
@@ -551,10 +597,11 @@ impl AcmeManager {
                                 error = %e,
                                 "failed to sync/export ACME certificates to Traefik acme.json"
                             );
+                            is_complete = false;
                         }
                     }
                 }
-                return;
+                return is_complete;
             }
             if let (Some(st), Some(ref acme_path)) = (&storage, &storage_acme_path) {
                 if !refs.is_empty() {
@@ -564,6 +611,7 @@ impl AcmeManager {
                             error = %e,
                             "failed to sync ACME certificates to Traefik acme.json"
                         );
+                        is_complete = false;
                     }
                 }
             }
@@ -585,21 +633,25 @@ impl AcmeManager {
                         error = %e,
                         "failed to export ACME certificates to Traefik acme.json"
                     );
+                    is_complete = false;
                 }
             }
+            is_complete
         })
         .await;
-        if let Err(e) = res {
+        res.unwrap_or_else(|e| {
             warn!(
                 error = %e,
                 "blocking task panicked while syncing/exporting Traefik acme.json"
             );
-        }
+            false
+        })
     }
 
-    fn maybe_export_traefik_acme(&self, account_kid: Option<&str>) {
+    /// Tells whether it succeeded, or there was nothing to do.
+    fn maybe_export_traefik_acme(&self, account_kid: Option<&str>) -> bool {
         let Some(ref export_path) = self.cfg.export_traefik_acme else {
-            return;
+            return true;
         };
         let active_acme = self.snapshot_active_acme_certs();
         if active_acme.is_empty() && export_path.exists() {
@@ -607,17 +659,18 @@ impl AcmeManager {
                 path = %export_path.display(),
                 "skipping Traefik acme.json export with zero active ACME certs to preserve existing file"
             );
-            return;
+            return true;
         }
         let default_res = self.default_export_resolver_name();
         let active_refs: Vec<&StoredCert> = active_acme.iter().collect();
-        match export_traefik_acme_json(
+        let exported = export_traefik_acme_json(
             export_path,
             &default_res,
             &self.cfg.email,
             account_kid,
             &active_refs,
-        ) {
+        );
+        match &exported {
             Ok(()) => {
                 info!(
                     path = %export_path.display(),
@@ -633,6 +686,7 @@ impl AcmeManager {
                 );
             }
         }
+        exported.is_ok()
     }
 
     pub fn set_per_host_tls_callback<F>(&self, cb: F)
@@ -646,12 +700,8 @@ impl AcmeManager {
         Arc::clone(&self.sni_resolver)
     }
 
-    pub fn tls_options_holder(&self) -> Arc<ArcSwap<TlsServerOptions>> {
-        Arc::clone(&self.live_tls_options)
-    }
-
-    pub fn tls_generation(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.tls_gen)
+    pub fn tls_generation(&self) -> Arc<ArcSwap<TlsGeneration>> {
+        Arc::clone(&self.tls_generation)
     }
 
     /// Snapshot cumulative ACME certificate order outcomes `(ok, error)`.
@@ -767,10 +817,29 @@ impl AcmeManager {
         file_tls_certs: Vec<FileTlsCertRef>,
         client_ca_files: BTreeSet<String>,
     ) {
+        storage::pass(|| {
+            self.update_desired_in_pass(
+                orders,
+                host_tls_entries,
+                tls_options,
+                file_tls_certs,
+                client_ca_files,
+            );
+        });
+    }
+
+    fn update_desired_in_pass(
+        &self,
+        orders: BTreeSet<DesiredCertOrder>,
+        host_tls_entries: Vec<PerHostTlsEntry>,
+        tls_options: Option<TlsServerOptions>,
+        file_tls_certs: Vec<FileTlsCertRef>,
+        client_ca_files: BTreeSet<String>,
+    ) {
         if !self.cfg.tls_enabled {
             return;
         }
-        let (mut tracked, loaded) = self.load_and_lock(&file_tls_certs);
+        let (mut client_cas, loaded) = self.load_and_lock(&file_tls_certs);
         let file_certs_changed = self.replace_file_certs(loaded);
         let host_tls_changed = {
             let mut guard = self.host_tls_entries.write();
@@ -801,22 +870,17 @@ impl AcmeManager {
                 false
             }
         };
-        *tracked = client_ca_files
-            .into_iter()
-            .map(|path| {
-                let loaded = tracked.get(&path).copied().flatten();
-                (path, loaded)
-            })
-            .collect();
-        let files = ClientCaFiles::default();
+        let live = self.tls_generation.load_full();
+        let files = read_client_cas(&client_cas, &live);
+        *client_cas = client_ca_files;
         if file_certs_changed
             || host_tls_changed
             || opts_changed
-            || client_cas_changed(&tracked, &files)
+            || client_cas_changed(&client_cas, &live, &files)
         {
-            self.rebuild_with(&mut tracked, &files);
+            self.rebuild_with(&client_cas, &files);
         }
-        drop(tracked);
+        drop(client_cas);
         self.wake_worker(orders_changed, file_certs_changed);
     }
 
@@ -833,14 +897,14 @@ impl AcmeManager {
     fn load_and_lock(
         &self,
         configured: &[FileTlsCertRef],
-    ) -> (MutexGuard<'_, TrackedClientCas>, Vec<LoadedCert>) {
+    ) -> (MutexGuard<'_, BTreeSet<String>>, Vec<LoadedCert>) {
         let mut revision = self.file_certs.read().revision;
         loop {
             let loaded = load_file_certs(configured);
-            let tracked = self.client_cas.lock();
+            let client_cas = self.client_cas.lock();
             let current = self.file_certs.read().revision;
             if current == revision {
-                return (tracked, loaded);
+                return (client_cas, loaded);
             }
             // Files may have been replaced and used since they were read here.
             revision = current;
@@ -861,18 +925,23 @@ impl AcmeManager {
     /// configuration reloads and of certificate files, so that a CA can be revoked while those fail.
     /// Performs blocking file I/O.
     pub fn refresh_client_cas(&self) {
-        let mut tracked = self.client_cas.lock();
-        let files = ClientCaFiles::default();
-        let cas_changed = client_cas_changed(&tracked, &files);
+        storage::pass(|| self.refresh_client_cas_in_pass());
+    }
+
+    fn refresh_client_cas_in_pass(&self) {
+        let client_cas = self.client_cas.lock();
+        let live = self.tls_generation.load_full();
+        let files = read_client_cas(&client_cas, &live);
+        let cas_changed = client_cas_changed(&client_cas, &live, &files);
         let certificate_expired = self.live_certificate_expired();
         if cas_changed || certificate_expired {
             info!(
                 cas_changed,
                 certificate_expired, "client CAs or certificates changed; rebuilding TLS state"
             );
-            self.rebuild_with(&mut tracked, &files);
+            self.rebuild_with(&client_cas, &files);
         }
-        drop(tracked);
+        drop(client_cas);
         self.wake_worker_if_due();
     }
 
@@ -894,6 +963,10 @@ impl AcmeManager {
     /// Use configured certificate files that could not be loaded before, as soon as they can be.
     /// Independent of configuration reloads. Performs blocking file I/O.
     pub fn refresh_certificates(&self) {
+        storage::pass(|| self.refresh_certificates_in_pass());
+    }
+
+    fn refresh_certificates_in_pass(&self) {
         let (configured, failing, revision) = {
             let certs = self.file_certs.read();
             let is_failing = |r: &&FileTlsCertRef| certs.failing.contains_key(&r.paths());
@@ -912,16 +985,17 @@ impl AcmeManager {
             return;
         }
         let loaded = load_file_certs(&configured);
-        let mut tracked = self.client_cas.lock();
+        let client_cas = self.client_cas.lock();
         if self.file_certs.read().revision != revision {
             // A reload has read the files meanwhile, perhaps later than this did.
             return;
         }
         let changed = self.replace_file_certs(loaded);
         if changed {
-            self.rebuild_with(&mut tracked, &ClientCaFiles::default());
+            let files = read_client_cas(&client_cas, &self.tls_generation.load());
+            self.rebuild_with(&client_cas, &files);
         }
-        drop(tracked);
+        drop(client_cas);
         self.wake_worker(false, changed);
     }
 
@@ -930,13 +1004,15 @@ impl AcmeManager {
     /// accepts none of them, the live ones are kept; if none were loaded or all have expired, the
     /// resolver becomes empty and handshakes fail. Isolates per-host TLS option failures fail-closed.
     pub fn rebuild_tls_acceptor(&self) -> Option<Arc<PerHostTlsConfig>> {
-        self.rebuild_with(&mut self.client_cas.lock(), &ClientCaFiles::default())
+        let client_cas = self.client_cas.lock();
+        let files = read_client_cas(&client_cas, &self.tls_generation.load());
+        storage::pass(|| self.rebuild_with(&client_cas, &files))
     }
 
     fn rebuild_with(
         &self,
-        tracked: &mut TrackedClientCas,
-        ca_files: &ClientCaFiles,
+        client_cas: &BTreeSet<String>,
+        ca_files: &ClientCaFiles<'_>,
     ) -> Option<Arc<PerHostTlsConfig>> {
         if !self.cfg.tls_enabled {
             return None;
@@ -1104,15 +1180,7 @@ impl AcmeManager {
                 build_rejecting_tls_acceptor(&tls_opts)
             }
         };
-        // Before the new generation is visible: TCP routes read the files themselves from then on, and
-        // a change after this point must still be noticed.
-        for (path, loaded) in tracked.iter_mut() {
-            *loaded = ca_files.digest(path);
-        }
         self.sni_resolver.store(Arc::clone(&resolver));
-        self.live_tls_options.store(Arc::new(tls_opts.clone()));
-        self.tls_gen.fetch_add(1, Ordering::Release);
-        self.tls_holder.store(Arc::new(Some(acceptor)));
 
         let per_host = if !host_tls_guard.is_empty()
             || tls_opts.default_client_auth.is_some()
@@ -1133,6 +1201,12 @@ impl AcmeManager {
         if let Some(cb) = self.on_tls_updated.read().as_ref() {
             cb(per_host.clone());
         }
+        // Last, so that handshakes with these always find the policies that belong to them.
+        self.tls_generation.store(Arc::new(TlsGeneration {
+            number: self.tls_generation.load().number + 1,
+            client_cas: ca_files.all(client_cas.iter()),
+        }));
+        self.tls_holder.store(Arc::new(Some(acceptor)));
         per_host
     }
 
@@ -1178,6 +1252,13 @@ impl AcmeManager {
             loaded.any(|c| !c.is_expired() && san_list_covers_domain(&c.sans, needed))
         };
         order.all_domains().iter().all(has_one)
+    }
+
+    /// Whether there are orders for hosts without a certificate that are not among the `known` ones.
+    fn has_new_hosts_besides(&self, known: &BTreeSet<DesiredCertOrder>) -> bool {
+        let orders = self.desired_orders.read();
+        let mut added = orders.difference(known);
+        added.any(|order| !self.has_valid_certificates(order))
     }
 
     async fn rebuild_after_issuance(self: &Arc<Self>) {
@@ -1248,6 +1329,7 @@ impl AcmeManager {
 
         let mut client: Option<AcmeClient> = None;
         let mut ignore_saved_kid = false;
+        let mut export = self.due_export.lock().take();
         let mut init_backoff: Option<(Instant, Duration)> = None;
         let mut account_reset_backoff: Option<Duration> = None;
         let mut backoff: HashMap<DesiredCertOrder, (Instant, Duration)> = HashMap::new();
@@ -1255,8 +1337,8 @@ impl AcmeManager {
         renewal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            let orders: Vec<DesiredCertOrder> =
-                self.desired_orders.read().iter().cloned().collect();
+            let orders = self.desired_orders.read().clone();
+            let known = orders.clone();
             // Certificates issued together are due one shortly after the other. Order them in one go,
             // since every round rebuilds the TLS state, but only once the first is really due.
             let (due, others): (Vec<_>, Vec<_>) = orders
@@ -1405,6 +1487,11 @@ impl AcmeManager {
                     for (turn, order, in_batch) in pending {
                         if *shutdown.borrow() {
                             return;
+                        }
+                        // Hosts that were added meanwhile come before retries and renewals, so
+                        // start over with them.
+                        if turn != OrderTurn::NewHost && self.has_new_hosts_besides(&known) {
+                            break;
                         }
                         // For example by the wildcard certificate that was issued just before.
                         if self.covered_until(&order, in_batch).is_some() {
@@ -1571,10 +1658,7 @@ impl AcmeManager {
                         if rebuild_due {
                             self.rebuild_after_issuance().await;
                         }
-                        self.sync_and_export_traefik_acme_async(Some(
-                            acme.account_kid().to_string(),
-                        ))
-                        .await;
+                        export = Some(DueExport::now(Some(acme.account_kid().to_string())));
                     } else if !account_missing {
                         account_reset_backoff = None;
                     }
@@ -1590,9 +1674,13 @@ impl AcmeManager {
                 }
             }
 
+            self.export_if_due(&mut export).await;
             let init_is_failing = had_pending && client.is_none();
             let init_retry = init_backoff.filter(|_| init_is_failing);
-            let sleep = self.sleep_time(&backoff, init_retry.map(|(retry_at, _)| retry_at));
+            let mut sleep = self.sleep_time(&backoff, init_retry.map(|(retry_at, _)| retry_at));
+            if let Some(export) = &export {
+                sleep = sleep.min(export.at.saturating_duration_since(Instant::now()));
+            }
 
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -1600,6 +1688,25 @@ impl AcmeManager {
                 _ = renewal_tick.tick() => {}
                 _ = tokio::time::sleep(sleep) => {}
             }
+        }
+    }
+}
+
+/// Certificates that have to be written to `acme.json` files.
+struct DueExport {
+    at: Instant,
+    /// How long the last try was put off.
+    delay: Duration,
+    /// The ACME account, if known.
+    kid: Option<String>,
+}
+
+impl DueExport {
+    fn now(kid: Option<String>) -> Self {
+        Self {
+            at: Instant::now(),
+            delay: Duration::ZERO,
+            kid,
         }
     }
 }
@@ -1658,7 +1765,7 @@ fn order_storage_key(order: &DesiredCertOrder) -> String {
 }
 
 fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    if let Ok(canon) = storage::canonicalize(path) {
         return canon;
     }
     let abs = if path.is_absolute() {
@@ -1736,6 +1843,162 @@ mod tests {
             actual <= expected && actual + tolerance >= expected,
             "{actual:?} instead of {expected:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn policies_are_set_before_what_belongs_to_them_is_used() {
+        let (manager, dir) = manager("order", 5 * HOUR, &[]);
+        let (holder, generation) = (Arc::clone(&manager.tls_holder), manager.tls_generation());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let see = Arc::clone(&seen);
+        let live = move || {
+            (
+                Arc::as_ptr(&holder.load_full()) as usize,
+                generation.load().number,
+            )
+        };
+        let before = live();
+        let live_then = live.clone();
+        manager.set_per_host_tls_callback(move |_| see.lock().push(live_then()));
+        manager.rebuild_tls_acceptor();
+        assert_eq!(*seen.lock(), [before]);
+        let after = live();
+        assert!(after.0 != before.0 && after.1 == before.1 + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// For example at the next issuance, weeks after the storage was gone and back.
+    #[tokio::test]
+    async fn files_that_are_read_rarely_are_read_at_once_after_an_outage() {
+        use crate::core::storage::hold;
+        let (manager, dir) = manager("rare", 5 * HOUR, &[]);
+        let stored = manager.storage.clone().unwrap();
+        let key = stored
+            .load_or_create_account_key()
+            .unwrap()
+            .jwk_thumbprint();
+        let meta = StoredAccountMeta {
+            directory_url: "https://acme.example.com".into(),
+            email: String::new(),
+            kid: "kid".into(),
+            jwk_thumbprint: key.clone(),
+        };
+        stored.save_account_meta(&meta).unwrap();
+        let acme_json = dir.join("acme.json");
+        std::fs::write(&acme_json, "{}").unwrap();
+
+        let held = hold::hold(&dir);
+        let failed = stored.load_or_create_account_key().err().unwrap();
+        assert!(failed.contains("does not answer"), "{failed}");
+        assert!(stored.load_account_meta().is_none());
+        let mut export = Some(DueExport::now(None));
+        manager.export_if_due(&mut export).await;
+        let retry = export.as_ref().expect("it is tried again");
+        assert_eq!(retry.delay, FAILURE_BACKOFF_INITIAL);
+        let exported = || std::fs::read_to_string(&acme_json).unwrap();
+        assert_eq!(exported(), "{}");
+        // Nobody reads any of them for a long time.
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while hold::blocked_threads(&dir) > 0 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let loaded = stored.load_or_create_account_key().unwrap();
+        assert_eq!(loaded.jwk_thumbprint(), key);
+        assert_eq!(stored.load_account_meta().unwrap().kid, "kid");
+        manager.export_if_due(&mut export).await;
+        assert_eq!(exported(), "{}", "not due yet");
+        export.as_mut().unwrap().at = Instant::now();
+        manager.export_if_due(&mut export).await;
+        assert!(export.is_none());
+        assert!(exported().contains("a.example.com"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_start_fails_if_stored_certificates_do_not_answer() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("axle_acme_stall_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The same host, stored with a later and imported with an earlier expiry.
+        let pem = |year| {
+            let mut params = rcgen::CertificateParams::new(vec!["a.example.com".into()]).unwrap();
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap().pem();
+            (cert, key.serialize_pem())
+        };
+        let (stored, imported) = (pem(4000), pem(3000));
+        let bundle = dir.join("certs/a.example.com.pem");
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::write(&bundle, format!("{}{}", stored.0, stored.1)).unwrap();
+        let base64 = |pem: &str| base64::engine::general_purpose::STANDARD.encode(pem);
+        let traefik = serde_json::json!({ "le": { "Certificates": [{
+            "domain": { "main": "a.example.com" },
+            "certificate": base64(&imported.0), "key": base64(&imported.1)
+        }] } });
+        std::fs::write(dir.join("acme.json"), traefik.to_string()).unwrap();
+        let (cert, key) = (dir.join("static.crt"), dir.join("static.key"));
+        std::fs::write(&cert, &imported.0).unwrap();
+        std::fs::write(&key, &imported.1).unwrap();
+
+        let start = || {
+            let config = AcmeManagerConfig {
+                tls_enabled: true,
+                enabled: true,
+                storage_dir: dir.clone(),
+                static_cert_path: Some(cert.clone()),
+                static_key_path: Some(key.clone()),
+                ..Default::default()
+            };
+            let holder = Arc::new(ArcSwap::from_pointee(None));
+            AcmeManager::new(config, Default::default(), holder)
+        };
+        let blocked = [
+            &bundle,
+            &dir.join("certs"),
+            &dir.join("acme.json"),
+            &cert,
+            &key,
+        ];
+        for path in blocked {
+            let held = crate::core::storage::hold::hold(path);
+            let error = start().err().expect("it must not go on without them");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{path:?}");
+            drop(held);
+            while crate::core::storage::hold::blocked_threads(&dir) > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // It waits for a while.
+        let held = crate::core::storage::hold::hold(&bundle);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        assert!(start().is_ok());
+        release.join().unwrap();
+        // Without anything to import, only loading reads the stored one.
+        std::fs::remove_file(dir.join("acme.json")).unwrap();
+        let held = crate::core::storage::hold::hold(&bundle);
+        assert!(start().is_err());
+        drop(held);
+        while crate::core::storage::hold::blocked_threads(&dir) > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(dir.join("acme.json"), traefik.to_string()).unwrap();
+        let manager = start().unwrap();
+        let expiries: Vec<u64> = manager
+            .certs
+            .read()
+            .values()
+            .map(|cert| cert.not_after_unix)
+            .collect();
+        assert_eq!(expiries.len(), 2);
+        assert!(expiries[0] != expiries[1], "the later one was not replaced");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

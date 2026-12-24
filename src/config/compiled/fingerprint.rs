@@ -632,7 +632,7 @@ impl FileStamps {
 
 fn file_stamp(p: &str) -> Option<FileStamp> {
     use sha2::{Digest, Sha256};
-    let meta = std::fs::metadata(p).ok()?;
+    let meta = crate::core::storage::metadata(p.as_ref()).ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -679,9 +679,14 @@ impl CustomTlsClientKey {
             tls: tls.clone(),
             proto_mode,
             file_stamps: [
-                tls.ca_file.as_deref(),
-                tls.client_cert_file.as_deref(),
-                tls.client_key_file.as_deref(),
+                tls.ca_file.as_ref(),
+                // Part of `tls` if loaded already.
+                tls.client_cert_file
+                    .as_ref()
+                    .filter(|_| tls.client_identity.is_none()),
+                tls.client_key_file
+                    .as_ref()
+                    .filter(|_| tls.client_identity.is_none()),
             ]
             .map(|path| path.and_then(|p| stamps.get(p))),
             ca_files_stamps: tls.ca_files.iter().map(|p| stamps.get(p)).collect(),

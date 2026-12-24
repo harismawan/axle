@@ -6,6 +6,7 @@
 //! L7 routing, auth, middleware, streaming passthrough, caching, and metrics pipeline.
 
 use crate::middleware::auth::ClientCertIdentity;
+use crate::net::client_auth::{AcceptedClient, ConnectionHandle};
 use crate::proxy::l7::{handle_h3_request, ip_to_header_value, GatewayState, IncomingReqBody};
 use crate::server::TlsAcceptorHolder;
 use crate::tls::{
@@ -277,6 +278,7 @@ pub async fn serve_http3_listener(
 
                 #[cfg(feature = "pangolin")]
                 let handshake_mtls_policy: u64;
+                let asks_for_certificate: bool;
                 let (quic_cfg, handshake_listener_mtls_policy) = {
                     let guard = tls_holder.load();
                     let Some(acceptor) = guard.as_ref().as_ref() else {
@@ -285,6 +287,8 @@ pub async fn serve_http3_listener(
                     };
                     let rustls_cfg = acceptor.config();
                     let policy_hash = crate::tls::listener_mtls_policy_hash_for_config(rustls_cfg);
+                    asks_for_certificate =
+                        crate::tls::client_auth_for_config(rustls_cfg).asks_for_certificate();
                     #[cfg(feature = "pangolin")]
                     {
                         handshake_mtls_policy =
@@ -365,6 +369,7 @@ pub async fn serve_http3_listener(
                     #[cfg(feature = "pangolin")]
                     handshake_mtls_policy,
                     handshake_listener_mtls_policy,
+                    asks_for_certificate,
                     serve_ops,
                     handshake_timeout,
                     header_read_timeout,
@@ -398,6 +403,7 @@ struct H3ConnConfig {
     #[cfg(feature = "pangolin")]
     handshake_mtls_policy: u64,
     handshake_listener_mtls_policy: u64,
+    asks_for_certificate: bool,
     serve_ops: bool,
     handshake_timeout: Duration,
     header_read_timeout: Duration,
@@ -416,6 +422,7 @@ async fn serve_h3_connection(
         #[cfg(feature = "pangolin")]
         handshake_mtls_policy,
         handshake_listener_mtls_policy,
+        asks_for_certificate,
         serve_ops,
         handshake_timeout,
         header_read_timeout,
@@ -466,17 +473,38 @@ async fn serve_h3_connection(
         .and_then(|hd| hd.server_name)
         .map(Arc::<str>::from);
 
-    let client_cert: Option<ClientCertIdentity> = conn
+    let client_chain: Arc<[rustls::pki_types::CertificateDer<'static>]> = conn
         .peer_identity()
-        .and_then(|id| {
-            id.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-                .ok()
-        })
-        .and_then(|certs| {
-            certs
-                .first()
-                .and_then(|der| ClientCertIdentity::from_der(der.as_ref()))
-        });
+        .and_then(|id| id.downcast::<Vec<_>>().ok())
+        .map_or_else(Default::default, |certs| (*certs).into());
+    let client_cert: Option<ClientCertIdentity> = client_chain
+        .first()
+        .and_then(|der| ClientCertIdentity::from_der(der.as_ref()));
+    let _open_connection = if asks_for_certificate {
+        // HTTP/3 only uses the default policy of the listener.
+        #[cfg(feature = "pangolin")]
+        let policy = match handshake_listener_mtls_policy {
+            0 => handshake_mtls_policy,
+            policy => policy,
+        };
+        #[cfg(not(feature = "pangolin"))]
+        let policy = handshake_listener_mtls_policy;
+        let handle = Ok(ConnectionHandle::Quic(conn.clone()));
+        let client = AcceptedClient {
+            peer: peer_addr,
+            name: None,
+            chain: client_chain,
+            policy,
+        };
+        let connections = Arc::clone(&state_holder.load().client_connections);
+        let Some(guard) = connections.add(client, handle).await else {
+            conn.close(0u32.into(), b"client certificate no longer accepted");
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
 
     let ctx = Arc::new(H3ConnCtx {
         state_holder,

@@ -1,5 +1,6 @@
 use super::*;
 use crate::proxy::l4::L4Weights;
+use crate::tls::TlsServerOptions;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -95,10 +96,11 @@ pub(super) fn compile_tcp_middlewares(
             if ifc.amount == 0 {
                 out.push(reject(mw_ref, "inFlightConn", "amount is 0"));
             } else {
-                let key = (mw_scope.tag().to_string(), mw_name);
+                let kept = &reg.kept.tcp_in_flight;
+                let counts = kept.take_over(mw_scope, &mw_name, Default::default(), |_, _| true);
                 let limiter = inflight_cache
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(TcpInFlightLimiter::new(ifc.amount)));
+                    .entry((mw_scope.tag().to_string(), mw_name))
+                    .or_insert_with(|| Arc::new(TcpInFlightLimiter::new(ifc.amount, counts)));
                 out.push(CompiledTcpMiddleware::InFlightConn(Arc::clone(limiter)));
             }
         }
@@ -115,11 +117,13 @@ fn resolve_tcp_route_tls(
     owner: ProviderScope,
     reg: &ScopedRegistry<'_>,
     router_name: &str,
-) -> (TcpRouteTlsAuth, Option<Arc<crate::tls::TlsServerOptions>>) {
+    default_options: &Arc<TlsServerOptions>,
+) -> (TcpRouteTlsAuth, Arc<TlsServerOptions>) {
+    let default = || (TcpRouteTlsAuth::InheritDefault, Arc::clone(default_options));
     let trimmed = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
     match trimmed {
-        None => (TcpRouteTlsAuth::InheritDefault, None),
-        Some(raw) if raw.eq_ignore_ascii_case("default") => (TcpRouteTlsAuth::InheritDefault, None),
+        None => default(),
+        Some(raw) if raw.eq_ignore_ascii_case("default") => default(),
         Some(raw) => {
             let Some((opt, opt_scope)) = reg.resolve_tls_option(raw, owner) else {
                 warn!(
@@ -128,13 +132,10 @@ fn resolve_tcp_route_tls(
                     provider = owner.tag(),
                     "TCP router references unknown tls.options; failing closed"
                 );
-                return (TcpRouteTlsAuth::FailClosed, None);
+                return (TcpRouteTlsAuth::FailClosed, Arc::default());
             };
             let compiled = shared_tls_option(opt, opt_scope, raw, reg);
-            (
-                compiled.tcp_auth.clone(),
-                Some(Arc::clone(&compiled.options)),
-            )
+            (compiled.tcp_auth.clone(), Arc::clone(&compiled.options))
         }
     }
 }
@@ -569,6 +570,7 @@ pub(super) fn compile_tcp_upstream_transport(
     t_scope: ProviderScope,
     servers_use_tls: bool,
     opts: &TranslatorOptions,
+    identities: &ClientIdentities,
 ) -> CompiledTcpTransport {
     use sha2::{Digest as _, Sha256};
     if !t.extra.is_empty() {
@@ -665,7 +667,7 @@ pub(super) fn compile_tcp_upstream_transport(
                 ca_files.push(entry.to_string());
             }
         }
-        let (client_cert_file, client_key_file) = match tcfg.certificates.first() {
+        let client_identity = match tcfg.certificates.first() {
             Some(_) if t_scope == ProviderScope::Http => {
                 return Err(
                     "remote @http serversTransport.tls.certificates is disallowed"
@@ -678,16 +680,14 @@ pub(super) fn compile_tcp_upstream_transport(
                 let are_paths = [cf, kf]
                     .iter()
                     .all(|p| !p.is_empty() && !p.contains("-----BEGIN"));
-                let (cert_pem, key_pem) = super::services::read_transport_client_cert_pair(cf, kf)
-                    .map_err(|message| TcpTransportError {
-                        message,
-                        local_files: are_paths,
-                    })?;
-                fp.update(&cert_pem);
-                fp.update(&*key_pem);
-                (Some(cf.to_string()), Some(kf.to_string()))
+                let identity = identities.load(cf, kf).map_err(|e| TcpTransportError {
+                    message: e.message().to_string(),
+                    local_files: are_paths,
+                })?;
+                fp.update(identity.digest());
+                Some(identity)
             }
-            None => (None, None),
+            None => None,
         };
         let server_name = match tcfg
             .server_name
@@ -706,19 +706,17 @@ pub(super) fn compile_tcp_upstream_transport(
             None => None,
         };
         let has_custom_cas = !ca_files.is_empty() || !ca_pems.is_empty();
-        let uses_files = !ca_files.is_empty() || client_cert_file.is_some();
+        let uses_files = !ca_files.is_empty() || client_identity.is_some();
         let insecure = tcfg
             .insecure_skip_verify
             .unwrap_or(!has_custom_cas && opts.insecure_skip_verify);
         fp.update(format!("tls|{server_name:?}|{insecure}").as_bytes());
         let client_cfg = crate::proxy::l7::client::build_custom_tls_config(&BackendTlsConfig {
-            ca_file: None,
             ca_files,
             ca_pems: ca_pems.into(),
-            client_cert_file,
-            client_key_file,
-            server_name: None,
+            client_identity,
             insecure_skip_verify: insecure,
+            ..Default::default()
         })
         .map_err(|e| TcpTransportError {
             message: e.to_string(),
@@ -765,14 +763,14 @@ fn warn_unbound_entrypoints(protocol: &str, router_name: &str, unbound: &BTreeSe
 }
 
 pub(super) fn translate_l4_state(
-    file_cfg: &TraefikDynamicConfig,
-    http_cfg: &TraefikDynamicConfig,
     reg: &ScopedRegistry<'_>,
     opts: &TranslatorOptions,
+    default_tls_options: &Arc<TlsServerOptions>,
     cert_orders: &mut BTreeSet<DesiredCertOrder>,
     tcp_router_errors: &mut HashMap<String, Vec<String>>,
     udp_router_errors: &mut HashMap<String, Vec<String>>,
 ) -> (L4DesiredState, Vec<TcpRoute>) {
+    let (file_cfg, http_cfg) = (reg.file, reg.http);
     let mut state = L4DesiredState::default();
     let mut tcp_routes_by_port: BTreeMap<u16, Vec<TcpRoute>> = BTreeMap::new();
     let mut https_passthrough_routes: Vec<TcpRoute> = Vec::new();
@@ -906,14 +904,26 @@ pub(super) fn translate_l4_state(
                         transport_cache
                             .entry(key)
                             .or_insert_with(|| {
-                                compile_tcp_upstream_transport(t, t_scope, resolved.tls, opts)
+                                compile_tcp_upstream_transport(
+                                    t,
+                                    t_scope,
+                                    resolved.tls,
+                                    opts,
+                                    &reg.kept.identities,
+                                )
                             })
                             .clone()
                     }
                     None if resolved.tls => default_tls_transport
                         .get_or_init(|| {
                             let settings = TraefikTcpServersTransport::default();
-                            compile_tcp_upstream_transport(&settings, svc_scope, true, opts)
+                            compile_tcp_upstream_transport(
+                                &settings,
+                                svc_scope,
+                                true,
+                                opts,
+                                &reg.kept.identities,
+                            )
                         })
                         .clone(),
                     None => Ok(None),
@@ -952,9 +962,10 @@ pub(super) fn translate_l4_state(
                         scope,
                         reg,
                         router_name,
+                        default_tls_options,
                     )
                 } else {
-                    (TcpRouteTlsAuth::InheritDefault, None)
+                    (TcpRouteTlsAuth::InheritDefault, Arc::default())
                 };
                 if matches!(tls_auth, TcpRouteTlsAuth::FailClosed) {
                     tcp_router_errors
@@ -1069,7 +1080,7 @@ pub(super) fn translate_l4_state(
                                 transport: transport.clone(),
                                 weights: resolved.weights.clone(),
                             })
-                            .with_tls_options(tcp_tls_opts.clone())
+                            .with_tls_options(Arc::clone(&tcp_tls_opts))
                             .with_default_client_cas(Arc::clone(
                                 &reg.shared.default_tcp_client_cas,
                             )),

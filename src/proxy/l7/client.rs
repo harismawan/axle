@@ -556,6 +556,9 @@ pub(crate) fn build_custom_tls_config(
         rustls::ClientConfig::builder().with_webpki_roots()
     };
 
+    if let Some(identity) = &tls.client_identity {
+        return Ok(wants_auth.with_client_cert_resolver(Arc::clone(identity) as _));
+    }
     match (&tls.client_cert_file, &tls.client_key_file) {
         (Some(cert_path), Some(key_path)) => {
             let cert_bytes = crate::tls::read_bounded_tls_file(

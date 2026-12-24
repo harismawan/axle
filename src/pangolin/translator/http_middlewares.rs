@@ -1,5 +1,6 @@
 use super::services::build_backend_for_service;
 use super::*;
+use crate::core::storage::Reads;
 use crate::middleware::traefik_http::grpc_web::GrpcWebCors;
 
 #[derive(Default)]
@@ -1331,11 +1332,17 @@ pub(super) fn is_forbidden_pangolin_header(lower: &str) -> bool {
 
 pub(super) fn precompile_in_flights(
     http: &TraefikHttpConfig,
+    scope: ProviderScope,
+    kept: &KeptState,
 ) -> HashMap<String, Result<Arc<CompiledInFlightReq>, String>> {
     let mut map = HashMap::new();
     for (name, mw) in &http.middlewares {
         if let Some(ifr) = &mw.in_flight_req {
-            match CompiledInFlightReq::compile(ifr) {
+            let counts = |new| {
+                let same = InFlightCounts::has_same_keys;
+                kept.http_in_flight.take_over(scope, name, new, same)
+            };
+            match CompiledInFlightReq::compile(ifr, counts) {
                 Ok(compiled) => {
                     map.insert(name.clone(), Ok(Arc::new(compiled)));
                 }
@@ -1590,23 +1597,41 @@ pub(super) fn precompile_badgers(
     map
 }
 
+/// A plugin middleware compiled in advance, whether or not a router uses it.
+pub(super) struct PrecompiledPlugin<T> {
+    pub(super) result: Result<Option<Arc<T>>, String>,
+    /// The files read for it, which matter only if a router uses it.
+    pub(super) reads: Reads,
+}
+
+fn precompile_plugins<T>(
+    http: &TraefikHttpConfig,
+    compile: impl Fn(&String, &TraefikHttpMiddleware) -> Option<Result<Option<Arc<T>>, String>>,
+) -> HashMap<String, PrecompiledPlugin<T>> {
+    let plugins = http.middlewares.iter().filter_map(|(name, mw)| {
+        let (result, reads) = crate::core::storage::observe(|| compile(name, mw));
+        let plugin = PrecompiledPlugin {
+            result: result?,
+            reads,
+        };
+        Some((name.clone(), plugin))
+    });
+    plugins.collect()
+}
+
 pub(super) fn precompile_crowdsecs(
     http: &TraefikHttpConfig,
     scope: ProviderScope,
     server_cfg: &crate::config::ServerConfig,
     prev_crowdsecs: Option<&CrowdSecStateCache>,
-) -> HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>> {
-    let mut map = HashMap::new();
-    for (name, mw) in &http.middlewares {
-        let Some(cfg_res) = mw.plugin.as_ref().and_then(|p| p.extract_crowdsec()) else {
-            continue;
-        };
+) -> HashMap<String, PrecompiledPlugin<CompiledCrowdSec>> {
+    precompile_plugins(http, |name, mw| {
+        let cfg_res = mw.plugin.as_ref().and_then(|p| p.extract_crowdsec())?;
         let cfg = match cfg_res {
             Ok(c) => c,
             Err(e) => {
                 warn!(middleware = %name, error = %e, "failed to parse CrowdSec plugin config; referencing routes will fail closed");
-                map.insert(name.clone(), Err(e));
-                continue;
+                return Some(Err(e));
             }
         };
         // Never allow remotely polled `@http` config to specify arbitrary local filesystem paths
@@ -1635,71 +1660,57 @@ pub(super) fn precompile_crowdsecs(
                     "{field} is disallowed in remote @http config (configure in local @file only)"
                 );
                 warn!(middleware = %name, field, error = %err, "rejecting disallowed remote CrowdSec setting; failing closed");
-                map.insert(name.clone(), Err(err));
-                continue;
+                return Some(Err(err));
             }
         }
         if let Some(prev_cs) = prev_crowdsecs
             .and_then(|cache| cache.get(&(scope.tag().to_string(), name.clone())))
             .filter(|existing| existing.matches_config(&cfg))
         {
-            map.insert(name.clone(), Ok(Some(Arc::clone(prev_cs))));
-            continue;
+            return Some(Ok(Some(Arc::clone(prev_cs))));
         }
         match CompiledCrowdSec::compile_with_server_cfg(&cfg, server_cfg) {
-            Ok(compiled) => {
-                map.insert(name.clone(), Ok(compiled.map(Arc::new)));
-            }
+            Ok(compiled) => Some(Ok(compiled.map(Arc::new))),
             Err(e) => {
                 warn!(middleware = %name, error = %e, "failed to compile CrowdSec middleware; referencing routes will fail closed");
-                map.insert(name.clone(), Err(e));
+                Some(Err(e))
             }
         }
-    }
-    map
+    })
 }
 
 pub(super) fn precompile_geoblocks(
     http: &TraefikHttpConfig,
     scope: ProviderScope,
     prev_geoblocks: Option<&GeoBlockStateCache>,
-) -> HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>> {
-    let mut map = HashMap::new();
-    for (name, mw) in &http.middlewares {
-        let Some(cfg_res) = mw.plugin.as_ref().and_then(|p| p.extract_geoblock()) else {
-            continue;
-        };
+) -> HashMap<String, PrecompiledPlugin<CompiledGeoBlock>> {
+    precompile_plugins(http, |name, mw| {
+        let cfg_res = mw.plugin.as_ref().and_then(|p| p.extract_geoblock())?;
         let cfg = match cfg_res {
             Ok(c) => c,
             Err(e) => {
                 warn!(middleware = %name, error = %e, "failed to parse GeoBlock plugin config; referencing routes will fail closed");
-                map.insert(name.clone(), Err(e));
-                continue;
+                return Some(Err(e));
             }
         };
         // Never allow remotely polled `@http` config to read arbitrary local filesystem paths.
         if scope == ProviderScope::Http && !cfg.database_file_path.trim().is_empty() {
             let err = "geoblock databaseFilePath is disallowed in remote @http config (configure in local @file only)".to_string();
             warn!(middleware = %name, error = %err, "rejecting remote geoblock databaseFilePath; failing closed");
-            map.insert(name.clone(), Err(err));
-            continue;
+            return Some(Err(err));
         }
         if let Some(prev_gb) = prev_geoblocks
             .and_then(|cache| cache.get(&(scope.tag().to_string(), name.clone())))
             .filter(|existing| existing.matches_config(&cfg))
         {
-            map.insert(name.clone(), Ok(Some(Arc::clone(prev_gb))));
-            continue;
+            return Some(Ok(Some(Arc::clone(prev_gb))));
         }
         match CompiledGeoBlock::compile(&cfg) {
-            Ok(compiled) => {
-                map.insert(name.clone(), Ok(compiled.map(Arc::new)));
-            }
+            Ok(compiled) => Some(Ok(compiled.map(Arc::new))),
             Err(e) => {
                 warn!(middleware = %name, error = %e, "failed to compile GeoBlock middleware; referencing routes will fail closed");
-                map.insert(name.clone(), Err(e));
+                Some(Err(e))
             }
         }
-    }
-    map
+    })
 }

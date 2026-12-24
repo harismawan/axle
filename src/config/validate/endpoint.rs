@@ -537,7 +537,7 @@ fn validate_static_files(
         ));
     } else {
         let p = std::path::Path::new(&sf.root);
-        match std::fs::metadata(p) {
+        match crate::core::storage::metadata(p) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
                 errors.push(format!("{sf_prefix}.root '{}' is not a directory", sf.root));

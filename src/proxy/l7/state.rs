@@ -8,6 +8,7 @@ use crate::metrics::Metrics;
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
 };
+use crate::net::client_auth::ClientConnections;
 use crate::router::Router;
 use http::header::HeaderValue;
 use std::sync::Arc;
@@ -57,6 +58,8 @@ pub struct GatewayState {
     pub(crate) fast_pool: FastPoolHandle,
     pub(crate) fast_http2_pool: FastHttp2PoolHandle,
     pub metrics: Arc<Metrics>,
+    /// Connections whose handshake asked for a client certificate.
+    pub(crate) client_connections: Arc<ClientConnections>,
     pub cluster: Option<Arc<ClusterHandle>>,
     pub(super) mirror_semaphore: Arc<tokio::sync::Semaphore>,
     pool_fingerprint: PoolConfigFingerprint,
@@ -412,6 +415,9 @@ impl GatewayState {
             fast_pool,
             fast_http2_pool,
             metrics,
+            client_connections: prev
+                .map(|prev| Arc::clone(&prev.client_connections))
+                .unwrap_or_default(),
             cluster,
             mirror_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_MIRROR_REQUESTS)),
             pool_fingerprint,

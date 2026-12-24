@@ -1802,7 +1802,8 @@ fn http_service_fan_out_is_bounded() {
 #[test]
 fn resolution_budget_charges_overruns_and_separates_providers() {
     let (file, http) = Default::default();
-    let reg = ScopedRegistry::new(&file, &http, &test_opts(), None, None);
+    let kept = KeptState::default();
+    let reg = ScopedRegistry::new(&file, &http, &test_opts(), None, None, &kept);
     let remote = || reg.service_budget(ProviderScope::Http);
     let first = remote();
     assert!(first.charge(65_000, 0));
@@ -1993,7 +1994,8 @@ fn middleware_chain_fan_out_is_bounded() {
     let cfg: TraefikDynamicConfig =
         serde_json::from_value(json!({"http": {"middlewares": mws}})).unwrap();
     let empty = TraefikDynamicConfig::default();
-    let reg = ScopedRegistry::new(&empty, &cfg, &test_opts(), None, None);
+    let kept = KeptState::default();
+    let reg = ScopedRegistry::new(&empty, &cfg, &test_opts(), None, None, &kept);
     let started = std::time::Instant::now();
     let flatten = |name: &str| reg.flatten_middlewares(&[name.into()], ProviderScope::Http, 0);
     assert_eq!(flatten("m1").0.len(), 50);

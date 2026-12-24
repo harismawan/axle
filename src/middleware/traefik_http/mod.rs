@@ -139,7 +139,7 @@ pub(crate) fn parse_canonical_ip_net(raw: &str) -> Result<IpNet, String> {
 }
 
 /// Compiled Traefik `ipStrategy` (`depth` or `excludedIPs`, or default peer/client IP).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledIpStrategy {
     Default,
     Depth(usize),

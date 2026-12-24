@@ -19,6 +19,7 @@
 
 use crate::config::compiled::normalize_k8s_prefix;
 use crate::config::{ConfigError, PathType, StaticFilesConfig};
+use crate::core::storage;
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression, Encoding};
 use crate::proxy::l7::byte_range::{
     build_range_not_satisfiable_response, format_content_range, if_range_matches_fp,
@@ -473,13 +474,13 @@ impl CompiledStaticFiles {
         endpoint_path: &str,
         path_type: PathType,
     ) -> Result<Self, ConfigError> {
-        let canonical_root = fs::canonicalize(&cfg.root).map_err(|e| {
+        let canonical_root = storage::canonicalize(cfg.root.as_ref()).map_err(|e| {
             ConfigError::Compile(format!(
                 "static_files.root '{}' could not be resolved: {e}",
                 cfg.root
             ))
         })?;
-        if !canonical_root.is_dir() {
+        if !storage::metadata(&canonical_root).is_ok_and(|meta| meta.is_dir()) {
             return Err(ConfigError::Compile(format!(
                 "static_files.root '{}' is not a directory",
                 cfg.root

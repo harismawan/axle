@@ -1,3 +1,8 @@
+#[cfg(feature = "pangolin")]
+use crate::net::client_auth::{
+    AcceptedClient, ClientAuthPolicy, ClientConnections, ClientSocket, ConnectionGuard,
+    ConnectionHandle,
+};
 use crate::proxy::l4::proxy_protocol::{encode_proxy_header, ProxyProtocolOutVersion};
 use crate::proxy::l4::L4Weights;
 use crate::util::IpSet;
@@ -161,26 +166,33 @@ pub struct L4RuntimeContext {
     #[cfg(feature = "pangolin")]
     pub tcp_cert_resolver: Option<Arc<ArcSwap<crate::tls::SniCertResolver>>>,
     #[cfg(feature = "pangolin")]
-    pub tls_options: Option<Arc<ArcSwap<crate::tls::TlsServerOptions>>>,
-    #[cfg(feature = "pangolin")]
-    pub tls_gen: Option<Arc<AtomicU64>>,
+    pub tls_generation: Option<Arc<ArcSwap<crate::tls::TlsGeneration>>>,
     #[cfg(feature = "pangolin")]
     pub access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
     pub tcp_drain_timeout_ms: Option<Arc<AtomicU64>>,
+    /// Tunnels whose TLS handshake asked for a client certificate.
+    #[cfg(feature = "pangolin")]
+    pub(crate) client_connections: Arc<ClientConnections>,
 }
 
 impl L4RuntimeContext {
+    #[cfg(feature = "pangolin")]
+    pub(crate) fn tls_generation(&self) -> Arc<crate::tls::TlsGeneration> {
+        let live = self.tls_generation.as_ref();
+        live.map(|live| live.load_full()).unwrap_or_default()
+    }
+
     pub fn with_metrics(metrics: Arc<crate::metrics::Metrics>) -> Self {
         Self {
             metrics: Some(metrics),
             tcp_drain_timeout_ms: None,
             #[cfg(feature = "pangolin")]
+            client_connections: Default::default(),
+            #[cfg(feature = "pangolin")]
             tcp_cert_resolver: None,
             #[cfg(feature = "pangolin")]
-            tls_options: None,
-            #[cfg(feature = "pangolin")]
-            tls_gen: None,
+            tls_generation: None,
             #[cfg(feature = "pangolin")]
             access_log: None,
         }
@@ -243,22 +255,27 @@ pub enum TcpTlsMode {
     Terminate,
 }
 
-/// Bounded per-client-IP concurrent TCP connection limiter with RAII release on drop.
+/// Open connections by client IP.
+#[derive(Debug, Default)]
+pub struct TcpInFlightCounts(Mutex<HashMap<IpAddr, usize>>);
+
+/// Bounded per-client-IP concurrent TCP connection limiter with RAII release on drop. The counts are
+/// shared with the limiters that other generations of the configuration built for the same middleware.
 #[derive(Debug)]
 pub struct TcpInFlightLimiter {
     max_per_ip: usize,
-    counts: Mutex<HashMap<IpAddr, usize>>,
+    counts: Arc<TcpInFlightCounts>,
 }
 
 /// RAII guard decrementing an IP's active connection count when the TCP tunnel finishes.
 pub struct TcpInFlightGuard {
-    limiter: Arc<TcpInFlightLimiter>,
+    counts: Arc<TcpInFlightCounts>,
     ip: IpAddr,
 }
 
 impl Drop for TcpInFlightGuard {
     fn drop(&mut self) {
-        let mut map = self.limiter.counts.lock();
+        let mut map = self.counts.0.lock();
         if let Some(c) = map.get_mut(&self.ip) {
             *c = c.saturating_sub(1);
             if *c == 0 {
@@ -269,24 +286,20 @@ impl Drop for TcpInFlightGuard {
 }
 
 impl TcpInFlightLimiter {
-    pub fn new(max_per_ip: usize) -> Self {
-        Self {
-            max_per_ip,
-            counts: Mutex::new(HashMap::new()),
-        }
+    pub fn new(max_per_ip: usize, counts: Arc<TcpInFlightCounts>) -> Self {
+        Self { max_per_ip, counts }
     }
 
-    #[inline]
-    pub fn max_per_ip(&self) -> usize {
-        self.max_per_ip
+    fn is_same(&self, other: &Self) -> bool {
+        self.max_per_ip == other.max_per_ip && Arc::ptr_eq(&self.counts, &other.counts)
     }
 
-    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<TcpInFlightGuard> {
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<TcpInFlightGuard> {
         if self.max_per_ip == 0 {
             return None;
         }
         let canonical = ip.to_canonical();
-        let mut map = self.counts.lock();
+        let mut map = self.counts.0.lock();
         let cur = map.get(&canonical).copied().unwrap_or(0);
         if cur >= self.max_per_ip {
             return None;
@@ -296,7 +309,7 @@ impl TcpInFlightLimiter {
         }
         map.insert(canonical, cur + 1);
         Some(TcpInFlightGuard {
-            limiter: Arc::clone(self),
+            counts: Arc::clone(&self.counts),
             ip: canonical,
         })
     }
@@ -317,7 +330,7 @@ impl PartialEq for CompiledTcpMiddleware {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::IpAllowList(a), Self::IpAllowList(b)) => a == b,
-            (Self::InFlightConn(a), Self::InFlightConn(b)) => a.max_per_ip() == b.max_per_ip(),
+            (Self::InFlightConn(a), Self::InFlightConn(b)) => a.is_same(b),
             (Self::RejectAll, Self::RejectAll) => true,
             _ => false,
         }
@@ -489,7 +502,7 @@ pub struct TcpRoute {
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
-    pub tls_options: Option<Arc<crate::tls::TlsServerOptions>>,
+    pub tls_options: Arc<crate::tls::TlsServerOptions>,
     pub middlewares: Arc<[CompiledTcpMiddleware]>,
     pub transport: Option<Arc<TcpUpstreamTransport>>,
     pub weights: Option<Arc<L4Weights>>,
@@ -504,9 +517,7 @@ pub struct TcpRoute {
 struct CachedTlsAcceptor {
     tls_gen: u64,
     acceptor: tokio_rustls::TlsAcceptor,
-    /// Set when a client CA file could not be loaded: the acceptor rejects every handshake and is
-    /// replaced after this time.
-    retry_at: Option<Instant>,
+    client_auth: ClientAuthPolicy,
 }
 
 #[cfg(feature = "pangolin")]
@@ -547,6 +558,26 @@ pub struct TcpRouteSpec {
 
 #[cfg(feature = "pangolin")]
 impl TcpRoute {
+    /// The hash of [`Self::client_auth_policy`], or `None` if the CAs have to be parsed first.
+    pub(crate) fn client_auth_hash(&self, tls: &crate::tls::TlsGeneration) -> Option<u64> {
+        crate::tls::tcp_client_auth_hash(
+            &self.tls_auth,
+            &self.tls_options,
+            &self.default_client_cas,
+            tls,
+        )
+    }
+
+    /// What this route wants from client certificates.
+    pub(crate) fn client_auth_policy(&self, tls: &crate::tls::TlsGeneration) -> ClientAuthPolicy {
+        crate::tls::tcp_client_auth_policy(
+            &self.tls_auth,
+            &self.tls_options,
+            &self.default_client_cas,
+            tls,
+        )
+    }
+
     pub fn new(spec: TcpRouteSpec) -> Self {
         Self {
             router_name: spec.router_name,
@@ -558,7 +589,7 @@ impl TcpRoute {
             sticky_ip: spec.sticky_ip,
             tls_mode: spec.tls_mode,
             tls_auth: spec.tls_auth,
-            tls_options: None,
+            tls_options: Arc::default(),
             middlewares: spec.middlewares,
             transport: spec.transport,
             weights: spec.weights,
@@ -569,7 +600,7 @@ impl TcpRoute {
         }
     }
 
-    pub fn with_tls_options(mut self, opts: Option<Arc<crate::tls::TlsServerOptions>>) -> Self {
+    pub fn with_tls_options(mut self, opts: Arc<crate::tls::TlsServerOptions>) -> Self {
         self.tls_options = opts;
         self
     }
@@ -649,7 +680,7 @@ impl TcpRoute {
             && *sticky_ip == other.sticky_ip
             && *tls_mode == other.tls_mode
             && tls_auth.same_policy(&other.tls_auth, shared)
-            && shared.eq_option(tls_options, &other.tls_options)
+            && shared.eq(tls_options, &other.tls_options)
             && shared.eq_with(middlewares, &other.middlewares, same_tcp_middlewares)
             && shared.eq_option(transport, &other.transport)
             && shared.eq_option(weights, &other.weights)
@@ -1096,9 +1127,9 @@ async fn terminate_tcp_tls<S>(
     route: &TcpRoute,
     runtime: &L4RuntimeContext,
     conn_shutdown: &mut watch::Receiver<bool>,
-) -> Option<tokio_rustls::server::TlsStream<S>>
+) -> Option<(tokio_rustls::server::TlsStream<S>, Option<ConnectionGuard>)>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + ClientSocket + Unpin,
 {
     let Some(resolver_swap) = runtime.tcp_cert_resolver.as_ref() else {
         warn!(
@@ -1108,35 +1139,25 @@ where
         );
         return None;
     };
-    let cur_gen = runtime
-        .tls_gen
-        .as_ref()
-        .map(|g| g.load(Ordering::Acquire))
-        .unwrap_or(0);
+    let generation = runtime.tls_generation();
 
     let cached = {
         let guard = route.tls_acceptor_cache.lock();
         guard
             .as_ref()
-            .filter(|c| c.tls_gen == cur_gen && c.retry_at.is_none_or(|t| Instant::now() < t))
-            .map(|c| c.acceptor.clone())
+            .filter(|c| c.tls_gen >= generation.number)
+            .map(|c| (c.acceptor.clone(), c.client_auth.clone()))
     };
 
-    let tls = match cached {
-        Some(acc) => acc,
+    let (tls, (policy, client_auth)) = match cached {
+        Some(cached) => cached,
         None => {
             let resolver_clone = Arc::clone(resolver_swap);
             let auth_clone = route.tls_auth.clone();
-            let effective_opts = match &route.tls_options {
-                Some(route_opts) => Arc::clone(route_opts),
-                None => runtime
-                    .tls_options
-                    .as_ref()
-                    .map(|o| o.load_full())
-                    .unwrap_or_default(),
-            };
+            let effective_opts = Arc::clone(&route.tls_options);
             let default_cas = Arc::clone(&route.default_client_cas);
-            let (built, retry_at) = tokio::select! {
+            let tls_gen = generation.number;
+            let (built, client_auth) = tokio::select! {
                 _ = conn_shutdown.changed() => return None,
                 res = tokio::task::spawn_blocking(move || {
                     let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
@@ -1150,7 +1171,7 @@ where
                         &auth_clone,
                         &effective_opts,
                         &default_cas,
-                        cur_gen,
+                        &generation,
                     )
                 }) => match res {
                     Ok(built) => built,
@@ -1166,20 +1187,18 @@ where
                 }
             };
             let mut guard = route.tls_acceptor_cache.lock();
-            if guard.as_ref().is_none_or(|c| {
-                c.tls_gen < cur_gen || (c.tls_gen == cur_gen && c.retry_at.is_some())
-            }) {
+            if guard.as_ref().is_none_or(|c| c.tls_gen < tls_gen) {
                 *guard = Some(CachedTlsAcceptor {
-                    tls_gen: cur_gen,
+                    tls_gen,
                     acceptor: built.clone(),
-                    retry_at,
+                    client_auth: client_auth.clone(),
                 });
             }
-            built
+            (built, client_auth)
         }
     };
 
-    tokio::select! {
+    let stream = tokio::select! {
         _ = conn_shutdown.changed() => None,
         res = tokio::time::timeout(TCP_TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)) => match res {
             Ok(Ok(s)) => {
@@ -1203,7 +1222,20 @@ where
                 None
             }
         }
+    }?;
+    if !client_auth.asks_for_certificate() {
+        return Some((stream, None));
     }
+    let handle = ConnectionHandle::tcp(stream.get_ref().0.client_socket());
+    let chain = stream.get_ref().1.peer_certificates();
+    let client = AcceptedClient {
+        peer: peer_addr,
+        name: Some(route.router_name.as_str().into()),
+        chain: chain.unwrap_or_default().into(),
+        policy,
+    };
+    let guard = runtime.client_connections.add(client, handle).await?;
+    Some((stream, Some(guard)))
 }
 
 /// Borrowed connection metadata for `serve_matched_passthrough_stream`.
@@ -1432,7 +1464,7 @@ async fn serve_multi_router_tcp_conn(
             bytes::BytesMut::from(peeked_bytes.as_slice()),
             inbound,
         );
-        let Some(tls_stream) =
+        let Some((tls_stream, _open_connection)) =
             terminate_tcp_tls(prefixed, peer_addr, route, &runtime, &mut conn_shutdown).await
         else {
             if let Some(ref m) = runtime.metrics {
@@ -1999,8 +2031,11 @@ mod tests {
                 fingerprint: fingerprint.into(),
             }))
         };
-        let limit =
-            |amount| CompiledTcpMiddleware::InFlightConn(Arc::new(TcpInFlightLimiter::new(amount)));
+        let counts = Arc::<TcpInFlightCounts>::default();
+        let limit = |amount| {
+            let limiter = TcpInFlightLimiter::new(amount, Arc::clone(&counts));
+            CompiledTcpMiddleware::InFlightConn(Arc::new(limiter))
+        };
         // Built anew each time, so that equal values are not one allocation.
         let route = || {
             TcpRoute::new(TcpRouteSpec {
@@ -2017,7 +2052,7 @@ mod tests {
                 transport: transport("a"),
                 weights: weights(1),
             })
-            .with_tls_options(Some(Arc::default()))
+            .with_tls_options(Arc::default())
         };
         let mut changed: Vec<(&str, TcpRoute)> = Vec::new();
         let mut with = |field, change: &dyn Fn(&mut TcpRoute)| {
@@ -2041,12 +2076,11 @@ mod tests {
             r.tls_auth = TcpRouteTlsAuth::FailClosed
         });
         with("tls_options", &|r| {
-            r.tls_options = Some(Arc::new(TlsServerOptions {
+            r.tls_options = Arc::new(TlsServerOptions {
                 min_tls13: true,
                 ..Default::default()
-            }))
+            })
         });
-        with("no tls_options", &|r| r.tls_options = None);
         with("middlewares", &|r| {
             r.middlewares = [allow("10.0.0.0/9"), limit(1)].into()
         });
@@ -2105,8 +2139,7 @@ mod tests {
         use rustls::pki_types::pem::PemObject;
         let identity = rcgen::generate_simple_self_signed(vec!["db.example.com".into()]).unwrap();
         let (cert_pem, key_pem) = (identity.cert.pem(), identity.signing_key.serialize_pem());
-        let path = std::env::temp_dir().join(format!("axle_tcp_ca_{}.pem", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        const CA_FILE: &str = "/pki/ca.pem";
         let route = TcpRoute::new(TcpRouteSpec {
             router_name: "r".into(),
             entrypoint: "tcp-1".into(),
@@ -2119,7 +2152,7 @@ mod tests {
             sticky_ip: false,
             tls_mode: TcpTlsMode::Terminate,
             tls_auth: crate::tls::TcpRouteTlsAuth::ClientAuth {
-                ca_entries: Arc::new([path.to_str().unwrap().to_string()]),
+                ca_entries: Arc::new([CA_FILE.to_string()]),
                 require: true,
                 verifier: Arc::default(),
             },
@@ -2127,7 +2160,7 @@ mod tests {
             transport: None,
             weights: None,
         })
-        .with_tls_options(Some(Arc::default()));
+        .with_tls_options(Arc::default());
         let resolver = crate::tls::SniCertResolver::from_pem_entries(&[crate::tls::PemCertEntry {
             hosts: vec!["db.example.com".into()],
             cert_pem: cert_pem.clone().into_bytes(),
@@ -2137,6 +2170,7 @@ mod tests {
         .unwrap();
         let runtime = L4RuntimeContext {
             tcp_cert_resolver: Some(Arc::new(ArcSwap::from_pointee(resolver))),
+            tls_generation: Some(Arc::default()),
             ..Default::default()
         };
         let client_cfg = rustls::ClientConfig::builder()
@@ -2151,7 +2185,10 @@ mod tests {
             .unwrap();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
         let accepts = || async {
-            let (client, server) = tokio::io::duplex(64 * 1024);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let connect = TcpStream::connect(listener.local_addr().unwrap());
+            let (client, accepted) = tokio::join!(connect, listener.accept());
+            let (client, server) = (client.unwrap(), accepted.unwrap().0);
             let (_stop_tx, mut stop_rx) = watch::channel(false);
             let name = rustls::pki_types::ServerName::try_from("db.example.com").unwrap();
             let (_client, accepted) = tokio::join!(
@@ -2166,20 +2203,17 @@ mod tests {
             );
             accepted.is_some()
         };
-        let retry_at = || route.tls_acceptor_cache.lock().as_ref().unwrap().retry_at;
-
         assert!(!accepts().await);
-        let first_retry = retry_at().expect("the rejecting acceptor expires");
-        assert!(!accepts().await);
-        assert_eq!(
-            retry_at(),
-            Some(first_retry),
-            "connections before that reuse it"
-        );
-        std::fs::write(&path, &cert_pem).unwrap();
-        tokio::time::sleep_until(first_retry.into()).await;
-        assert!(accepts().await, "same TLS generation, readable file");
-        assert!(retry_at().is_none());
-        let _ = std::fs::remove_file(&path);
+        let contents = Ok(Arc::new(cert_pem.clone().into_bytes()));
+        let next = crate::tls::TlsGeneration {
+            number: 1,
+            client_cas: HashMap::from([(CA_FILE.to_string(), contents)]),
+        };
+        runtime
+            .tls_generation
+            .as_ref()
+            .unwrap()
+            .store(Arc::new(next));
+        assert!(accepts().await);
     }
 }

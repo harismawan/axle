@@ -41,6 +41,14 @@ impl<S> PrefixedStream<S> {
     }
 }
 
+impl<S: crate::net::client_auth::ClientSocket> crate::net::client_auth::ClientSocket
+    for PrefixedStream<S>
+{
+    fn client_socket(&self) -> &tokio::net::TcpStream {
+        self.inner.client_socket()
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
