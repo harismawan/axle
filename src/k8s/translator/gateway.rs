@@ -1,5 +1,5 @@
 use super::endpoints::tls_secret;
-use super::hosts::{covering_patterns, RouteHost};
+use super::hosts::{find_covering, ByPattern, RouteHost};
 use super::ingress::SelectedIngresses;
 use super::routes::{
     stage_grpc_routes, stage_http_routes, RouteKindMeta, RouteRuleAccumulator, StagedMatch,
@@ -44,7 +44,7 @@ type NamedListeners<'a> = Vec<(ListenerProtocol, &'a GatewayListener, &'a str)>;
 /// for this hostname, the next wider listener answers for it.
 #[derive(Default)]
 pub(super) struct ListenerNames<'a> {
-    by_namespace: HashMap<&'a str, BTreeMap<String, NamedListeners<'a>>>,
+    by_namespace: HashMap<&'a str, ByPattern<NamedListeners<'a>>>,
     /// Hostnames that a listener answers for in place of one with this hostname.
     stand_ins: HashMap<(&'a str, ListenerProtocol, Option<String>), Vec<String>>,
     /// More specific hostnames, by namespace and hostname.
@@ -75,20 +75,24 @@ impl<'a> ListenerNames<'a> {
             }
         }
         for (namespace, hosts) in &names.by_namespace {
-            for (host, listeners) in hosts {
-                let wider = covering_patterns(host).skip(1);
-                let wider = wider.filter(|p| hosts.contains_key(p)).map(Some);
-                for wider in wider.chain([None]) {
+            for (host, listeners) in hosts.iter() {
+                let mut add_to = |wider: Option<String>| {
                     let narrower = names.narrower.entry((*namespace, wider));
                     narrower.or_default().push(host.clone());
-                }
+                };
+                add_to(None);
+                find_covering(host, |pattern| -> Option<()> {
+                    if pattern != host && hosts.get(pattern).is_some() {
+                        add_to(Some(pattern.to_string()));
+                    }
+                    None
+                });
                 for protocol in [ListenerProtocol::Http, ListenerProtocol::Https] {
                     let has = |l: &NamedListeners<'_>| l.iter().any(|(p, ..)| *p == protocol);
                     if has(listeners) {
                         continue;
                     }
-                    let wider = covering_patterns(host)
-                        .find(|pattern| hosts.get(pattern).is_some_and(&has));
+                    let wider = hosts.covering(host, has).map(|(wider, _)| wider.clone());
                     if wider.is_some() || hostless.contains(&(*namespace, protocol)) {
                         let stand_ins = names.stand_ins.entry((*namespace, protocol, wider));
                         stand_ins.or_default().push(host.clone());
@@ -109,7 +113,8 @@ impl<'a> ListenerNames<'a> {
     /// The hostname of the listeners that decide about `host`, or `None` for those without one.
     fn deciding(&self, namespace: &str, host: Option<&str>) -> Option<String> {
         let hosts = self.by_namespace.get(namespace)?;
-        covering_patterns(host?).find(|p| hosts.get(p).is_some_and(|l| !l.is_empty()))
+        let (name, _) = hosts.covering(host?, |listeners| !listeners.is_empty())?;
+        Some(name.clone())
     }
 
     fn stand_ins(
@@ -149,7 +154,7 @@ impl<'a> ListenerNames<'a> {
     /// Why none of the listeners with this hostname takes a route, if that is so.
     fn exclusion(&self, gateway_ns: &str, name: &str, route: &RouteIdentity<'_>) -> Option<String> {
         let mut cause = None;
-        for (_, listener, gateway) in &self.by_namespace[gateway_ns][name] {
+        for (_, listener, gateway) in self.by_namespace[gateway_ns].get(name)? {
             let (kind, ns) = (route.meta.kind, route.ns);
             let reason = if listener_selects_namespaces(listener) {
                 "selects namespaces by labels, which is not supported".to_string()
@@ -569,7 +574,7 @@ fn claim_hosts<'a>(
     claimants.sort_by_key(|(since, kind, age, _)| (*since, *kind, *age));
 
     let mut has_conflict = false;
-    for (since, _, age, claimant) in claimants {
+    for (.., claimant) in claimants {
         match claimant {
             Claimant::Gateway(index) => {
                 let (key, gw) = &gateways[index];
@@ -583,7 +588,7 @@ fn claim_hosts<'a>(
                     let Ok(Some(host)) = listener_host(listener) else {
                         continue;
                     };
-                    if let Err(owner) = acc.owners.claim_listener(key, age, &host) {
+                    if let Err(owner) = acc.owners.claim_listener(key, &host) {
                         let message = format!(
                             "hostname {host} belongs to the older Gateway {}/{}",
                             owner.namespace, owner.name
@@ -612,15 +617,12 @@ fn claim_hosts<'a>(
                     let host = host.as_deref();
                     let namespace = &parent.gateway.namespace;
                     if names.deciding(namespace, host).is_none()
-                        && !acc.owners.claim_route_host(
-                            &RouteHost {
-                                gateway: &parent.gateway,
-                                namespace: identity.ns,
-                                protocol,
-                                host,
-                            },
-                            since,
-                        )
+                        && !acc.owners.claim_route_host(&RouteHost {
+                            gateway: &parent.gateway,
+                            namespace: identity.ns,
+                            protocol,
+                            host,
+                        })
                     {
                         let lost = (protocol, host.map(str::to_string));
                         parent.lost_hosts.insert(lost);

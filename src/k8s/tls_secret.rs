@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// shared by everything that refers to it.
 pub struct TlsCert {
     pub key: Arc<CertifiedKey>,
-    /// Distinct DNS names of the certificate, normalized.
+    /// Distinct DNS names of the certificate, normalized and sorted.
     pub dns_names: Vec<String>,
     /// SHA-256 over both PEM files.
     pub fingerprint: [u8; 32],
@@ -27,6 +27,13 @@ impl std::fmt::Debug for TlsCert {
 }
 
 impl TlsCert {
+    /// Whether a TLS client accepts the certificate for this name, by the names that it contains.
+    pub fn is_valid_for(&self, name: &str) -> bool {
+        let contains = |name: &str| self.dns_names.binary_search_by(|n| (**n).cmp(name)).is_ok();
+        let wildcard = || Some(format!("*.{}", name.split_once('.')?.1));
+        contains(name) || !name.starts_with("*.") && wildcard().is_some_and(|w| contains(&w))
+    }
+
     pub fn from_secret_data(data: &BTreeMap<String, String>) -> Result<Arc<Self>, &'static str> {
         let decode = |key: &str, max: usize, missing, too_large, invalid| {
             let encoded = data.get(key).ok_or(missing)?.trim();
@@ -100,6 +107,7 @@ fn dns_names(key: &CertifiedKey) -> Result<Vec<String>, &'static str> {
             out.push(host);
         }
     }
+    out.sort_unstable();
     Ok(out)
 }
 

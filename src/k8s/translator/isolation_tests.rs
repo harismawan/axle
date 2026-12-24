@@ -753,8 +753,8 @@ fn a_newer_path_on_a_host_does_not_change_its_certificate_or_its_other_paths() {
     let out = cluster.translate();
     assert_eq!(out.target("https", "shop.example.com", "/b"), "b");
     assert_eq!(out.cert("shop.example.com").as_deref(), Some("infra/wild"));
-    // The first certificate of the listener without hostname, as `a` has none.
-    assert_eq!(out.cert("x.org").as_deref(), Some("infra/cert"));
+    // `a` has none for this one, and that of `b` contains it at least.
+    assert_eq!(out.cert("x.org").as_deref(), Some("b/own"));
     assert!(out.has_issue(
         "Ingress b/path",
         "certificate for shop.example.com not used, as an older Ingress in a serves it"
@@ -1004,6 +1004,70 @@ fn an_owner_of_a_host_can_add_routes_whatever_others_added_before() {
     let default = default.ingress("team", "y", json!({ "rules": rules(&[("x.org", "/y")]) }));
     let default = default.created("team", "y", 40);
     assert_eq!(default.translate().target("http", "x.org", "/"), "infra");
+}
+
+#[test]
+fn an_owner_by_a_route_can_add_one_for_the_other_protocol() {
+    let rule = json!({ "rules": rules(&[("shop.example.com", "/evil")]) });
+    let on = |section: &str| json!({ "name": "gw", "namespace": "infra", "sectionName": section });
+    let cluster = Cluster::new()
+        .services(&["infra", "team", "evil"])
+        .secret("infra", "cert", &["*.example.com"])
+        .gateway(
+            "infra",
+            1,
+            json!([
+                listener("web", "HTTP", "", "All"),
+                listener("tls", "HTTPS", "", "All")
+            ]),
+        )
+        .route("team", "app", on("tls"), &["shop.example.com"], "/")
+        .created("team", "app", 20)
+        .route("evil", "app", on("tls"), &["shop.example.com"], "/x")
+        .created("evil", "app", 30)
+        .ingress("evil", "i", rule)
+        .created("evil", "i", 40);
+    let acme = "/.well-known/acme-challenge/t";
+    let cluster = cluster.route("team", "solver", on("web"), &["shop.example.com"], acme);
+    let out = cluster.translate();
+    assert_eq!(out.route_accepted("team", "solver"), accepted());
+    assert_eq!(out.target("http", "shop.example.com", acme), "team");
+    // A third namespace cannot, as the Ingress is older than its route.
+    let cluster = cluster.services(&["other"]);
+    let cluster = cluster.route("other", "r", on("web"), &["shop.example.com"], "/y");
+    let cluster = cluster
+        .created("other", "r", 45)
+        .created("team", "solver", 50);
+    let out = cluster.translate();
+    assert_eq!(out.route_accepted("other", "r").0, "False");
+    assert_eq!(out.route_accepted("team", "solver"), accepted());
+}
+
+#[test]
+fn a_certificate_that_contains_the_name_comes_before_an_older_default() {
+    let tls = |hosts: &[&str]| json!({ "tls": [{ "hosts": hosts, "secretName": "cert" }] });
+    let cluster = Cluster::new()
+        .services(&["team"])
+        .secret("a", "cert", &["other.org"])
+        .secret("certs", "cert", &["*.example.com"])
+        .ingress("a", "default", tls(&[]))
+        .created("a", "default", 1)
+        .ingress(
+            "team",
+            "app",
+            json!({ "rules": rules(&[("shop.example.com", "/")]) }),
+        )
+        .created("team", "app", 2)
+        // Such as one that was deleted and created again by Helm.
+        .ingress("certs", "wild", tls(&["*.example.com", "x.org"]))
+        .created("certs", "wild", 3);
+    let out = cluster.translate();
+    assert_eq!(out.cert("shop.example.com").as_deref(), Some("certs/cert"));
+    assert_eq!(out.cert("x.org").as_deref(), Some("a/cert"));
+    assert!(out.has_issue(
+        "Ingress certs/wild",
+        "certificate for x.org not used, as it does not contain this name"
+    ));
 }
 
 #[test]

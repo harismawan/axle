@@ -227,8 +227,8 @@ pub(super) struct TranslatorAcc<'a> {
     pub(super) default_status: Option<u16>,
     certs: CertTable<'a>,
     pub(super) status_patches: Vec<StatusPatch>,
-    owners: HostOwners<'a>,
-    ingress_hosts: IngressHosts<'a>,
+    owners: HostOwners,
+    ingress_hosts: IngressHosts,
 }
 
 /// Source object coordinates for [`is_ref_permitted`] (`ReferenceGrant` `from` clause).
@@ -288,8 +288,8 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
     let host_scopes = acc.owners.scopes(&acc.ingress_hosts);
     let hosts = acc.ingress_hosts.https_hosts();
     let hosts = hosts.chain(acc.owners.gateway_hosts());
-    let server = |name: &str| acc.owners.https_server(&acc.ingress_hosts, name);
-    let tls_certs = acc.certs.finish(hosts, server);
+    let servers = acc.owners.https_servers(&acc.ingress_hosts);
+    let tls_certs = acc.certs.finish(hosts, |name| servers.get(name));
 
     let config = GatewayConfig {
         version: 1,

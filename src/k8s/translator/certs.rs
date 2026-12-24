@@ -1,7 +1,7 @@
 //! Which certificate a TLS client gets for a hostname.
 //!
 //! It is that of the namespace that serves the hostname. If this has none, it is the oldest one that
-//! contains the hostname and was there before, so that nobody can replace it later.
+//! contains the hostname, so that nobody can replace it later.
 
 use super::hosts::{tls_wildcard, Server};
 use super::*;
@@ -54,7 +54,7 @@ pub(super) struct CertTable<'a> {
     namespaces: HashMap<String, NamespaceCerts<'a>>,
     /// Of all namespaces, by the names they contain.
     names: ByName<'a>,
-    default: Option<(Since<'a>, Cert)>,
+    default: Option<Cert>,
 }
 
 impl<'a> CertTable<'a> {
@@ -98,8 +98,7 @@ impl<'a> CertTable<'a> {
             self.names.add(since, name, cert);
         }
         if is_unnamed {
-            let default = &mut self.default;
-            default.get_or_insert_with(|| (since, Arc::clone(cert)));
+            self.default.get_or_insert_with(|| Arc::clone(cert));
         }
     }
 
@@ -115,21 +114,12 @@ impl<'a> CertTable<'a> {
             let ingress = certs?.ingresses.find(name);
             ingress.or_else(|| certs?.ingress_names.find(name))
         });
-        if own.is_some() {
-            return own;
-        }
         let others = self.names.matches(name).into_iter().flatten();
-        let oldest = others.min_by_key(|(since, _)| *since);
-        let since = server.map(|server| server.since);
-        let is_older = |s: &Since<'_>| s.is_none() || since.is_none() || *s < since;
-        if let Some((_, cert)) = oldest.filter(|(since, _)| is_older(since)) {
-            return Some(cert);
-        }
-        // Nothing contains the name. Of what is left, newer objects change nothing.
-        let first_unnamed = gateway_certs.and_then(|certs| certs.first_unnamed.as_ref());
-        let left = oldest.into_iter().chain(&self.default);
-        let left = left.min_by_key(|(since, _)| *since);
-        first_unnamed.or(left.map(|(_, cert)| cert))
+        let oldest = || Some(&others.min_by_key(|(since, _)| *since)?.1);
+        let first_unnamed = || gateway_certs?.first_unnamed.as_ref();
+        own.or_else(oldest)
+            .or_else(first_unnamed)
+            .or(self.default.as_ref())
     }
 
     /// The entries for SNI. `served` are hostnames that are served over HTTPS.
@@ -154,8 +144,10 @@ impl<'a> CertTable<'a> {
                 continue;
             };
             let above = tls_wildcard(&name).and_then(|w| selected.get(&w));
-            let default = self.default.as_ref().map(|(_, cert)| cert);
-            if above.or(default).is_some_and(|c| Arc::ptr_eq(c, cert)) {
+            if above
+                .or(self.default.as_ref())
+                .is_some_and(|c| Arc::ptr_eq(c, cert))
+            {
                 continue;
             }
             if name.starts_with("*.") {
@@ -167,7 +159,7 @@ impl<'a> CertTable<'a> {
                 default: false,
             });
         }
-        if let Some((_, cert)) = self.default {
+        if let Some(cert) = self.default {
             certs.push(SniCert {
                 hosts: Vec::new(),
                 cert,

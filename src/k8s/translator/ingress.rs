@@ -228,15 +228,17 @@ pub(super) fn translate_ingresses<'a>(
             }
         }
     }
+    let servers = acc.owners.https_servers(&acc.ingress_hosts);
     for (ing, hosts, cert) in named {
         for host in hosts.iter().filter_map(|h| normalize_sni_host(h)) {
-            let server = acc.owners.https_server(&acc.ingress_hosts, &host);
+            let server = servers.get(&host);
             let selected = acc.certs.select(&host, server);
             let is_own = server.is_some_and(|server| server.namespace == ing.ns);
             if is_own || selected.is_some_and(|selected| Arc::ptr_eq(selected, cert)) {
                 continue;
             }
             let reason = match server {
+                _ if !cert.is_valid_for(&host) => "it does not contain this name".to_string(),
                 Some(Server {
                     by: Some(gateway), ..
                 }) => format!("Gateway {}/{} serves it", gateway.namespace, gateway.name),
@@ -316,7 +318,7 @@ fn translate_ingress<'a>(
     let default_backend = ing.default_backend();
     if let Some(backend) = default_backend.filter(|_| is_global_default) {
         served = true;
-        acc.ingress_hosts.default_backend = Some((ns.to_string(), ing.age));
+        acc.ingress_hosts.default_backend = Some(ns.to_string());
         match resolve_ingress_backend(ctx, ns, backend, settings.annotations) {
             Ok(backend) => acc.default_backend = Some(backend),
             Err(_) => acc.default_status = Some(503),
@@ -341,7 +343,7 @@ fn translate_ingress<'a>(
             continue;
         }
         served = true;
-        let is_first = acc.ingress_hosts.add(host, protocols, ns, ing.age);
+        let is_first = acc.ingress_hosts.add(host, protocols, ns);
         if ing.is_over_limit && is_first {
             acc.ingress_hosts.refused.extend(host.clone());
         }
