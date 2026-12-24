@@ -36,6 +36,7 @@ Options:
   --gateway-https-ports <PORT,...>      Ports that reach the HTTPS listener, for Gateway listeners [default: 443 and its own port]
   --allow-ingress-on-gateway-hosts      Let Ingresses of any namespace add paths and certificates to hostnames of a Gateway
   --default-backend-ingress <NS/NAME>   Ingress whose spec.defaultBackend answers unmatched requests for all hosts
+  --max-connections <N>                 Most client connections at the same time, over all listeners [default: 10000]
   --max-namespace-bytes <SIZE>          Most bytes of Kubernetes objects held for one namespace [default: 32Mi]
   --max-namespace-routes <N>            Most routes (hostname and path pairs) of one namespace [default: 5000]
   --publish-address <IP_OR_HOST>        External address written to Ingress/Gateway status
@@ -82,6 +83,7 @@ pub(crate) struct KubeCliArgs {
     pub gateway_https_ports: Vec<u16>,
     pub allow_ingress_on_gateway_hosts: bool,
     pub default_backend_ingress: Option<axle::k8s::types::ResourceKey>,
+    pub max_connections: Option<usize>,
     pub max_namespace_bytes: Option<usize>,
     pub max_namespace_routes: Option<usize>,
     pub leader_election: bool,
@@ -122,6 +124,7 @@ pub(super) fn parse_kube_flags(
     let mut gateway_https_ports = Vec::new();
     let mut allow_ingress_on_gateway_hosts = false;
     let mut default_backend_ingress = None;
+    let mut max_connections = None;
     let mut max_namespace_bytes = None;
     let mut max_namespace_routes = None;
     let mut leader_election = true;
@@ -249,15 +252,19 @@ pub(super) fn parse_kube_flags(
                 let v = next_val("--max-namespace-bytes")?;
                 max_namespace_bytes = Some(parse_positive_byte_size("--max-namespace-bytes", &v)?);
             }
-            "--max-namespace-routes" => {
-                let v = next_val("--max-namespace-routes")?;
-                max_namespace_routes = match v.parse::<usize>() {
-                    Ok(routes) if routes > 0 => Some(routes),
+            "--max-namespace-routes" | "--max-connections" => {
+                let v = next_val(flag)?;
+                let number = match v.parse::<u32>() {
+                    Ok(number) if number > 0 => Some(number as usize),
                     _ => {
-                        eprintln!("error: invalid --max-namespace-routes '{v}'");
+                        eprintln!("error: invalid {flag} '{v}'");
                         return Err(2);
                     }
                 };
+                match flag {
+                    "--max-connections" => max_connections = number,
+                    _ => max_namespace_routes = number,
+                }
             }
             "--publish-address" => publish_address = Some(next_val("--publish-address")?),
             "--lease-namespace" => lease_namespace = Some(next_val("--lease-namespace")?),
@@ -329,6 +336,7 @@ pub(super) fn parse_kube_flags(
         gateway_https_ports,
         allow_ingress_on_gateway_hosts,
         default_backend_ingress,
+        max_connections,
         max_namespace_bytes,
         max_namespace_routes,
         leader_election,

@@ -256,6 +256,9 @@ async fn main() -> ExitCode {
                 default_backend_ingress: cli.default_backend_ingress,
                 ..Default::default()
             };
+            if let Some(connections) = cli.max_connections {
+                ctrl_cfg.server.max_connections = connections;
+            }
             if let Some(bytes) = cli.max_namespace_bytes {
                 ctrl_cfg.max_namespace_bytes = bytes;
             }
@@ -688,6 +691,7 @@ mod tests {
             "--default-backend-ingress=infra/fallback",
             "--max-namespace-bytes=64Mi",
             "--max-namespace-routes=100",
+            "--max-connections=4000",
         ])
         .unwrap();
         let namespaces = k.gateway_namespaces.as_deref();
@@ -701,6 +705,7 @@ mod tests {
         );
         assert_eq!(k.max_namespace_bytes, Some(64 * 1024 * 1024));
         assert_eq!(k.max_namespace_routes, Some(100));
+        assert_eq!(k.max_connections, Some(4000));
 
         for bad in [
             "--gateway-namespaces=",
@@ -711,6 +716,8 @@ mod tests {
             "--default-backend-ingress=a/b/c",
             "--max-namespace-bytes=0",
             "--max-namespace-routes=0",
+            "--max-connections=0",
+            "--max-connections=many",
         ] {
             assert_eq!(parse(&[bad]).err(), Some(2), "{bad}");
         }
