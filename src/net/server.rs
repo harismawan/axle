@@ -568,6 +568,8 @@ async fn serve_connection_bounded<I>(
         // `.await` points (avoids overflowing `arc_swap`'s 8 per-thread fast debt slots under
         // HTTP/1.1 concurrency or HTTP/2 multiplexing).
         let st = holder.load_full();
+        #[cfg(feature = "k8s")]
+        let st = st.for_request(is_tls, req.method(), req.uri(), req.headers());
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();

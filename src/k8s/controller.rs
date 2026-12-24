@@ -373,7 +373,9 @@ pub fn spawn_kube_reconciler(
                 let current = rec_state.load_full();
                 let new_cfg = translated.config;
                 let compile_res = tokio::task::spawn_blocking(move || {
-                    GatewayState::from_config_reloading(&new_cfg, &current)
+                    let mut state = GatewayState::from_config_reloading(&new_cfg, &current)?;
+                    state.separate_slow_routes();
+                    Ok::<_, crate::config::ConfigError>(state)
                 })
                 .await;
                 match compile_res {

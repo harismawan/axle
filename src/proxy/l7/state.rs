@@ -65,6 +65,8 @@ pub struct GatewayState {
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     pub(super) swr_lifecycle: SwrLifecycle,
+    #[cfg(feature = "k8s")]
+    slow_routes: Option<Box<SlowRoutes>>,
     /// Runtime `Alt-Svc` header populated when the HTTP/3 UDP listener binds (supports `:0` ports).
     pub bound_http3_alt_svc: Arc<arc_swap::ArcSwap<Option<HeaderValue>>>,
     #[cfg(feature = "pangolin")]
@@ -84,6 +86,119 @@ pub struct GatewayState {
         Option<Arc<arc_swap::ArcSwap<crate::pangolin::traefik_api::TraefikApiSnapshot>>>,
     #[cfg(feature = "pangolin")]
     pub acme_manager: Option<Arc<crate::acme::manager::AcmeManager>>,
+}
+
+/// Endpoints whose requests may take long, by their address, each with a state that only has this one.
+///
+/// A request keeps the state it was routed with alive. Where any user can cause new states and slow
+/// requests, as with `axle kube`, waiting requests would otherwise keep all routes of many past
+/// states in memory.
+#[cfg(feature = "k8s")]
+struct SlowRoutes(std::collections::HashMap<usize, std::sync::OnceLock<Option<Arc<GatewayState>>>>);
+
+/// Requests of endpoints with at most this timeout may keep the whole state.
+#[cfg(feature = "k8s")]
+const SLOW_ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(feature = "k8s")]
+impl GatewayState {
+    /// Prepare for [`Self::for_request`].
+    pub(crate) fn separate_slow_routes(&mut self) {
+        let slow: std::collections::HashMap<_, _> = self
+            .config
+            .endpoints
+            .iter()
+            .filter(|ep| ep.timeout > SLOW_ROUTE_TIMEOUT)
+            .map(|ep| (Arc::as_ptr(ep) as usize, Default::default()))
+            .collect();
+        self.slow_routes = (!slow.is_empty()).then(|| Box::new(SlowRoutes(slow)));
+    }
+
+    /// The state to serve a request with, which is a small one if its route may be slow.
+    #[inline]
+    pub(crate) fn for_request(
+        self: Arc<Self>,
+        is_tls: bool,
+        method: &http::Method,
+        uri: &http::Uri,
+        headers: &http::HeaderMap,
+    ) -> Arc<Self> {
+        match &self.slow_routes {
+            None => self,
+            Some(slow) => match self.slow_route(slow, is_tls, method, uri, headers) {
+                Some(small) => small,
+                None => self,
+            },
+        }
+    }
+
+    fn slow_route(
+        &self,
+        slow: &SlowRoutes,
+        is_tls: bool,
+        method: &http::Method,
+        uri: &http::Uri,
+        headers: &http::HeaderMap,
+    ) -> Option<Arc<Self>> {
+        // Preflight requests look for the route of another method.
+        if *method == http::Method::OPTIONS {
+            return None;
+        }
+        let method = match *method == http::Method::CONNECT {
+            true => &http::Method::GET,
+            false => method,
+        };
+        let host = super::headers::validated_request_host(headers, uri).ok()?;
+        let matched =
+            self.router
+                .find_for_request(is_tls, host, method, uri.path(), headers, uri.query())?;
+        let endpoint = matched.endpoint;
+        let small = slow.0.get(&(Arc::as_ptr(endpoint) as usize))?;
+        small
+            .get_or_init(|| self.with_only(endpoint).ok().map(Arc::new))
+            .clone()
+    }
+
+    fn with_only(
+        &self,
+        endpoint: &Arc<crate::config::compiled::CompiledEndpoint>,
+    ) -> Result<Self, ConfigError> {
+        let config = self.config.with_only(endpoint);
+        Ok(Self {
+            router: Router::build(&config.endpoints)?,
+            config,
+            client: self.client.clone(),
+            h1_client: self.h1_client.clone(),
+            h2_client: self.h2_client.clone(),
+            fast_pool: self.fast_pool.clone(),
+            fast_http2_pool: self.fast_http2_pool.clone(),
+            metrics: Arc::clone(&self.metrics),
+            client_connections: Arc::clone(&self.client_connections),
+            cluster: self.cluster.clone(),
+            mirror_semaphore: Arc::clone(&self.mirror_semaphore),
+            pool_fingerprint: self.pool_fingerprint.clone(),
+            pool_bg_tasks: Default::default(),
+            swr_lifecycle: SwrLifecycle::new(),
+            slow_routes: None,
+            bound_http3_alt_svc: Arc::clone(&self.bound_http3_alt_svc),
+            #[cfg(feature = "pangolin")]
+            acme_challenges: self.acme_challenges.clone(),
+            #[cfg(feature = "pangolin")]
+            per_host_tls: self.per_host_tls.clone(),
+            #[cfg(feature = "pangolin")]
+            pangolin_access_log: self.pangolin_access_log.clone(),
+            #[cfg(feature = "pangolin")]
+            https_tcp_passthrough: Arc::clone(&self.https_tcp_passthrough),
+            #[cfg(feature = "pangolin")]
+            ping_on_web: self.ping_on_web,
+            #[cfg(feature = "pangolin")]
+            traefik_api_enabled: self.traefik_api_enabled,
+            #[cfg(feature = "pangolin")]
+            traefik_api_snapshot: self.traefik_api_snapshot.clone(),
+            #[cfg(feature = "pangolin")]
+            acme_manager: self.acme_manager.clone(),
+        })
+    }
 }
 
 impl GatewayState {
@@ -424,6 +539,8 @@ impl GatewayState {
             pool_fingerprint,
             pool_bg_tasks,
             swr_lifecycle: SwrLifecycle::new(),
+            #[cfg(feature = "k8s")]
+            slow_routes: None,
             bound_http3_alt_svc: prev
                 .map(|p| Arc::clone(&p.bound_http3_alt_svc))
                 .unwrap_or_else(|| Arc::new(arc_swap::ArcSwap::from_pointee(None))),

@@ -976,12 +976,10 @@ async fn handle_h3_stream_inner(
         rx
     };
 
-    // Load `state` before body assembly (`load_full()` rather than holding an `arc_swap::Guard`
-    // across `.await` so multiplexed HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast
-    // debt slots) so we can bound inline small-body buffering against `server.max_body_bytes`.
-    let state = ctx.state_holder.load_full();
+    // Do not keep the state while the client sends its body, which can take longer than any route.
     const INLINE_H3_BODY_LIMIT: usize = 64 * 1024;
-    let inline_body_cap = INLINE_H3_BODY_LIMIT.min(state.config.server.max_body_bytes);
+    let inline_body_cap =
+        INLINE_H3_BODY_LIMIT.min(ctx.state_holder.load().config.server.max_body_bytes);
 
     let req_body = if should_probe_empty_body(&parts, declared_cl) {
         // Probe the receive stream inline using `timeout_fast` (zero timer-wheel / `clock_gettime`
@@ -1207,6 +1205,11 @@ async fn handle_h3_stream_inner(
         IncomingReqBody::Channel(rx)
     };
 
+    // `load_full()` rather than holding an `arc_swap::Guard` across `.await`, so that multiplexed
+    // HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast debt slots.
+    let state = ctx.state_holder.load_full();
+    #[cfg(feature = "k8s")]
+    let state = state.for_request(true, &parts.method, &parts.uri, &parts.headers);
     let write_timeout = state.config.server.write_timeout;
     let idle_timeout = state.config.server.idle_timeout;
     let is_head = parts.method == http::Method::HEAD;

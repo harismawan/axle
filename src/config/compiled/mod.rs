@@ -709,6 +709,39 @@ impl CompiledGateway {
         ))
     }
 
+    /// The same settings with a single endpoint and no state to carry over.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn with_only(&self, endpoint: &Arc<CompiledEndpoint>) -> Self {
+        Self {
+            name: self.name.clone(),
+            server: self.server.clone(),
+            logging: self.logging.clone(),
+            startup_tls_enabled: self.startup_tls_enabled,
+            active_mtls_required: self.active_mtls_required,
+            listener_mtls_policy_hash: self.listener_mtls_policy_hash,
+            alt_svc_header: self.alt_svc_header.clone(),
+            metrics_latency_buckets: self.metrics_latency_buckets.clone(),
+            tracing: self.tracing.clone(),
+            tracing_enabled: self.tracing_enabled,
+            trust_incoming_trace: self.trust_incoming_trace,
+            trusted_proxies: self.trusted_proxies.clone(),
+            proxy_protocol_trusted_proxies: self.proxy_protocol_trusted_proxies.clone(),
+            https_redirect: self.https_redirect.clone(),
+            compression: self.compression.clone(),
+            request_id_header: self.request_id_header.clone(),
+            cors: self.cors.clone(),
+            global_rate_limit: self.global_rate_limit.clone(),
+            global_cache_budget: Arc::clone(&self.global_cache_budget),
+            default_backend: None,
+            endpoints: vec![Arc::clone(endpoint)],
+            l4: self.l4.clone(),
+            any_access_log: self.any_access_log,
+            #[cfg(feature = "pangolin")]
+            allow_encoded_slash: self.allow_encoded_slash,
+            reload_state: ReloadStateRegistry::default(),
+        }
+    }
+
     /// Iterate over all configured endpoints plus the optional `default_backend`.
     pub fn all_endpoints(&self) -> impl Iterator<Item = &Arc<CompiledEndpoint>> {
         self.endpoints.iter().chain(self.default_backend.iter())

@@ -2221,3 +2221,95 @@ async fn a_namespace_beyond_its_budget_loses_only_its_own_objects() {
     assert!(served_hosts(&handles).contains(&"good.example.com".to_string()));
     let _ = stop.send(true);
 }
+
+/// Requests that wait for a slow backend must not keep the routes of every past state in memory.
+#[tokio::test]
+async fn slow_requests_do_not_keep_replaced_routes_alive() {
+    let arrived = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (pod_arrived, pod_release) = (Arc::clone(&arrived), Arc::clone(&release));
+    let pod = spawn_pod(move |_req| {
+        let (arrived, release) = (Arc::clone(&pod_arrived), Arc::clone(&pod_release));
+        async move {
+            arrived.add_permits(1);
+            let _permit = release.acquire().await.unwrap();
+            Response::new(Full::new(Bytes::from("slow")))
+        }
+    })
+    .await;
+
+    let slow = |generation: usize| {
+        let mut ing = ingress("good", "slow", "slow.example.com");
+        ing["metadata"]["annotations"] = json!({
+            "axle.io/timeout": "1h",
+            "axle.io/cors-allow-origins": format!("https://{generation}.example.com")
+        });
+        ing
+    };
+    let api = MockKubeApi::new();
+    let cfg = KubeControllerConfig {
+        allow_loopback_endpoints: true,
+        ..Default::default()
+    };
+    let (handles, stop) = start_ingress_controller(&api, vec![], vec![slow(0)], cfg).await;
+    let holder = Arc::clone(&handles.state_holder);
+    let slice = json!({
+        "metadata": {
+            "name": "app-1",
+            "namespace": "good",
+            "labels": { "kubernetes.io/service-name": "app" }
+        },
+        "endpoints": [{ "addresses": ["127.0.0.1"] }],
+        "ports": [{ "port": pod.port() }]
+    });
+    eventually("the address of the pod", || {
+        // Repeated, as the WATCH may start after the first event.
+        let event = json!({ "type": "ADDED", "object": slice });
+        api.emit_watch("/apis/discovery.k8s.io/v1/endpointslices", event);
+        let state = holder.load();
+        let backends = state.config.endpoints.iter().flat_map(|ep| &ep.backends);
+        let mut hosts = backends.flat_map(|b| b.hosts.iter());
+        hosts.any(|h| h.contains("127.0.0.1"))
+    })
+    .await;
+
+    let (addr, srv_tx) = spawn_http_gw_listener(&holder).await;
+    let client = reqwest::Client::new();
+    let mut generations = Vec::new();
+    let mut requests = Vec::new();
+    for generation in 1..=15 {
+        let current = Arc::downgrade(&holder.load_full());
+        let request = client
+            .get(format!("http://{addr}/x"))
+            .header("Host", "slow.example.com")
+            .header("Origin", format!("https://{}.example.com", generation - 1))
+            .send();
+        requests.push(tokio::spawn(request));
+        arrived.acquire().await.unwrap().forget();
+
+        api.emit_watch(
+            "/apis/networking.k8s.io/v1/ingresses",
+            json!({ "type": "MODIFIED", "object": slow(generation) }),
+        );
+        eventually("the next state", || {
+            !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
+        })
+        .await;
+        generations.push(current);
+    }
+    let live = generations.iter().filter(|g| g.strong_count() > 0).count();
+    assert!(live <= 1, "{live} of 15 replaced states are still alive");
+
+    // Each request is still answered with the settings it was routed with.
+    release.add_permits(requests.len());
+    for (generation, request) in requests.into_iter().enumerate() {
+        let response = request.await.unwrap().unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            format!("https://{generation}.example.com")
+        );
+    }
+    let _ = stop.send(true);
+    let _ = srv_tx.send(());
+}
