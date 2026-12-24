@@ -1112,6 +1112,8 @@ kube_object!(Service {
 });
 
 kube_object!(Secret {
+    const OVERHEAD_BYTES: usize = 2048;
+
     fn clear(&mut self) {
         self.clear_data();
         self.tls = OnceLock::from(Err("does not fit into the limits for objects"));
@@ -1121,8 +1123,8 @@ kube_object!(Secret {
         self.clear_data();
     }
     fn derived_bytes(&self) -> usize {
-        // Each name is held by the certificate, by the parsed list and by the tables to select one.
-        const NAME_BYTES: usize = 256;
+        // A short name takes many times its size in the certificate.
+        const NAME_BYTES: usize = 64;
         self.tls().map_or(0, |tls| tls.dns_names.len() * NAME_BYTES)
     }
 });
@@ -1358,6 +1360,15 @@ mod tests {
         assert!(crate::util::CLEARED_BYTES.get() >= encoded);
         let copy = secret.clone();
         assert!(Arc::ptr_eq(secret.tls().unwrap(), copy.tls().unwrap()));
+
+        // Its names count as well, as short ones occupy much more than their size in the certificate.
+        let names: Vec<String> = (0..1000).map(|i| format!("a{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let data = crate::k8s::tls_secret::tests::secret_data(&names, 0);
+        let mut secret = Secret::default();
+        secret.data = data;
+        secret.bound();
+        assert_eq!(secret.derived_bytes(), 64 * 1000);
     }
 
     #[test]
