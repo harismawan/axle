@@ -781,6 +781,37 @@ fn a_path_on_a_gateway_hostname_does_not_change_its_certificate() {
 }
 
 #[test]
+fn of_several_wildcard_certificates_a_host_keeps_the_oldest() {
+    let wildcard = |second: u32, ns: &str| {
+        let (key, ingress) = object(json!({
+            "metadata": { "name": "wild", "namespace": ns, "creationTimestamp": time(second) },
+            "spec": {
+                "ingressClassName": "axle",
+                "tls": [{ "hosts": ["*.example.com"], "secretName": "wild" }]
+            }
+        }));
+        (key, ingress)
+    };
+    // The host is from second 60, and both older and newer certificates come after each other.
+    for (first, second) in [(20, 30), (61, 62), (30, 62)] {
+        let mut cluster = Cluster::new()
+            .services(&["app"])
+            .secret("a", "wild", &["*.example.com"])
+            .secret("b", "wild", &["*.example.com"])
+            .ingress(
+                "app",
+                "i",
+                json!({ "rules": rules(&[("shop.example.com", "/")]) }),
+            );
+        cluster.snap.ingresses.extend([wildcard(first, "a")]);
+        let cert = cluster.translate().cert("shop.example.com");
+        assert_eq!(cert.as_deref(), Some("a/wild"));
+        cluster.snap.ingresses.extend([wildcard(second, "b")]);
+        assert_eq!(cluster.translate().cert("shop.example.com"), cert);
+    }
+}
+
+#[test]
 fn a_route_loses_a_hostname_only_where_others_have_it() {
     let named = |host| json!([listener("web", "HTTP", host, "All")]);
     let mut cluster = Cluster::new()

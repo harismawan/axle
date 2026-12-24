@@ -65,8 +65,8 @@ impl CertTable {
     /// `ingress_hosts` are the hosts of Ingresses without wildcard that are served over HTTPS, with the
     /// namespace and position of the first Ingress of each.
     ///
-    /// Hosts without a certificate of their own keep what they had before newer Ingresses came. Those of a
-    /// Gateway get its certificate, if that is known, whoever else adds paths to them.
+    /// Hosts without a certificate of their own keep what they had before newer Ingresses came, and those
+    /// of routes that of a Gateway.
     pub(super) fn finish<'h>(
         mut self,
         ingress_hosts: impl Iterator<Item = (&'h str, &'h str, usize)>,
@@ -84,13 +84,11 @@ impl CertTable {
             let wildcard = tls_wildcard(&host);
             let covering = wildcard.as_ref().and_then(|w| self.wildcards.get(w));
             let all = || covering.into_iter().chain(&self.default);
+            // Whoever may add paths to a hostname of a Gateway does not change its certificate.
             if owners.ingress_protocols(namespace, Some(&host)).1.is_some() {
                 continue;
             }
-            let first = match owners.owner(Some(&host)) {
-                Some(owner) if owner.namespace == namespace => CertSource::Ingress(0),
-                _ => CertSource::Ingress(first),
-            };
+            let first = CertSource::Ingress(first);
             let older = all().find(|(source, _)| *source < first);
             let Some((source, cert)) = older.or(all().min_by_key(|(source, _)| *source)) else {
                 continue;

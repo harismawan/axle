@@ -1062,7 +1062,7 @@ fn others_keep_what_they_have() {
     // Those at the end once found a case that the first ones do not.
     let rare = [
         8774, 14504, 21774, 23088, 25178, 56608, 65864, 88774, 107486, 145821, 158810, 627805,
-        673907, 1000927, 2131280, 2349804, 3286275,
+        673907, 1000927, 2131280, 2349804, 3286275, 5169031,
     ];
     for seed in (1..=3000u64).chain(rare) {
         choices.state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
