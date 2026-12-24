@@ -1,5 +1,5 @@
 use super::endpoints::{resolve_ingress_backend, tls_secret, BackendResolveErr};
-use super::gateway::{add_certs_of_route_wildcards, offer_names_of_unnamed_listeners};
+use super::hosts::Server;
 use super::routes::StagedMatch;
 use super::*;
 use crate::k8s::types::{IngressRule, IngressSpec, IngressTls};
@@ -183,21 +183,17 @@ fn ingress_routes(
         Some(_) => spec.rules.len(),
         None => 0,
     };
-    let cert_names = |tls: &IngressTls| match tls.hosts.len() {
-        0 => {
-            let secret = tls.secret_name.as_deref().unwrap_or("");
-            tls_secret(ctx.snapshot, ns, secret).map_or(0, |cert| cert.dns_names.len())
-        }
-        hosts => hosts,
+    let cert_names = |tls: &IngressTls| {
+        let secret = tls.secret_name.as_deref().unwrap_or("");
+        let cert = tls_secret(ctx.snapshot, ns, secret);
+        cert.map_or(0, |cert| cert.dns_names.len())
+            .max(tls.hosts.len())
     };
     let names: usize = spec.tls.iter().map(cert_names).sum();
     (paths + defaults) * (1 + settings / ROUTE_SETTINGS_BYTES) + names.div_ceil(ROUTE_NAMES)
 }
 
-/// Add the routes of the Ingresses and all certificates that are left.
-///
-/// Certificates go by the order in which they are added. That of a hostname comes from whoever serves
-/// it, and certificates without explicit hostnames are for what is left.
+/// Add the routes and certificates of the Ingresses.
 pub(super) fn translate_ingresses<'a>(
     ctx: &TranslatorCtx<'_>,
     acc: &mut TranslatorAcc<'a>,
@@ -207,119 +203,48 @@ pub(super) fn translate_ingresses<'a>(
         // Keep the address, as DNS records may depend on it while the limit is raised.
         emit_ingress_status(ctx, acc, ingress, IngressUse::Served);
     }
-    let certs = IngressCerts::new(ctx, &selected.usable);
-    for (index, ing) in selected.usable.iter().enumerate() {
-        let used = translate_ingress(ctx, acc, ing, index, &certs);
+    acc.ingress_hosts.are_first = ctx.ctrl.allow_ingress_on_gateway_hosts;
+    for ing in &selected.usable {
+        let used = translate_ingress(ctx, acc, ing);
         emit_ingress_status(ctx, acc, ing.ingress, used);
     }
-    let listener_certs = std::mem::take(&mut acc.unnamed_listener_certs);
-    offer_names_of_unnamed_listeners(&listener_certs, acc);
-    for (index, ing) in selected.usable.iter().enumerate() {
-        offer_certs(ctx, acc, ing, index);
-    }
-    add_certs_of_route_wildcards(&listener_certs, acc);
-}
-
-/// The certificates that Ingresses bring along, by namespace.
-struct IngressCerts<'a>(HashMap<&'a str, NamespaceCerts>);
-
-#[derive(Default)]
-struct NamespaceCerts {
-    /// By the hosts of `spec.tls`, that of the oldest Ingress for each.
-    named: HashMap<String, (CertSource, Arc<TlsCert>)>,
-    unnamed: Vec<(CertSource, Arc<TlsCert>)>,
-}
-
-impl<'a> IngressCerts<'a> {
-    fn new(ctx: &TranslatorCtx<'_>, ingresses: &[UsableIngress<'a>]) -> Self {
-        let mut by_namespace: HashMap<&'a str, NamespaceCerts> = HashMap::new();
-        for (index, ing) in ingresses.iter().enumerate() {
-            for tls in ing.tls() {
-                let Some(name) = tls.secret_name.as_deref().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                // Only from its own namespace, unlike a Gateway.
-                let cert = match tls_secret(ctx.snapshot, ing.ns, name) {
-                    Ok(cert) => (CertSource::Ingress(index), Arc::clone(cert)),
-                    Err(reason) => {
-                        ctx.issue(&ing.object, format!("Secret {}/{name} {reason}", ing.ns));
-                        continue;
-                    }
-                };
-                let certs = by_namespace.entry(ing.ns).or_default();
-                if tls.hosts.is_empty() {
-                    certs.unnamed.push(cert.clone());
+    let mut named = Vec::new();
+    let mut unnamed = HashSet::new();
+    for ing in &selected.usable {
+        for tls in ing.tls() {
+            let Some(name) = tls.secret_name.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            // Only from its own namespace, unlike a Gateway.
+            match tls_secret(ctx.snapshot, ing.ns, name) {
+                Ok(_) if tls.hosts.is_empty() && !unnamed.insert((ing.ns, name)) => {}
+                Ok(cert) => {
+                    acc.certs.add_ingress(ing.ns, ing.age, &tls.hosts, cert);
+                    named.push((ing, &tls.hosts, cert));
                 }
-                for host in tls.hosts.iter().filter_map(|h| normalize_sni_host(h)) {
-                    certs.named.entry(host).or_insert_with(|| cert.clone());
+                Err(reason) => {
+                    ctx.issue(&ing.object, format!("Secret {}/{name} {reason}", ing.ns));
                 }
             }
         }
-        Self(by_namespace)
     }
-
-    /// The certificate that a namespace has for one of its hosts.
-    fn find(&self, namespace: &str, host: &str) -> Option<&(CertSource, Arc<TlsCert>)> {
-        let certs = self.0.get(namespace)?;
-        certs
-            .named
-            .get(host)
-            .or_else(|| certs.named.get(&tls_wildcard(host)?))
-            .or_else(|| {
-                let mut unnamed = certs.unnamed.iter();
-                unnamed.find(|(_, cert)| cert_covers(&cert.dns_names, host))
-            })
-    }
-}
-
-/// Offer the certificates of an Ingress for names that nobody has one for.
-fn offer_certs(
-    ctx: &TranslatorCtx<'_>,
-    acc: &mut TranslatorAcc,
-    ing: &UsableIngress<'_>,
-    index: usize,
-) {
-    let source = CertSource::Ingress(index);
-    let mut seen = HashSet::new();
-    for tls in ing.tls() {
-        let secret = tls.secret_name.as_deref().unwrap_or("");
-        let Ok(cert) = tls_secret(ctx.snapshot, ing.ns, secret) else {
-            continue;
-        };
-        let is_unnamed = tls.hosts.is_empty();
-        let hosts: Vec<String> = match is_unnamed {
-            false => tls
-                .hosts
-                .iter()
-                .filter_map(|h| normalize_sni_host(h))
-                .collect(),
-            true if seen.insert(secret) => {
-                acc.certs.offer_default(source, cert);
-                cert.dns_names.clone()
+    for (ing, hosts, cert) in named {
+        for host in hosts.iter().filter_map(|h| normalize_sni_host(h)) {
+            let server = acc.owners.https_server(&acc.ingress_hosts, &host);
+            let selected = acc.certs.select(&host, server);
+            let is_own = server.is_some_and(|server| server.namespace == ing.ns);
+            if is_own || selected.is_some_and(|selected| Arc::ptr_eq(selected, cert)) {
+                continue;
             }
-            true => continue,
-        };
-        for host in hosts {
-            let checked = match ctx.ctrl.allow_ingress_on_gateway_hosts {
-                true => Ok(()),
-                false => acc.owners.check_ingress_cert(
-                    &acc.ingress_hosts,
-                    ing.ns,
-                    (index, ing.age),
-                    &host,
-                ),
+            let reason = match server {
+                Some(Server {
+                    by: Some(gateway), ..
+                }) => format!("Gateway {}/{} serves it", gateway.namespace, gateway.name),
+                Some(server) => format!("an older Ingress in {} serves it", server.namespace),
+                None => "nothing serves it over HTTPS".to_string(),
             };
-            match checked {
-                Ok(()) => acc.certs.add(source, cert, host),
-                Err(_) if is_unnamed => {}
-                Err(refusal) => ctx.issue(
-                    &ing.object,
-                    format!(
-                        "certificate for {host} not used, as {} serves it",
-                        refusal.0
-                    ),
-                ),
-            }
+            let reason = format!("certificate for {host} not used, as {reason}");
+            ctx.issue(&ing.object, reason);
         }
     }
 }
@@ -379,8 +304,6 @@ fn translate_ingress<'a>(
     ctx: &TranslatorCtx<'_>,
     acc: &mut TranslatorAcc<'a>,
     ing: &UsableIngress<'a>,
-    index: usize,
-    certs: &IngressCerts<'_>,
 ) -> IngressUse {
     let ns = ing.ns;
     let settings = IngressSettings::new(ctx, ing);
@@ -393,7 +316,7 @@ fn translate_ingress<'a>(
     let default_backend = ing.default_backend();
     if let Some(backend) = default_backend.filter(|_| is_global_default) {
         served = true;
-        acc.ingress_hosts.default_backend = Some((ns.to_string(), index));
+        acc.ingress_hosts.default_backend = Some((ns.to_string(), ing.age));
         match resolve_ingress_backend(ctx, ns, backend, settings.annotations) {
             Ok(backend) => acc.default_backend = Some(backend),
             Err(_) => acc.default_status = Some(503),
@@ -418,19 +341,7 @@ fn translate_ingress<'a>(
             continue;
         }
         served = true;
-        acc.ingress_hosts.add(host, protocols, ns, index);
-        // Whoever has the oldest rule for a host brings its certificate.
-        let first = acc
-            .ingress_hosts
-            .first(ListenerProtocol::Https, host.as_deref());
-        let is_first = first.is_some_and(|(_, first)| first == index);
-        if owner.is_none() && first.is_some_and(|(first, _)| first == ns) {
-            if let Some(name) = host.as_deref().and_then(normalize_sni_host) {
-                if let Some((source, cert)) = certs.find(ns, &name) {
-                    acc.certs.add(*source, cert, name);
-                }
-            }
-        }
+        let is_first = acc.ingress_hosts.add(host, protocols, ns, ing.age);
         if ing.is_over_limit && is_first {
             acc.ingress_hosts.refused.extend(host.clone());
         }

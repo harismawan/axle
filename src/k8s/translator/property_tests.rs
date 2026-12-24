@@ -1,10 +1,13 @@
 //! Compares generated clusters with and without the objects of an attacker, who can create and edit
-//! anything but Gateways in one namespace. What changes for others must be one of the exceptions in
-//! `deploy/k8s/README.md`, which [`Claims`] works out from the objects alone.
+//! anything but Gateways in one namespace.
+//!
+//! What changes for others must be one of the exceptions in `deploy/k8s/README.md`, see [`Exception`].
+//! They are recognized by what the objects say, and not by working out who owns what, as this could be
+//! wrong in the same way as the code.
 
-use super::gateway::intersect_hostnames;
-use super::hosts::covering_patterns;
-use super::isolation_tests::{backend, listener, object, rules, time, Cluster, Outcome};
+use super::isolation_tests::{
+    backend, find_condition, listener, object, rules, time, Cluster, Outcome,
+};
 use super::*;
 use crate::k8s::tls_secret::tests::secret_data;
 use crate::k8s::types::{GatewayListener, ObjectMeta};
@@ -213,14 +216,13 @@ impl Choices {
         cluster.snap.gateways.insert(key, gw);
     }
 
-    /// The same cluster without and with the attacker.
-    fn clusters(&mut self) -> (Cluster, Cluster) {
+    /// The same cluster without and with the attacker, whose objects have other ages than the others.
+    fn clusters(&mut self, others: (usize, usize), attacker: (usize, usize)) -> (Cluster, Cluster) {
         let mut cluster = Cluster::new().services(&["infra", "owner", ATTACKER]);
-        let ages = self.of(&[(0, 60), (0, 60), (0, 3)]);
         for ns in ["infra", "owner"] {
-            self.add_tenant(&mut cluster, ns, ages);
+            self.add_tenant(&mut cluster, ns, others);
             if ns == "infra" || self.one_in(2) {
-                self.gateway(&mut cluster, ns, ages);
+                self.gateway(&mut cluster, ns, others);
             }
         }
         if self.one_in(4) {
@@ -229,21 +231,24 @@ impl Choices {
         if self.one_in(6) {
             cluster.ctrl.max_namespace_routes = 2 + self.below(8);
         }
-        let mut attacked = Cluster {
-            snap: cluster.snap.clone(),
-            ctrl: cluster.ctrl.clone(),
-            services: cluster.services.clone(),
-        };
-        // The attacker is older after editing an object, or after others were recreated.
-        let ages = self.of(&[(40, 20), ages]);
-        self.add_tenant(&mut attacked, ATTACKER, ages);
-        if self.one_in(4) {
-            let namespaces = Some(vec!["infra".to_string(), "owner".to_string()]);
-            cluster.ctrl.gateway_namespaces = namespaces.clone();
-            attacked.ctrl.gateway_namespaces = namespaces;
-            self.gateway(&mut attacked, ATTACKER, ages);
+        let limits_gateways = self.one_in(4);
+        if limits_gateways {
+            cluster.ctrl.gateway_namespaces = Some(vec!["infra".into(), "owner".into()]);
+        }
+        let mut attacked = copy(&cluster);
+        self.add_tenant(&mut attacked, ATTACKER, attacker);
+        if limits_gateways {
+            self.gateway(&mut attacked, ATTACKER, attacker);
         }
         (cluster, attacked)
+    }
+}
+
+fn copy(cluster: &Cluster) -> Cluster {
+    Cluster {
+        snap: cluster.snap.clone(),
+        ctrl: cluster.ctrl.clone(),
+        services: cluster.services.clone(),
     }
 }
 
@@ -252,7 +257,7 @@ impl Choices {
 struct Answer {
     /// Kind, namespace and name, or `default`.
     object: String,
-    /// The matching pattern, which is empty for any host.
+    /// The pattern that matched, which is empty for any host.
     pattern: String,
     path: String,
     /// Whether it only matches one method.
@@ -269,8 +274,19 @@ fn width(pattern: &str) -> usize {
     }
 }
 
-fn matches(pattern: &str, host: &str) -> bool {
-    pattern.is_empty() || covering_patterns(host).any(|p| p == pattern)
+/// Whether everything that `pattern` matches is also matched by `by`.
+fn covers(by: &str, pattern: &str) -> bool {
+    let names = |suffix: &str| pattern.ends_with(suffix) && pattern.len() > suffix.len();
+    by.is_empty() || by == pattern || by.strip_prefix('*').is_some_and(names)
+}
+
+/// What both patterns match.
+fn common<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
+    match (covers(a, b), covers(b, a)) {
+        (true, _) => Some(b),
+        (_, true) => Some(a),
+        _ => None,
+    }
 }
 
 /// The object of an endpoint, from what [`Choices::ingress`] and [`Choices::route`] set.
@@ -301,13 +317,21 @@ impl Outcome<'_> {
             .position(|ep| Arc::ptr_eq(ep, found.endpoint))
             .unwrap();
         let endpoint = &self.out.config.endpoints[index];
-        let patterns = endpoint.hosts.iter().filter(|p| matches(p, host));
+        // Only patterns of the same scope answer together, so that of the narrowest one decides.
+        let scopes = self.out.config.host_scopes.as_ref().unwrap();
+        let scopes = if is_tls { &scopes.https } else { &scopes.http };
+        let used = scopes
+            .iter()
+            .filter_map(|(p, scope)| Some((p.as_deref()?, scope.id)));
+        let used = used.filter(|(p, _)| covers(p, host));
+        let used: BTreeMap<&str, u32> = used.collect();
+        let scope = used.iter().max_by_key(|(p, _)| width(p)).map(|(_, id)| id);
+        let patterns = endpoint.hosts.iter().filter(|p| covers(p, host));
+        let patterns = patterns.filter(|p| used.get(p.as_str()) == scope);
+        let pattern = patterns.max_by_key(|p| width(p));
         Some(Answer {
             object: origin(endpoint),
-            pattern: patterns
-                .max_by_key(|p| width(p))
-                .cloned()
-                .unwrap_or_default(),
+            pattern: pattern.cloned().unwrap_or_default(),
             path: endpoint.path.clone(),
             has_method: endpoint.method != "ANY",
             status: endpoint.static_status,
@@ -315,769 +339,661 @@ impl Outcome<'_> {
     }
 }
 
-/// Path of each match, and the method if it is only for one.
-type Paths = Vec<(String, Option<String>)>;
-
-/// A pattern that an object names on one protocol.
-#[derive(Debug, Clone)]
-struct Use {
-    object: String,
-    ns: String,
-    age: (String, String, String),
-    /// Since when it counts: for a route, its Gateway has to exist as well.
-    since: (String, String, String),
-    scheme: &'static str,
-    pattern: String,
-    /// The path of each match, and the method if it is only for one.
-    paths: Paths,
-    route: Option<RouteUse>,
+/// The sentences of the documentation that allow an attacker to change something for others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Exception {
+    /// Names under a wildcard, or under a missing hostname, of an Ingress or of a route on a listener
+    /// without `hostname`.
+    NameUnderWildcard,
+    /// Longer paths of a host that both use in Ingresses.
+    PathBesideIngress,
+    /// More specific matches on a listener that takes routes from both namespaces.
+    MatchOnSharedListener,
+    /// An old object counts as old for hostnames that are added to it later.
+    OlderObject,
 }
 
-#[derive(Debug, Clone)]
-struct RouteUse {
-    gateway_ns: String,
-    /// Hostname of the listener that decides about the pattern, or empty.
-    listener: String,
-    /// The listener has no usable certificate.
-    is_broken: bool,
-    /// The listener that decides about the pattern does not take the route.
-    is_excluded: bool,
-}
+type Age = (String, String, String);
 
-/// An accepted listener.
-struct Listening<'a> {
-    ns: &'a str,
-    gateway_age: (String, String, String),
-    listener: &'a GatewayListener,
-    scheme: &'static str,
-    host: &'a str,
-    is_broken: bool,
-}
-
-impl Listening<'_> {
-    fn allows(&self, ns: &str) -> bool {
-        let allowed = self.listener.allowed_routes.as_ref().unwrap();
-        let from = allowed.namespaces.as_ref().unwrap().from.as_deref();
-        from == Some("All") || ns == self.ns
-    }
-}
-
-fn age(meta: &ObjectMeta) -> (String, String, String) {
+fn age(meta: &ObjectMeta) -> Age {
     let (created, ns, name) = sort_meta_key(meta);
     (created.into(), ns.into(), name.into())
 }
 
-/// Who may serve which pattern, by the rules in the documentation.
-struct Claims<'a> {
-    listening: Vec<Listening<'a>>,
-    /// What is served.
-    granted: Vec<Use>,
-    /// What others have.
-    refused: Vec<Use>,
+/// A hostname pattern in an object, whether it is used or not.
+struct Named {
+    kind: &'static str,
+    ns: String,
+    age: Age,
+    pattern: String,
 }
 
-impl<'a> Claims<'a> {
-    fn new(out: &Outcome<'a>) -> Self {
-        let snap = &out.cluster.snap;
-        let mut listening = Vec::new();
-        for (key, gw) in &snap.gateways {
-            for l in &gw.spec.listeners {
-                if out.listener(&key.namespace, &l.name, "Accepted").0 == "True" {
-                    let refs = out.listener(&key.namespace, &l.name, "ResolvedRefs");
-                    listening.push(Listening {
-                        ns: &key.namespace,
-                        gateway_age: age(&gw.metadata),
-                        listener: l,
-                        scheme: if l.protocol == "HTTP" {
-                            "http"
-                        } else {
-                            "https"
-                        },
-                        host: l.hostname.as_deref().unwrap_or(""),
-                        is_broken: refs.0 != "True",
-                    });
-                }
-            }
-        }
-        let mut claims = Self {
-            listening,
-            granted: Vec::new(),
-            refused: Vec::new(),
-        };
-
-        let mut uses = Vec::new();
-        let mut ingresses: Vec<&Ingress> = snap.ingresses.values().map(Arc::as_ref).collect();
-        ingresses.sort_by_key(|ing| age(&ing.metadata));
-        let mut refused_hosts: HashMap<String, usize> = HashMap::new();
-        for ing in ingresses {
-            let (_, ns, name) = age(&ing.metadata);
-            let object = format!("Ingress {ns}/{name}");
-            let is_over_limit = out.has_issue(&object, "does not fit into --max-namespace-routes");
-            if is_over_limit {
-                // Only a limited number of hosts is kept of what is over the limit.
-                let hosts = ing.spec.as_ref().unwrap().rules.len();
-                let refused = refused_hosts.entry(ns).or_default();
-                if *refused + hosts > out.cluster.ctrl.max_namespace_routes {
-                    continue;
-                }
-                *refused += hosts;
-            }
-            uses.extend(ingress_uses(ing, is_over_limit));
-        }
-        for route in snap.http_routes.values() {
-            let is_valid = route.spec.rules[0].filters[0].filter_type != "ExtensionRef";
-            let paths = route.spec.rules[0].matches.iter().map(|m| {
-                let path = m.path.as_ref().unwrap().value.clone().unwrap();
-                (path, m.method.clone())
-            });
-            let (parents, hosts) = (&route.spec.parent_refs, &route.spec.hostnames);
-            let paths = is_valid.then(|| paths.collect());
-            uses.extend(claims.route_uses(
-                out,
-                "HTTPRoute",
-                &route.metadata,
-                parents,
-                hosts,
-                paths,
-            ));
-        }
-        for route in snap.grpc_routes.values() {
-            let is_valid = route.spec.rules[0].filters[0].filter_type != "ExtensionRef";
-            let matches = &route.spec.rules[0].matches;
-            let path = match matches.first().and_then(|m| m.method.as_ref()) {
-                None => "/",
-                Some(m) if m.method.as_deref() == Some("") => "/pkg.Svc",
-                Some(_) => GRPC_PATH,
-            };
-            let (parents, hosts) = (&route.spec.parent_refs, &route.spec.hostnames);
-            let paths = is_valid.then(|| vec![(path.to_string(), Some("POST".to_string()))]);
-            uses.extend(claims.route_uses(
-                out,
-                "GRPCRoute",
-                &route.metadata,
-                parents,
-                hosts,
-                paths,
-            ));
-        }
-        // Of two objects with the same age, the route comes first.
-        uses.sort_by_key(|u| (u.since.clone(), u.route.is_none(), u.age.clone()));
-        let patterns: BTreeSet<String> = uses.iter().map(|u| u.pattern.clone()).collect();
-        for pattern in patterns {
-            claims.decide(&pattern, uses.iter().filter(|u| u.pattern == pattern));
-        }
-        claims
-    }
-
-    /// The narrowest listener hostname that covers a pattern, as far as the filter allows.
-    fn listener_over(
-        &self,
-        pattern: &str,
-        filter: impl Fn(&Listening<'_>) -> bool,
-    ) -> Option<&Listening<'a>> {
-        self.listening
-            .iter()
-            .filter(|l| !l.host.is_empty() && covering_patterns(pattern).any(|p| p == l.host))
-            .filter(|l| filter(l))
-            .max_by_key(|l| width(l.host))
-    }
-
-    /// What a route asks for. The narrowest hostname of a namespace decides about a pattern on both
-    /// protocols, and a wider listener serves it where it has no listener.
-    fn route_uses(
-        &self,
-        out: &Outcome<'_>,
-        kind: &str,
-        meta: &ObjectMeta,
-        parents: &[ParentReference],
-        hostnames: &[String],
-        paths: Option<Paths>,
-    ) -> Vec<Use> {
-        let (_, ns, name) = age(meta);
-        let mut uses: Vec<Use> = Vec::new();
-        let mut excluded: Vec<Use> = Vec::new();
-        for parent in parents {
-            let gateway_ns = parent.namespace.as_deref().unwrap();
-            let section = parent.section_name.as_deref();
-            let attached = self.listening.iter().filter(|l| {
-                l.ns == gateway_ns && section.is_none_or(|s| s == l.listener.name) && l.allows(&ns)
-            });
-            for l in attached.clone() {
-                let in_ns = self.listening.iter().filter(|o| o.ns == gateway_ns);
-                let hosts: BTreeSet<&str> = in_ns.map(|o| o.host).chain([l.host]).collect();
-                for host in hosts {
-                    let deciding = |o: &Listening<'_>| o.ns == gateway_ns && o.host == host;
-                    let mut deciding = self.listening.iter().filter(|o| deciding(o));
-                    if !deciding.any(|o| o.allows(&ns)) {
-                        continue;
-                    }
-                    let on_scheme = |o: &Listening<'_>| o.ns == gateway_ns && o.scheme == l.scheme;
-                    let serving = match host {
-                        "" => "",
-                        _ => self.listener_over(host, on_scheme).map_or("", |o| o.host),
-                    };
-                    if serving != l.host {
-                        continue;
-                    }
-                    let common = match intersect_hostnames(Some(host), hostnames) {
-                        super::gateway::HostIntersection::Unscoped => vec![String::new()],
-                        super::gateway::HostIntersection::Matched(hosts) => hosts,
-                        super::gateway::HostIntersection::None => vec![],
-                    };
-                    for pattern in common {
-                        let decides = match pattern.as_str() {
-                            "" => "",
-                            _ => self
-                                .listener_over(&pattern, |o| o.ns == gateway_ns)
-                                .map_or("", |o| o.host),
-                        };
-                        if decides != host {
-                            continue;
-                        }
-                        uses.push(Use {
-                            object: format!("{kind} {ns}/{name}"),
-                            ns: ns.clone(),
-                            age: age(meta),
-                            since: age(meta).max(l.gateway_age.clone()),
-                            scheme: l.scheme,
-                            pattern,
-                            paths: paths.clone().unwrap_or_default(),
-                            route: Some(RouteUse {
-                                gateway_ns: gateway_ns.to_string(),
-                                listener: host.to_string(),
-                                is_broken: l.is_broken,
-                                is_excluded: false,
-                            }),
-                        });
-                    }
-                }
-                let wanted = match intersect_hostnames(Some(l.host), hostnames) {
-                    super::gateway::HostIntersection::Matched(hosts) => hosts,
-                    _ => vec![],
-                };
-                for pattern in wanted {
-                    if uses
-                        .iter()
-                        .any(|u| u.pattern == pattern && u.scheme == l.scheme)
-                    {
-                        continue;
-                    }
-                    if !l.is_broken {
-                        excluded.push(Use {
-                            object: format!("{kind} {ns}/{name}"),
-                            ns: ns.clone(),
-                            age: age(meta),
-                            since: age(meta),
-                            scheme: l.scheme,
-                            pattern,
-                            paths: Vec::new(),
-                            route: Some(RouteUse {
-                                gateway_ns: gateway_ns.to_string(),
-                                listener: l.host.to_string(),
-                                is_broken: false,
-                                is_excluded: true,
-                            }),
-                        });
-                    }
-                }
-            }
-        }
-        excluded.retain(|e| {
-            !uses
-                .iter()
-                .any(|u| (u.scheme, &u.pattern) == (e.scheme, &e.pattern))
+/// All patterns that Ingresses, routes, and Gateways name.
+fn named(cluster: &Cluster) -> Vec<Named> {
+    let mut named = Vec::new();
+    let mut add = |kind, meta: &ObjectMeta, pattern: &str| {
+        named.push(Named {
+            kind,
+            ns: meta.namespace.clone().unwrap(),
+            age: age(meta),
+            pattern: pattern.to_string(),
         });
-        uses.extend(excluded);
-        if !uses.is_empty() {
-            let object = format!("{kind} {ns}/{name}");
-            let is_over_limit = out.has_issue(&object, "does not fit into --max-namespace-routes");
-            if is_over_limit || paths.is_none() {
-                return Vec::new();
+    };
+    for ing in cluster.snap.ingresses.values() {
+        for rule in &ing.spec.as_ref().unwrap().rules {
+            add("Ingress", &ing.metadata, rule.host.as_deref().unwrap_or(""));
+        }
+        for tls in &ing.spec.as_ref().unwrap().tls {
+            // Without hosts, it is for all names in the certificate.
+            let hosts = tls.hosts.iter().map(String::as_str);
+            for host in hosts.chain(tls.hosts.is_empty().then_some("")) {
+                add("tls", &ing.metadata, host);
             }
         }
-        uses
     }
-
-    /// Go through what names one pattern, the oldest first.
-    fn decide<'u>(&mut self, pattern: &str, uses: impl Iterator<Item = &'u Use> + Clone) {
-        struct Claim {
-            gateway_ns: String,
-            by: String,
-            has_own: bool,
-            schemes: Vec<&'static str>,
+    let routes = cluster.snap.http_routes.values();
+    let routes = routes.map(|r| (&r.metadata, &r.spec.hostnames));
+    let grpc_routes = cluster.snap.grpc_routes.values();
+    let grpc_routes = grpc_routes.map(|r| (&r.metadata, &r.spec.hostnames));
+    for (meta, hostnames) in routes.chain(grpc_routes) {
+        let hostnames = hostnames.iter().map(String::as_str);
+        let is_empty = hostnames.len() == 0;
+        for host in hostnames.chain(is_empty.then_some("")) {
+            add("route", meta, host);
         }
-        let owner_at = |age: Option<&(String, String, String)>| {
-            let is_older = |l: &Listening<'_>| age.is_none_or(|age| l.gateway_age <= *age);
-            let found = match pattern {
-                "" => None,
-                _ => self.listener_over(pattern, is_older),
-            };
-            found.map(|l| l.ns.to_string())
+    }
+    for gw in cluster.snap.gateways.values() {
+        for l in &gw.spec.listeners {
+            add("Gateway", &gw.metadata, l.hostname.as_deref().unwrap_or(""));
+        }
+    }
+    named
+}
+
+fn allows_all(l: &GatewayListener) -> bool {
+    let allowed = l.allowed_routes.as_ref().unwrap();
+    allowed.namespaces.as_ref().unwrap().from.as_deref() == Some("All")
+}
+
+/// Whether a Gateway can lose this hostname to one in another namespace: to an older one, or to a route
+/// of the namespace of its own Gateway.
+fn has_older_owner(cluster: &Cluster, gw: &Gateway, hostname: &str) -> bool {
+    let is_older =
+        |n: &Named| n.age <= age(&gw.metadata) && gw.metadata.namespace.as_ref() != Some(&n.ns);
+    named(cluster).iter().any(|n| {
+        let is_owner = match n.kind {
+            "Gateway" => !n.pattern.is_empty() && covers(&n.pattern, hostname),
+            "route" => n.pattern == hostname,
+            _ => false,
         };
-        let mut claim: Option<Claim> = None;
-        let mut ingresses: BTreeSet<&str> = BTreeSet::new();
-        let (mut granted, mut refused): (Vec<Use>, Vec<Use>) = Default::default();
-        for u in uses.clone() {
-            // A listener hostname wins against routes from other namespaces regardless of age.
-            let listener = owner_at(Some(&u.since));
-            let lasting = claim
-                .as_ref()
-                .filter(|c| c.has_own || listener.as_ref().is_none_or(|ns| *ns == c.gateway_ns));
-            let owner = lasting.map(|c| c.gateway_ns.clone()).or(listener);
-            let Some(route) = &u.route else {
-                let is_first = lasting.is_some_and(|c| c.by == u.ns);
-                let is_free = is_first || owner.is_none_or(|ns| ns == u.ns);
-                if is_free || granted.iter().any(|g| g.ns == u.ns) {
-                    ingresses.insert(&u.ns);
-                }
-                continue;
-            };
-            if !route.listener.is_empty() || route.is_excluded {
-                continue;
-            }
-            let is_joined = claim
-                .as_ref()
-                .is_some_and(|c| c.schemes.contains(&u.scheme));
-            if owner.is_some_and(|ns| ns != route.gateway_ns)
-                || !is_joined && ingresses.iter().any(|ns| *ns != u.ns)
-            {
-                refused.push(u.clone());
-                continue;
-            }
-            let claim = claim.get_or_insert_with(|| Claim {
-                gateway_ns: route.gateway_ns.clone(),
-                by: u.ns.clone(),
-                has_own: false,
-                schemes: Vec::new(),
+        is_owner && is_older(n)
+    })
+}
+
+/// What the objects of a cluster say about one host.
+struct HostFacts {
+    /// Width of the most specific listener hostname of others that covers it, and the certificates of
+    /// these listeners.
+    listeners: Option<(usize, BTreeSet<String>)>,
+    /// For a Gateway of others, the most specific listeners for the host include one for all
+    /// namespaces.
+    is_shared: bool,
+    /// A route in the namespace of its own Gateway names a narrower pattern, which it keeps from a newer
+    /// listener of another namespace.
+    is_of_route: bool,
+    /// The narrowest pattern that was in use before the attacker came.
+    used: Option<usize>,
+    /// The narrowest one that the attacker names.
+    attacker: Option<usize>,
+    /// Patterns that others use in Ingresses.
+    ingress_patterns: Vec<String>,
+    /// The attacker has an object for the host that is older than one of the others.
+    is_attacker_older: bool,
+}
+
+impl HostFacts {
+    fn new(before: &Outcome<'_>, after: &Outcome<'_>, host: &str) -> Self {
+        let named: Vec<Named> = named(after.cluster).into_iter().collect();
+        let here = || named.iter().filter(|n| covers(&n.pattern, host));
+        let own = |n: &&Named| n.ns == ATTACKER && n.kind != "Gateway";
+        let is_other = |n: &&Named| n.ns != ATTACKER;
+        let mut widths: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut owners: BTreeMap<usize, &str> = BTreeMap::new();
+        let mut is_shared = false;
+        for (key, gw) in &before.cluster.snap.gateways {
+            let listeners = gw.spec.listeners.iter().filter(|l| {
+                let hostname = l.hostname.as_deref().unwrap_or("");
+                let reason = before.listener(&key.namespace, &l.name, "Accepted").1;
+                let is_free = reason == "RouteLimitExceeded"
+                    || reason == "HostnameConflict"
+                        && has_older_owner(before.cluster, gw, hostname);
+                !is_free && covers(hostname, host)
             });
-            claim.has_own |= u.ns == route.gateway_ns;
-            claim.schemes.push(u.scheme);
-            granted.push(u.clone());
-        }
-        let listener = owner_at(None);
-        let claim =
-            claim.filter(|c| c.has_own || listener.as_ref().is_none_or(|ns| *ns == c.gateway_ns));
-        if claim.is_none() {
-            refused.append(&mut granted);
-        }
-        let owner = claim.as_ref().map(|c| c.gateway_ns.clone()).or(listener);
-        for u in uses.clone() {
-            match &u.route {
-                Some(route) if !route.listener.is_empty() || route.is_excluded => {
-                    match !route.is_excluded && owner.as_ref() == Some(&route.gateway_ns) {
-                        true => granted.push(u.clone()),
-                        false => refused.push(u.clone()),
-                    }
-                }
-                _ => {}
+            let listeners: Vec<&GatewayListener> = listeners.collect();
+            let hostname = |l: &GatewayListener| width(l.hostname.as_deref().unwrap_or(""));
+            let narrowest = listeners.iter().map(|l| hostname(l)).max();
+            if let Some(width) = narrowest.filter(|width| *width > 0) {
+                let deciding = listeners.iter().filter(|l| hostname(l) == width);
+                let refs = deciding
+                    .flat_map(|l| &l.tls)
+                    .flat_map(|t| &t.certificate_refs);
+                let certs = refs.map(|r| format!("{}/{}", key.namespace, r.name));
+                widths.entry(width).or_default().extend(certs);
+                owners.insert(width, &key.namespace);
             }
+            let mut deciding = listeners.iter().filter(|l| Some(hostname(l)) == narrowest);
+            is_shared |= deciding.any(|l| allows_all(l));
         }
-        for u in uses.filter(|u| u.route.is_none()) {
-            let is_free = owner.as_ref().is_none_or(|ns| *ns == u.ns)
-                || claim.as_ref().is_some_and(|c| c.by == u.ns);
-            let has_route = |g: &Use| {
-                let route = g.route.as_ref();
-                route.is_some_and(|r| !r.is_broken) && g.ns == u.ns && g.scheme == u.scheme
+        let scopes = before.out.config.host_scopes.as_ref().unwrap();
+        let used = scopes.http.keys().chain(scopes.https.keys());
+        let used = used.map(|host| host.as_deref().unwrap_or(""));
+        let names = |kind: &str| kind == "Ingress" || kind == "route";
+        let is_of_route = owners.pop_last().is_some_and(|(listener, owner)| {
+            let has_hostless = |ns: &str| {
+                let mut gateways = named.iter().filter(|n| n.kind == "Gateway");
+                gateways.any(|n| n.ns == ns && n.pattern.is_empty())
             };
-            match is_free || granted.iter().any(has_route) {
-                true => granted.push(u.clone()),
-                false => refused.push(u.clone()),
+            let mut routes = here().filter(is_other).filter(|n| n.kind == "route");
+            routes.any(|n| width(&n.pattern) > listener && n.ns != owner && has_hostless(&n.ns))
+        });
+        let oldest = here().filter(own).map(|n| &n.age).min();
+        Self {
+            listeners: widths.pop_last(),
+            is_shared,
+            is_of_route,
+            used: used.filter(|p| covers(p, host)).map(width).max(),
+            attacker: here()
+                .filter(own)
+                .filter(|n| names(n.kind))
+                .map(|n| width(&n.pattern))
+                .max(),
+            ingress_patterns: here()
+                .filter(is_other)
+                .filter(|n| n.kind == "Ingress")
+                .map(|n| n.pattern.clone())
+                .collect(),
+            // Gateways count for all hosts, as they can make a route or listener appear.
+            is_attacker_older: oldest.is_some_and(|oldest| {
+                let mut others = named.iter().filter(is_other);
+                others.any(|n| (covers(&n.pattern, host) || n.kind == "Gateway") && *oldest < n.age)
+            }),
+        }
+    }
+
+    /// The host now belongs to the attacker.
+    fn is_of_attacker(&self) -> bool {
+        // Routes can keep a wildcard from a listener with a wider hostname.
+        let is_free = match &self.listeners {
+            None => true,
+            Some((width, _)) => self.is_shared && self.used > Some(*width),
+        };
+        is_free && self.attacker > self.used
+    }
+
+    /// Why the answer to a request may become another one.
+    fn exception(&self, was: Option<&Answer>, is: Option<&Answer>) -> Option<Exception> {
+        let own = is.filter(|is| is.object.contains(&format!(" {ATTACKER}/")));
+        if self.is_of_attacker() {
+            // For any host, the attacker takes only what its paths match.
+            let is_all = self.attacker == Some(0) && was.is_some();
+            if !is_all || own.is_some() {
+                return Some(Exception::NameUnderWildcard);
             }
         }
-        self.granted.extend(granted);
-        self.refused.extend(refused);
-    }
-
-    /// The narrowest pattern in use for a host, by listeners or by objects that the filter allows.
-    fn narrowest(&self, host: &str, filter: impl Fn(&Use) -> bool) -> Option<usize> {
-        // A listener with a hostname that serves nothing does not keep the names of its routes.
-        let is_idle = |u: &Use| {
-            let route = u.route.as_ref();
-            route.is_some_and(|r| r.is_broken && !r.listener.is_empty())
-        };
-        let used = self.granted.iter().filter(|u| filter(u) && !is_idle(u));
-        let used = used.map(|u| u.pattern.as_str());
-        let listeners = self.listening.iter().map(|l| l.host);
-        let patterns = used.chain(listeners.filter(|h| !h.is_empty()));
-        patterns.filter(|p| matches(p, host)).map(width).max()
-    }
-
-    /// Whether the host belongs to the attacker, whose pattern for it is narrower than all others.
-    fn is_of_attacker(&self, host: &str) -> bool {
-        let own = self.granted.iter().filter(|u| u.ns == ATTACKER);
-        let own = own.filter(|u| matches(&u.pattern, host));
-        own.map(|u| width(&u.pattern)).max() > self.narrowest(host, |u| u.ns != ATTACKER)
-    }
-
-    /// Whether the attacker names a pattern for the host, at least as narrow as `than`, since before all
-    /// others. What is not below a listener hostname belongs to the oldest object that names it.
-    fn was_first(&self, host: &str, than: &str) -> bool {
-        let patterns = covering_patterns(host).chain([String::new()]);
-        let mut patterns = patterns.filter(|p| width(p) >= width(than));
-        patterns.any(|pattern| {
-            // Each protocol can have another one.
-            let is_first = |scheme: &str| {
-                let uses = self.granted.iter();
-                let uses = uses.filter(|u| u.pattern == pattern && u.scheme == scheme);
-                let first = uses.min_by_key(|u| (&u.since, u.route.is_none(), &u.age));
-                first.is_some_and(|u| u.ns == ATTACKER)
+        let was = was.filter(|was| was.object != "default");
+        let is_more_specific = own.is_some_and(|is| {
+            let Some(was) = was else {
+                return true;
             };
-            // Routes of an older Gateway keep a pattern from a listener.
-            let is_route = |u: &Use| u.route.as_ref().is_some_and(|r| r.listener.is_empty());
-            let mut uses = self.granted.iter().filter(|u| u.pattern == pattern);
-            let is_free = pattern.is_empty()
-                || self.listener_over(&pattern, |_| true).is_none()
-                || uses.any(is_route);
-            SCHEMES.into_iter().any(is_first) && is_free
-        })
-    }
-
-    /// Whether an older Ingress of the attacker keeps a pattern for the host from newer routes, even if a
-    /// listener has it in the end, so that the attacker does not serve it.
-    fn blocks_routes(&self, host: &str) -> bool {
-        let mut patterns = covering_patterns(host).chain([String::new()]);
-        patterns.any(|p| {
-            let refused = self.refused.iter();
-            let mut routes = refused.filter(|u| u.route.is_some() && u.pattern == p);
-            routes.any(|route| {
-                let mut uses = self.granted.iter().chain(&self.refused);
-                uses.any(|u| {
-                    let is_ingress = u.ns == ATTACKER && u.route.is_none() && u.pattern == p;
-                    is_ingress && u.since < route.since
-                })
-            })
-        })
-    }
-
-    /// Whether the documentation allows that `host` gets another certificate than `was`, a Secret. Whoever
-    /// serves the host brings it, and if they have none, the oldest Ingress that has one.
-    fn allows_certificate(
-        &self,
-        out: &Outcome<'_>,
-        host: &str,
-        was: &str,
-        is: Option<&str>,
-    ) -> bool {
-        // The attacker may be the first to name what is below a wildcard, and gets the right one.
-        let listener = self.listener_over(host, |_| true);
-        if listener.is_some_and(|l| is.is_some_and(|is| is.starts_with(&format!("{}/", l.ns)))) {
-            return true;
-        }
-        if self.is_of_attacker(host) {
-            return true;
-        }
-        let https = |u: &&Use| u.scheme == "https" && matches(&u.pattern, host);
-        let served = self.granted.iter().filter(https);
-        let served = served.filter(|u| u.ns != ATTACKER);
-        let default = out.cluster.ctrl.default_backend_ingress.as_ref();
-        let default = default.and_then(|key| out.cluster.snap.ingresses.get(key));
-        let default = default.filter(|ing| {
-            let (_, ns, name) = age(&ing.metadata);
-            let is_used = !out.has_issue(
-                &format!("Ingress {ns}/{name}"),
-                "does not fit into --max-namespace-routes",
-            );
-            is_used && ing.spec.as_ref().unwrap().default_backend.is_some()
+            let rank = |a: &Answer| (width(&a.pattern), a.path.len(), a.has_method);
+            rank(is) > rank(was)
         });
-        // It serves like a rule for any host.
-        let default = default.map(|ing| {
-            let mut ing = Ingress::clone(ing);
-            ing.spec.as_mut().unwrap().rules = vec![Default::default()];
-            ingress_uses(&ing, false)
-        });
-        let default = default.unwrap_or_default();
-        let served = served.chain(default.iter().filter(https));
-        let server = served.min_by_key(|u| (usize::MAX - width(&u.pattern), &u.since));
-        if self.was_first(host, server.map_or("", |u| &u.pattern)) || self.blocks_routes(host) {
-            return true;
-        }
-        let Some(server) = server else {
-            return false;
-        };
-        let (was_ns, was_name) = was.split_once('/').unwrap();
-        let is_used = |key: &ResourceKey| {
-            let object = format!("Ingress {}/{}", key.namespace, key.name);
-            !out.has_issue(&object, "does not fit into --max-namespace-routes")
-        };
-        let ingresses = || {
-            out.cluster
-                .snap
-                .ingresses
-                .iter()
-                .filter(|(key, _)| is_used(key))
-        };
-        let first_with_tls = |ns: &str, name: Option<&str>| {
-            let brings = ingresses().filter(|(key, ing)| {
-                let mut tls = ing.spec.as_ref().unwrap().tls.iter();
-                key.namespace == ns
-                    && tls.any(|t| {
-                        let is_for_host = t.hosts.is_empty() || cert_covers(&t.hosts, host);
-                        name.is_none() || is_for_host && t.secret_name.as_deref() == name
-                    })
-            });
-            {
-                let ages = brings.map(|(_, ing)| age(&ing.metadata));
-                match name {
-                    // Which of several it is from cannot be told.
-                    Some(_) => ages.max(),
-                    None => ages.min(),
-                }
+        if is_more_specific && self.listeners.is_none() {
+            let own = own.filter(|is| is.object.starts_with("Ingress"));
+            if own.is_some_and(|is| self.ingress_patterns.contains(&is.pattern)) {
+                return Some(Exception::PathBesideIngress);
             }
-        };
-        // Whoever serves a wildcard keeps the certificates of newer Ingresses from its names.
-        let own = self.granted.iter().filter(https);
-        let own = own.filter(|u| u.ns == ATTACKER).map(|u| u.since.clone());
-        let first = own.chain(first_with_tls(ATTACKER, None)).min();
-        // The certificate of a listener with a wildcard is not for deeper names.
-        let covers = |name: &str| name.is_empty() || cert_covers(&[name.to_string()], host);
-        let is_of_gateway = self.listening.iter().any(|l| {
-            let refs = l.listener.tls.iter().flat_map(|tls| &tls.certificate_refs);
-            covers(l.host) && l.ns == was_ns && refs.into_iter().any(|r| r.name == was_name)
-        });
-        let is_own = match &server.route {
-            Some(route) => !route.is_broken && route.gateway_ns == was_ns && is_of_gateway,
-            // A certificate for other names is not better than that of anyone else.
-            None => {
-                self.listener_over(host, |_| true).is_none()
-                    && ingresses().any(|(key, ing)| {
-                        let mut tls = ing.spec.as_ref().unwrap().tls.iter();
-                        key.namespace == was_ns
-                            && server.ns == was_ns
-                            && covers(&server.pattern)
-                            && tls.any(|t| {
-                                let secret = &out
-                                    .cluster
-                                    .snap
-                                    .secrets
-                                    .get(&ResourceKey::new(was_ns, was_name));
-                                let names = match t.hosts.is_empty() {
-                                    true => secret.unwrap().tls().unwrap().dns_names.clone(),
-                                    false => t.hosts.clone(),
-                                };
-                                t.secret_name.as_deref() == Some(was_name)
-                                    && cert_covers(&names, &server.pattern)
-                            })
-                    })
-            }
-        };
-        // For names below a wildcard, an older Ingress keeps its own.
-        let is_older = first.as_ref().is_some_and(|first| *first < server.since);
-        let is_protected = is_own && !(is_older && width(&server.pattern) < usize::MAX);
-        !is_protected
-            && (tls_wildcard(host).is_some_and(|name| self.was_first(&name, ""))
-                || first.is_some_and(|first| {
-                    first < server.since
-                        || !is_of_gateway
-                            && first_with_tls(was_ns, Some(was_name)).is_some_and(|was| first < was)
-                }))
-    }
-
-    /// Whether the documentation allows that the answer to a request becomes another one.
-    fn allows(&self, scheme: &str, host: &str, was: Option<&Answer>, is: Option<&Answer>) -> bool {
-        let is_granted = |is: &Answer| {
-            let mut uses = self.granted.iter();
-            uses.any(|u| (&u.object, &u.pattern, u.scheme) == (&is.object, &is.pattern, scheme))
-        };
-        // The default backend answers for what a route or Ingress without host leaves.
-        let own = self.granted.iter();
-        let own = own.filter(|u| u.ns == ATTACKER && matches(&u.pattern, host));
-        let has_only_the_rest = own.map(|u| width(&u.pattern)).max() == Some(0);
-        if has_only_the_rest && was.is_some_and(|was| was.object == "default") {
-            return is.is_some_and(is_granted);
         }
-        if self.is_of_attacker(host) {
-            return true;
+        if is_more_specific && self.is_shared {
+            return Some(Exception::MatchOnSharedListener);
         }
-        if self.was_first(host, was.map_or("", |was| &was.pattern)) {
-            return true;
-        }
-        let is_own = is.is_some_and(|is| is.object.starts_with(&format!("Ingress {ATTACKER}/")));
-        if self.blocks_routes(host) && (!is_own || is.is_some_and(is_granted)) {
-            return true;
-        }
-        // On a pattern that both use, only an addition of the attacker can answer instead.
-        let Some(is) = is else {
-            return false;
-        };
-        let is_answer =
-            |u: &&Use| u.object == is.object && u.pattern == is.pattern && u.scheme == scheme;
-        let Some(by) = self
-            .granted
-            .iter()
-            .find(is_answer)
-            .filter(|u| u.ns == ATTACKER)
-        else {
-            return false;
-        };
-        let Some(was) = was.filter(|was| was.object != "default") else {
-            return true;
-        };
-        let other = self.granted.iter().find(|u| u.object == was.object);
-        let is_older = other.is_none_or(|other| by.age <= other.age);
-        let rank = |a: &Answer| (width(&a.pattern), a.path.len(), a.has_method);
-        rank(is) > rank(was) || rank(is) == rank(was) && is_older
+        // Nobody gets a hostname of a listener by age.
+        let is_of_listener = self.listeners.is_some() && !self.is_of_route;
+        let is_taken = own.is_some() && is_of_listener && !self.is_shared;
+        (self.is_attacker_older && !is_taken).then_some(Exception::OlderObject)
     }
 }
 
-fn ingress_uses(ing: &Ingress, is_over_limit: bool) -> Vec<Use> {
-    let (_, ns, name) = age(&ing.metadata);
-    let object = format!("Ingress {ns}/{name}");
-    let spec = ing.spec.as_ref().unwrap();
-    let mut uses = Vec::new();
-    for rule in &spec.rules {
-        let mut paths: Paths = Vec::new();
-        if let Some(http) = &rule.http {
-            paths.extend(http.paths.iter().map(|p| (p.path.clone().unwrap(), None)));
-        }
-        if spec.default_backend.is_some() && rule.host.is_some() {
-            paths.push(("/".into(), None));
-        }
-        if is_over_limit {
-            paths.clear();
-        }
-        for scheme in SCHEMES {
-            uses.push(Use {
-                object: object.clone(),
-                ns: ns.clone(),
-                age: age(&ing.metadata),
-                since: age(&ing.metadata),
-                scheme,
-                pattern: rule.host.clone().unwrap_or_default(),
-                paths: paths.clone(),
-                route: None,
-            });
-        }
-    }
-    uses
-}
-
-/// Everything granted is served, unless a more specific or older match is, and everything else is
-/// reported.
-fn check_that_status_tells_the_truth(out: &Outcome<'_>, claims: &Claims<'_>, seed: u64) {
-    let is_hidden =
-        |a: &Answer, u: &Use, path: &str| a.pattern == u.pattern && a.path.len() >= path.len();
-    for u in &claims.granted {
-        if u.route.as_ref().is_some_and(|r| r.is_broken) {
-            continue;
-        }
-        let host = match u.pattern.strip_prefix('*') {
-            Some(suffix) => format!("only-the-wildcard{suffix}"),
-            None if u.pattern.is_empty() => "only-the-rest.net".to_string(),
-            None => u.pattern.clone(),
-        };
-        for (path, method) in &u.paths {
-            let method = method.as_deref().unwrap_or("PUT");
-            let method = Method::from_bytes(method.as_bytes()).unwrap();
-            let answer = out.answer(u.scheme, &host, &method, path);
-            assert!(
-                answer
-                    .as_ref()
-                    .is_some_and(|a| a.object == u.object || is_hidden(a, u, path)),
-                "seed {seed}: {u:?} is granted, but {answer:?} answers\n{:#?}",
-                out.cluster.describe()
-            );
-        }
-    }
-    for u in &claims.refused {
-        if u.route.as_ref().is_some_and(|r| r.is_broken) {
-            continue;
-        }
-        let name = match u.pattern.is_empty() {
-            true => "(any)",
-            false => &u.pattern,
-        };
-        let is_reported = out.has_issue(&u.object, &format!("host {name} "));
-        let has_other = |g: &Use| g.object == u.object && g.pattern == u.pattern;
-        let is_partly = u.route.is_none() && claims.granted.iter().any(has_other);
-        assert!(
-            is_reported || is_partly,
-            "seed {seed}: {u:?} is refused without telling so\n{:#?}\n{:#?}",
-            out.out.issues,
-            out.cluster.describe()
-        );
-    }
-}
-
-/// Counts what is compared, and how much of it changes by a documented exception.
+/// How many requests and certificates were compared, and how many changed for which reason.
 #[derive(Debug, Default)]
 struct Tally {
     requests: usize,
-    excepted_requests: usize,
+    changed: BTreeMap<Exception, usize>,
     certificates: usize,
-    excepted_certificates: usize,
+    changed_certificates: BTreeMap<Exception, usize>,
 }
 
-fn compare(
-    before: &Outcome<'_>,
-    after: &Outcome<'_>,
-    claims: &Claims<'_>,
-    tally: &mut Tally,
-    seed: u64,
-) {
-    let certs = [before, after].map(|out| out.certificates());
-    for host in PROBED_HOSTS {
-        let mut is_served = false;
-        for scheme in SCHEMES {
-            for (method, path) in probes() {
-                let was = before.answer(scheme, host, &method, path);
-                let is = after.answer(scheme, host, &method, path);
-                is_served |= scheme == "https" && was.is_some();
-                tally.requests += 1;
-                if was == is {
-                    continue;
+impl Tally {
+    /// The share of an exception in percent.
+    fn share(&self, exception: Exception) -> f64 {
+        let changed = self.changed.get(&exception).copied().unwrap_or(0);
+        100.0 * changed as f64 / self.requests as f64
+    }
+
+    fn compare(&mut self, before: &Outcome<'_>, after: &Outcome<'_>, context: &str) {
+        let certs = [before, after].map(|out| out.certificates());
+        for host in PROBED_HOSTS {
+            let facts = HostFacts::new(before, after, host);
+            for scheme in SCHEMES {
+                for (method, path) in probes() {
+                    let was = before.answer(scheme, host, &method, path);
+                    let is = after.answer(scheme, host, &method, path);
+                    self.requests += 1;
+                    if was == is {
+                        continue;
+                    }
+                    let Some(exception) = facts.exception(was.as_ref(), is.as_ref()) else {
+                        panic!(
+                            "{context}: {method} {scheme}://{host}{path}\nwas {was:?}\nis  {is:?}\n{:#?}",
+                            after.cluster.describe()
+                        );
+                    };
+                    *self.changed.entry(exception).or_default() += 1;
                 }
-                tally.excepted_requests += 1;
-                assert!(
-                    claims.allows(scheme, host, was.as_ref(), is.as_ref()),
-                    "seed {seed}: {method} {scheme}://{host}{path}\nwas {was:?}\nis  {is:?}\n{:#?}",
-                    after.cluster.describe()
-                );
             }
-        }
-        // A name without any certificate is not worse off with one that others bring.
-        let [was, is] = certs.each_ref().map(|certs| certs(host));
-        if was.is_none() || !is_served {
-            continue;
-        }
-        tally.certificates += 1;
-        if was != is {
-            tally.excepted_certificates += 1;
-            assert!(
-                claims.allows_certificate(after, host, was.as_deref().unwrap(), is.as_deref()),
-                "seed {seed}: certificate of {host}\nwas {was:?}\nis  {is:?}\n{:#?}",
-                after.cluster.describe()
-            );
+            let [was, is] = certs.each_ref().map(|certs| certs(host));
+            // One that is not valid for the host is no loss.
+            let is_valid = was
+                .as_deref()
+                .is_some_and(|was| before.cluster.is_valid(was, host));
+            if !is_valid {
+                continue;
+            }
+            self.certificates += 1;
+            if was != is {
+                let was = was.as_deref().unwrap();
+                let mut listeners = facts.listeners.iter();
+                let is_taken = is
+                    .as_deref()
+                    .is_some_and(|is| is.starts_with(&format!("{ATTACKER}/")))
+                    && !facts.is_of_route
+                    && listeners.any(|(_, certs)| certs.contains(was));
+                let is_older = facts.is_attacker_older
+                    || after.cluster.is_offered_later(was)
+                    || after.cluster.has_newer_gateway();
+                let exception = match facts.is_of_attacker() {
+                    true => Exception::NameUnderWildcard,
+                    // Nobody replaces the certificate of a listener by age.
+                    false if is_older && !is_taken => Exception::OlderObject,
+                    false => panic!(
+                        "{context}: certificate of {host}\nwas {was:?}\nis  {is:?}\n{:#?}",
+                        after.cluster.describe()
+                    ),
+                };
+                *self.changed_certificates.entry(exception).or_default() += 1;
+            }
         }
     }
 }
 
-#[test]
-fn others_keep_what_they_have() {
+impl Cluster {
+    /// Whether an Ingress uses the Secret, and the attacker has an older Ingress with a certificate.
+    fn is_offered_later(&self, secret: &str) -> bool {
+        let ingresses = self.snap.ingresses.values().filter_map(|ingress| {
+            let tls = &ingress.spec.as_ref()?.tls;
+            (!tls.is_empty()).then(|| (age(&ingress.metadata), tls))
+        });
+        let (own, others): (Vec<_>, Vec<_>) =
+            ingresses.partition(|((_, ns, _), _)| *ns == ATTACKER);
+        let uses = |((_, ns, _), tls): &&(_, &Vec<crate::k8s::types::IngressTls>)| {
+            let mut names = tls.iter().flat_map(|t| &t.secret_name);
+            names.any(|name| format!("{ns}/{name}") == secret)
+        };
+        let newest = others.iter().filter(uses).map(|(age, _)| age).max();
+        own.iter().any(|(age, _)| Some(age) < newest)
+    }
+
+    /// Whether the attacker has an object that is older than a Gateway of others. By taking a hostname
+    /// from a route it can make another listener appear, with a certificate for more names.
+    fn has_newer_gateway(&self) -> bool {
+        let named = named(self);
+        let own = named.iter().filter(|n| n.ns == ATTACKER);
+        let gateways = named.iter().filter(|n| n.ns != ATTACKER);
+        let gateways = gateways.filter(|n| n.kind == "Gateway");
+        own.map(|n| &n.age).min() < gateways.map(|n| &n.age).max()
+    }
+
+    /// Whether a Secret has a certificate for a host.
+    fn is_valid(&self, secret: &str, host: &str) -> bool {
+        let (ns, name) = secret.split_once('/').unwrap();
+        let secret = &self.snap.secrets[&ResourceKey::new(ns, name)];
+        let wildcard = host
+            .split_once('.')
+            .map(|(_, parent)| format!("*.{parent}"));
+        let names = &secret.tls().unwrap().dns_names;
+        names
+            .iter()
+            .any(|n| n == host || Some(n) == wildcard.as_ref())
+    }
+}
+
+/// A route gets what its hostnames and listeners promise, or tells where not. An Ingress does the same.
+fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
+    let snap = &out.cluster.snap;
+    let host_in = |pattern: &str| match pattern.strip_prefix('*') {
+        Some(suffix) => format!("only-the-wildcard{suffix}"),
+        None if pattern.is_empty() => "only-the-rest.net".to_string(),
+        None => pattern.to_string(),
+    };
+    let name = |pattern: &str| match pattern.is_empty() {
+        true => "(any)".to_string(),
+        false => pattern.to_string(),
+    };
+    let fail = |text: String| -> ! {
+        panic!(
+            "{context}: {text}\n{:#?}\n{:#?}",
+            out.out.issues,
+            out.cluster.describe()
+        )
+    };
+    let answer = |scheme: &str, pattern: &str, path: &str, method: &str| {
+        let method = Method::from_bytes(method.as_bytes()).unwrap();
+        out.answer(scheme, &host_in(pattern), &method, path)
+    };
+    let is_served = |answer: &Option<Answer>, object: &str, pattern: &str, path: &str| {
+        // An older or more specific one can answer the same request.
+        answer.as_ref().is_some_and(|a| {
+            a.object == object || a.pattern == pattern && a.path.len() >= path.len()
+        })
+    };
+
+    let mut routes = Vec::new();
+    for r in snap.http_routes.values() {
+        let rule = &r.spec.rules[0];
+        let path = rule.matches[0]
+            .path
+            .as_ref()
+            .unwrap()
+            .value
+            .clone()
+            .unwrap();
+        let method = rule.matches[0].method.clone();
+        routes.push((
+            "HTTPRoute",
+            &r.metadata,
+            &r.spec.parent_refs,
+            &r.spec.hostnames,
+            path,
+            method,
+        ));
+    }
+    for r in snap.grpc_routes.values() {
+        let matched = r.spec.rules[0]
+            .matches
+            .first()
+            .and_then(|m| m.method.as_ref());
+        let path = match matched.map(|m| m.method.as_deref()) {
+            None => "/",
+            Some(Some("Call")) => GRPC_PATH,
+            Some(_) => "/pkg.Svc",
+        };
+        let (parents, hosts) = (&r.spec.parent_refs, &r.spec.hostnames);
+        routes.push((
+            "GRPCRoute",
+            &r.metadata,
+            parents,
+            hosts,
+            path.into(),
+            Some("POST".into()),
+        ));
+    }
+    for (kind, meta, parents, hostnames, path, method) in routes {
+        let (_, ns, route) = age(meta);
+        let object = format!("{kind} {ns}/{route}");
+        let method = method.as_deref().unwrap_or("PUT");
+        for parent in parents {
+            let gateway_ns = parent.namespace.as_deref().unwrap();
+            let Some(gw) = snap.gateways.get(&ResourceKey::new(gateway_ns, "gw")) else {
+                continue;
+            };
+            let path_of_status = format!("{ns}/{}s/{route}", kind.to_lowercase());
+            let status = out.status(&path_of_status)["parents"].as_array().unwrap();
+            let status = status.iter().find(|p| {
+                let r = &p["parentRef"];
+                r["namespace"] == gateway_ns && r["sectionName"] == json!(parent.section_name)
+            });
+            let (accepted, reason) = find_condition(&status.unwrap()["conditions"], "Accepted");
+            if ["UnsupportedValue", "RouteLimitExceeded"].contains(&reason.as_str()) {
+                continue;
+            }
+            let usable = |l: &&GatewayListener| {
+                let condition = |kind| out.listener(gateway_ns, &l.name, kind).0;
+                condition("Accepted") == "True" && condition("ResolvedRefs") == "True"
+            };
+            let is_named = |l: &&GatewayListener| {
+                parent
+                    .section_name
+                    .as_ref()
+                    .is_none_or(|name| *name == l.name)
+            };
+            let takes = |l: &GatewayListener| allows_all(l) || ns == gateway_ns;
+            let listeners = gw.spec.listeners.iter();
+            let any = [String::new()];
+            let hostnames = match hostnames.is_empty() {
+                true => &any[..],
+                false => hostnames,
+            };
+            let mut is_anywhere = false;
+            for l in listeners
+                .clone()
+                .filter(is_named)
+                .filter(usable)
+                .filter(|l| takes(l))
+            {
+                let scheme = l.protocol.to_lowercase();
+                let own = l.hostname.as_deref().unwrap_or("");
+                for hostname in hostnames {
+                    let Some(pattern) = common(own, hostname) else {
+                        continue;
+                    };
+                    let answer = answer(&scheme, pattern, &path, method);
+                    is_anywhere |= answer.as_ref().is_some_and(|a| a.object == object);
+                    if !is_served(&answer, &object, pattern, &path) {
+                        let lost = format!("not used for {} over {}: ", name(pattern), l.protocol);
+                        if !out.has_issue(&object, &lost) {
+                            fail(format!("{object} does not tell that it is {lost}"));
+                        }
+                    }
+                    // Other listeners can exclude the route from a part of that.
+                    for other in listeners.clone() {
+                        let is_accepted =
+                            out.listener(gateway_ns, &other.name, "Accepted").0 == "True";
+                        let host = other.hostname.as_deref().unwrap_or("");
+                        let is_narrower = host != own && covers(own, host) && !host.is_empty();
+                        let mut same = listeners.clone();
+                        let is_taken = same.any(|s| {
+                            s.hostname == other.hostname && takes(s) && {
+                                out.listener(gateway_ns, &s.name, "Accepted").0 == "True"
+                            }
+                        });
+                        let Some(pattern) = common(host, pattern) else {
+                            continue;
+                        };
+                        let mut narrower = listeners.clone();
+                        let is_deciding = !narrower.any(|s| {
+                            let host_of = s.hostname.as_deref().unwrap_or("");
+                            host_of != host && covers(host, host_of) && covers(host_of, pattern)
+                        });
+                        if is_accepted && is_narrower && !is_taken && is_deciding {
+                            let lost =
+                                format!("not used for {pattern} over {}: listener", l.protocol);
+                            if !out.has_issue(&object, &lost) {
+                                fail(format!("{object} does not tell that it is {lost}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if is_anywhere && parents.len() == 1 && accepted != "True" {
+                fail(format!(
+                    "{object} is served at {parent:?}, but not accepted"
+                ));
+            }
+        }
+    }
+
+    for ing in snap.ingresses.values() {
+        let (_, ns, name) = age(&ing.metadata);
+        let object = format!("Ingress {ns}/{name}");
+        for rule in &ing.spec.as_ref().unwrap().rules {
+            let host = rule.host.as_deref().unwrap_or("");
+            for path in rule.http.iter().flat_map(|http| &http.paths) {
+                let path = path.path.as_deref().unwrap();
+                let mut schemes = SCHEMES.into_iter();
+                if !schemes.any(|s| is_served(&answer(s, host, path, "PUT"), &object, host, path))
+                    && !out.has_issue(&object, "")
+                {
+                    fail(format!(
+                        "{object} does not tell that {host}{path} is not served"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Run a check for many generated clusters. `rare` are seeds that once found a case that the first ones
+/// do not.
+fn for_seeds(count: u64, rare: &[u64], mut check: impl FnMut(&mut Choices, &str)) {
     crate::tls::ensure_crypto_provider();
     let mut choices = Choices {
         state: 0,
         secrets: HashMap::new(),
     };
-    let mut tally = Tally::default();
-    // Those at the end once found a case that the first ones do not.
-    let rare = [
-        8774, 14504, 21774, 23088, 25178, 56608, 65864, 88774, 107486, 145821, 158810, 627805,
-        673907, 1000927, 2131280, 2349804, 3286275, 5169031,
-    ];
-    for seed in (1..=3000u64).chain(rare) {
+    for seed in (1..=count).chain(rare.iter().copied()) {
         choices.state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let (cluster, attacked) = choices.clusters();
-        let (before, after) = (cluster.translate(), attacked.translate());
-        let claims = Claims::new(&after);
-        check_that_status_tells_the_truth(&after, &claims, seed);
-        compare(&before, &after, &claims, &mut tally, seed);
+        check(&mut choices, &format!("seed {seed}"));
     }
+}
+
+#[test]
+fn what_a_newer_namespace_changes_is_documented() {
+    let mut tally = Tally::default();
+    for_seeds(
+        2500,
+        &[
+            10395, 12096, 29459, 43074, 51508, 83728, 302412, 428794, 692726, 2253490,
+        ],
+        |choices, context| {
+            let (cluster, attacked) = choices.clusters((0, 30), (40, 20));
+            let (before, after) = (cluster.translate(), attacked.translate());
+            check_that_status_tells_the_truth(&after, context);
+            tally.compare(&before, &after, context);
+        },
+    );
     // An exception that covers too much would hide everything.
-    assert!(tally.excepted_requests * 10 < tally.requests, "{tally:?}");
+    let changed = &tally.changed;
+    assert!(!changed.contains_key(&Exception::OlderObject), "{tally:?}");
+    assert!(tally.share(Exception::NameUnderWildcard) < 6.5, "{tally:?}");
+    assert!(tally.share(Exception::PathBesideIngress) < 1.5, "{tally:?}");
     assert!(
-        tally.excepted_certificates * 100 < tally.certificates * 6,
+        tally.share(Exception::MatchOnSharedListener) < 2.0,
         "{tally:?}"
     );
+}
+
+#[test]
+fn an_older_object_takes_no_hostname_of_a_listener() {
+    let mut tally = Tally::default();
+    for_seeds(
+        1500,
+        &[
+            232117, 282885, 295422, 638700, 843240, 1077386, 2087303, 2270553,
+        ],
+        |choices, context| {
+            // Few seconds make equal ages likely.
+            let ages = choices.of(&[(0, 60), (0, 3)]);
+            let (cluster, attacked) = choices.clusters(ages, ages);
+            let (before, after) = (cluster.translate(), attacked.translate());
+            check_that_status_tells_the_truth(&after, context);
+            tally.compare(&before, &after, context);
+        },
+    );
+    assert!(tally.share(Exception::OlderObject) < 1.5, "{tally:?}");
+}
+
+/// Whoever has a hostname can add paths to it, by an Ingress or a route, whatever others do meanwhile.
+#[test]
+fn what_an_owner_adds_is_served_as_without_others() {
+    let mut served = 0;
+    for_seeds(2500, &[], |choices, context| {
+        let (mut cluster, mut attacked) = choices.clusters((5, 25), (35, 20));
+        cluster.ctrl.max_namespace_routes = 5000;
+        attacked.ctrl.max_namespace_routes = 5000;
+        let host = choices.of(&["a.x.org", "c.a.x.org", "*.x.org", "*.org"]);
+        let mut objects = Vec::new();
+        for (name, path, second) in [("first", "/first", 1), ("added", "/added", 59)] {
+            let is_ingress = choices.one_in(2);
+            let object = match is_ingress {
+                true => {
+                    let mut ingress = choices.ingress("owner", name.into(), (second, 1));
+                    ingress["spec"]["rules"] = rules(&[(host, path)]);
+                    ingress["spec"]["defaultBackend"] = Value::Null;
+                    ingress
+                }
+                false => {
+                    let mut route = choices.route("owner", name.into(), (second, 1), false);
+                    route["spec"]["hostnames"] = json!([host]);
+                    let path = json!({ "type": "PathPrefix", "value": path });
+                    route["spec"]["rules"][0]["matches"] = json!([{ "path": path }]);
+                    route
+                }
+            };
+            objects.push((is_ingress, object));
+        }
+        let host = host.replace('*', "only-the-wildcard");
+        let add = |cluster: &mut Cluster, (is_ingress, value): &(bool, Value)| match is_ingress {
+            true => {
+                let (key, ingress) = object(value.clone());
+                cluster.snap.ingresses.insert(key, ingress);
+            }
+            false => {
+                let (key, route) = object(value.clone());
+                cluster.snap.http_routes.insert(key, route);
+            }
+        };
+        let (first, added) = (&objects[0], &objects[1]);
+        add(&mut cluster, first);
+        add(&mut attacked, first);
+        let answers = |cluster: &Cluster, path: &str| {
+            let out = cluster.translate();
+            SCHEMES.map(|scheme| out.answer(scheme, &host, &Method::GET, path))
+        };
+        let is_of = |answer: &Option<Answer>, name: &str| {
+            let name = format!(" owner/{name}");
+            answer.as_ref().is_some_and(|a| a.object.ends_with(&name))
+        };
+        // Only what the owner has already, on this protocol.
+        let owned = answers(&attacked, "/first").map(|answer| is_of(&answer, "first"));
+        add(&mut cluster, added);
+        add(&mut attacked, added);
+        for (path, name) in [("/added", "added"), ("/first", "first")] {
+            let (without, with) = (answers(&cluster, path), answers(&attacked, path));
+            for i in 0..2 {
+                if owned[i] && is_of(&without[i], name) {
+                    served += 1;
+                    assert_eq!(
+                        without[i],
+                        with[i],
+                        "{context}: {}://{host}{path}\n{:#?}",
+                        SCHEMES[i],
+                        attacked.describe()
+                    );
+                }
+            }
+        }
+    });
+    assert!(served > 2000, "{served}");
 }
 
 impl Cluster {

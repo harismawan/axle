@@ -28,8 +28,8 @@ use crate::k8s::types::{
     IntOrString, ParentReference, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
-use certs::{CertSource, CertTable};
-use hosts::{cert_covers, tls_wildcard, HostOwners, IngressHosts, Protocols};
+use certs::CertTable;
+use hosts::{HostOwners, IngressHosts, Protocols};
 use http::header::{HeaderName, HeaderValue};
 use http::Method;
 use std::cell::RefCell;
@@ -225,11 +225,10 @@ pub(super) struct TranslatorAcc<'a> {
     matches: Vec<routes::StagedMatch<'a>>,
     pub(super) default_backend: Option<BackendConfig>,
     pub(super) default_status: Option<u16>,
-    certs: CertTable,
-    unnamed_listener_certs: gateway::UnnamedListenerCerts,
+    certs: CertTable<'a>,
     pub(super) status_patches: Vec<StatusPatch>,
-    owners: HostOwners,
-    ingress_hosts: IngressHosts,
+    owners: HostOwners<'a>,
+    ingress_hosts: IngressHosts<'a>,
 }
 
 /// Source object coordinates for [`is_ref_permitted`] (`ReferenceGrant` `from` clause).
@@ -287,6 +286,10 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
     };
     ingress::translate_ingresses(&ctx, &mut acc, ingresses);
     let host_scopes = acc.owners.scopes(&acc.ingress_hosts);
+    let hosts = acc.ingress_hosts.https_hosts();
+    let hosts = hosts.chain(acc.owners.gateway_hosts());
+    let server = |name: &str| acc.owners.https_server(&acc.ingress_hosts, name);
+    let tls_certs = acc.certs.finish(hosts, server);
 
     let config = GatewayConfig {
         version: 1,
@@ -315,9 +318,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
 
     TranslatedState {
         config,
-        tls_certs: acc
-            .certs
-            .finish(acc.ingress_hosts.exact_https(), &acc.owners),
+        tls_certs,
         status_patches: acc.status_patches,
         issues: ctx
             .issues

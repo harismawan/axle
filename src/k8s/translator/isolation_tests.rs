@@ -117,6 +117,19 @@ impl Cluster {
         self
     }
 
+    /// Change when the Ingresses and routes with this name were created.
+    fn created(mut self, ns: &str, name: &str, second: u32) -> Self {
+        let key = ResourceKey::new(ns, name);
+        let created = Some(time(second));
+        if let Some(ingress) = self.snap.ingresses.get_mut(&key) {
+            Arc::make_mut(ingress).metadata.creation_timestamp = created.clone();
+        }
+        if let Some(route) = self.snap.http_routes.get_mut(&key) {
+            Arc::make_mut(route).metadata.creation_timestamp = created;
+        }
+        self
+    }
+
     pub(super) fn translate(&self) -> Outcome<'_> {
         let out = translate_snapshot(&self.snap, &self.ctrl);
         let state = GatewayState::from_config_for_check(&out.config).expect("must compile");
@@ -495,7 +508,10 @@ fn a_listener_hostname_decides_on_both_protocols_who_may_serve_it() {
         assert_eq!(out.target(&plain, "other.org", "/all"), "team");
         assert_eq!(out.target(&wild, "a.example.com", "/"), "infra");
         assert_eq!(out.route_accepted("team", "solver").0, "False");
-        let lost = format!("host a.example.com over {} belongs", plain.to_uppercase());
+        let lost = format!(
+            "not used for a.example.com over {}: listener wild of Gateway gw does not allow namespace team",
+            plain.to_uppercase()
+        );
         assert!(out.has_issue("HTTPRoute team/solver", &lost));
 
         let cluster = build("All");
@@ -812,6 +828,62 @@ fn of_several_wildcard_certificates_a_host_keeps_the_oldest() {
 }
 
 #[test]
+fn for_others_a_certificate_counts_by_the_names_it_contains() {
+    let tls = |host| json!({ "tls": [{ "hosts": [host], "secretName": "cert" }] });
+    let cluster = Cluster::new()
+        .services(&["c"])
+        .secret("a", "cert", &["shop.example.com"])
+        .secret("b", "cert", &["*.example.com"])
+        // The first one is named for the wildcard, but does not contain it.
+        .ingress("a", "i", tls("*.example.com"))
+        .ingress("b", "i", tls("x.example.com"))
+        .ingress(
+            "c",
+            "i",
+            json!({ "rules": rules(&[("shop.example.com", "/"), ("y.example.com", "/")]) }),
+        );
+    let out = cluster.translate();
+    assert_eq!(out.cert("shop.example.com").as_deref(), Some("a/cert"));
+    assert_eq!(out.cert("y.example.com").as_deref(), Some("b/cert"));
+}
+
+#[test]
+fn a_name_that_nothing_uses_does_not_change_who_brings_the_certificate() {
+    let mut cluster = Cluster::new()
+        .services(&["a", "b"])
+        .secret("a", "first", &["other.org", "*.example.com"])
+        .secret("a", "cert", &["*.example.com"])
+        .gateway(
+            "a",
+            1,
+            json!([
+                listener("other", "HTTPS", "other.org", "Same"),
+                listener("tls", "HTTPS", "", "Same")
+            ]),
+        )
+        .route("a", "r", parent("a"), &["*.example.com"], "/")
+        .gateway("b", 55, json!([listener("web", "HTTP", "*.com", "Same")]));
+    let gateway = cluster.snap.gateways.get_mut(&ResourceKey::new("a", "gw"));
+    let listener = &mut Arc::make_mut(gateway.unwrap()).spec.listeners[0];
+    let refs = &mut listener.tls.as_mut().unwrap().certificate_refs;
+    refs[0].name = "first".into();
+    let cert = cluster.translate().cert("x.example.com");
+    assert_eq!(cert.as_deref(), Some("a/cert"));
+    // The host is refused, and requests for it still reach the wildcard of `a`.
+    let cluster = cluster.secret("evil", "own", &["x.example.com"]).ingress(
+        "evil",
+        "i",
+        json!({
+            "tls": [{ "hosts": ["x.example.com"], "secretName": "own" }],
+            "rules": rules(&[("x.example.com", "/")])
+        }),
+    );
+    let out = cluster.translate();
+    assert_eq!(out.target("https", "x.example.com", "/"), "a");
+    assert_eq!(out.cert("x.example.com"), cert);
+}
+
+#[test]
 fn a_route_loses_a_hostname_only_where_others_have_it() {
     let named = |host| json!([listener("web", "HTTP", host, "All")]);
     let mut cluster = Cluster::new()
@@ -839,7 +911,8 @@ fn a_route_loses_a_hostname_only_where_others_have_it() {
     assert_eq!(accepted.0, "True");
     let message = parents[0]["conditions"][0]["message"].as_str().unwrap();
     assert!(
-        message.ends_with("but not used for shop.example.com over HTTP"),
+        message
+            .ends_with("but not used for shop.example.com over HTTP: it belongs to Gateway b/gw"),
         "{message}"
     );
 }
@@ -876,6 +949,237 @@ fn a_route_does_not_turn_off_https_of_an_ingress_in_its_namespace() {
     let out = cluster.translate();
     for scheme in ["http", "https"] {
         assert_eq!(out.target(scheme, "shop.example.com", "/"), "404");
+    }
+}
+
+#[test]
+fn an_owner_of_a_host_can_add_routes_whatever_others_added_before() {
+    let acme = "/.well-known/acme-challenge/t";
+    let mut cluster = Cluster::new()
+        .services(&["infra", "team", "evil"])
+        .gateway("infra", 1, json!([listener("web", "HTTP", "", "All")]))
+        .ingress(
+            "team",
+            "app",
+            json!({ "rules": rules(&[("shop.example.com", "/app"), ("*.example.com", "/")]) }),
+        )
+        .created("team", "app", 20)
+        .ingress(
+            "evil",
+            "path",
+            json!({ "rules": rules(&[("shop.example.com", "/evil")]) }),
+        )
+        .created("evil", "path", 30)
+        .ingress("infra", "default", json!({ "defaultBackend": backend() }));
+    cluster.ctrl.default_backend_ingress = Some(ResourceKey::new("infra", "default"));
+    let cluster = cluster
+        .route(
+            "team",
+            "solver",
+            parent("infra"),
+            &["shop.example.com"],
+            acme,
+        )
+        .route(
+            "evil",
+            "steal",
+            parent("infra"),
+            &["shop.example.com"],
+            "/x",
+        );
+    let out = cluster.translate();
+    let get = |path: &str| out.target("http", "shop.example.com", path);
+    assert_eq!(out.route_accepted("team", "solver"), accepted());
+    assert_eq!(get(acme), "team");
+    assert_eq!(get("/app"), "team");
+    // The host still belongs to the Ingress, with the wildcard of its namespace behind it.
+    assert_eq!(get("/"), "team");
+    assert_eq!(get("/evil"), "evil");
+    assert_eq!(out.route_accepted("evil", "steal").0, "False");
+    assert!(out.has_issue(
+        "HTTPRoute evil/steal",
+        "it belongs to an older Ingress in another namespace"
+    ));
+    let default = cluster.route("team", "x", parent("infra"), &["x.org"], "/x");
+    let default = default.ingress("team", "y", json!({ "rules": rules(&[("x.org", "/y")]) }));
+    let default = default.created("team", "y", 40);
+    assert_eq!(default.translate().target("http", "x.org", "/"), "infra");
+}
+
+#[test]
+fn a_route_tells_which_listeners_exclude_it() {
+    let cluster = Cluster::new()
+        .services(&["infra", "platform"])
+        .secret("infra", "cert", &["*.example.com"])
+        .gateway(
+            "infra",
+            1,
+            json!([
+                listener("web", "HTTP", "", "All"),
+                listener("tls", "HTTPS", "*.example.com", "Same"),
+                listener("open", "HTTPS", "open.example.com", "All")
+            ]),
+        )
+        .route(
+            "platform",
+            "redirect",
+            json!({ "name": "gw", "namespace": "infra", "sectionName": "web" }),
+            &[],
+            "/",
+        )
+        .route(
+            "platform",
+            "one",
+            json!({ "name": "gw", "namespace": "infra", "sectionName": "web" }),
+            &["a.example.com"],
+            "/",
+        );
+    let out = cluster.translate();
+    let cause = "listener tls of Gateway gw does not allow namespace platform";
+    let lost = format!("not used for *.example.com over HTTP: {cause}");
+    assert!(out.has_issue("HTTPRoute platform/redirect", &lost));
+    assert_eq!(out.route_accepted("platform", "redirect"), accepted());
+    let message = |name: &str| {
+        let status = out.status(&format!("platform/httproutes/{name}"));
+        let message = &status["parents"][0]["conditions"][0]["message"];
+        message.as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        message("redirect"),
+        format!("Route accepted by Axle, but {lost}")
+    );
+    assert_eq!(out.target("http", "a.example.com", "/"), "404");
+    assert_eq!(out.target("http", "open.example.com", "/"), "platform");
+    assert_eq!(out.target("http", "other.org", "/"), "platform");
+    assert_eq!(
+        out.route_accepted("platform", "one"),
+        ("False".into(), "NotAllowedByListeners".into())
+    );
+    assert!(message("one").ends_with(cause));
+}
+
+#[test]
+fn a_route_tells_a_limited_number_of_lost_hostnames() {
+    let mut listeners = vec![listener("web", "HTTP", "", "All")];
+    listeners.extend((0..40).map(|i| {
+        let host = format!("h{i}.example.com");
+        listener(&format!("l{i}"), "HTTP", &host, "Same")
+    }));
+    let mut cluster = Cluster::new()
+        .services(&["team"])
+        .gateway("infra", 1, json!(listeners))
+        .route("team", "r", parent("infra"), &[], "/");
+    let route = cluster.snap.http_routes.values_mut().next().unwrap();
+    let parents = &mut Arc::make_mut(route).spec.parent_refs;
+    parents.push(parents[0].clone());
+    let out = cluster.translate();
+    assert_eq!(out.out.issues.len(), 20);
+    let status = out.status("team/httproutes/r");
+    for (parent, count) in [(0, 20), (1, 0)] {
+        let message = &status["parents"][parent]["conditions"][0]["message"];
+        let message = message.as_str().unwrap();
+        assert_eq!(message.matches("over HTTP: listener").count(), count);
+        assert_eq!(status["parents"][parent]["conditions"][0]["status"], "True");
+    }
+    let message = &status["parents"][1]["conditions"][0]["message"];
+    assert!(message
+        .as_str()
+        .unwrap()
+        .ends_with("but not used for other hostnames"));
+}
+
+#[test]
+fn a_listener_that_selects_namespaces_tells_that_it_takes_no_routes() {
+    let cluster = Cluster::new()
+        .services(&["infra", "evil"])
+        .gateway(
+            "infra",
+            1,
+            json!([
+                listener("web", "HTTP", "", "All"),
+                listener("some", "HTTP", "a.example.com", "Selector")
+            ]),
+        )
+        .route("infra", "r", parent("infra"), &[], "/")
+        .ingress(
+            "evil",
+            "i",
+            json!({ "rules": rules(&[("a.example.com", "/")]) }),
+        );
+    let out = cluster.translate();
+    let text = r#"allowedRoutes.namespaces.from "Selector" is not supported"#;
+    assert!(out.has_issue("Gateway infra/gw listener some", text));
+    // It keeps its hostname.
+    assert_eq!(out.listener("infra", "some", "Accepted"), accepted());
+    assert_eq!(out.listener("infra", "some", "Programmed").0, "False");
+    assert_eq!(out.target("http", "a.example.com", "/"), "404");
+    assert_eq!(out.target("http", "b.example.com", "/"), "infra");
+    assert!(out.has_issue(
+        "HTTPRoute infra/r",
+        "not used for a.example.com over HTTP: listener some of Gateway gw selects namespaces"
+    ));
+}
+
+#[test]
+fn a_route_for_http_does_not_change_the_certificate_of_an_ingress() {
+    let build = || {
+        Cluster::new()
+            .services(&["infra", "team"])
+            .secret("infra", "cert", &["other.org"])
+            .secret("certs", "wild", &["*.example.com"])
+            .gateway(
+                "infra",
+                1,
+                json!([
+                    listener("web", "HTTP", "", "All"),
+                    listener("tls", "HTTPS", "", "Same")
+                ]),
+            )
+            .ingress(
+                "certs",
+                "wild",
+                json!({ "tls": [{ "hosts": ["*.example.com"], "secretName": "wild" }] }),
+            )
+            .created("certs", "wild", 2)
+            .ingress(
+                "team",
+                "app",
+                json!({ "rules": rules(&[("shop.example.com", "/")]) }),
+            )
+    };
+    let acme = "/.well-known/acme-challenge/t";
+    // The route is there before the Ingress, and after it.
+    for second in [50, 70] {
+        let cluster = build()
+            .route(
+                "team",
+                "solver",
+                parent("infra"),
+                &["shop.example.com"],
+                acme,
+            )
+            .created("team", "solver", second);
+        let out = cluster.translate();
+        assert_eq!(out.target("http", "shop.example.com", acme), "team");
+        assert_eq!(out.target("https", "shop.example.com", "/"), "team");
+        assert_eq!(
+            out.cert("shop.example.com").as_deref(),
+            Some("certs/wild"),
+            "{second}"
+        );
+        // One of its own still comes first.
+        let own = cluster
+            .secret("team", "own", &["shop.example.com"])
+            .ingress(
+                "team",
+                "app",
+                json!({
+                    "tls": [{ "hosts": ["shop.example.com"], "secretName": "own" }],
+                    "rules": rules(&[("shop.example.com", "/")])
+                }),
+            );
+        let cert = own.translate().cert("shop.example.com");
+        assert_eq!(cert.as_deref(), Some("team/own"), "{second}");
     }
 }
 
@@ -1613,10 +1917,9 @@ fn one_secret_is_shared_by_everything_that_names_it() {
         .tls()
         .unwrap();
     assert!(out.out.tls_certs.iter().all(|c| Arc::ptr_eq(&c.cert, cert)));
-    // One for each listener, named entry and name in the certificate, and the default.
-    assert_eq!(out.out.tls_certs.len(), 64 + 500 + 2 + 1);
-    let unnamed: Vec<_> = out.out.tls_certs.iter().filter(|c| c.default).collect();
-    assert_eq!(unnamed.len(), 1);
+    // The default one is enough for all names.
+    assert_eq!(out.out.tls_certs.len(), 1);
+    assert_eq!(out.cert("g1.example.com").as_deref(), Some("a/big"));
 }
 
 #[test]
