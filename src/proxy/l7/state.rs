@@ -205,9 +205,10 @@ impl GatewayState {
         if cluster_reset {
             resets.push("cluster".to_string());
         }
-        let router = Router::build_with_default_backend(
+        let router = Router::build_scoped(
             &compiled.endpoints,
             compiled.default_backend.clone(),
+            cfg.host_scopes.as_ref(),
         )?;
 
         // Point of no return: all fallible config/router steps have succeeded.

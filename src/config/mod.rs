@@ -9,7 +9,7 @@ pub mod validate;
 use duration as duration_serde;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -111,6 +111,42 @@ pub struct GatewayConfig {
     /// Optional Layer 4 raw TCP and UDP proxy listeners
     #[serde(default)]
     pub l4: L4Config,
+    /// Answer with this status instead of `default_backend`, for a control plane whose default
+    /// backend is known but not available.
+    #[serde(skip)]
+    pub default_status: Option<u16>,
+    /// Set by a control plane whose routes have different owners.
+    #[serde(skip)]
+    pub host_scopes: Option<HostScopes>,
+}
+
+/// Which host patterns may answer together for one request, per listener protocol. `None` is the
+/// pattern of routes without hosts.
+///
+/// Without scopes, a request that no route of the most specific pattern matches goes on to all less
+/// specific ones. With scopes, only those with the same `id` as the most specific one are tried.
+/// Every pattern listed here takes part, even if it has no routes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostScopes {
+    pub http: BTreeMap<Option<String>, HostScope>,
+    pub https: BTreeMap<Option<String>, HostScope>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostScope {
+    pub id: u32,
+    /// Whether `default_backend` answers what no route matches.
+    pub default_backend: bool,
+}
+
+/// Hosts not listed in [`HostScopes`].
+impl Default for HostScope {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            default_backend: true,
+        }
+    }
 }
 
 pub const DEFAULT_L4_MAX_TCP_CONNECTIONS: usize = 4096;

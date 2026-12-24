@@ -626,25 +626,28 @@ impl CompiledGateway {
             )?));
         }
 
-        let default_backend = match &cfg.default_backend {
-            Some(backend_cfg) => {
-                let synth_ep = EndpointConfig {
-                    path: "/".to_string(),
-                    path_type: PathType::Prefix,
-                    method: "ANY".to_string(),
-                    output_encoding: OutputEncoding::NoOp,
-                    backends: vec![backend_cfg.clone()],
-                    ..Default::default()
-                };
-                Some(Arc::new(CompiledEndpoint::compile(
-                    &synth_ep,
-                    &defaults,
-                    metrics,
-                    &mut carryover,
-                    true,
-                )?))
-            }
-            None => None,
+        let default_backend = if cfg.default_backend.is_some() || cfg.default_status.is_some() {
+            let synth_ep = EndpointConfig {
+                path: "/".to_string(),
+                path_type: PathType::Prefix,
+                method: "ANY".to_string(),
+                output_encoding: OutputEncoding::NoOp,
+                backends: match cfg.default_status {
+                    Some(_) => Vec::new(),
+                    None => cfg.default_backend.iter().cloned().collect(),
+                },
+                static_status: cfg.default_status,
+                ..Default::default()
+            };
+            Some(Arc::new(CompiledEndpoint::compile(
+                &synth_ep,
+                &defaults,
+                metrics,
+                &mut carryover,
+                true,
+            )?))
+        } else {
+            None
         };
 
         let any_access_log = cfg.server.access_log

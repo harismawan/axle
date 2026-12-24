@@ -179,6 +179,8 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         default_backend: acc.default_backend,
         endpoints: acc.endpoints,
         l4: Default::default(),
+        default_status: None,
+        host_scopes: None,
     };
 
     TranslatedState {

@@ -1,9 +1,9 @@
 use crate::config::compiled::{normalize_k8s_prefix, CompiledEndpoint};
-use crate::config::{ConfigError, ListenerProtocol, PathType};
+use crate::config::{ConfigError, HostScope, HostScopes, ListenerProtocol, PathType};
 use crate::sharded_map::SeededFastBuildHasher;
 use http::{HeaderMap, Method};
 use smallvec::SmallVec;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -764,6 +764,7 @@ struct MethodRouter {
     any_method: Option<TemplateRouter>,
     prefix_by_method: MethodMap<PrefixMap>,
     prefix_any_method: PrefixMap,
+    scope: HostScope,
 }
 
 fn insert_matchit_slot(
@@ -1192,11 +1193,14 @@ struct RouterTable {
     max_wildcard_suffix_len: usize,
     default_routes: MethodRouter,
     has_host_routes: bool,
+    /// Some hosts are not served by the default backend.
+    limits_default_backend: bool,
 }
 
 impl RouterTable {
     fn build<'a>(
         endpoints: impl Iterator<Item = &'a Arc<CompiledEndpoint>>,
+        scopes: Option<&BTreeMap<Option<String>, HostScope>>,
     ) -> Result<Self, ConfigError> {
         let mut exact_hosts: FastMap<String, MethodRouter> = FastMap::default();
         let mut wildcard_hosts: FastMap<String, MethodRouter> = FastMap::default();
@@ -1222,6 +1226,21 @@ impl RouterTable {
             }
         }
 
+        for (host, scope) in scopes.into_iter().flatten() {
+            let routes = match host.as_deref() {
+                None => &mut default_routes,
+                Some(host) => match host.strip_prefix("*.") {
+                    Some(suffix) => wildcard_hosts.entry(suffix.to_string()).or_default(),
+                    None => exact_hosts.entry(host.to_string()).or_default(),
+                },
+            };
+            routes.scope = *scope;
+        }
+        let limits_default_backend = scopes
+            .into_iter()
+            .flatten()
+            .any(|(_, scope)| !scope.default_backend);
+
         let has_host_routes = !exact_hosts.is_empty() || !wildcard_hosts.is_empty();
         let (min_wildcard_suffix_len, max_wildcard_suffix_len) = if wildcard_hosts.is_empty() {
             (usize::MAX, 0)
@@ -1242,13 +1261,17 @@ impl RouterTable {
             max_wildcard_suffix_len,
             default_routes,
             has_host_routes,
+            limits_default_backend,
         })
     }
 
+    /// Try the patterns that match the host, from the most specific one, whose scope is left in
+    /// `scope`. Patterns of other scopes are passed over.
     #[inline]
     fn find_host_tier<'a, R>(
         &'a self,
         raw_host: &str,
+        scope: &mut Option<HostScope>,
         mut f: impl FnMut(&'a MethodRouter) -> Option<R>,
     ) -> Option<R> {
         with_normalized_host(raw_host, |h| {
@@ -1256,6 +1279,7 @@ impl RouterTable {
                 if let Some(res) = f(mr) {
                     return Some(res);
                 }
+                *scope = Some(mr.scope);
             }
             if !self.wildcard_hosts.is_empty() && !h.starts_with('[') {
                 let mut rest = h;
@@ -1269,8 +1293,11 @@ impl RouterTable {
                     }
                     if suffix.len() <= self.max_wildcard_suffix_len {
                         if let Some(mr) = self.wildcard_hosts.get(suffix) {
-                            if let Some(res) = f(mr) {
-                                return Some(res);
+                            if scope.is_none_or(|s| s.id == mr.scope.id) {
+                                if let Some(res) = f(mr) {
+                                    return Some(res);
+                                }
+                                *scope = Some(mr.scope);
                             }
                         }
                     }
@@ -1282,7 +1309,8 @@ impl RouterTable {
     }
 
     fn host_is_configured(&self, raw_host: &str) -> bool {
-        self.find_host_tier(raw_host, |_| Some(())).is_some()
+        self.find_host_tier(raw_host, &mut None, |_| Some(()))
+            .is_some()
     }
 
     #[inline]
@@ -1291,15 +1319,26 @@ impl RouterTable {
         host: Option<&str>,
         mut f: impl FnMut(&'a MethodRouter) -> Option<R>,
     ) -> Option<R> {
+        let mut scope = None;
         if self.has_host_routes {
             if let Some(raw_host) = host {
-                if let Some(res) = self.find_host_tier(raw_host, &mut f) {
+                if let Some(res) = self.find_host_tier(raw_host, &mut scope, &mut f) {
                     return Some(res);
                 }
             }
         }
 
+        if scope.is_some_and(|s: HostScope| s.id != self.default_routes.scope.id) {
+            return None;
+        }
         f(&self.default_routes)
+    }
+
+    fn allows_default_backend(&self, host: Option<&str>) -> bool {
+        !self.limits_default_backend
+            || self
+                .for_each_tier(host, |mr| Some(mr.scope.default_backend))
+                .unwrap_or(true)
     }
 
     #[inline]
@@ -1430,9 +1469,19 @@ impl Router {
         endpoints: &[Arc<CompiledEndpoint>],
         default_backend: Option<Arc<CompiledEndpoint>>,
     ) -> Result<Self, ConfigError> {
+        Self::build_scoped(endpoints, default_backend, None)
+    }
+
+    pub fn build_scoped(
+        endpoints: &[Arc<CompiledEndpoint>],
+        default_backend: Option<Arc<CompiledEndpoint>>,
+        scopes: Option<&HostScopes>,
+    ) -> Result<Self, ConfigError> {
+        let http_scopes = scopes.map(|s| &s.http);
+        let https_scopes = scopes.map(|s| &s.https);
         let has_protocol_scoped = endpoints.iter().any(|ep| ep.listener_protocol.is_some());
-        if !has_protocol_scoped {
-            let http = RouterTable::build(endpoints.iter())?;
+        if !has_protocol_scoped && http_scopes == https_scopes {
+            let http = RouterTable::build(endpoints.iter(), http_scopes)?;
             return Ok(Self {
                 http,
                 https: None,
@@ -1450,11 +1499,13 @@ impl Router {
             endpoints
                 .iter()
                 .filter(|ep| ep.listener_protocol != Some(ListenerProtocol::Https)),
+            http_scopes,
         )?;
         let https = RouterTable::build(
             endpoints
                 .iter()
                 .filter(|ep| ep.listener_protocol != Some(ListenerProtocol::Http)),
+            https_scopes,
         )?;
         Ok(Self {
             http,
@@ -1664,6 +1715,18 @@ impl Router {
     #[inline]
     pub fn default_backend(&self) -> Option<&Arc<CompiledEndpoint>> {
         self.default_backend.as_ref()
+    }
+
+    /// The `default_backend`, unless the most specific pattern that matches `host` excludes it.
+    #[inline]
+    pub fn default_backend_for(
+        &self,
+        is_tls: bool,
+        host: Option<&str>,
+    ) -> Option<&Arc<CompiledEndpoint>> {
+        self.default_backend
+            .as_ref()
+            .filter(|_| self.table(is_tls).allows_default_backend(host))
     }
 
     /// Match an incoming request against explicit routes (shared table / HTTP tier).
@@ -2354,5 +2417,76 @@ endpoints:
             .unwrap();
         assert_eq!(m_h2.endpoint.backends[0].hosts[0], "http://127.0.0.1:9209");
         assert!(!m_h2.head_fallback_to_get);
+    }
+
+    #[test]
+    fn scopes_stop_a_request_from_reaching_less_specific_hosts() {
+        let yaml = r#"
+default_backend: { hosts: ["http://127.0.0.1:9000"] }
+endpoints:
+  - { hosts: ["a.example.com"], path: /a, path_type: prefix, backends: [{ hosts: ["http://127.0.0.1:9001"] }] }
+  - { hosts: ["*.example.com"], path: /, path_type: prefix, backends: [{ hosts: ["http://127.0.0.1:9002"] }] }
+  - { hosts: ["*.com"], path: /, path_type: prefix, backends: [{ hosts: ["http://127.0.0.1:9003"] }] }
+  - { path: /, path_type: prefix, backends: [{ hosts: ["http://127.0.0.1:9004"] }] }
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let compiled =
+            crate::config::compiled::CompiledGateway::compile(&cfg, &Metrics::new()).unwrap();
+        let build = |entries: &[(Option<&str>, u32, bool)]| {
+            let http = entries
+                .iter()
+                .map(|(host, id, default_backend)| {
+                    let scope = HostScope {
+                        id: *id,
+                        default_backend: *default_backend,
+                    };
+                    (host.map(str::to_string), scope)
+                })
+                .collect();
+            let scopes = HostScopes {
+                http,
+                https: BTreeMap::new(),
+            };
+            let default = compiled.default_backend.clone();
+            Router::build_scoped(&compiled.endpoints, default, Some(&scopes)).unwrap()
+        };
+        let port = |router: &Router, tls: bool, host: &str, path: &str| {
+            let (host, path) = (Some(host), path.to_string());
+            router
+                .find_for_protocol(tls, host, &Method::GET, &path)
+                .map(|m| m.endpoint.backends[0].hosts[0][17..].to_string())
+        };
+
+        let router = build(&[
+            (Some("a.example.com"), 1, true),
+            (Some("*.example.com"), 2, true),
+            (Some("empty.example.com"), 3, false),
+            (Some("*.com"), 1, true),
+        ]);
+        assert_eq!(port(&router, false, "a.example.com", "/a").unwrap(), "9001");
+        // The pattern in between belongs to another scope, the widest one to the same.
+        assert_eq!(port(&router, false, "a.example.com", "/b").unwrap(), "9003");
+        assert_eq!(port(&router, false, "b.example.com", "/").unwrap(), "9002");
+        assert_eq!(port(&router, false, "empty.example.com", "/"), None);
+        assert!(router
+            .allowed_methods_for_path(Some("empty.example.com"), "/")
+            .is_empty());
+        assert!(router
+            .find_for_preflight(Some("empty.example.com"), "/", None)
+            .is_none());
+        assert_eq!(port(&router, false, "other.org", "/").unwrap(), "9004");
+        assert!(router
+            .default_backend_for(false, Some("empty.example.com"))
+            .is_none());
+        assert!(router
+            .default_backend_for(false, Some("a.example.com"))
+            .is_some());
+        assert!(router.default_backend_for(false, None).is_some());
+
+        // The other protocol has no scopes.
+        assert_eq!(port(&router, true, "a.example.com", "/b").unwrap(), "9002");
+        assert!(router
+            .default_backend_for(true, Some("empty.example.com"))
+            .is_some());
     }
 }

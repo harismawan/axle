@@ -979,7 +979,7 @@ async fn handle_request_parts(
                 .and_then(Option::as_ref)
                 .map(|m| m.endpoint.path.as_str())
                 .or_else(|| {
-                    if state.router.default_backend().is_some()
+                    if state.router.default_backend_for(is_tls, req_host).is_some()
                         && state
                             .router
                             .allowed_methods_for_request(
@@ -1623,7 +1623,7 @@ async fn dispatch_request<'a>(
                 return (r, None);
             }
 
-            if let Some(def_ep) = state.router.default_backend() {
+            if let Some(def_ep) = state.router.default_backend_for(ctx.is_tls, req_host) {
                 RouteMatch {
                     endpoint: def_ep,
                     params: SmallVec::new(),
