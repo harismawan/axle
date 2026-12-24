@@ -35,7 +35,7 @@ pub const MAX_OBJECT_ENTRIES: usize = 20_000;
 pub const MAX_PAGE_ENTRIES: usize = 200_000;
 
 /// Default for `--max-namespace-routes`.
-pub const DEFAULT_NAMESPACE_ROUTES: usize = 2000;
+pub const DEFAULT_NAMESPACE_ROUTES: usize = 5000;
 /// Default for `--max-namespace-bytes`.
 pub const DEFAULT_NAMESPACE_BYTES: usize = 32 * 1024 * 1024;
 

@@ -37,7 +37,7 @@ Options:
   --allow-ingress-on-gateway-hosts      Let Ingresses of any namespace add paths and certificates to hostnames of a Gateway
   --default-backend-ingress <NS/NAME>   Ingress whose spec.defaultBackend answers unmatched requests for all hosts
   --max-namespace-bytes <SIZE>          Most bytes of Kubernetes objects held for one namespace [default: 32Mi]
-  --max-namespace-routes <N>            Most routes (hostname and path pairs) of one namespace [default: 2000]
+  --max-namespace-routes <N>            Most routes (hostname and path pairs) of one namespace [default: 5000]
   --publish-address <IP_OR_HOST>        External address written to Ingress/Gateway status
   --no-leader-election                  Disable coordination.k8s.io/v1 Lease leader election
   --allow-loopback-endpoints            Allow loopback EndpointSlice/ClusterIP targets (local dev/bench only)

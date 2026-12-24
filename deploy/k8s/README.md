@@ -46,7 +46,7 @@ Key flags (run `axle kube --help` for the complete list):
 - `--gateway-namespaces <NS,...>`: Namespaces whose Gateways are used (default all). Whoever may create or edit a Gateway there is trusted with all hostnames, so set this in clusters that several teams share. See [Who owns a hostname](#who-owns-a-hostname).
 - `--allow-ingress-on-gateway-hosts`: Let Ingresses of any namespace add paths and certificates to hostnames that belong to a Gateway (off by default). See [Who owns a hostname](#who-owns-a-hostname).
 - `--default-backend-ingress <NS/NAME>`: The Ingress whose `spec.defaultBackend` answers unmatched requests for all hosts.
-- `--max-namespace-bytes <SIZE>` (default `32Mi`) / `--max-namespace-routes <N>` (default `2000`): What the objects of one namespace may occupy. See [Limits](#limits).
+- `--max-namespace-bytes <SIZE>` (default `32Mi`) / `--max-namespace-routes <N>` (default `5000`): What the objects of one namespace may occupy. See [Limits](#limits).
 - `--proxy-protocol` / `--trusted-proxies` / `--proxy-protocol-trusted-proxies`: Enable fail-closed HAProxy PROXY protocol v1/v2 and trusted `X-Forwarded-For` CIDRs behind cloud NLBs.
 - `--default-timeout` / `--connect-timeout` / `--max-body-bytes` / `--idle-timeout` / `--write-timeout`: Configure controller-wide default upstream timeout (default `3s`), upstream TCP connect timeout (defaults to `--default-timeout`), max request body size (default `4Mi`, overridable per Ingress via `axle.io/max-body-bytes`), keep-alive/WebSocket idle timeout (default `60s`), and response write timeout (default `60s`).
 - `--allow-loopback-endpoints`: Opt-in override allowing `EndpointSlice` targets pointing at loopback IPs (blocked by default for SSRF protection).
@@ -159,7 +159,7 @@ An object beyond one of these limits is ignored as a whole. The reason is logged
 
 | Object | Limit |
 | --- | --- |
-| Any | 8 MiB as JSON |
+| Any | 8 MiB as JSON, 20000 entries in all of its lists |
 | TLS `Secret` | 128 KiB `tls.crt`, 32 KiB `tls.key` (PEM), 1000 DNS names in the certificate |
 | `Ingress` | 1000 paths, 1000 `spec.tls` entries, 1000 `spec.tls` hosts |
 | `Gateway` | 64 listeners, 64 `certificateRefs` per listener |
@@ -170,10 +170,19 @@ An object beyond one of these limits is ignored as a whole. The reason is logged
 
 As a user can create any number of objects, there are two limits for all objects of a namespace together:
 
-- `--max-namespace-bytes` (`32Mi`) for the size of the objects, without labels, annotations and Secret keys that Axle does not use. Those that do not fit are ignored. Which ones can differ between replicas, and once there is room again it takes up to five minutes until they are used.
-- `--max-namespace-routes` (`2000`) for the pairs of hostname and path that its Ingresses and routes add. Routes of Gateways count first, then Ingresses, the oldest ones first. A route that does not fit gets `Accepted: False` with reason `RouteLimitExceeded`. A listener counts as one, and so do 4 KiB of settings such as headers, and each list of 64 addresses that routes do not share with others.
+- `--max-namespace-bytes` (`32Mi`) for the size of the objects, without labels, annotations and Secret keys that Axle does not use, and with 0.5 to 4 KiB on top of each. Those that do not fit are ignored. Which ones can differ between replicas, and once there is room again it takes up to five minutes until they are used.
+- `--max-namespace-routes` (`5000`) for the pairs of hostname and path that its Ingresses and routes add. Routes of Gateways count first, then Ingresses, the oldest ones first. A route that does not fit gets `Accepted: False` with reason `RouteLimitExceeded`. An Ingress that does not fit keeps the address in its status, so that DNS records which depend on it are not deleted, but its hosts get a `404`. These also count as one route each: a rule without paths, a listener, 16 names in `spec.tls` or in a certificate without `hosts`, 4 KiB of settings such as headers, and 64 addresses in a list that routes do not share with others.
 
-With the defaults, one namespace can make each replica use about 100 MiB, and up to 200 MiB while a change is applied (estimated from measurements of the parts). The memory limit of 512 MiB in the manifest leaves room for one such namespace. Raise it, lower the limits, or set a `ResourceQuota` (`count/secrets`, `count/services`, `count/ingresses.networking.k8s.io`) if more namespaces are not trusted.
+Memory of `axle kube` with one namespace that uses all of this, and changes all of its routes without pause while requests wait for it (measured on x86-64, 40 MiB without any objects):
+
+| Namespaces at the limits | Unchanged | Changing without pause |
+| --- | --- | --- |
+| 1 | 170 MiB | up to 290 MiB |
+| 10 | 1.2 GiB | 1.5 GiB |
+
+The memory limit of 512 MiB in the manifest is enough for one such namespace. There is no limit over all namespaces, so with more that are not trusted, raise it by about 150 MiB for each, lower the limits, or set a `ResourceQuota` (`count/secrets`, `count/services`, `count/ingresses.networking.k8s.io`).
+
+Changes are applied at once after a quiet time. If they go on without pause, Axle waits four times as long as the last one took, and at most five seconds, so a namespace can delay those of others by this much. A request of a route with a timeout above five seconds only keeps this route in memory after it was replaced, not all of them.
 
 ---
 
