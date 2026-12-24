@@ -153,22 +153,12 @@ impl<'a> ListenerNames<'a> {
 
     /// Why none of the listeners with this hostname takes a route, if that is so.
     fn exclusion(&self, gateway_ns: &str, name: &str, route: &RouteIdentity<'_>) -> Option<String> {
-        let mut cause = None;
+        let mut first = None;
         for (_, listener, gateway) in self.by_namespace[gateway_ns].get(name)? {
-            let (kind, ns) = (route.meta.kind, route.ns);
-            let reason = if listener_selects_namespaces(listener) {
-                "selects namespaces by labels, which is not supported".to_string()
-            } else if !listener_allows_route_ns(listener, gateway_ns, ns) {
-                format!("does not allow namespace {ns}")
-            } else if !listener_allows_route_kind(listener, kind) {
-                format!("does not allow {kind}")
-            } else {
-                return None;
-            };
-            let name = &listener.name;
-            cause.get_or_insert_with(|| format!("listener {name} of Gateway {gateway} {reason}"));
+            let cause = exclusion_cause(gateway_ns, gateway, listener, route)?;
+            first.get_or_insert(cause);
         }
-        cause
+        first
     }
 
     /// Hostnames below that of a listener which a route gets nothing for, although it names them or
@@ -201,6 +191,27 @@ impl<'a> ListenerNames<'a> {
         }
         excluded
     }
+}
+
+/// Why a listener does not take a route, if that is so.
+fn exclusion_cause(
+    gateway_ns: &str,
+    gateway: &str,
+    listener: &GatewayListener,
+    route: &RouteIdentity<'_>,
+) -> Option<String> {
+    let (kind, ns) = (route.meta.kind, route.ns);
+    let reason = if listener_selects_namespaces(listener) {
+        "selects namespaces by labels, which is not supported".to_string()
+    } else if !listener_allows_route_ns(listener, gateway_ns, ns) {
+        format!("does not allow namespace {ns}")
+    } else if !listener_allows_route_kind(listener, kind) {
+        format!("does not allow {kind}")
+    } else {
+        return None;
+    };
+    let name = &listener.name;
+    Some(format!("listener {name} of Gateway {gateway} {reason}"))
 }
 
 /// What became of a listener, as its status tells it.
@@ -841,6 +852,24 @@ impl<'a> GatewayTranslateState<'a> {
             .collect()
     }
 
+    /// The accepted listeners that a `parentRef` is for.
+    fn selected_listeners<'b>(
+        &'b self,
+        parent_ref: &'b ParentReference,
+        gw_key: &'b ResourceKey,
+        gw: &'a Gateway,
+    ) -> impl Iterator<Item = (&'a GatewayListener, &'b ListenerState)> {
+        let section = parent_ref.section_name.as_deref().filter(|s| !s.is_empty());
+        let selected = gw.spec.listeners.iter().filter(move |listener| {
+            section.is_none_or(|name| listener.name == name)
+                && parent_ref.port.is_none_or(|port| listener.port == port)
+        });
+        selected.filter_map(|listener| {
+            let state = &self.listeners[&(gw_key.clone(), listener.name.clone())];
+            state.accepted.then_some((listener, state))
+        })
+    }
+
     fn candidate(
         &self,
         route: &RouteIdentity<'_>,
@@ -848,7 +877,6 @@ impl<'a> GatewayTranslateState<'a> {
         gw_key: &ResourceKey,
         gw: &'a Gateway,
     ) -> ParentCandidate<'a> {
-        let section = parent_ref.section_name.as_deref().filter(|s| !s.is_empty());
         let mut candidate = ParentCandidate {
             gateway: gw_key.clone(),
             age: sort_meta_key(&gw.metadata),
@@ -857,17 +885,10 @@ impl<'a> GatewayTranslateState<'a> {
             reason: "NoMatchingParent",
             lost_hosts: HashSet::new(),
         };
-        for listener in &gw.spec.listeners {
-            let state = &self.listeners[&(gw_key.clone(), listener.name.clone())];
+        for (listener, state) in self.selected_listeners(parent_ref, gw_key, gw) {
             // Fail closed on listeners without a usable certificate, so that routes are never served
             // under an unrelated one.
             let has_certs = state.refs_ok;
-            if !state.accepted
-                || section.is_some_and(|name| listener.name != name)
-                || parent_ref.port.is_some_and(|port| listener.port != port)
-            {
-                continue;
-            }
             let (Some(protocol), Ok(own_host)) =
                 (listener_protocol(listener), listener_host(listener))
             else {
@@ -922,13 +943,31 @@ fn attach_route<'a>(
         let mut served: BTreeSet<(bool, Option<String>)> = BTreeSet::new();
         // With the cause.
         let mut lost: BTreeMap<(bool, Option<String>), String> = BTreeMap::new();
+        let gw = gw_state.by_key[&parent.gateway];
+        for (listener, _) in gw_state.selected_listeners(parent.parent_ref, &parent.gateway, gw) {
+            // One more than can be told, as nothing limits what a route asks for in vain.
+            if !is_valid || lost.len() > unreported {
+                break;
+            }
+            let cause = exclusion_cause(namespace, &parent.gateway.name, listener, &identity);
+            let (Some(cause), Some(protocol), Ok(own_host)) =
+                (cause, listener_protocol(listener), listener_host(listener))
+            else {
+                continue;
+            };
+            let is_https = protocol == ListenerProtocol::Https;
+            for host in intersect_hostnames(own_host.as_deref(), identity.hostnames).into_hosts() {
+                is_excluded = true;
+                lost.insert((is_https, host), cause.clone());
+            }
+        }
         for listener in parent.listeners.iter().filter(|l| l.has_certs) {
             let is_https = listener.protocol == ListenerProtocol::Https;
             if !is_valid {
                 accepted = true;
                 continue;
             }
-            let max = unreported.saturating_sub(lost.len()).max(1);
+            let max = (unreported + 1).saturating_sub(lost.len()).max(1);
             let excluded = names.excluded_hosts(namespace, listener, &identity, max);
             is_excluded |= !excluded.is_empty();
             lost.extend(
@@ -996,11 +1035,12 @@ fn attach_route<'a>(
         if let Some(port) = parent_ref.port {
             parent_ref_json["port"] = serde_json::json!(port);
         }
-        let message = match accepted {
-            true => identity.meta.accepted_msg,
-            false => identity.meta.rejected_msg,
+        let message = match (accepted, lost.is_empty()) {
+            (true, true) => identity.meta.accepted_msg.to_string(),
+            (true, false) => format!("{}, but {lost}", identity.meta.accepted_msg),
+            (false, true) => identity.meta.rejected_msg.to_string(),
+            (false, false) => format!("{}: {lost}", identity.meta.rejected_msg),
         };
-        let message = format!("{message}{lost}");
         parent_statuses.push(serde_json::json!({
             "parentRef": parent_ref_json,
             "controllerName": ctx.ctrl.controller_name,
@@ -1050,23 +1090,25 @@ fn report_lost_hosts(
     lost: &BTreeMap<(bool, Option<String>), String>,
     left: &mut usize,
 ) -> String {
+    /// There can be thousands of routes, and names of 253 bytes each.
+    const MAX_BYTES: usize = 1024;
     let object = route.object();
-    let told = lost.iter().take(*left).map(|((is_https, host), cause)| {
+    let mut told = String::new();
+    for ((is_https, host), cause) in lost {
+        if *left == 0 || told.len() > MAX_BYTES {
+            told.push_str("not used for other hostnames; ");
+            break;
+        }
+        *left -= 1;
         let protocol = if *is_https { "HTTPS" } else { "HTTP" };
         let host = host.as_deref().unwrap_or("(any)");
         let lost = format!("not used for {host} over {protocol}: {cause}");
-        ctx.issue(&object, lost.clone());
-        lost
-    });
-    let mut told: Vec<String> = told.collect();
-    *left -= told.len();
-    if lost.len() > told.len() {
-        told.push("not used for other hostnames".to_string());
+        told.push_str(&lost);
+        told.push_str("; ");
+        ctx.issue(&object, lost);
     }
-    match told.is_empty() {
-        true => String::new(),
-        false => format!(", but {}", told.join("; ")),
-    }
+    told.truncate(told.trim_end_matches("; ").len());
+    told
 }
 
 pub(super) fn emit_detached_route_status_cleanup(

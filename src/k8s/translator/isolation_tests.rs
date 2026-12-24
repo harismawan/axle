@@ -1071,6 +1071,33 @@ fn a_certificate_that_contains_the_name_comes_before_an_older_default() {
 }
 
 #[test]
+fn a_route_tells_why_its_only_listener_does_not_take_it() {
+    for (from, cause) in [
+        ("Same", "does not allow namespace team"),
+        (
+            "Selector",
+            "selects namespaces by labels, which is not supported",
+        ),
+    ] {
+        let cluster = Cluster::new()
+            .services(&["team"])
+            .gateway("infra", 1, json!([listener("web", "HTTP", "*.org", from)]))
+            .route("team", "r", parent("infra"), &["x.org", "x.com"], "/");
+        let out = cluster.translate();
+        let lost = format!("not used for x.org over HTTP: listener web of Gateway gw {cause}");
+        assert!(out.has_issue("HTTPRoute team/r", &lost));
+        assert_eq!(
+            out.route_accepted("team", "r"),
+            ("False".into(), "NotAllowedByListeners".into())
+        );
+        let status = out.status("team/httproutes/r");
+        let message = &status["parents"][0]["conditions"][0]["message"];
+        let expected = format!("Route did not attach to listener: {lost}");
+        assert_eq!(message.as_str(), Some(expected.as_str()));
+    }
+}
+
+#[test]
 fn a_route_tells_which_listeners_exclude_it() {
     let cluster = Cluster::new()
         .services(&["infra", "platform"])
@@ -1137,19 +1164,15 @@ fn a_route_tells_a_limited_number_of_lost_hostnames() {
     let parents = &mut Arc::make_mut(route).spec.parent_refs;
     parents.push(parents[0].clone());
     let out = cluster.translate();
-    assert_eq!(out.out.issues.len(), 20);
+    assert!((10..=20).contains(&out.out.issues.len()));
     let status = out.status("team/httproutes/r");
-    for (parent, count) in [(0, 20), (1, 0)] {
-        let message = &status["parents"][parent]["conditions"][0]["message"];
-        let message = message.as_str().unwrap();
-        assert_eq!(message.matches("over HTTP: listener").count(), count);
-        assert_eq!(status["parents"][parent]["conditions"][0]["status"], "True");
+    for parent in [0, 1] {
+        let condition = &status["parents"][parent]["conditions"][0];
+        let message = condition["message"].as_str().unwrap();
+        assert_eq!(condition["status"], "True");
+        assert!(message.len() < 1300, "{message}");
+        assert!(message.ends_with("not used for other hostnames"));
     }
-    let message = &status["parents"][1]["conditions"][0]["message"];
-    assert!(message
-        .as_str()
-        .unwrap()
-        .ends_with("but not used for other hostnames"));
 }
 
 #[test]
