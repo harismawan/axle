@@ -141,7 +141,7 @@ All Gateways and Ingresses share the same listeners of Axle, so these rules deci
 - Ingresses of different namespaces can share a host, as Kubernetes does not forbid it. Their paths are merged, the longest matching path wins, and for the same path the oldest Ingress does. Use an admission policy to limit which hosts a namespace may use, or a Gateway.
 - A request for a host that has rules is only matched against a wildcard host if the oldest rules for both are from the same namespace, and never against rules without `host`. **A single path for `a.example.com` therefore takes this whole name from a wildcard of another namespace**, also if it is for a route on a listener without `hostname`.
 - `spec.defaultBackend` counts as a last path `/` for the hosts in the rules of the same Ingress. So the path `/` of a newer Ingress does not replace it, and that of an older one does. Only the Ingress that `--default-backend-ingress` names answers for all hosts, except for those of Gateways. If its Service has no ready endpoints, the answer is `503`.
-- `--allow-ingress-on-gateway-hosts` turns the protection of Gateways off. Then an Ingress of any namespace can take single paths and the certificate of a Gateway hostname. Who owns a hostname is still decided by the rules above.
+- `--allow-ingress-on-gateway-hosts` turns the protection of Gateways off. Then an Ingress of any namespace can take single paths and the certificate of a Gateway hostname, and whole names below a wildcard. Who owns a hostname is still decided by the rules above.
 
 **Certificates**
 

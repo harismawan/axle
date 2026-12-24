@@ -363,7 +363,8 @@ enum Exception {
     MatchOnSharedListener,
     /// An old object counts as old for hostnames that are added to it later.
     OlderObject,
-    /// With `--allow-ingress-on-gateway-hosts`, single paths and certificates of Gateway hostnames.
+    /// With `--allow-ingress-on-gateway-hosts`, single paths and certificates of Gateway hostnames, and
+    /// whole names below a wildcard.
     AllowedByOperator,
 }
 
@@ -576,7 +577,9 @@ impl HostFacts {
         if is_more_specific && self.is_shared {
             return Some(Exception::MatchOnSharedListener);
         }
-        if is_more_specific && self.is_allowed && own?.object.starts_with("Ingress") {
+        let is_name = self.attacker > self.used;
+        let is_path = is_more_specific && own?.object.starts_with("Ingress");
+        if self.is_allowed && (is_name || is_path) {
             return Some(Exception::AllowedByOperator);
         }
         // Nobody gets a hostname of a listener by age.
@@ -930,7 +933,8 @@ fn what_a_newer_namespace_changes_is_documented() {
     for_seeds(
         2500,
         &[
-            10395, 12096, 29459, 43074, 51508, 83728, 302412, 428794, 692726, 2253490,
+            10395, 12096, 29459, 43074, 51508, 83728, 302412, 428794, 692726, 2253490, 4980, 15527,
+            49446,
         ],
         |choices, context| {
             let (cluster, attacked) = choices.clusters((0, 30), (40, 20));
