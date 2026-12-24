@@ -117,6 +117,10 @@ pub fn spawn_kube_reconciler(
     // Track initial LIST completion across required watchers before flipping `/__ready` to 200
     let required_syncs = Arc::new(AtomicUsize::new(3)); // services, endpointslices, secrets
 
+    // Set once all of them are part of the served configuration. Before, a status would tell of missing
+    // Gateways and Secrets, so this replica should not become the leader either.
+    let (synced_tx, mut synced_rx) = watch::channel(false);
+
     // Optional Lease leader election (gates `.status` writes)
     let (leader_task, keep_leader_tx) = if cfg.leader_election {
         let le_client = client.clone();
@@ -124,8 +128,15 @@ pub fn spawn_kube_reconciler(
         let le_name = cfg.lease_name.clone();
         let le_id = cfg.holder_identity.clone();
         let le_flag = Arc::clone(&is_leader);
-        let le_shutdown = shutdown.clone();
+        let mut le_shutdown = shutdown.clone();
         let handle = tokio::spawn(async move {
+            let stopped = async {
+                let _ = le_shutdown.wait_for(|stop| *stop).await;
+            };
+            tokio::select! {
+                _ = synced_rx.wait_for(|synced| *synced) => {}
+                _ = stopped => return,
+            }
             run_leader_election(
                 le_client,
                 le_ns,
@@ -411,16 +422,19 @@ pub fn spawn_kube_reconciler(
                 .record_controller_reconcile("k8s", compile_ok && tls_ok);
 
             // Mark `/__ready` healthy only once initial LISTs completed, TLS built cleanly, and config compiled.
-            if !marked_ready && compile_ok && tls_ok && synced {
+            let is_applied = compile_ok && tls_ok && synced;
+            if !marked_ready && is_applied {
                 marked_ready = true;
+                let _ = synced_tx.send(true);
                 rec_state.load().metrics.set_ready(true);
                 info!("k8s initial resource sync complete; /__ready is now healthy");
             }
 
             // 3. Publish latest status patches non-blockingly only when patches actually changed,
-            // so unrelated EndpointSlice/Secret churn does not reset status worker retry backoff.
+            // so unrelated EndpointSlice/Secret churn does not reset status worker retry backoff. They
+            // describe what is served, so not before that is so.
             status_tx.send_if_modified(|cur| {
-                if **cur != translated.status_patches {
+                if is_applied && **cur != translated.status_patches {
                     *cur = Arc::new(translated.status_patches);
                     true
                 } else {

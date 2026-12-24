@@ -81,7 +81,8 @@ struct MockKubeApi {
     leases: Mutex<HashMap<String, Value>>,
     status_patches: Mutex<Vec<(String, Value)>>,
     watch_tx: broadcast::Sender<(String, String)>,
-    list_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// Holds back LIST requests for paths with this end.
+    list_gate: Mutex<Option<(&'static str, watch::Receiver<bool>)>>,
     /// Path and `limit` of every LIST request.
     list_limits: Mutex<Vec<(String, usize)>>,
 }
@@ -99,8 +100,8 @@ impl MockKubeApi {
         })
     }
 
-    fn set_list_gate(&self, rx: watch::Receiver<bool>) {
-        *self.list_gate.lock() = Some(rx);
+    fn set_list_gate(&self, paths: &'static str, rx: watch::Receiver<bool>) {
+        *self.list_gate.lock() = Some((paths, rx));
     }
 
     fn set_list(&self, path: &str, items: Vec<Value>, rv: &str) {
@@ -228,7 +229,7 @@ impl MockKubeApi {
         // LIST
         if method == Method::GET {
             let gate = self.list_gate.lock().clone();
-            if let Some(mut rx) = gate {
+            if let Some((_, mut rx)) = gate.filter(|(paths, _)| path.ends_with(paths)) {
                 while !*rx.borrow() {
                     if rx.changed().await.is_err() {
                         break;
@@ -1005,7 +1006,7 @@ async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readin
 
     let api = MockKubeApi::new();
     let (gate_tx, gate_rx) = watch::channel(false);
-    api.set_list_gate(gate_rx);
+    api.set_list_gate("", gate_rx);
 
     api.set_list(
         "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
@@ -2565,4 +2566,75 @@ async fn http3_and_websocket_requests_keep_only_their_own_route() {
     }
     let _ = stop.send(true);
     let _ = plain_stop.send(());
+}
+
+#[tokio::test]
+async fn no_status_is_written_from_an_incomplete_snapshot() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let api = MockKubeApi::new();
+    let gateway_api = "/apis/gateway.networking.k8s.io/v1";
+    let class = json!({
+        "metadata": { "name": "axle", "generation": 1 },
+        "spec": { "controllerName": "axle.io/gateway-controller" }
+    });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "infra", "generation": 1 },
+        "spec": {
+            "gatewayClassName": "axle",
+            "listeners": [{ "name": "http", "port": 80, "protocol": "HTTP" }]
+        }
+    });
+    let route = json!({
+        "metadata": { "name": "r", "namespace": "infra", "generation": 1 },
+        "spec": { "parentRefs": [{ "name": "gw" }], "hostnames": ["a.example.com"], "rules": [{}] },
+        "status": { "parents": [{
+            "parentRef": { "name": "gw" },
+            "controllerName": "axle.io/gateway-controller",
+            "conditions": []
+        }] }
+    });
+    for (kind, items) in [
+        ("gatewayclasses", vec![class]),
+        ("gateways", vec![gateway]),
+        ("httproutes", vec![route]),
+        ("grpcroutes", vec![]),
+        ("referencegrants", vec![]),
+    ] {
+        api.set_list(&format!("{gateway_api}/{kind}"), items, "1");
+    }
+    api.set_list("/api/v1/services", vec![], "1");
+    api.set_list("/api/v1/secrets", vec![], "1");
+    api.set_list("/apis/discovery.k8s.io/v1/endpointslices", vec![], "1");
+    let (gate_tx, gate_rx) = watch::channel(false);
+    api.set_list_gate("/gateways", gate_rx);
+
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: true,
+        lease_namespace: "axle-system".into(),
+        reconcile_debounce: Duration::from_millis(5),
+        ..Default::default()
+    };
+    let client = test_kube_client(Arc::clone(&api).start().await);
+    let (stop, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
+    // Without Gateways, the status that Axle wrote before would be removed from the route.
+    eventually("the other lists", || api.list_limits.lock().len() >= 7).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(api.status_patches().is_empty());
+    assert!(api.leases.lock().is_empty());
+    assert!(!handles.is_leader.load(std::sync::atomic::Ordering::Acquire));
+
+    gate_tx.send(true).unwrap();
+    let path = format!("{gateway_api}/namespaces/infra/httproutes/r/status");
+    eventually("the status of the route", || {
+        api.status_patches().iter().any(|(p, _)| *p == path)
+    })
+    .await;
+    for (_, body) in api.status_patches().iter().filter(|(p, _)| *p == path) {
+        let accepted = &body["status"]["parents"][0]["conditions"][0];
+        assert_eq!(accepted["status"], "True", "{body}");
+    }
+    assert!(!api.leases.lock().is_empty());
+    let _ = stop.send(true);
 }
