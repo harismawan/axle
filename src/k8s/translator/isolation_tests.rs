@@ -1105,6 +1105,27 @@ fn a_hostname_that_moved_to_a_route_can_go_to_others_with_the_old_ingress() {
 }
 
 #[test]
+fn the_namespace_of_a_route_brings_the_certificate_that_the_gateway_lacks() {
+    let tls = |name: &str| json!({ "tls": [{ "hosts": [name], "secretName": "cert" }] });
+    let build = |gateway_names: &[&str]| {
+        Cluster::new()
+            .services(&["team"])
+            .secret("infra", "cert", gateway_names)
+            .secret("team", "cert", &["shop.example.com"])
+            .secret("other", "cert", &["*.example.com"])
+            .gateway("infra", 1, json!([listener("tls", "HTTPS", "", "All")]))
+            .route("team", "app", parent("infra"), &["shop.example.com"], "/")
+            // Older than that of the team.
+            .ingress("other", "i", tls("*.example.com"))
+            .created("other", "i", 2)
+            .ingress("team", "i", tls("shop.example.com"))
+    };
+    let cert = |names: &[&str]| build(names).translate().cert("shop.example.com");
+    assert_eq!(cert(&["infra.org"]).as_deref(), Some("team/cert"));
+    assert_eq!(cert(&["*.example.com"]).as_deref(), Some("infra/cert"));
+}
+
+#[test]
 fn a_certificate_that_contains_the_name_comes_before_an_older_default() {
     let tls = |hosts: &[&str]| json!({ "tls": [{ "hosts": hosts, "secretName": "cert" }] });
     let cluster = Cluster::new()
