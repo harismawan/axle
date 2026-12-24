@@ -12,16 +12,30 @@ pub(super) fn tls_secret<'a>(
         .tls()
 }
 
+/// Namespace, Service and what selects one of its ports and the protocol.
+pub(super) type ServiceKey = (
+    String,
+    String,
+    Option<i32>,
+    Option<String>,
+    Option<(&'static str, bool)>,
+);
+pub(super) type ServiceResult = Result<ResolvedServiceEndpoints, BackendResolveErr>;
+
+#[derive(Clone)]
 pub(super) struct ResolvedServiceEndpoints {
-    pub(super) urls: Vec<String>,
+    pub(super) hosts: HostList,
     pub(super) http2_only: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum BackendResolveErr {
     NoReadyEndpoints,
     MixedProtocols,
     /// All backendRefs resolved and were permitted, but every backendRef has `weight == 0`.
     AllZeroWeight,
+    /// The namespace of the route has no room for another list of addresses.
+    OverLimit,
     StatusReason(&'static str),
 }
 
@@ -101,10 +115,45 @@ pub(super) struct ServiceEndpointQuery<'a> {
     pub(super) protocol_override: Option<&'a str>,
 }
 
+fn scheme_for(app_protocol: &str) -> (&'static str, bool) {
+    match app_protocol.to_ascii_lowercase().as_str() {
+        "https" => ("https", false),
+        "grpcs" => ("https", true),
+        "h2c" | "kubernetes.io/h2c" | "grpc" => ("http", true),
+        _ => ("http", false),
+    }
+}
+
+/// Resolve a Service port once for all routes to it. `route_ns` is charged for the first use.
 pub(super) fn resolve_service_endpoints(
     ctx: &TranslatorCtx<'_>,
+    route_ns: &str,
     q: &ServiceEndpointQuery<'_>,
-) -> Result<ResolvedServiceEndpoints, BackendResolveErr> {
+) -> ServiceResult {
+    let key: ServiceKey = (
+        q.ns.to_string(),
+        q.svc_name.to_string(),
+        q.port_num,
+        q.port_name.map(str::to_string),
+        q.protocol_override.map(scheme_for),
+    );
+    if let Some(known) = ctx.services.borrow().get(&key) {
+        return known.clone();
+    }
+    let resolved = lookup_service_endpoints(ctx, q);
+    if let Ok(service) = &resolved {
+        if !ctx.charge_addresses(route_ns, service.hosts.len()) {
+            return Err(BackendResolveErr::OverLimit);
+        }
+    }
+    ctx.services.borrow_mut().insert(key, resolved.clone());
+    resolved
+}
+
+fn lookup_service_endpoints(
+    ctx: &TranslatorCtx<'_>,
+    q: &ServiceEndpointQuery<'_>,
+) -> ServiceResult {
     let snapshot = ctx.snapshot;
     let slices_by_svc = &ctx.slices_by_svc;
     let allow_loopback_endpoints = ctx.ctrl.allow_loopback_endpoints;
@@ -149,17 +198,11 @@ pub(super) fn resolve_service_endpoints(
             .ok_or(BackendResolveErr::StatusReason("BackendNotFound"))?
     };
 
-    let app_proto = protocol_override
-        .or(svc_port.app_protocol.as_deref())
-        .unwrap_or("http")
-        .to_ascii_lowercase();
-
-    let (scheme, http2_only) = match app_proto.as_str() {
-        "https" => ("https", false),
-        "grpcs" => ("https", true),
-        "h2c" | "kubernetes.io/h2c" | "grpc" => ("http", true),
-        _ => ("http", false),
-    };
+    let (scheme, http2_only) = scheme_for(
+        protocol_override
+            .or(svc_port.app_protocol.as_deref())
+            .unwrap_or("http"),
+    );
 
     let svc_port_name = svc_port.name.as_deref().unwrap_or("");
     let numeric_target_port: Option<i32> = match &svc_port.target_port {
@@ -232,7 +275,10 @@ pub(super) fn resolve_service_endpoints(
     urls.dedup();
 
     if !urls.is_empty() {
-        return Ok(ResolvedServiceEndpoints { urls, http2_only });
+        return Ok(ResolvedServiceEndpoints {
+            hosts: urls.into_iter().map(HostEntry::Url).collect(),
+            http2_only,
+        });
     }
 
     // If EndpointSlices exist for this Service and have 0 ready pods, return 503 (never route to dead VIP)
@@ -257,7 +303,10 @@ pub(super) fn resolve_service_endpoints(
                     IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{}", svc_port.port),
                 };
                 urls.push(url);
-                return Ok(ResolvedServiceEndpoints { urls, http2_only });
+                return Ok(ResolvedServiceEndpoints {
+                    hosts: urls.into_iter().map(HostEntry::Url).collect(),
+                    http2_only,
+                });
             }
         }
     }
@@ -281,6 +330,7 @@ pub(super) fn resolve_ingress_backend(
 
     let resolved = resolve_service_endpoints(
         ctx,
+        ns,
         &ServiceEndpointQuery {
             ns,
             svc_name: &svc_ref.name,
@@ -309,7 +359,7 @@ pub(super) fn resolve_ingress_backend(
         .cloned();
 
     Ok(BackendConfig {
-        hosts: resolved.urls.into_iter().map(HostEntry::Url).collect(),
+        hosts: resolved.hosts,
         strip_prefix,
         add_prefix,
         retries,

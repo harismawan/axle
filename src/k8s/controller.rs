@@ -84,7 +84,7 @@ pub fn spawn_kube_reconciler(
 ) -> std::io::Result<KubeControllerHandles> {
     // Dedicated TLS mode when `--tls`, `--http-listen`, or `server.tls` is configured:
     // initialize with an empty SniCertResolver so the HTTPS port never speaks plaintext HTTP.
-    let tls_mode = cfg.tls_enabled || cfg.server.http_listen.is_some() || cfg.server.tls.is_some();
+    let tls_mode = cfg.serves_tls();
     let empty_initial = translate_snapshot(&KubeSnapshot::default(), &cfg);
     let mut initial_state = GatewayState::from_config(&empty_initial.config)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;

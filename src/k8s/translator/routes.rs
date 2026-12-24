@@ -43,7 +43,12 @@ struct RouteRuleAccumulator {
     ref_error_reason: &'static str,
     rule_validation_error: Option<&'static str>,
     staged_endpoints: Vec<EndpointConfig>,
+    /// Routes charged to the namespace for `staged_endpoints`.
+    charged: usize,
 }
+
+/// Status reason of a route that `--max-namespace-routes` leaves no room for.
+const ROUTE_LIMIT_EXCEEDED: &str = "RouteLimitExceeded";
 
 impl RouteRuleAccumulator {
     fn new() -> Self {
@@ -52,7 +57,20 @@ impl RouteRuleAccumulator {
             ref_error_reason: "ResolvedRefs",
             rule_validation_error: None,
             staged_endpoints: Vec::new(),
+            charged: 0,
         }
+    }
+
+    /// Returns false if the namespace has no room, in which case the route is rejected.
+    fn stage(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, ep: EndpointConfig) -> bool {
+        let routes = endpoint_routes(&ep);
+        if !ctx.charge(route_ns, routes) {
+            self.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
+            return false;
+        }
+        self.charged += routes;
+        self.staged_endpoints.push(ep);
+        true
     }
 }
 
@@ -71,12 +89,11 @@ fn translate_gateway_route_lifecycle<F>(
     F: FnOnce(&[(ListenerProtocol, Vec<String>)], &mut RouteRuleAccumulator),
 {
     let attachment = attach_route_to_gateways(
-        route.meta,
-        route.ns,
-        route.generation,
+        route,
         parent_refs,
         hostnames,
         gw_state,
+        &acc.owners,
         &ctx.ctrl.controller_name,
     );
     if !attachment.matched_any_owned_parent {
@@ -92,8 +109,19 @@ fn translate_gateway_route_lifecycle<F>(
     }
 
     let mut rule_acc = RouteRuleAccumulator::new();
-    if !attachment.protocol_scopes.is_empty() {
+    if route.over_limit.is_some() {
+        rule_acc.rule_validation_error = Some("UnsupportedValue");
+    } else if !attachment.protocol_scopes.is_empty() {
         stage_rules(&attachment.protocol_scopes, &mut rule_acc);
+    }
+    if rule_acc.rule_validation_error.is_some() {
+        ctx.refund(route.ns, rule_acc.charged);
+    }
+    if rule_acc.rule_validation_error == Some(ROUTE_LIMIT_EXCEEDED) {
+        acc.issue(
+            &route.object(),
+            "does not fit into --max-namespace-routes of its namespace",
+        );
     }
 
     commit_route_and_emit_status(
@@ -111,33 +139,39 @@ fn translate_gateway_route_lifecycle<F>(
     );
 }
 
-pub(super) fn translate_http_routes(
-    ctx: &TranslatorCtx<'_>,
-    gw_state: &mut GatewayTranslateState<'_>,
-    acc: &mut TranslatorAcc,
-) {
+/// Routes in the order of their precedence, the oldest first.
+pub(super) fn sorted_http_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a HttpRoute> {
     let mut routes: Vec<&HttpRoute> = ctx
         .snapshot
         .http_routes
         .values()
         .map(Arc::as_ref)
-        .filter(|r| match &ctx.ctrl.namespace {
-            Some(ns_filter) => r.metadata.namespace.as_deref() == Some(ns_filter.as_str()),
-            None => true,
-        })
+        .filter(|r| in_watched_namespace(ctx, &r.metadata))
         .collect();
     routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
+    routes
+}
 
-    for route in routes {
-        let route_ns = route.metadata.namespace.as_deref().unwrap_or("default");
-        let route_name = route.metadata.name.as_deref().unwrap_or("");
-        let identity = RouteIdentity {
-            meta: &HTTP_ROUTE_META,
-            ns: route_ns,
-            name: route_name,
-            generation: route.metadata.generation.unwrap_or(1),
-            existing_parents: route.status.as_ref().map(|s| s.parents.as_slice()),
-        };
+pub(super) fn sorted_grpc_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a GrpcRoute> {
+    let mut routes: Vec<&GrpcRoute> = ctx
+        .snapshot
+        .grpc_routes
+        .values()
+        .map(Arc::as_ref)
+        .filter(|r| in_watched_namespace(ctx, &r.metadata))
+        .collect();
+    routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
+    routes
+}
+
+pub(super) fn translate_http_routes(
+    ctx: &TranslatorCtx<'_>,
+    gw_state: &mut GatewayTranslateState<'_>,
+    acc: &mut TranslatorAcc,
+) {
+    for route in sorted_http_routes(ctx) {
+        let identity = RouteIdentity::new(&HTTP_ROUTE_META, &route.metadata, route.status.as_ref());
+        let (route_ns, route_name) = (identity.ns, identity.name);
 
         translate_gateway_route_lifecycle(
             ctx,
@@ -330,7 +364,7 @@ pub(super) fn translate_http_routes(
                         }
 
                         for (proto, effective_hosts) in protocol_scopes {
-                            rule_acc.staged_endpoints.push(EndpointConfig {
+                            let endpoint = EndpointConfig {
                                 hosts: effective_hosts.clone(),
                                 path: raw_path.to_string(),
                                 path_type,
@@ -353,7 +387,10 @@ pub(super) fn translate_http_routes(
                                 mirror: mirror_opt.clone(),
                                 backends: backend_opt.clone().into_iter().collect(),
                                 ..Default::default()
-                            });
+                            };
+                            if !rule_acc.stage(ctx, route_ns, endpoint) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -367,28 +404,9 @@ pub(super) fn translate_grpc_routes(
     gw_state: &mut GatewayTranslateState<'_>,
     acc: &mut TranslatorAcc,
 ) {
-    let mut sorted_grpc_routes: Vec<&GrpcRoute> = ctx
-        .snapshot
-        .grpc_routes
-        .values()
-        .map(Arc::as_ref)
-        .filter(|r| match &ctx.ctrl.namespace {
-            Some(ns) => r.metadata.namespace.as_deref() == Some(ns.as_str()),
-            None => true,
-        })
-        .collect();
-    sorted_grpc_routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
-
-    for route in sorted_grpc_routes {
-        let route_ns = route.metadata.namespace.as_deref().unwrap_or("default");
-        let route_name = route.metadata.name.as_deref().unwrap_or("");
-        let identity = RouteIdentity {
-            meta: &GRPC_ROUTE_META,
-            ns: route_ns,
-            name: route_name,
-            generation: route.metadata.generation.unwrap_or(1),
-            existing_parents: route.status.as_ref().map(|s| s.parents.as_slice()),
-        };
+    for route in sorted_grpc_routes(ctx) {
+        let identity = RouteIdentity::new(&GRPC_ROUTE_META, &route.metadata, route.status.as_ref());
+        let (route_ns, route_name) = (identity.ns, identity.name);
 
         translate_gateway_route_lifecycle(
             ctx,
@@ -514,7 +532,7 @@ pub(super) fn translate_grpc_routes(
                         };
 
                         for (proto, effective_hosts) in protocol_scopes {
-                            rule_acc.staged_endpoints.push(EndpointConfig {
+                            let endpoint = EndpointConfig {
                                 hosts: effective_hosts.clone(),
                                 path: grpc_path.clone(),
                                 path_type,
@@ -534,7 +552,10 @@ pub(super) fn translate_grpc_routes(
                                 mirror: resolved_mirror.clone(),
                                 backends: resolved_backend.clone().into_iter().collect(),
                                 ..Default::default()
-                            });
+                            };
+                            if !rule_acc.stage(ctx, route_ns, endpoint) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -579,6 +600,10 @@ fn resolve_rule_backends_and_mirror(
                     .get_or_insert("UnsupportedValue");
                 return None;
             }
+            Err(BackendResolveErr::OverLimit) => {
+                rule_acc.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
+                return None;
+            }
             Err(BackendResolveErr::StatusReason(reason)) => {
                 super::gateway::record_ref_error(
                     &mut rule_acc.all_refs_resolved,
@@ -601,6 +626,10 @@ fn resolve_rule_backends_and_mirror(
                 rule_acc
                     .rule_validation_error
                     .get_or_insert("UnsupportedValue");
+                None
+            }
+            Err(BackendResolveErr::OverLimit) => {
+                rule_acc.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
                 None
             }
             Err(BackendResolveErr::StatusReason(reason)) => {
@@ -765,6 +794,7 @@ fn resolve_gateway_service_ref(
     }
     resolve_service_endpoints(
         ctx,
+        route_ns,
         &ServiceEndpointQuery {
             ns: target_ns,
             svc_name: bref.name,
@@ -800,7 +830,7 @@ fn resolve_mirror_filter(
     };
     Ok(MirrorConfig {
         backend: BackendConfig {
-            hosts: resolved.urls.into_iter().map(HostEntry::Url).collect(),
+            hosts: resolved.hosts,
             timeout: spec.backend_timeout,
             http2_only: spec.force_grpc || resolved.http2_only,
             host_header,
@@ -820,7 +850,7 @@ fn resolve_route_backend(
         return Err(BackendResolveErr::StatusReason("BackendNotFound"));
     }
 
-    let mut per_svc: Vec<(Vec<String>, u32, bool)> = Vec::new();
+    let mut per_svc: Vec<(HostList, u32, bool)> = Vec::new();
     let mut ref_err: Option<&'static str> = None;
     let mut saw_no_ready = false;
     let mut saw_zero_weight_valid = false;
@@ -847,7 +877,7 @@ fn resolve_route_backend(
             Ok(resolved) => {
                 if weight > 0 {
                     per_svc.push((
-                        resolved.urls,
+                        resolved.hosts,
                         weight,
                         spec.force_grpc || resolved.http2_only,
                     ));
@@ -862,8 +892,8 @@ fn resolve_route_backend(
                     saw_zero_weight_valid = true;
                 }
             }
-            Err(BackendResolveErr::MixedProtocols) => {
-                return Err(BackendResolveErr::MixedProtocols);
+            Err(err @ (BackendResolveErr::MixedProtocols | BackendResolveErr::OverLimit)) => {
+                return Err(err);
             }
             Err(BackendResolveErr::AllZeroWeight) => {
                 saw_zero_weight_valid = true;
@@ -893,28 +923,16 @@ fn resolve_route_backend(
         return Err(BackendResolveErr::MixedProtocols);
     }
 
-    let mut pod_lcm: u64 = 1;
-    for (urls, _, _) in &per_svc {
-        let n = (urls.len() as u64).max(1);
-        pod_lcm = lcm_capped(pod_lcm, n, 1024);
-    }
-
-    let mut hosts: Vec<HostEntry> = Vec::new();
-    for (urls, svc_weight, _) in per_svc {
-        let count = (urls.len() as u64).max(1);
-        let per_pod_w =
-            (((svc_weight as u64).saturating_mul(pod_lcm)) / count).clamp(1, 10_000) as u32;
-        for url in urls {
-            if per_pod_w == 1 {
-                hosts.push(HostEntry::Url(url));
-            } else {
-                hosts.push(HostEntry::Weighted {
-                    url,
-                    weight: per_pod_w,
-                });
+    let hosts = match per_svc.as_slice() {
+        [(hosts, _, _)] => hosts.clone(),
+        _ => {
+            let addresses = per_svc.iter().map(|(hosts, _, _)| hosts.len()).sum();
+            if !ctx.charge_addresses(spec.route_ns, addresses) {
+                return Err(BackendResolveErr::OverLimit);
             }
+            weighted_hosts(&per_svc)
         }
-    }
+    };
 
     let (host_header, preserve_host) = match &spec.parsed_filters.rewrite_hostname {
         Some(hh) => (Some(hh.clone()), false),
@@ -923,7 +941,7 @@ fn resolve_route_backend(
 
     Ok((
         BackendConfig {
-            hosts: hosts.into(),
+            hosts,
             timeout: spec.backend_timeout,
             http2_only: all_http2,
             host_header,
@@ -932,4 +950,26 @@ fn resolve_route_backend(
         },
         ref_err,
     ))
+}
+
+/// Spread the weight of each Service over its pods.
+fn weighted_hosts(per_svc: &[(HostList, u32, bool)]) -> HostList {
+    let mut pod_lcm: u64 = 1;
+    for (hosts, _, _) in per_svc {
+        pod_lcm = lcm_capped(pod_lcm, (hosts.len() as u64).max(1), 1024);
+    }
+    let mut out: Vec<HostEntry> = Vec::new();
+    for (hosts, svc_weight, _) in per_svc {
+        let count = (hosts.len() as u64).max(1);
+        let weight =
+            ((u64::from(*svc_weight).saturating_mul(pod_lcm)) / count).clamp(1, 10_000) as u32;
+        out.extend(hosts.iter().map(|host| match weight {
+            1 => host.clone(),
+            _ => HostEntry::Weighted {
+                url: host.url().to_string(),
+                weight,
+            },
+        }));
+    }
+    out.into()
 }
