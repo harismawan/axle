@@ -538,7 +538,9 @@ impl SniCertResolver {
         Self::from_certified_keys(&parsed)
     }
 
-    fn from_certified_keys(entries: &[(&[String], bool, Arc<CertifiedKey>)]) -> io::Result<Self> {
+    pub(crate) fn from_certified_keys(
+        entries: &[(&[String], bool, Arc<CertifiedKey>)],
+    ) -> io::Result<Self> {
         let mut exact: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
         let mut wildcards: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
         let mut default_cert: Option<Arc<CertifiedKey>> = None;

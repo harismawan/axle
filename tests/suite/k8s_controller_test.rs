@@ -81,6 +81,8 @@ struct MockKubeApi {
     status_patches: Mutex<Vec<(String, Value)>>,
     watch_tx: broadcast::Sender<(String, String)>,
     list_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// Path and `limit` of every LIST request.
+    list_limits: Mutex<Vec<(String, usize)>>,
 }
 
 impl MockKubeApi {
@@ -92,6 +94,7 @@ impl MockKubeApi {
             status_patches: Mutex::new(Vec::new()),
             watch_tx,
             list_gate: Mutex::new(None),
+            list_limits: Mutex::new(Vec::new()),
         })
     }
 
@@ -231,8 +234,26 @@ impl MockKubeApi {
                     }
                 }
             }
-            if let Some(val) = self.lists.lock().get(&path).cloned() {
-                return json_resp(StatusCode::OK, val);
+            let param = |name: &str| {
+                let value = query.split('&').find_map(|p| p.strip_prefix(name));
+                value.and_then(|v| v.parse::<usize>().ok())
+            };
+            let limit = param("limit=").unwrap_or(usize::MAX);
+            let start = param("continue=").unwrap_or(0);
+            let page = self.lists.lock().get(&path).map(|list| {
+                let items = list["items"].as_array().unwrap();
+                let mut metadata = list["metadata"].clone();
+                if items.len() - start > limit {
+                    metadata["continue"] = json!((start + limit).to_string());
+                }
+                let page: Vec<&Value> = items.iter().skip(start).take(limit).collect();
+                // The API server writes the metadata of built-in lists first.
+                let items = serde_json::to_string(&page).unwrap();
+                format!(r#"{{"kind":"List","metadata":{metadata},"items":{items}}}"#)
+            });
+            if let Some(page) = page {
+                self.list_limits.lock().push((path, limit));
+                return Response::new(Full::new(Bytes::from(page)).boxed());
             }
             return json_resp(
                 StatusCode::NOT_FOUND,
@@ -2012,4 +2033,191 @@ async fn k8s_controller_enforces_custom_server_limits_and_max_body_annotation() 
 
     let _ = stop_tx.send(true);
     let _ = srv_tx.send(());
+}
+
+/// An Ingress controller for the given Ingresses and Secrets, where namespace `good` has a Service.
+async fn start_ingress_controller(
+    api: &Arc<MockKubeApi>,
+    secrets: Vec<Value>,
+    ingresses: Vec<Value>,
+    cfg: KubeControllerConfig,
+) -> (
+    axle::k8s::controller::KubeControllerHandles,
+    watch::Sender<bool>,
+) {
+    api.set_list(
+        "/apis/networking.k8s.io/v1/ingressclasses",
+        vec![json!({
+            "metadata": { "name": "axle" },
+            "spec": { "controller": "axle.io/ingress-controller" }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/api/v1/services",
+        vec![json!({
+            "metadata": { "name": "app", "namespace": "good" },
+            "spec": { "clusterIP": "10.96.0.10", "ports": [{ "port": 80 }] }
+        })],
+        "1",
+    );
+    api.set_list("/apis/discovery.k8s.io/v1/endpointslices", vec![], "1");
+    api.set_list("/api/v1/secrets", secrets, "1");
+    api.set_list("/apis/networking.k8s.io/v1/ingresses", ingresses, "1");
+    let client = test_kube_client(Arc::clone(api).start().await);
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Ingress,
+        leader_election: false,
+        tls_enabled: true,
+        reconcile_debounce: Duration::from_millis(5),
+        ..cfg
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    (
+        spawn_kube_reconciler(client, cfg, stop_rx).unwrap(),
+        stop_tx,
+    )
+}
+
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out: {what}");
+}
+
+fn ingress(ns: &str, name: &str, host: &str) -> Value {
+    json!({
+        "metadata": { "name": name, "namespace": ns },
+        "spec": {
+            "ingressClassName": "axle",
+            "tls": [{ "hosts": [host], "secretName": "cert" }],
+            "rules": [{
+                "host": host,
+                "http": { "paths": [{
+                    "path": "/",
+                    "pathType": "Prefix",
+                    "backend": { "service": { "name": "app", "port": { "number": 80 } } }
+                }] }
+            }]
+        }
+    })
+}
+
+fn served_hosts(handles: &axle::k8s::controller::KubeControllerHandles) -> Vec<String> {
+    let state = handles.state_holder.load();
+    let mut hosts: Vec<String> = state
+        .config
+        .endpoints
+        .iter()
+        .flat_map(|ep| ep.hosts.clone())
+        .collect();
+    hosts.sort();
+    hosts
+}
+
+/// The Secrets of one namespace do not fit into one LIST response, and one of them is larger than any
+/// response may be, but the certificate of another namespace must still be served.
+#[tokio::test]
+async fn large_objects_of_one_namespace_do_not_keep_others_from_syncing() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let cert = rcgen::generate_simple_self_signed(vec!["good.example.com".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_b64 = B64.encode(cert.signing_key.serialize_pem().as_bytes());
+    let secret = |ns: &str, name: String, pem: String| {
+        json!({
+            "metadata": { "name": name, "namespace": ns },
+            "type": "kubernetes.io/tls",
+            "data": { "tls.crt": B64.encode(pem), "tls.key": key_b64 }
+        })
+    };
+    let filler = "x".repeat(1024 * 1024);
+    let mut secrets: Vec<Value> = (0..12)
+        .map(|i| secret("evil", format!("big-{i}"), format!("{cert_pem}{filler}")))
+        .collect();
+    secrets.insert(6, secret("evil", "huge".into(), filler.repeat(8)));
+    secrets.push(json!({
+        "metadata": { "name": "undecodable", "namespace": "evil" },
+        "data": 5
+    }));
+    secrets.extend((0..200).map(|i| secret("evil", format!("small-{i}"), String::new())));
+    secrets.push(secret("good", "cert".into(), cert_pem));
+
+    let api = MockKubeApi::new();
+    let ingresses = vec![ingress("good", "i", "good.example.com")];
+    let (handles, stop) =
+        start_ingress_controller(&api, secrets, ingresses, Default::default()).await;
+    let tls_config = || {
+        let acceptor = handles.tls_holder.load();
+        let config = acceptor.as_ref().as_ref().unwrap().config().clone();
+        config
+    };
+    eventually("the first sync", || {
+        handles.state_holder.load().metrics.is_ready()
+    })
+    .await;
+    assert_eq!(served_hosts(&handles), ["good.example.com"]);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio_rustls::TlsAcceptor::from(tls_config()).accept(server_io);
+    let name = rustls::pki_types::ServerName::try_from("good.example.com").unwrap();
+    let connector = build_insecure_tls_connector();
+    let (client, server) = tokio::join!(connector.connect(name, client_io), server);
+    server.unwrap();
+    assert_eq!(
+        client.unwrap().get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        cert.cert.der().as_ref()
+    );
+
+    let limits = api.list_limits.lock().clone();
+    let of = |path: &str| -> Vec<usize> {
+        let limits = limits.iter().filter(|(p, _)| p == path);
+        limits.map(|(_, limit)| *limit).collect()
+    };
+    let secret_limits = of("/api/v1/secrets");
+    assert_eq!(secret_limits[0], 500);
+    assert!(secret_limits.contains(&1));
+    assert!(
+        secret_limits.len() < 40,
+        "pages must grow again: {secret_limits:?}"
+    );
+    assert_eq!(of("/apis/networking.k8s.io/v1/ingresses"), [500]);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn a_namespace_beyond_its_budget_loses_only_its_own_objects() {
+    let ingresses: Vec<Value> = (0..20)
+        .map(|i| ingress("evil", &format!("i{i:02}"), &format!("h{i:02}.evil.com")))
+        .chain([ingress("good", "i", "good.example.com")])
+        .collect();
+    let api = MockKubeApi::new();
+    let cfg = KubeControllerConfig {
+        max_namespace_bytes: 8 * 1024,
+        ..Default::default()
+    };
+    let (handles, stop) = start_ingress_controller(&api, vec![], ingresses, cfg).await;
+    eventually("the first sync", || {
+        handles.state_holder.load().metrics.is_ready()
+    })
+    .await;
+    let hosts = served_hosts(&handles);
+    assert!(hosts.contains(&"good.example.com".to_string()));
+    let kept = hosts.len() - 1;
+    assert!((1..20).contains(&kept), "{hosts:?}");
+
+    // One that grows beyond the budget is not served in its old version either.
+    let path = "/apis/networking.k8s.io/v1/ingresses";
+    let mut grown = ingress("evil", "i00", "h00.evil.com");
+    grown["metadata"]["annotations"] = json!({ "axle.io/add-prefix": "/x".repeat(8 * 1024) });
+    api.emit_watch(path, json!({ "type": "MODIFIED", "object": grown }));
+    eventually("removal of the grown Ingress", || {
+        !served_hosts(&handles).contains(&"h00.evil.com".to_string())
+    })
+    .await;
+    assert!(served_hosts(&handles).contains(&"good.example.com".to_string()));
+    let _ = stop.send(true);
 }

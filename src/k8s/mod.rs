@@ -1,6 +1,9 @@
 pub mod client;
 pub mod controller;
+mod decode;
 pub mod leader;
+pub mod limits;
+pub mod tls_secret;
 pub mod translator;
 pub mod types;
 
@@ -53,6 +56,8 @@ pub struct KubeControllerConfig {
     /// Defaults to `false` (fail-closed against SSRF to controller localhost/admin ports);
     /// set `true` only for local integration tests.
     pub allow_loopback_endpoints: bool,
+    /// Most bytes of Kubernetes objects held for one namespace. Objects that do not fit are ignored.
+    pub max_namespace_bytes: usize,
 }
 
 impl Default for KubeControllerConfig {
@@ -87,6 +92,7 @@ impl Default for KubeControllerConfig {
             holder_identity,
             reconcile_debounce: Duration::from_millis(50),
             allow_loopback_endpoints: false,
+            max_namespace_bytes: limits::DEFAULT_NAMESPACE_BYTES,
         }
     }
 }

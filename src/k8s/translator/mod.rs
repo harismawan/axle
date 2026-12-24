@@ -14,6 +14,7 @@ use crate::config::{
     RateLimitConfig, RateLimitStrategy, RedirectConfig,
 };
 use crate::k8s::client::percent_encode_component;
+use crate::k8s::tls_secret::{normalize_sni_host, TlsCert};
 use crate::k8s::types::{
     EndpointSlice, Gateway, GatewayClass, GrpcRoute, GrpcRouteFilter, HttpHeaderFilter,
     HttpHeaderMatch, HttpPathModifier, HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute,
@@ -21,29 +22,27 @@ use crate::k8s::types::{
     ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
-use crate::tls::PemCertEntry;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use http::header::{HeaderName, HeaderValue};
 use http::Method;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
 /// Complete in-memory snapshot of watched Kubernetes resources.
 #[derive(Debug, Clone, Default)]
 pub struct KubeSnapshot {
-    pub services: BTreeMap<ResourceKey, Service>,
-    pub endpoint_slices: BTreeMap<ResourceKey, EndpointSlice>,
-    pub secrets: BTreeMap<ResourceKey, Secret>,
-    pub ingress_classes: BTreeMap<ResourceKey, IngressClass>,
-    pub ingresses: BTreeMap<ResourceKey, Ingress>,
-    pub gateway_classes: BTreeMap<ResourceKey, GatewayClass>,
-    pub gateways: BTreeMap<ResourceKey, Gateway>,
-    pub http_routes: BTreeMap<ResourceKey, HttpRoute>,
-    pub grpc_routes: BTreeMap<ResourceKey, GrpcRoute>,
-    pub reference_grants: BTreeMap<ResourceKey, ReferenceGrant>,
+    pub services: BTreeMap<ResourceKey, Arc<Service>>,
+    pub endpoint_slices: BTreeMap<ResourceKey, Arc<EndpointSlice>>,
+    pub secrets: BTreeMap<ResourceKey, Arc<Secret>>,
+    pub ingress_classes: BTreeMap<ResourceKey, Arc<IngressClass>>,
+    pub ingresses: BTreeMap<ResourceKey, Arc<Ingress>>,
+    pub gateway_classes: BTreeMap<ResourceKey, Arc<GatewayClass>>,
+    pub gateways: BTreeMap<ResourceKey, Arc<Gateway>>,
+    pub http_routes: BTreeMap<ResourceKey, Arc<HttpRoute>>,
+    pub grpc_routes: BTreeMap<ResourceKey, Arc<GrpcRoute>>,
+    pub reference_grants: BTreeMap<ResourceKey, Arc<ReferenceGrant>>,
 }
 
 /// Status merge-patch queued for the leader replica to push back to the Kubernetes API server.
@@ -53,11 +52,27 @@ pub struct StatusPatch {
     pub body: serde_json::Value,
 }
 
+/// Certificate to present for `hosts`, shared with the other entries that use the same Secret.
+#[derive(Debug, Clone)]
+pub struct SniCert {
+    pub hosts: Vec<String>,
+    pub cert: Arc<TlsCert>,
+    pub default: bool,
+}
+
+/// An object, or a part of it, that is not used.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Issue {
+    pub object: String,
+    pub reason: String,
+}
+
 /// Result of compiling a [`KubeSnapshot`] into Axle's live data-plane configuration + TLS certs.
 pub struct TranslatedState {
     pub config: GatewayConfig,
-    pub pem_certs: Vec<PemCertEntry>,
+    pub tls_certs: Vec<SniCert>,
     pub status_patches: Vec<StatusPatch>,
+    pub issues: BTreeSet<Issue>,
 }
 
 /// Sentinel timestamp stamped by the translator and replaced by the controller's monotonic
@@ -77,10 +92,25 @@ pub(super) struct TranslatorAcc {
     pub(super) endpoints: Vec<EndpointConfig>,
     pub(super) default_backend: Option<BackendConfig>,
     pub(super) seen_routes: HashSet<RouteConflictKey>,
-    pub(super) pem_certs: Vec<PemCertEntry>,
-    pub(super) deferred_hostless_certs: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(super) tls_certs: Vec<SniCert>,
+    pub(super) deferred_hostless_certs: Vec<Arc<TlsCert>>,
     pub(super) seen_tls_hosts: HashSet<String>,
     pub(super) status_patches: Vec<StatusPatch>,
+    pub(super) issues: BTreeSet<Issue>,
+}
+
+impl TranslatorAcc {
+    pub(super) fn issue(&mut self, object: String, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.issues.insert(Issue { object, reason });
+    }
+
+    fn report_over_limit(&mut self, kind: &str, meta: &crate::k8s::types::ObjectMeta) {
+        if let Some(reason) = meta.over_limit {
+            let key = ResourceKey::from_meta(meta);
+            self.issue(format!("{kind} {}/{}", key.namespace, key.name), reason);
+        }
+    }
 }
 
 /// Source object coordinates for [`is_ref_permitted`] (`ReferenceGrant` `from` clause).
@@ -105,7 +135,7 @@ pub struct RefTo<'a> {
 pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) -> TranslatedState {
     // Index EndpointSlices by `(namespace, service_name)` for O(1) lookup
     let mut slices_by_svc: HashMap<(String, String), Vec<&EndpointSlice>> = HashMap::new();
-    for slice in snapshot.endpoint_slices.values() {
+    for slice in snapshot.endpoint_slices.values().map(Arc::as_ref) {
         let ns = slice.metadata.namespace.clone().unwrap_or_default();
         if let Some(svc_name) = slice.metadata.labels.get("kubernetes.io/service-name") {
             slices_by_svc
@@ -121,6 +151,18 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         slices_by_svc,
     };
     let mut acc = TranslatorAcc::default();
+    for ing in snapshot.ingresses.values() {
+        acc.report_over_limit("Ingress", &ing.metadata);
+    }
+    for gw in snapshot.gateways.values() {
+        acc.report_over_limit("Gateway", &gw.metadata);
+    }
+    for route in snapshot.http_routes.values() {
+        acc.report_over_limit("HTTPRoute", &route.metadata);
+    }
+    for route in snapshot.grpc_routes.values() {
+        acc.report_over_limit("GRPCRoute", &route.metadata);
+    }
 
     // 1. Kubernetes Gateway API (`gateway.networking.k8s.io/v1`)
     if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Gateway) {
@@ -137,22 +179,23 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
     // extract DNS SANs from each leaf X.509 cert only for hostnames not already claimed by
     // an explicit-hostname cert, and elect the first as the fallback default certificate.
     let mut has_default_cert = false;
-    for (cert_pem, key_pem) in acc.deferred_hostless_certs {
-        let mut san_hosts = Vec::new();
-        for san in endpoints::extract_dns_sans_from_cert_pem(&cert_pem) {
-            if acc.seen_tls_hosts.insert(san.clone()) {
-                san_hosts.push(san);
-            }
+    let mut seen_certs = HashSet::new();
+    for cert in acc.deferred_hostless_certs {
+        if !seen_certs.insert(cert.fingerprint) {
+            continue;
         }
+        let san_hosts: Vec<String> = cert
+            .dns_names
+            .iter()
+            .filter(|san| acc.seen_tls_hosts.insert((*san).clone()))
+            .cloned()
+            .collect();
         let is_def = !has_default_cert;
         if is_def || !san_hosts.is_empty() {
-            if is_def {
-                has_default_cert = true;
-            }
-            acc.pem_certs.push(PemCertEntry {
+            has_default_cert = true;
+            acc.tls_certs.push(SniCert {
                 hosts: san_hosts,
-                cert_pem,
-                key_pem,
+                cert,
                 default: is_def,
             });
         }
@@ -185,8 +228,9 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
 
     TranslatedState {
         config,
-        pem_certs: acc.pem_certs,
+        tls_certs: acc.tls_certs,
         status_patches: acc.status_patches,
+        issues: acc.issues,
     }
 }
 

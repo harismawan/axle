@@ -120,6 +120,7 @@ pub(super) fn translate_http_routes(
         .snapshot
         .http_routes
         .values()
+        .map(Arc::as_ref)
         .filter(|r| match &ctx.ctrl.namespace {
             Some(ns_filter) => r.metadata.namespace.as_deref() == Some(ns_filter.as_str()),
             None => true,
@@ -370,6 +371,7 @@ pub(super) fn translate_grpc_routes(
         .snapshot
         .grpc_routes
         .values()
+        .map(Arc::as_ref)
         .filter(|r| match &ctx.ctrl.namespace {
             Some(ns) => r.metadata.namespace.as_deref() == Some(ns.as_str()),
             None => true,

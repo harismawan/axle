@@ -54,7 +54,8 @@ fn reference_grant_enforces_cross_namespace_isolation() {
                     name: Some("api".into()),
                 }],
             },
-        },
+        }
+        .into(),
     );
     assert!(is_ref_permitted(
         &snap,
@@ -261,7 +262,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
             spec: GatewayClassSpec {
                 controller_name: "axle.io/gateway-controller".into(),
             },
-        },
+        }
+        .into(),
     );
     snap.gateways.insert(
         ResourceKey::new("infra", "gw"),
@@ -288,7 +290,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                     }),
                 }],
             },
-        },
+        }
+        .into(),
     );
     snap.services.insert(
         ResourceKey::new("app", "grpc-svc"),
@@ -307,7 +310,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                 }],
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
     );
     snap.grpc_routes.insert(
         ResourceKey::new("app", "users-grpc"),
@@ -357,7 +361,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                 }],
             },
             status: None,
-        },
+        }
+        .into(),
     );
     // Invalid method-only match without service must be rejected atomically (fail-closed)
     snap.grpc_routes.insert(
@@ -394,7 +399,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                 }],
             },
             status: None,
-        },
+        }
+        .into(),
     );
 
     let ctrl = KubeControllerConfig {
@@ -451,7 +457,8 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
                 }],
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
     );
     let mut slice_labels = BTreeMap::new();
     slice_labels.insert("kubernetes.io/service-name".into(), "svc".into());
@@ -479,7 +486,8 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
                 protocol: Some("TCP".into()),
                 app_protocol: None,
             }],
-        },
+        }
+        .into(),
     );
 
     let make_ing = |name: &str, host: &str, max_body: Option<&str>, timeout: Option<&str>| {
@@ -524,11 +532,11 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
 
     snap.ingresses.insert(
         ResourceKey::new("app", "a-large"),
-        make_ing("a-large", "photos.example.com", Some("512m"), Some("5m")),
+        make_ing("a-large", "photos.example.com", Some("512m"), Some("5m")).into(),
     );
     snap.ingresses.insert(
         ResourceKey::new("app", "b-zero"),
-        make_ing("b-zero", "zero.example.com", Some("0"), Some("0s")),
+        make_ing("b-zero", "zero.example.com", Some("0"), Some("0s")).into(),
     );
     snap.ingresses.insert(
         ResourceKey::new("app", "c-bad"),
@@ -537,7 +545,8 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
             "bad.example.com",
             Some("not-a-size"),
             Some("1000y"),
-        ),
+        )
+        .into(),
     );
 
     let mut ctrl = KubeControllerConfig {
@@ -595,7 +604,7 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
         };
         snap64.ingresses.insert(
             ResourceKey::new("app", "huge"),
-            make_ing("huge", "huge.example.com", Some("10g"), None),
+            make_ing("huge", "huge.example.com", Some("10g"), None).into(),
         );
         let out64 = translate_snapshot(&snap64, &ctrl);
         assert_eq!(
@@ -618,7 +627,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
             spec: GatewayClassSpec {
                 controller_name: "axle.io/gateway-controller".into(),
             },
-        },
+        }
+        .into(),
     );
     snap.gateways.insert(
         ResourceKey::new("app", "gw"),
@@ -640,7 +650,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
                     allowed_routes: None,
                 }],
             },
-        },
+        }
+        .into(),
     );
     snap.services.insert(
         ResourceKey::new("app", "backend"),
@@ -661,7 +672,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
                     app_protocol: None,
                 }],
             }),
-        },
+        }
+        .into(),
     );
 
     // Route 1: ReplacePrefixMatch `/` -> `/v2` and `/v1` -> `/v2/`, plus two Set-Cookie `add` entries
@@ -694,7 +706,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
     }))
     .unwrap();
     snap.http_routes
-        .insert(ResourceKey::new("app", "ok-route"), route_ok);
+        .insert(ResourceKey::new("app", "ok-route"), route_ok.into());
 
     // Route 2: Duplicate ResponseHeaderModifier filters -> must reject as IncompatibleFilters
     let route_dup: HttpRoute = serde_json::from_value(serde_json::json!({
@@ -714,7 +726,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
     }))
     .unwrap();
     snap.http_routes
-        .insert(ResourceKey::new("app", "dup-filter"), route_dup);
+        .insert(ResourceKey::new("app", "dup-filter"), route_dup.into());
 
     // Route 3: Detached HTTPRoute (no longer references our Gateway, but has stale axle parent status)
     let route_detached: HttpRoute = serde_json::from_value(serde_json::json!({
@@ -731,8 +743,10 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         }
     }))
     .unwrap();
-    snap.http_routes
-        .insert(ResourceKey::new("app", "detached-route"), route_detached);
+    snap.http_routes.insert(
+        ResourceKey::new("app", "detached-route"),
+        route_detached.into(),
+    );
 
     let ctrl = KubeControllerConfig {
         mode: KubeMode::Gateway,

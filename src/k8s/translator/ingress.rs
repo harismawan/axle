@@ -1,4 +1,4 @@
-use super::endpoints::{extract_tls_secret, resolve_ingress_backend};
+use super::endpoints::{resolve_ingress_backend, tls_secret};
 use super::routes::{claim_route_keys, RouteKeySpec};
 use super::*;
 
@@ -38,6 +38,7 @@ pub(super) fn translate_ingresses(ctx: &TranslatorCtx<'_>, acc: &mut TranslatorA
     let mut ingresses: Vec<&Ingress> = snapshot
         .ingresses
         .values()
+        .map(Arc::as_ref)
         .filter(|ing| {
             let Some(spec) = &ing.spec else {
                 return false;
@@ -83,34 +84,30 @@ pub(super) fn translate_ingresses(ctx: &TranslatorCtx<'_>, acc: &mut TranslatorA
             let Some(secret_name) = tls.secret_name.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if let Some((cert_pem, key_pem)) = extract_tls_secret(ctx.snapshot, ns, secret_name) {
-                let mut entry_hosts = Vec::new();
-                for raw_h in &tls.hosts {
-                    if let Ok(norm) = normalize_route_host(raw_h) {
-                        if !norm.starts_with('[')
-                            && norm.parse::<IpAddr>().is_err()
-                            && acc.seen_tls_hosts.insert(norm.clone())
-                        {
-                            entry_hosts.push(norm);
-                        }
-                    }
+            let cert = match tls_secret(ctx.snapshot, ns, secret_name) {
+                Ok(cert) => cert,
+                Err(reason) => {
+                    acc.issue(
+                        format!("Ingress {ns}/{name}"),
+                        format!("Secret {ns}/{secret_name} {reason}"),
+                    );
+                    continue;
                 }
-                if !entry_hosts.is_empty() {
-                    acc.pem_certs.push(PemCertEntry {
-                        hosts: entry_hosts,
-                        cert_pem,
-                        key_pem,
-                        default: false,
-                    });
-                } else if tls.hosts.is_empty() {
-                    acc.deferred_hostless_certs.push((cert_pem, key_pem));
-                }
-            } else {
-                warn!(
-                    ingress = %format!("{ns}/{name}"),
-                    secret = %format!("{ns}/{secret_name}"),
-                    "Ingress TLS secret missing or invalid; skipping cert"
-                );
+            };
+            let entry_hosts: Vec<String> = tls
+                .hosts
+                .iter()
+                .filter_map(|host| normalize_sni_host(host))
+                .filter(|host| acc.seen_tls_hosts.insert(host.clone()))
+                .collect();
+            if !entry_hosts.is_empty() {
+                acc.tls_certs.push(SniCert {
+                    hosts: entry_hosts,
+                    cert: Arc::clone(cert),
+                    default: false,
+                });
+            } else if tls.hosts.is_empty() {
+                acc.deferred_hostless_certs.push(Arc::clone(cert));
             }
         }
 

@@ -1,5 +1,11 @@
+use crate::k8s::limits::*;
+use crate::k8s::tls_secret::TlsCert;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
+use std::sync::{Arc, OnceLock};
 
 /// Deserialize an explicit JSON `null` as `T::default()`.
 ///
@@ -13,6 +19,93 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Selects the map entries worth keeping, so that the others are never copied out of a response.
+trait KeepKey {
+    fn keep(key: &str) -> bool;
+}
+
+struct UsedLabels;
+impl KeepKey for UsedLabels {
+    fn keep(key: &str) -> bool {
+        key == "kubernetes.io/service-name"
+    }
+}
+
+/// Leaves out `kubectl.kubernetes.io/last-applied-configuration`, which repeats the whole object
+/// including the values of a Secret.
+struct UsedAnnotations;
+impl KeepKey for UsedAnnotations {
+    fn keep(key: &str) -> bool {
+        key.starts_with("axle.io/")
+            || key == "kubernetes.io/ingress.class"
+            || key == "ingressclass.kubernetes.io/is-default-class"
+    }
+}
+
+struct TlsFiles;
+impl KeepKey for TlsFiles {
+    fn keep(key: &str) -> bool {
+        key == "tls.crt" || key == "tls.key"
+    }
+}
+
+fn deserialize_kept<'de, D, K>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: KeepKey,
+{
+    struct Key<K>(PhantomData<K>);
+    impl<'de, K: KeepKey> DeserializeSeed<'de> for Key<K> {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_str(self)
+        }
+    }
+    impl<K: KeepKey> Visitor<'_> for Key<K> {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a string key")
+        }
+        fn visit_str<E>(self, key: &str) -> Result<Self::Value, E> {
+            Ok(K::keep(key).then(|| key.to_string()))
+        }
+    }
+
+    struct Entries<K>(PhantomData<K>);
+    impl<'de, K: KeepKey> Visitor<'de> for Entries<K> {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of strings")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_map(self)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some(key) = map.next_key_seed(Key::<K>(PhantomData))? {
+                match key {
+                    Some(key) => {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            out.insert(key, value);
+                        }
+                    }
+                    None => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_option(Entries::<K>(PhantomData))
 }
 
 /// Unique `(namespace, name)` resource key (`namespace` is `""` for cluster-scoped objects).
@@ -55,16 +148,21 @@ pub struct ObjectMeta {
     pub creation_timestamp: Option<String>,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_default",
+        deserialize_with = "deserialize_kept::<_, UsedLabels>",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
+    /// Only the labels Axle reads.
     pub labels: BTreeMap<String, String>,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_default",
+        deserialize_with = "deserialize_kept::<_, UsedAnnotations>",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
+    /// Only the annotations Axle reads.
     pub annotations: BTreeMap<String, String>,
+    /// Why the object was emptied by [`KubeObject::bound`].
+    #[serde(skip)]
+    pub over_limit: Option<&'static str>,
 }
 
 /// Metadata struct exclusively for `Lease` objects that round-trip via `GET -> PUT`,
@@ -117,13 +215,6 @@ pub struct KubeList<T> {
     pub metadata: ListMeta,
     #[serde(default = "Vec::new", deserialize_with = "deserialize_null_default")]
     pub items: Vec<T>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WatchEventRaw {
-    #[serde(rename = "type")]
-    pub event_type: String,
-    pub object: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -187,28 +278,42 @@ pub struct Secret {
     pub metadata: ObjectMeta,
     #[serde(default, rename = "type")]
     pub secret_type: Option<String>,
-    /// Base64-encoded secret payloads (`tls.crt`, `tls.key`, etc.)
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    /// `tls.crt` and `tls.key` in base64. [`KubeObject::bound`] parses and clears them.
+    #[serde(default, deserialize_with = "deserialize_kept::<_, TlsFiles>")]
     pub data: BTreeMap<String, String>,
+    #[serde(skip)]
+    tls: OnceLock<Result<Arc<TlsCert>, &'static str>>,
 }
 
-impl Drop for Secret {
-    fn drop(&mut self) {
-        for v in self.data.values_mut() {
-            let mut bytes = std::mem::take(v).into_bytes();
-            crate::util::zeroize_bytes(&mut bytes);
+impl Secret {
+    /// The certificate and key, or why they cannot be used.
+    pub fn tls(&self) -> Result<&Arc<TlsCert>, &'static str> {
+        self.tls
+            .get_or_init(|| TlsCert::from_secret_data(&self.data))
+            .as_ref()
+            .map_err(|reason| *reason)
+    }
+
+    fn clear_data(&mut self) {
+        for value in std::mem::take(&mut self.data).into_values() {
+            crate::util::zeroize_bytes(&mut value.into_bytes());
         }
     }
 }
 
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let keys: Vec<&String> = self.data.keys().collect();
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.clear_data();
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Secret")
-            .field("metadata", &self.metadata)
+            .field("namespace", &self.metadata.namespace)
+            .field("name", &self.metadata.name)
             .field("secret_type", &self.secret_type)
-            .field("data_keys", &keys)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -816,36 +921,140 @@ pub struct LeaseSpec {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-/// Trait implemented by watched K8s objects to extract `ObjectMeta`.
-pub trait KubeObject: serde::de::DeserializeOwned + Send + Sync + 'static {
+/// A watched Kubernetes object.
+pub trait KubeObject:
+    Serialize + serde::de::DeserializeOwned + Default + Send + Sync + 'static
+{
     fn meta(&self) -> &ObjectMeta;
+
+    /// Drop what is not needed after decoding. An object beyond a cap of [`crate::k8s::limits`]
+    /// keeps only what is needed to report that, and `meta().over_limit` tells the reason.
+    fn bound(&mut self) {}
 }
 
 macro_rules! impl_kube_object {
-    ($($ty:ty),* $(,)?) => {
+    ($($ty:ty $(=> $bound:expr)?),* $(,)?) => {
         $(
             impl KubeObject for $ty {
                 #[inline]
                 fn meta(&self) -> &ObjectMeta {
                     &self.metadata
                 }
+                $(
+                    fn bound(&mut self) {
+                        let bound: fn(&mut $ty) = $bound;
+                        bound(self);
+                    }
+                )?
             }
         )*
     };
 }
 
 impl_kube_object!(
-    Service,
-    Secret,
-    EndpointSlice,
+    Service => |s| {
+        if s.spec.as_ref().is_some_and(|spec| spec.ports.len() > MAX_SERVICE_PORTS) {
+            s.spec = None;
+            s.metadata.over_limit = Some("has more than 1000 ports");
+        }
+    },
+    Secret => |s| {
+        let _ = s.tls();
+        s.clear_data();
+    },
+    EndpointSlice => |s| {
+        if s.endpoints.len() > MAX_SLICE_ENDPOINTS || s.ports.len() > MAX_SLICE_PORTS {
+            s.endpoints = Vec::new();
+            s.ports = Vec::new();
+            s.metadata.over_limit = Some("has more than 1000 endpoints or ports");
+        }
+    },
     IngressClass,
-    Ingress,
+    Ingress => |ing| {
+        let Some(spec) = &mut ing.spec else {
+            return;
+        };
+        let paths: usize = spec
+            .rules
+            .iter()
+            .map(|r| r.http.as_ref().map_or(1, |h| h.paths.len().max(1)))
+            .sum();
+        let tls_hosts: usize = spec.tls.iter().map(|t| t.hosts.len()).sum();
+        let reason = if paths > MAX_INGRESS_PATHS {
+            "has more than 1000 paths"
+        } else if spec.tls.len() > MAX_INGRESS_TLS_ENTRIES || tls_hosts > MAX_INGRESS_TLS_ENTRIES {
+            "has more than 1000 spec.tls entries or hosts"
+        } else {
+            return;
+        };
+        spec.rules = Vec::new();
+        spec.tls = Vec::new();
+        spec.default_backend = None;
+        ing.metadata.over_limit = Some(reason);
+    },
     GatewayClass,
-    Gateway,
-    HttpRoute,
-    GrpcRoute,
-    ReferenceGrant,
+    Gateway => |gw| {
+        let listeners = &mut gw.spec.listeners;
+        let reason = if listeners.len() > MAX_GATEWAY_LISTENERS {
+            "has more than 64 listeners"
+        } else if listeners.iter().any(|l| {
+            l.tls
+                .as_ref()
+                .is_some_and(|t| t.certificate_refs.len() > MAX_LISTENER_CERTIFICATE_REFS)
+        }) {
+            "has a listener with more than 64 certificateRefs"
+        } else {
+            return;
+        };
+        *listeners = Vec::new();
+        gw.metadata.over_limit = Some(reason);
+    },
+    HttpRoute => |route| {
+        let matches = route.spec.rules.iter().map(|r| r.matches.len());
+        let refs = route.spec.rules.iter().map(|r| r.backend_refs.len());
+        if let Some(reason) = route_over_limit(&route.spec.parent_refs, &route.spec.hostnames, matches, refs) {
+            route.spec.rules = Vec::new();
+            route.spec.hostnames = Vec::new();
+            route.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
+            route.metadata.over_limit = Some(reason);
+        }
+    },
+    GrpcRoute => |route| {
+        let matches = route.spec.rules.iter().map(|r| r.matches.len());
+        let refs = route.spec.rules.iter().map(|r| r.backend_refs.len());
+        if let Some(reason) = route_over_limit(&route.spec.parent_refs, &route.spec.hostnames, matches, refs) {
+            route.spec.rules = Vec::new();
+            route.spec.hostnames = Vec::new();
+            route.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
+            route.metadata.over_limit = Some(reason);
+        }
+    },
+    ReferenceGrant => |grant| {
+        if grant.spec.from.len() > MAX_GRANT_ENTRIES || grant.spec.to.len() > MAX_GRANT_ENTRIES {
+            grant.spec = ReferenceGrantSpec::default();
+            grant.metadata.over_limit = Some("has more than 64 from or to entries");
+        }
+    },
 );
+
+fn route_over_limit(
+    parent_refs: &[ParentReference],
+    hostnames: &[String],
+    matches_per_rule: impl Iterator<Item = usize>,
+    mut refs_per_rule: impl Iterator<Item = usize>,
+) -> Option<&'static str> {
+    if parent_refs.len() > MAX_ROUTE_PARENT_REFS {
+        Some("has more than 32 parentRefs")
+    } else if hostnames.len() > MAX_ROUTE_HOSTNAMES {
+        Some("has more than 64 hostnames")
+    } else if matches_per_rule.map(|n| n.max(1)).sum::<usize>() > MAX_ROUTE_MATCHES {
+        Some("has more than 1000 matches")
+    } else if refs_per_rule.any(|n| n > MAX_RULE_BACKEND_REFS) {
+        Some("has a rule with more than 64 backendRefs")
+    } else {
+        None
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -884,13 +1093,6 @@ mod tests {
                 .expect("KubeList with null items must decode");
         assert!(empty_list.items.is_empty());
 
-        let service: Service = serde_json::from_str(r#"{"spec": {"clusterIP": "10.96.0.10"}}"#)
-            .expect("Service must decode");
-        assert_eq!(
-            service.spec.unwrap().cluster_ip.as_deref(),
-            Some("10.96.0.10")
-        );
-
         let secret: Secret = serde_json::from_str(r#"{"metadata": {"name": "s"}, "data": null}"#)
             .expect("Secret with null data must decode");
         assert!(secret.data.is_empty());
@@ -907,5 +1109,79 @@ mod tests {
         .expect("HttpRoute with null slices must decode");
         assert_eq!(route.spec.rules.len(), 1);
         assert!(route.spec.rules[0].backend_refs.is_empty());
+    }
+
+    fn bounded<T: KubeObject>(value: serde_json::Value) -> T {
+        let mut object: T = serde_json::from_value(value).unwrap();
+        object.bound();
+        object
+    }
+
+    #[test]
+    fn decoding_keeps_only_what_is_used() {
+        let secret: Secret = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "s",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"tls.key\":\"c2VjcmV0\"}}",
+                    "axle.io/timeout": "5s"
+                },
+                "labels": { "team": "a", "kubernetes.io/service-name": "svc" }
+            },
+            "data": { "tls.crt": "Y2VydA==", "tls.key": null, "ca.crt": "x", "filler": "y" }
+        }))
+        .unwrap();
+        assert_eq!(secret.metadata.annotations.len(), 1);
+        assert_eq!(secret.metadata.labels.len(), 1);
+        assert_eq!(secret.data.keys().collect::<Vec<_>>(), ["tls.crt"]);
+        assert!(!format!("{secret:?}").contains("Y2VydA"));
+    }
+
+    #[test]
+    fn bounding_a_secret_parses_it_once_and_clears_its_data() {
+        crate::tls::ensure_crypto_provider();
+        let data = crate::k8s::tls_secret::tests::secret_data(&["a.example.com"], 0);
+        let encoded: usize = data.values().map(String::len).sum();
+        let mut secret = Secret::default();
+        secret.data = data;
+        crate::util::CLEARED_BYTES.set(0);
+        secret.bound();
+        assert!(secret.data.is_empty());
+        assert!(crate::util::CLEARED_BYTES.get() >= encoded);
+        let copy = secret.clone();
+        assert!(Arc::ptr_eq(secret.tls().unwrap(), copy.tls().unwrap()));
+    }
+
+    #[test]
+    fn objects_beyond_a_cap_are_emptied_but_stay_identifiable() {
+        let tls: Vec<_> = (0..1001)
+            .map(|_| serde_json::json!({ "secretName": "big" }))
+            .collect();
+        let ing: Ingress = bounded(serde_json::json!({
+            "metadata": { "name": "i", "namespace": "a" },
+            "spec": { "ingressClassName": "axle", "tls": tls, "rules": [{ "host": "a.example.com" }] }
+        }));
+        assert!(ing.metadata.over_limit.unwrap().contains("spec.tls"));
+        let spec = ing.spec.unwrap();
+        assert!(spec.tls.is_empty() && spec.rules.is_empty());
+        assert_eq!(spec.ingress_class_name.as_deref(), Some("axle"));
+
+        let listeners: Vec<_> = (0..65)
+            .map(|i| serde_json::json!({ "name": format!("l{i}"), "port": 80, "protocol": "HTTP" }))
+            .collect();
+        let gw: Gateway = bounded(serde_json::json!({
+            "metadata": { "name": "g" },
+            "spec": { "gatewayClassName": "axle", "listeners": listeners }
+        }));
+        assert!(gw.metadata.over_limit.is_some() && gw.spec.listeners.is_empty());
+        assert_eq!(gw.spec.gateway_class_name, "axle");
+
+        let matches: Vec<_> = (0..1001).map(|_| serde_json::json!({})).collect();
+        let route: HttpRoute = bounded(serde_json::json!({
+            "metadata": { "name": "r" },
+            "spec": { "parentRefs": [{ "name": "g" }], "rules": [{ "matches": matches }] }
+        }));
+        assert!(route.metadata.over_limit.is_some() && route.spec.rules.is_empty());
+        assert_eq!(route.spec.parent_refs.len(), 1);
     }
 }

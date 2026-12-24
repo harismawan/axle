@@ -1,4 +1,4 @@
-use super::endpoints::extract_tls_secret;
+use super::endpoints::tls_secret;
 use super::routes::{
     claim_route_keys, translate_grpc_routes, translate_http_routes, RouteKeySpec, RouteKindMeta,
 };
@@ -69,6 +69,7 @@ pub(super) fn translate_gateway_api(ctx: &TranslatorCtx<'_>, acc: &mut Translato
         .snapshot
         .gateways
         .values()
+        .map(Arc::as_ref)
         .filter(|gw| {
             if !owned_classes.contains(&gw.spec.gateway_class_name) {
                 return false;
@@ -124,7 +125,7 @@ pub(super) fn translate_gateway_api(ctx: &TranslatorCtx<'_>, acc: &mut Translato
                         // Stage certs for this listener and commit only if ALL certificateRefs
                         // succeed (`refs_ok == true`), preventing an unprogrammed listener from
                         // leaking partial certs or shadowing valid Ingress/Gateway certs.
-                        let mut staged_certs: Vec<(Option<String>, Vec<u8>, Vec<u8>)> = Vec::new();
+                        let mut staged_certs: Vec<(Option<String>, &Arc<TlsCert>)> = Vec::new();
                         for cert_ref in &tls.certificate_refs {
                             let ref_group = cert_ref.group.as_deref().unwrap_or("");
                             let ref_kind = cert_ref
@@ -165,45 +166,33 @@ pub(super) fn translate_gateway_api(ctx: &TranslatorCtx<'_>, acc: &mut Translato
                                 continue;
                             }
 
-                            let Some((cert_pem, key_pem)) =
-                                extract_tls_secret(ctx.snapshot, target_ns, &cert_ref.name)
-                            else {
-                                warn!(
-                                    gateway = %format!("{}/{}", gw_key.namespace, gw_key.name),
-                                    listener = %listener.name,
-                                    secret = %format!("{target_ns}/{}", cert_ref.name),
-                                    "Gateway TLS secret missing or invalid"
-                                );
-                                refs_ok = false;
-                                continue;
+                            let cert = match tls_secret(ctx.snapshot, target_ns, &cert_ref.name) {
+                                Ok(cert) => cert,
+                                Err(reason) => {
+                                    acc.issue(
+                                        format!("Gateway {}/{}", gw_key.namespace, gw_key.name),
+                                        format!("Secret {target_ns}/{} {reason}", cert_ref.name),
+                                    );
+                                    refs_ok = false;
+                                    continue;
+                                }
                             };
 
-                            if let Some(raw_h) =
-                                listener.hostname.as_deref().filter(|s| !s.is_empty())
-                            {
-                                match normalize_route_host(raw_h) {
-                                    Ok(norm)
-                                        if !norm.starts_with('[')
-                                            && norm.parse::<IpAddr>().is_err() =>
-                                    {
-                                        staged_certs.push((Some(norm), cert_pem, key_pem));
-                                    }
-                                    _ => {
-                                        refs_ok = false;
-                                    }
-                                }
-                            } else {
-                                staged_certs.push((None, cert_pem, key_pem));
+                            match listener.hostname.as_deref().filter(|s| !s.is_empty()) {
+                                None => staged_certs.push((None, cert)),
+                                Some(raw_h) => match normalize_sni_host(raw_h) {
+                                    Some(host) => staged_certs.push((Some(host), cert)),
+                                    None => refs_ok = false,
+                                },
                             }
                         }
                         if refs_ok {
-                            for (host_opt, cert_pem, key_pem) in staged_certs {
+                            for (host_opt, cert) in staged_certs {
                                 if let Some(norm) = host_opt {
                                     if acc.seen_tls_hosts.insert(norm.clone()) {
-                                        acc.pem_certs.push(PemCertEntry {
+                                        acc.tls_certs.push(SniCert {
                                             hosts: vec![norm],
-                                            cert_pem,
-                                            key_pem,
+                                            cert: Arc::clone(cert),
                                             default: false,
                                         });
                                     }
@@ -211,7 +200,7 @@ pub(super) fn translate_gateway_api(ctx: &TranslatorCtx<'_>, acc: &mut Translato
                                     // Defer hostnameless HTTPS listener certs to a second pass
                                     // after all explicit-hostname certs are registered so SAN
                                     // extraction never shadows an explicit listener/Ingress cert.
-                                    acc.deferred_hostless_certs.push((cert_pem, key_pem));
+                                    acc.deferred_hostless_certs.push(Arc::clone(cert));
                                 }
                             }
                         }

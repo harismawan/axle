@@ -1,53 +1,15 @@
 use super::*;
 
-pub(super) fn extract_dns_sans_from_cert_pem(cert_pem: &[u8]) -> Vec<String> {
-    use rustls::pki_types::pem::PemObject as _;
-    use rustls::pki_types::CertificateDer;
-    use x509_cert::der::Decode as _;
-    use x509_cert::ext::pkix::name::GeneralName;
-    use x509_cert::ext::pkix::SubjectAltName;
-
-    let mut out = Vec::new();
-    let Ok(leaf_der) = CertificateDer::pem_slice_iter(cert_pem)
-        .next()
-        .transpose()
-        .map_err(|_| ())
-        .and_then(|opt| opt.ok_or(()))
-    else {
-        return out;
-    };
-    let Ok(cert) = x509_cert::Certificate::from_der(leaf_der.as_ref()) else {
-        return out;
-    };
-    if let Ok(Some((_, san_ext))) = cert.tbs_certificate().get_extension::<SubjectAltName>() {
-        for gn in &san_ext.0 {
-            if let GeneralName::DnsName(d) = gn {
-                if let Ok(norm) = normalize_route_host(d.as_str()) {
-                    if !norm.starts_with('[')
-                        && norm.parse::<IpAddr>().is_err()
-                        && !out.contains(&norm)
-                    {
-                        out.push(norm);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-pub(super) fn extract_tls_secret(
-    snapshot: &KubeSnapshot,
+pub(super) fn tls_secret<'a>(
+    snapshot: &'a KubeSnapshot,
     ns: &str,
     name: &str,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let secret = snapshot.secrets.get(&ResourceKey::new(ns, name))?;
-    let cert_b64 = secret.data.get("tls.crt")?;
-    let key_b64 = secret.data.get("tls.key")?;
-    let cert_pem = B64.decode(cert_b64.trim()).ok()?;
-    let key_pem = B64.decode(key_b64.trim()).ok()?;
-    crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, "k8s TLS secret").ok()?;
-    Some((cert_pem, key_pem))
+) -> Result<&'a Arc<TlsCert>, &'static str> {
+    snapshot
+        .secrets
+        .get(&ResourceKey::new(ns, name))
+        .ok_or("does not exist or is not of type kubernetes.io/tls")?
+        .tls()
 }
 
 pub(super) struct ResolvedServiceEndpoints {

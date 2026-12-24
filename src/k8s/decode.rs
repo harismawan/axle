@@ -1,0 +1,374 @@
+//! Decoding of LIST pages and WATCH lines. The buffers can hold Secrets, so they are cleared when
+//! dropped, and errors never quote the content.
+
+use crate::k8s::limits::json_len;
+use crate::k8s::types::{KubeList, KubeObject, KubeStatusObj, ListMeta, ObjectMeta, ResourceKey};
+use crate::util::zeroize_bytes;
+use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::borrow::Cow;
+use std::fmt;
+use std::marker::PhantomData;
+
+/// Response bytes, cleared when dropped and when they move to a larger allocation.
+#[derive(Default)]
+pub(super) struct ClearedBuf(Vec<u8>);
+
+impl ClearedBuf {
+    pub(super) fn extend(&mut self, bytes: &[u8]) {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut larger = Vec::with_capacity(needed.max(self.0.capacity() * 2));
+            larger.extend_from_slice(&self.0);
+            zeroize_bytes(&mut self.0);
+            self.0 = larger;
+        }
+        self.0.extend_from_slice(bytes);
+    }
+}
+
+impl std::ops::Deref for ClearedBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ClearedBuf {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Splits a WATCH stream into lines. Of a line longer than `max` only the start is kept.
+pub(super) struct LineSplitter {
+    max: usize,
+    line: ClearedBuf,
+    truncated: bool,
+}
+
+pub(super) struct WatchLine {
+    pub(super) bytes: ClearedBuf,
+    /// The rest of the line was discarded for its length.
+    pub(super) truncated: bool,
+}
+
+impl LineSplitter {
+    pub(super) fn new(max: usize) -> Self {
+        Self {
+            max,
+            line: ClearedBuf::default(),
+            truncated: false,
+        }
+    }
+
+    /// Take bytes from the front of `chunk` up to the end of a line, if there is one.
+    pub(super) fn next_line(&mut self, chunk: &mut &[u8]) -> Option<WatchLine> {
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        let fits = part.len().min(self.max - self.line.len());
+        self.line.extend(&part[..fits]);
+        self.truncated |= fits < part.len();
+        *chunk = &chunk[end.map_or(chunk.len(), |e| e + 1)..];
+        end.map(|_| self.take())
+    }
+
+    /// What is left of a stream that ended without a newline.
+    pub(super) fn take(&mut self) -> WatchLine {
+        WatchLine {
+            bytes: std::mem::take(&mut self.line),
+            truncated: std::mem::take(&mut self.truncated),
+        }
+    }
+}
+
+/// An object reduced by [`KubeObject::bound`], and its size before that.
+pub struct Decoded<T> {
+    pub item: T,
+    pub bytes: usize,
+}
+
+impl<T: KubeObject> Decoded<T> {
+    pub(super) fn new(mut item: T) -> Self {
+        let bytes = json_len(&item);
+        item.bound();
+        Self { item, bytes }
+    }
+}
+
+/// Position of an error, without the content that `serde_json` may quote.
+fn describe(err: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        err.classify(),
+        err.line(),
+        err.column()
+    )
+}
+
+pub(super) fn decode_page<T: KubeObject>(
+    body: &[u8],
+) -> Result<(ListMeta, Vec<Decoded<T>>), String> {
+    let list: KubeList<T> = serde_json::from_slice(body).map_err(|e| describe(&e))?;
+    let items = list.items.into_iter().map(Decoded::new).collect();
+    Ok((list.metadata, items))
+}
+
+/// What can be told about a LIST page of one object that cannot be decoded as a whole: how to go on,
+/// and which object it is.
+///
+/// In a body that was cut off, only built-in kinds have the metadata of the list first. The API server
+/// does not accept custom resources of such a size.
+pub(super) fn peek_page(body: &[u8]) -> (Option<ListMeta>, Option<ObjectMeta>) {
+    (
+        peek(body, &["metadata"]),
+        peek(body, &["items", FIRST_ELEMENT, "metadata"]),
+    )
+}
+
+pub(super) enum WatchEvent<T> {
+    Apply(Decoded<T>),
+    /// The object is gone, or its new version cannot be used for the given reason.
+    Remove(ObjectMeta, Option<String>),
+    Bookmark(Option<String>),
+    Expired,
+    Error(KubeStatusObj),
+    Unknown(String),
+    Malformed(String),
+}
+
+#[derive(Deserialize)]
+struct EventObject<T> {
+    object: T,
+}
+
+/// `complete` is false for a line that the end of the stream may have cut off.
+pub(super) fn decode_event<T: KubeObject>(line: &WatchLine, complete: bool) -> WatchEvent<T> {
+    #[derive(Deserialize)]
+    struct OnlyMeta {
+        metadata: ObjectMeta,
+    }
+
+    let bytes = line.bytes.trim_ascii();
+    let Some(kind) = peek::<Cow<'_, str>>(bytes, &["type"]) else {
+        return WatchEvent::Malformed("no event type".into());
+    };
+    let meta =
+        |bytes| peek::<ObjectMeta>(bytes, &["object", "metadata"]).filter(|m| m.name.is_some());
+    match kind.as_ref() {
+        "DELETED" => match meta(bytes) {
+            Some(meta) => WatchEvent::Remove(meta, None),
+            None => WatchEvent::Malformed("deleted object without a name".into()),
+        },
+        "ADDED" | "MODIFIED" => {
+            let reason = if line.truncated {
+                "is too large".to_string()
+            } else {
+                match serde_json::from_slice::<EventObject<T>>(bytes) {
+                    Ok(event) => return WatchEvent::Apply(Decoded::new(event.object)),
+                    Err(e) => describe(&e),
+                }
+            };
+            match meta(bytes).filter(|_| complete) {
+                Some(meta) => WatchEvent::Remove(meta, Some(reason)),
+                None => WatchEvent::Malformed(reason),
+            }
+        }
+        "BOOKMARK" => WatchEvent::Bookmark(
+            serde_json::from_slice::<EventObject<OnlyMeta>>(bytes)
+                .ok()
+                .and_then(|e| e.object.metadata.resource_version),
+        ),
+        "ERROR" => {
+            let status = serde_json::from_slice::<EventObject<KubeStatusObj>>(bytes)
+                .map(|e| e.object)
+                .unwrap_or_default();
+            if status.code == Some(410) || status.reason.as_deref() == Some("Expired") {
+                WatchEvent::Expired
+            } else {
+                WatchEvent::Error(status)
+            }
+        }
+        other => WatchEvent::Unknown(other.chars().take(64).collect()),
+    }
+}
+
+pub(super) fn object_name(meta: &ObjectMeta) -> String {
+    let ResourceKey { namespace, name } = ResourceKey::from_meta(meta);
+    match namespace.is_empty() {
+        true => name,
+        false => format!("{namespace}/{name}"),
+    }
+}
+
+/// Path segment for the first element of an array.
+const FIRST_ELEMENT: &str = "[0]";
+
+/// Read the value at `path` from JSON that may be cut off or malformed after it.
+fn peek<'de, T: Deserialize<'de>>(json: &'de [u8], path: &[&str]) -> Option<T> {
+    let mut found = None;
+    let seed = Peek {
+        path,
+        found: &mut found,
+        _de: PhantomData,
+    };
+    let _ = seed.deserialize(&mut serde_json::Deserializer::from_slice(json));
+    found
+}
+
+struct Peek<'a, 'de, T> {
+    path: &'a [&'a str],
+    found: &'a mut Option<T>,
+    _de: PhantomData<&'de ()>,
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for Peek<'_, 'de, T> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        match self.path.first() {
+            None => {
+                *self.found = Some(T::deserialize(d)?);
+                Ok(())
+            }
+            Some(&FIRST_ELEMENT) => d.deserialize_seq(self),
+            Some(_) => d.deserialize_map(self),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Peek<'_, 'de, T> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Kubernetes object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == self.path[0] {
+                map.next_value_seed(Peek {
+                    path: &self.path[1..],
+                    found: self.found,
+                    _de: PhantomData,
+                })?;
+                return Err(A::Error::custom("found"));
+            }
+            map.next_value::<IgnoredAny>()?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        seq.next_element_seed(Peek {
+            path: &self.path[1..],
+            found: self.found,
+            _de: PhantomData,
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s::types::{Secret, Service};
+    use crate::util::CLEARED_BYTES;
+
+    fn line(text: &str, truncated: bool) -> WatchLine {
+        let mut bytes = ClearedBuf::default();
+        bytes.extend(text.as_bytes());
+        WatchLine { bytes, truncated }
+    }
+
+    #[test]
+    fn buffers_clear_every_allocation_they_used() {
+        CLEARED_BYTES.set(0);
+        let mut buf = ClearedBuf::default();
+        for _ in 0..100 {
+            buf.extend(&[b's'; 100]);
+        }
+        let while_growing = CLEARED_BYTES.get();
+        assert!(while_growing > 0);
+        drop(buf);
+        assert_eq!(CLEARED_BYTES.get(), while_growing + 10_000);
+    }
+
+    #[test]
+    fn lines_are_split_and_long_ones_cut_without_losing_the_next() {
+        let mut splitter = LineSplitter::new(8);
+        let mut lines = Vec::new();
+        for mut chunk in [&b"ab"[..], b"c\nlong li", b"ne of text\nxy\n", b"rest"] {
+            while let Some(l) = splitter.next_line(&mut chunk) {
+                lines.push((String::from_utf8(l.bytes.to_vec()).unwrap(), l.truncated));
+            }
+        }
+        assert_eq!(
+            lines,
+            [
+                ("abc".into(), false),
+                ("long lin".into(), true),
+                ("xy".into(), false)
+            ]
+        );
+        assert_eq!(&splitter.take().bytes[..], b"rest");
+    }
+
+    #[test]
+    fn a_cut_off_page_still_tells_how_to_go_on() {
+        let body = r#"{"kind":"SecretList","metadata":{"resourceVersion":"7","continue":"tok"},"items":[{"metadata":{"name":"big","namespace":"a"},"data":{"tls.crt":"AAAA"#;
+        let (list, object) = peek_page(body.as_bytes());
+        assert_eq!(list.unwrap().r#continue.as_deref(), Some("tok"));
+        assert_eq!(object_name(&object.unwrap()), "a/big");
+        assert!(peek_page(b"{\"kind\":\"SecretList\",\"meta").0.is_none());
+    }
+
+    #[test]
+    fn an_unusable_version_of_an_object_removes_it() {
+        let cut = line(
+            r#"{"type":"MODIFIED","object":{"metadata":{"name":"s","namespace":"a","resourceVersion":"9"},"data":{"tls.crt":"AA"#,
+            true,
+        );
+        let WatchEvent::Remove(meta, Some(reason)) = decode_event::<Secret>(&cut, true) else {
+            panic!("expected a removal");
+        };
+        assert_eq!(meta.resource_version.as_deref(), Some("9"));
+        assert_eq!(reason, "is too large");
+
+        let bad = r#"{"type":"ADDED","object":{"metadata":{"name":"s","namespace":"a"},"data":"cGFzc3dvcmQ="}}"#;
+        let WatchEvent::Remove(_, Some(reason)) = decode_event::<Secret>(&line(bad, false), true)
+        else {
+            panic!("expected a removal");
+        };
+        assert!(!reason.contains("cGFzc3dvcmQ"), "{reason}");
+        assert!(matches!(
+            decode_event::<Secret>(&line(bad, false), false),
+            WatchEvent::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn events_are_told_apart() {
+        let decode = |text: &str| decode_event::<Service>(&line(text, false), true);
+        assert!(matches!(
+            decode(r#"{"type":"ADDED","object":{"metadata":{"name":"s"}}}"#),
+            WatchEvent::Apply(d) if d.item.metadata.name.as_deref() == Some("s") && d.bytes > 0
+        ));
+        assert!(matches!(
+            decode(r#"{"object":{"metadata":{"name":"s"}},"type":"DELETED"}"#),
+            WatchEvent::Remove(_, None)
+        ));
+        assert!(matches!(
+            decode(r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"5"}}}"#),
+            WatchEvent::Bookmark(Some(rv)) if rv == "5"
+        ));
+        assert!(matches!(
+            decode(r#"{"type":"ERROR","object":{"code":410,"reason":"Gone"}}"#),
+            WatchEvent::Expired
+        ));
+        assert!(matches!(
+            decode(r#"{"type":"ERROR","object":{"code":500}}"#),
+            WatchEvent::Error(s) if s.code == Some(500)
+        ));
+        assert!(matches!(decode("{"), WatchEvent::Malformed(_)));
+    }
+}

@@ -1363,7 +1363,7 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
     }))
     .unwrap();
     snap.services
-        .insert(ResourceKey::new("tenant", "imds-svc"), svc);
+        .insert(ResourceKey::new("tenant", "imds-svc"), svc.into());
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1380,7 +1380,7 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
     }))
     .unwrap();
     snap.endpoint_slices
-        .insert(ResourceKey::new("tenant", "imds-es"), es);
+        .insert(ResourceKey::new("tenant", "imds-es"), es.into());
 
     let ing: Ingress = serde_json::from_value(serde_json::json!({
         "metadata": { "name": "imds-ing", "namespace": "tenant" },
@@ -1400,7 +1400,7 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
     }))
     .unwrap();
     snap.ingresses
-        .insert(ResourceKey::new("tenant", "imds-ing"), ing);
+        .insert(ResourceKey::new("tenant", "imds-ing"), ing.into());
 
     let ctrl = KubeControllerConfig {
         mode: KubeMode::Ingress,
@@ -1514,7 +1514,7 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     }))
     .unwrap();
     snap.services
-        .insert(ResourceKey::new("tenant", "imds-v6"), svc);
+        .insert(ResourceKey::new("tenant", "imds-v6"), svc.into());
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1538,7 +1538,7 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     }))
     .unwrap();
     snap.endpoint_slices
-        .insert(ResourceKey::new("tenant", "imds-v6-es"), es);
+        .insert(ResourceKey::new("tenant", "imds-v6-es"), es.into());
 
     let ing: Ingress = serde_json::from_value(serde_json::json!({
         "metadata": { "name": "imds-v6-ing", "namespace": "tenant" },
@@ -1558,7 +1558,7 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     }))
     .unwrap();
     snap.ingresses
-        .insert(ResourceKey::new("tenant", "imds-v6-ing"), ing);
+        .insert(ResourceKey::new("tenant", "imds-v6-ing"), ing.into());
 
     let ctrl = KubeControllerConfig {
         mode: KubeMode::Ingress,
@@ -1888,7 +1888,7 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     }))
     .unwrap();
     snap.services
-        .insert(ResourceKey::new("tenant", "v6-lo"), svc);
+        .insert(ResourceKey::new("tenant", "v6-lo"), svc.into());
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1905,7 +1905,7 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     }))
     .unwrap();
     snap.endpoint_slices
-        .insert(ResourceKey::new("tenant", "v6-lo-es"), es);
+        .insert(ResourceKey::new("tenant", "v6-lo-es"), es.into());
 
     let ing: Ingress = serde_json::from_value(serde_json::json!({
         "metadata": { "name": "v6-lo-ing", "namespace": "tenant" },
@@ -1925,7 +1925,7 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     }))
     .unwrap();
     snap.ingresses
-        .insert(ResourceKey::new("tenant", "v6-lo-ing"), ing);
+        .insert(ResourceKey::new("tenant", "v6-lo-ing"), ing.into());
 
     let blocked = translate_snapshot(
         &snap,

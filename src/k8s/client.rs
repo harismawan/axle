@@ -1,11 +1,15 @@
-use crate::k8s::types::{KubeList, KubeObject, KubeStatusObj, WatchEventRaw};
+pub use crate::k8s::decode::Decoded;
+use crate::k8s::decode::{
+    decode_event, decode_page, object_name, peek_page, ClearedBuf, LineSplitter, WatchEvent,
+};
+use crate::k8s::types::{KubeObject, KubeStatusObj, ResourceKey};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -14,6 +18,7 @@ use parking_lot::RwLock;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,9 +29,14 @@ use tracing::{debug, info, warn};
 const IN_CLUSTER_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 const IN_CLUSTER_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 const TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const MAX_LIST_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_LIST_PAGES: usize = 1000;
-const MAX_WATCH_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Most bytes of one LIST page or WATCH line. Objects stay below, as etcd limits them to 1.5 MiB by
+/// default, unless most of their text is escaped in JSON.
+const MAX_OBJECT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const LIST_PAGE_OBJECTS: usize = 500;
+/// Stops a server that never ends a LIST.
+const MAX_LIST_REQUESTS: usize = 50_000;
+/// Below this, decoding on the control-plane thread is cheaper than a blocking task.
+const INLINE_DECODE_BYTES: usize = 4 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_TIMEOUT_SECS: u64 = 300;
 const OPTIONAL_CRD_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
@@ -36,8 +46,13 @@ const FAST_WATCH_CLOSE_THRESHOLD: Duration = Duration::from_secs(5);
 pub enum KubeError {
     Config(String),
     Http(String),
-    Api { status: StatusCode, message: String },
+    Api {
+        status: StatusCode,
+        message: String,
+    },
     Decode(String),
+    /// The response is longer than this many bytes.
+    TooLarge(usize),
     Shutdown,
 }
 
@@ -48,6 +63,7 @@ impl fmt::Display for KubeError {
             Self::Http(s) => write!(f, "k8s http error: {s}"),
             Self::Api { status, message } => write!(f, "k8s api error ({status}): {message}"),
             Self::Decode(s) => write!(f, "k8s decode error: {s}"),
+            Self::TooLarge(max) => write!(f, "k8s response exceeds {max} bytes"),
             Self::Shutdown => write!(f, "k8s client shutting down"),
         }
     }
@@ -527,32 +543,43 @@ impl KubeClient {
         })
     }
 
-    async fn read_bounded_body(
+    /// Read up to `max_bytes`, and whether the body ended by then.
+    async fn read_capped_body(
         mut body: Incoming,
         max_bytes: usize,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<Bytes, KubeError> {
+    ) -> Result<(ClearedBuf, bool), KubeError> {
         let read_fut = async move {
-            let mut buf = BytesMut::new();
+            let mut buf = ClearedBuf::default();
             while let Some(frame_res) = body.frame().await {
                 let frame =
                     frame_res.map_err(|e| KubeError::Http(format!("body read error: {e}")))?;
                 if let Some(data) = frame.data_ref() {
-                    if buf.len() + data.len() > max_bytes {
-                        return Err(KubeError::Http(format!(
-                            "response body exceeded {max_bytes} byte safety cap"
-                        )));
+                    let fits = data.len().min(max_bytes - buf.len());
+                    buf.extend(&data[..fits]);
+                    if fits < data.len() {
+                        return Ok((buf, false));
                     }
-                    buf.extend_from_slice(data);
                 }
             }
-            Ok(buf.freeze())
+            Ok((buf, true))
         };
         match deadline {
             Some(dl) => tokio::time::timeout_at(dl, read_fut)
                 .await
                 .map_err(|_| KubeError::Http("response body read timed out".into()))?,
             None => read_fut.await,
+        }
+    }
+
+    async fn read_bounded_body(
+        body: Incoming,
+        max_bytes: usize,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ClearedBuf, KubeError> {
+        match Self::read_capped_body(body, max_bytes, deadline).await? {
+            (buf, true) => Ok(buf),
+            (_, false) => Err(KubeError::TooLarge(max_bytes)),
         }
     }
 
@@ -564,7 +591,7 @@ impl KubeClient {
         body: Bytes,
         max_resp_bytes: usize,
         timeout: Duration,
-    ) -> Result<Bytes, KubeError> {
+    ) -> Result<ClearedBuf, KubeError> {
         let deadline = Some(tokio::time::Instant::now() + timeout);
         let resp = self
             .send_request_with_auth_retry_deadline(
@@ -630,7 +657,7 @@ impl KubeClient {
                 path_and_query,
                 None,
                 Bytes::new(),
-                MAX_LIST_BODY_BYTES,
+                MAX_OBJECT_RESPONSE_BYTES,
                 timeout,
             )
             .await?;
@@ -638,31 +665,96 @@ impl KubeClient {
             .map_err(|e| KubeError::Decode(format!("failed to decode GET {path_and_query}: {e}")))
     }
 
-    /// Perform a typed `LIST` request, automatically following Kubernetes `continue` pagination tokens
-    /// (percent-encoded, bounded to `MAX_LIST_PAGES`, with cycle detection).
-    pub async fn list<T: KubeObject>(&self, resource_path: &str) -> Result<KubeList<T>, KubeError> {
-        let mut all_items: Vec<T> = Vec::new();
+    /// `LIST` a resource page by page into `sink`, and return its `resourceVersion`.
+    ///
+    /// A page that is too large or cannot be decoded is asked for again with fewer objects, down to
+    /// one. If that one is the problem, it is skipped, so that it does not keep the others away.
+    /// `skipped` holds the objects already warned about.
+    async fn list_into<T: KubeObject, S: WatchSink<T>>(
+        &self,
+        resource_path: &str,
+        sink: &mut S,
+        skipped: &mut HashSet<String>,
+    ) -> Result<String, KubeError> {
+        sink.start_list();
+        let sep = if resource_path.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let mut limit = LIST_PAGE_OBJECTS;
         let mut continue_token: Option<String> = None;
-        let mut seen_tokens = std::collections::HashSet::new();
+        let mut seen_tokens = HashSet::new();
 
-        for _ in 0..MAX_LIST_PAGES {
-            let sep = if resource_path.contains('?') {
-                '&'
-            } else {
-                '?'
+        for _ in 0..MAX_LIST_REQUESTS {
+            let mut url = format!("{resource_path}{sep}limit={limit}");
+            if let Some(token) = &continue_token {
+                url.push_str("&continue=");
+                url.push_str(&percent_encode_component(token));
+            }
+            let deadline = Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
+            let resp = self
+                .send_request_with_auth_retry_deadline(
+                    Method::GET,
+                    &url,
+                    None,
+                    Bytes::new(),
+                    deadline,
+                )
+                .await?;
+            let status = resp.status();
+            let (body, complete) =
+                Self::read_capped_body(resp.into_body(), MAX_OBJECT_RESPONSE_BYTES, deadline)
+                    .await?;
+            if !status.is_success() {
+                return Err(KubeError::Api {
+                    status,
+                    message: extract_api_error_msg(&body),
+                });
+            }
+
+            let body_len = body.len();
+            let decode = move || {
+                let decoded = match complete {
+                    true => decode_page::<T>(&body),
+                    false => Err("is too large".to_string()),
+                };
+                decoded.map_err(|reason| {
+                    let peeked = if limit == 1 {
+                        peek_page(&body)
+                    } else {
+                        (None, None)
+                    };
+                    Box::new((reason, peeked))
+                })
             };
-            let url = match &continue_token {
-                Some(tok) => format!(
-                    "{resource_path}{sep}limit=500&continue={}",
-                    percent_encode_component(tok)
-                ),
-                None => format!("{resource_path}{sep}limit=500"),
+            let decoded = run_decode(body_len, decode).await?;
+            let meta = match decoded {
+                Ok((meta, items)) => {
+                    sink.page(items);
+                    if body_len < MAX_OBJECT_RESPONSE_BYTES / 4 {
+                        limit = (limit * 2).min(LIST_PAGE_OBJECTS);
+                    }
+                    meta
+                }
+                Err(_) if limit > 1 => {
+                    limit = (limit / 4).max(1);
+                    continue;
+                }
+                Err(failed) => {
+                    let (reason, (meta, object)) = *failed;
+                    let Some(meta) = meta else {
+                        return Err(KubeError::Decode(format!("LIST {resource_path}: {reason}")));
+                    };
+                    let name = object.as_ref().map_or_else(String::new, object_name);
+                    if skipped.insert(name.clone()) {
+                        warn!(path = resource_path, object = %name, reason, "ignoring a Kubernetes object that cannot be read");
+                    }
+                    meta
+                }
             };
-            let page: KubeList<T> = self.get_json(&url).await?;
-            let final_rv = page.metadata.resource_version;
-            all_items.extend(page.items);
-            match page.metadata.r#continue {
-                Some(next) if !next.is_empty() => {
+            match meta.r#continue.filter(|next| !next.is_empty()) {
+                Some(next) => {
                     if !seen_tokens.insert(next.clone()) {
                         return Err(KubeError::Http(format!(
                             "duplicate continue token during LIST {resource_path}"
@@ -670,20 +762,15 @@ impl KubeClient {
                     }
                     continue_token = Some(next);
                 }
-                _ => {
-                    return Ok(KubeList {
-                        metadata: crate::k8s::types::ListMeta {
-                            resource_version: final_rv,
-                            r#continue: None,
-                        },
-                        items: all_items,
-                    });
+                None => {
+                    sink.finish_list();
+                    return Ok(meta.resource_version.unwrap_or_default());
                 }
             }
         }
 
         Err(KubeError::Http(format!(
-            "LIST {resource_path} exceeded max pagination limit ({MAX_LIST_PAGES} pages)"
+            "LIST {resource_path} did not end after {MAX_LIST_REQUESTS} requests"
         )))
     }
 
@@ -750,19 +837,18 @@ impl KubeClient {
     /// Long-running Kubernetes Reflector (`LIST` + `WATCH` with bookmarks, `410 Gone` relist,
     /// periodic `404 Not Found` optional-CRD re-probing, fallback path support for version transitions
     /// like `ReferenceGrant` v1/v1beta1, idle stream timeout, and clean shutdown cancellation).
-    pub async fn watch_loop<T, FList, FEvent>(
+    pub async fn watch_loop<T, S>(
         &self,
         resource_label: &'static str,
         resource_paths: Vec<String>,
         optional_crd: bool,
-        mut on_relist: FList,
-        mut on_event: FEvent,
+        mut sink: S,
         mut shutdown: watch::Receiver<bool>,
     ) where
         T: KubeObject,
-        FList: FnMut(Vec<T>) + Send,
-        FEvent: FnMut(WatchAction<T>) + Send,
+        S: WatchSink<T>,
     {
+        let mut skipped = HashSet::new();
         let mut backoff = Duration::from_millis(250);
         let max_backoff = Duration::from_secs(30);
         let mut logged_missing_crd = false;
@@ -779,11 +865,11 @@ impl KubeClient {
             // 1. Initial / recovery LIST
             let list_res = tokio::select! {
                 _ = shutdown.changed() => return,
-                res = self.list::<T>(resource_path) => res,
+                res = self.list_into(resource_path, &mut sink, &mut skipped) => res,
             };
 
             let mut rv = match list_res {
-                Ok(list) => {
+                Ok(rv) => {
                     logged_missing_crd = false;
                     not_found_in_cycle = 0;
                     // Preserve backoff across error-induced relists so repeated in-stream WATCH
@@ -792,8 +878,6 @@ impl KubeClient {
                         backoff = Duration::from_millis(250);
                     }
                     error_relist = false;
-                    let rv = list.metadata.resource_version.unwrap_or_default();
-                    on_relist(list.items);
                     rv
                 }
                 Err(KubeError::Api {
@@ -821,7 +905,8 @@ impl KubeClient {
                         );
                         // Signal initial sync completion (empty resource set) so readiness gating
                         // does not stall waiting for an uninstalled optional CRD.
-                        on_relist(Vec::new());
+                        sink.start_list();
+                        sink.finish_list();
                     }
                     tokio::select! {
                         _ = shutdown.changed() => return,
@@ -942,142 +1027,20 @@ impl KubeClient {
                 }
 
                 let mut body = resp.into_body();
-                let mut line_buf = BytesMut::new();
+                let mut lines = LineSplitter::new(MAX_OBJECT_RESPONSE_BYTES);
                 let mut need_relist = false;
                 let mut saw_event = false;
                 let mut stream_err = false;
                 let idle_timeout = Duration::from_secs(WATCH_TIMEOUT_SECS + 30);
-
-                let process_line = |trimmed: &[u8],
-                                    rv: &mut String,
-                                    on_event: &mut FEvent,
-                                    need_relist: &mut bool,
-                                    stream_err: &mut bool,
-                                    saw_event: &mut bool| {
-                    if trimmed.is_empty() {
-                        return;
-                    }
-                    match serde_json::from_slice::<WatchEventRaw>(trimmed) {
-                        Ok(ev) => match ev.event_type.as_str() {
-                            kind @ ("ADDED" | "MODIFIED" | "DELETED") => {
-                                match serde_json::from_value::<T>(ev.object) {
-                                    Ok(obj) => {
-                                        if let Some(new_rv) = obj.meta().resource_version.as_deref()
-                                        {
-                                            if !new_rv.is_empty() {
-                                                *rv = new_rv.to_string();
-                                            }
-                                        }
-                                        *saw_event = true;
-                                        let action = if kind == "DELETED" {
-                                            WatchAction::Delete(obj)
-                                        } else {
-                                            WatchAction::Apply(obj)
-                                        };
-                                        on_event(action);
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            resource = resource_label,
-                                            event_type = kind,
-                                            error = %e,
-                                            "failed to decode watch object; relisting to avoid stale state"
-                                        );
-                                        *need_relist = true;
-                                        *stream_err = true;
-                                    }
-                                }
-                            }
-                            "BOOKMARK" => {
-                                if let Some(new_rv) = ev
-                                    .object
-                                    .get("metadata")
-                                    .and_then(|m| m.get("resourceVersion"))
-                                    .and_then(|v| v.as_str())
-                                {
-                                    if !new_rv.is_empty() {
-                                        *rv = new_rv.to_string();
-                                    }
-                                }
-                                *saw_event = true;
-                            }
-                            "ERROR" => {
-                                let st: KubeStatusObj =
-                                    serde_json::from_value(ev.object).unwrap_or_default();
-                                if st.code == Some(410) || st.reason.as_deref() == Some("Expired") {
-                                    debug!(
-                                        resource = resource_label,
-                                        "k8s WATCH stream expired (410); relisting"
-                                    );
-                                } else {
-                                    warn!(
-                                        resource = resource_label,
-                                        code = ?st.code,
-                                        reason = ?st.reason,
-                                        message = ?st.message,
-                                        "k8s WATCH ERROR event; backing off before relist"
-                                    );
-                                    *stream_err = true;
-                                }
-                                *need_relist = true;
-                            }
-                            other => {
-                                debug!(
-                                    resource = resource_label,
-                                    event_type = other,
-                                    "ignoring unknown k8s watch event type"
-                                );
-                            }
-                        },
-                        Err(e) => {
-                            warn!(
-                                resource = resource_label,
-                                error = %e,
-                                "malformed JSON in k8s WATCH stream; backing off before relist"
-                            );
-                            *need_relist = true;
-                            *stream_err = true;
-                        }
-                    }
-                };
 
                 loop {
                     let frame_res = tokio::select! {
                         _ = shutdown.changed() => return,
                         r = tokio::time::timeout(idle_timeout, body.frame()) => r,
                     };
-                    match frame_res {
-                        Ok(Some(Ok(frame))) => {
-                            if let Some(chunk) = frame.data_ref() {
-                                if line_buf.len() + chunk.len() > MAX_WATCH_LINE_BYTES {
-                                    warn!(
-                                        resource = resource_label,
-                                        "k8s WATCH line exceeded safety limit; backing off before relist"
-                                    );
-                                    need_relist = true;
-                                    stream_err = true;
-                                    break;
-                                }
-                                line_buf.extend_from_slice(chunk);
-                                while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-                                    let line = line_buf.split_to(nl + 1);
-                                    process_line(
-                                        line.trim_ascii(),
-                                        &mut rv,
-                                        &mut on_event,
-                                        &mut need_relist,
-                                        &mut stream_err,
-                                        &mut saw_event,
-                                    );
-                                    if need_relist {
-                                        break;
-                                    }
-                                }
-                                if need_relist {
-                                    break;
-                                }
-                            }
-                        }
+                    let mut ended = false;
+                    let frame = match frame_res {
+                        Ok(Some(Ok(frame))) => frame,
                         Ok(Some(Err(err))) => {
                             debug!(
                                 resource = resource_label,
@@ -1088,21 +1051,12 @@ impl KubeClient {
                             break;
                         }
                         Ok(None) => {
-                            if !line_buf.is_empty() {
-                                process_line(
-                                    line_buf.trim_ascii(),
-                                    &mut rv,
-                                    &mut on_event,
-                                    &mut need_relist,
-                                    &mut stream_err,
-                                    &mut saw_event,
-                                );
-                            }
                             debug!(
                                 resource = resource_label,
                                 "k8s WATCH stream closed cleanly; resuming"
                             );
-                            break;
+                            ended = true;
+                            Frame::data(Bytes::new())
                         }
                         Err(_) => {
                             warn!(
@@ -1112,8 +1066,91 @@ impl KubeClient {
                             stream_err = true;
                             break;
                         }
+                    };
+                    let Some(mut chunk) = frame.data_ref().map(|data| &data[..]) else {
+                        continue;
+                    };
+                    while let Some(line) = lines
+                        .next_line(&mut chunk)
+                        .or_else(|| ended.then(|| lines.take()))
+                    {
+                        if line.bytes.trim_ascii().is_empty() {
+                            if ended {
+                                break;
+                            }
+                            continue;
+                        }
+                        let line_len = line.bytes.len();
+                        let decode = move || decode_event::<T>(&line, !ended);
+                        let event = match run_decode(line_len, decode).await {
+                            Ok(event) => event,
+                            Err(err) => WatchEvent::Malformed(err.to_string()),
+                        };
+                        match event {
+                            WatchEvent::Apply(decoded) => {
+                                advance(&mut rv, decoded.item.meta().resource_version.as_deref());
+                                saw_event = true;
+                                sink.event(WatchAction::Apply(decoded));
+                            }
+                            WatchEvent::Remove(meta, reason) => {
+                                advance(&mut rv, meta.resource_version.as_deref());
+                                saw_event = true;
+                                if let Some(reason) = reason {
+                                    let name = object_name(&meta);
+                                    if skipped.insert(name.clone()) {
+                                        warn!(resource = resource_label, object = %name, reason, "ignoring a Kubernetes object that cannot be read");
+                                    }
+                                }
+                                sink.event(WatchAction::Remove(ResourceKey::from_meta(&meta)));
+                            }
+                            WatchEvent::Bookmark(new_rv) => {
+                                advance(&mut rv, new_rv.as_deref());
+                                saw_event = true;
+                            }
+                            WatchEvent::Expired => {
+                                debug!(
+                                    resource = resource_label,
+                                    "k8s WATCH stream expired (410); relisting"
+                                );
+                                need_relist = true;
+                            }
+                            WatchEvent::Error(st) => {
+                                warn!(
+                                    resource = resource_label,
+                                    code = ?st.code,
+                                    reason = ?st.reason,
+                                    message = ?st.message,
+                                    "k8s WATCH ERROR event; backing off before relist"
+                                );
+                                need_relist = true;
+                                stream_err = true;
+                            }
+                            WatchEvent::Unknown(kind) => {
+                                debug!(
+                                    resource = resource_label,
+                                    event_type = %kind,
+                                    "ignoring unknown k8s watch event type"
+                                );
+                            }
+                            WatchEvent::Malformed(reason) => {
+                                warn!(
+                                    resource = resource_label,
+                                    reason,
+                                    "malformed JSON in k8s WATCH stream; backing off before relist"
+                                );
+                                need_relist = true;
+                                stream_err = true;
+                            }
+                        }
+                        if need_relist || ended {
+                            break;
+                        }
+                    }
+                    if need_relist || ended {
+                        break;
                     }
                 }
+                need_relist |= sink.wants_relist();
 
                 let mut backed_off = false;
                 if !stream_err
@@ -1141,8 +1178,39 @@ impl KubeClient {
 }
 
 pub enum WatchAction<T> {
-    Apply(T),
-    Delete(T),
+    Apply(Decoded<T>),
+    Remove(ResourceKey),
+}
+
+/// Receives the objects of one resource.
+pub trait WatchSink<T>: Send {
+    /// A LIST begins. Its objects replace the known ones once it is finished.
+    fn start_list(&mut self);
+    fn page(&mut self, items: Vec<Decoded<T>>);
+    fn finish_list(&mut self);
+    fn event(&mut self, action: WatchAction<T>);
+    /// Asked when a WATCH ends, about every five minutes.
+    fn wants_relist(&self) -> bool {
+        false
+    }
+}
+
+fn advance(rv: &mut String, new_rv: Option<&str>) {
+    if let Some(new_rv) = new_rv.filter(|v| !v.is_empty()) {
+        *rv = new_rv.to_string();
+    }
+}
+
+async fn run_decode<R: Send + 'static>(
+    len: usize,
+    decode: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, KubeError> {
+    if len <= INLINE_DECODE_BYTES {
+        return Ok(decode());
+    }
+    tokio::task::spawn_blocking(decode)
+        .await
+        .map_err(|_| KubeError::Decode("decoding a response panicked".into()))
 }
 
 /// RFC 3986 percent-encode a URL path segment or query parameter value (unreserved chars only).
@@ -1442,24 +1510,44 @@ mod tests {
         let (v1_done_tx, mut v1_done_rx) = watch::channel(false);
         let v1_hits_cb = Arc::clone(&v1_hits);
 
+        struct Sink<F> {
+            items: usize,
+            on_list: F,
+        }
+        impl<F: FnMut(usize) + Send> WatchSink<ReferenceGrant> for Sink<F> {
+            fn start_list(&mut self) {
+                self.items = 0;
+            }
+            fn page(&mut self, items: Vec<Decoded<ReferenceGrant>>) {
+                self.items += items.len();
+            }
+            fn finish_list(&mut self) {
+                (self.on_list)(self.items);
+            }
+            fn event(&mut self, _: WatchAction<ReferenceGrant>) {}
+        }
+        let sink = Sink {
+            items: 0,
+            on_list: move |items| {
+                if items == 0 {
+                    saw_empty_cb.store(true, Ordering::Release);
+                }
+                if v1_hits_cb.load(Ordering::Acquire) > 0 && items > 0 {
+                    let _ = v1_done_tx.send(true);
+                }
+            },
+        };
+
         let watch_task = tokio::spawn(async move {
             client
-                .watch_loop::<ReferenceGrant, _, _>(
+                .watch_loop::<ReferenceGrant, _>(
                     "referencegrants",
                     vec![
                         "/apis/gateway.networking.k8s.io/v1/referencegrants".to_string(),
                         "/apis/gateway.networking.k8s.io/v1beta1/referencegrants".to_string(),
                     ],
                     true,
-                    move |items| {
-                        if items.is_empty() {
-                            saw_empty_cb.store(true, Ordering::Release);
-                        }
-                        if v1_hits_cb.load(Ordering::Acquire) > 0 && !items.is_empty() {
-                            let _ = v1_done_tx.send(true);
-                        }
-                    },
-                    |_| {},
+                    sink,
                     stop_rx,
                 )
                 .await;
