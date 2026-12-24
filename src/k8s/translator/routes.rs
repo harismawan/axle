@@ -921,7 +921,7 @@ fn resolve_route_backend(
 
     Ok((
         BackendConfig {
-            hosts,
+            hosts: hosts.into(),
             timeout: spec.backend_timeout,
             http2_only: all_http2,
             host_header,

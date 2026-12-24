@@ -965,7 +965,8 @@ endpoints:
             backend: crate::config::BackendConfig {
                 hosts: vec![crate::config::HostEntry::Url(
                     "http://127.0.0.1:9002".into(),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             percentage: 10.0,
@@ -990,7 +991,8 @@ endpoints:
             .push(crate::config::BackendConfig {
                 hosts: vec![crate::config::HostEntry::Url(
                     "http://127.0.0.1:9003".into(),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             });
         assert_ne!(
@@ -1006,7 +1008,8 @@ endpoints:
                 backend: crate::config::BackendConfig {
                     hosts: vec![crate::config::HostEntry::Url(
                         "http://127.0.0.1:9004".into(),
-                    )],
+                    )]
+                    .into(),
                     ..Default::default()
                 },
                 percentage: 5.0,

@@ -2294,14 +2294,14 @@ endpoints: []
         method: "GET".into(),
         output_encoding: OutputEncoding::NoOp,
         backends: vec![BackendConfig {
-            hosts: vec![HostEntry::Url("http://127.0.0.1:18080".into())],
+            hosts: vec![HostEntry::Url("http://127.0.0.1:18080".into())].into(),
             ..Default::default()
         }],
         mirror: Some(MirrorConfig {
             percentage: 100.0,
             max_body_size: Some(1024),
             backend: BackendConfig {
-                hosts: vec![HostEntry::Url("http://127.0.0.1:18081".into())],
+                hosts: vec![HostEntry::Url("http://127.0.0.1:18081".into())].into(),
                 circuit_breaker: Some(axle::config::CircuitBreakerConfig {
                     max_errors: 3,
                     timeout: Duration::from_secs(10),
@@ -2314,7 +2314,7 @@ endpoints: []
             percentage: 100.0,
             max_body_size: Some(1024),
             backend: BackendConfig {
-                hosts: vec![HostEntry::Url("http://127.0.0.1:18082".into())],
+                hosts: vec![HostEntry::Url("http://127.0.0.1:18082".into())].into(),
                 circuit_breaker: Some(axle::config::CircuitBreakerConfig {
                     max_errors: 3,
                     timeout: Duration::from_secs(10),
@@ -3837,7 +3837,7 @@ endpoints:
     cfg.endpoints[1]
         .fallback_backends
         .push(axle::config::BackendConfig {
-            hosts: vec![axle::config::HostEntry::Url(fallback_up)],
+            hosts: vec![axle::config::HostEntry::Url(fallback_up)].into(),
             ..Default::default()
         });
     let (gw_url, _holder, shutdown) = crate::common::start_gateway_from_config(&cfg).await;

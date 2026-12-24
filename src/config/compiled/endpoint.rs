@@ -244,6 +244,9 @@ pub struct CarryoverState<'a> {
     pub next: &'a mut ReloadStateRegistry,
     pub resets: &'a mut Vec<String>,
     pub file_stamps: FileStamps,
+    /// Compiled upstream lists by [`HostList::shared_id`](crate::config::HostList), whose config
+    /// outlives this state.
+    pub host_lists: HashMap<usize, Arc<[String]>>,
 }
 
 /// Registry of stateful components owned by a `CompiledGateway`, used to carry unchanged

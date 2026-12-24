@@ -1,7 +1,7 @@
 use super::*;
 
 pub struct CompiledBackend {
-    pub hosts: Vec<String>,
+    pub hosts: Arc<[String]>,
     /// Pre-computed lock-free smooth weighted schedule (`None` when all host weights are equal).
     weighted_schedule: Option<Box<WeightedSchedule>>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
@@ -122,11 +122,17 @@ impl CompiledBackend {
         let registry = ctx.registry;
         let cluster = ctx.cluster;
         let backend_idx = backend_slot.stable_index();
-        let hosts: Vec<String> = cfg
-            .hosts
-            .iter()
-            .map(|h| h.url().trim_end_matches('/').to_string())
-            .collect();
+        let hosts = Arc::clone(
+            carryover
+                .host_lists
+                .entry(cfg.hosts.shared_id())
+                .or_insert_with(|| {
+                    cfg.hosts
+                        .iter()
+                        .map(|h| h.url().trim_end_matches('/').to_string())
+                        .collect()
+                }),
+        );
         let weights: Vec<u32> = cfg.hosts.iter().map(|h| h.weight().max(1)).collect();
         let weighted_schedule = match WeightedSchedule::from_weights(&weights) {
             WeightedSchedule::Uniform => None,
@@ -242,7 +248,7 @@ impl CompiledBackend {
         );
         let static_uris = if !url_template.has_params() {
             let mut uris = Vec::with_capacity(hosts.len());
-            for h in &hosts {
+            for h in hosts.iter() {
                 let rendered = url_template.render(h, &[], None);
                 if let Ok(u) = rendered.parse::<Uri>() {
                     uris.push(u);

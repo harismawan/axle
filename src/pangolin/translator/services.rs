@@ -995,7 +995,7 @@ fn build_load_balancer_plan(
         .and_then(|s| compile_sticky_cookie(s, &plain_host_urls));
 
     let backend = BackendConfig {
-        hosts: weighted_hosts,
+        hosts: weighted_hosts.into(),
         lb_strategy,
         url_pattern: None,
         strip_prefix: None,
@@ -1238,7 +1238,7 @@ fn build_weighted_plan(
         return ServicePlan::invalid();
     };
     let mut combined_backend = copied.backends.swap_remove(0);
-    combined_backend.hosts = combined_hosts;
+    combined_backend.hosts = combined_hosts.into();
 
     let sticky_cookie = weighted
         .sticky

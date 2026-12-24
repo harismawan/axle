@@ -528,6 +528,7 @@ impl CompiledGateway {
             next: &mut next_state,
             resets: &mut resets,
             file_stamps: Default::default(),
+            host_lists: HashMap::new(),
         };
 
         let global_rate_limit = match &cfg.rate_limit {

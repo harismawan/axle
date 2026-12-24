@@ -2203,6 +2203,70 @@ impl HostEntry {
     }
 }
 
+/// Upstream hosts of a backend. Cloning shares the list, so that the routes of a control plane that
+/// use the same upstream do not each hold a copy.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct HostList(Arc<[HostEntry]>);
+
+impl HostList {
+    /// Identity of the shared list, valid while a clone of it is alive.
+    pub(crate) fn shared_id(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+}
+
+impl Default for HostList {
+    fn default() -> Self {
+        Self(Vec::new().into())
+    }
+}
+
+impl std::ops::Deref for HostList {
+    type Target = [HostEntry];
+    #[inline]
+    fn deref(&self) -> &[HostEntry] {
+        &self.0
+    }
+}
+
+impl From<Vec<HostEntry>> for HostList {
+    fn from(hosts: Vec<HostEntry>) -> Self {
+        Self(hosts.into())
+    }
+}
+
+impl FromIterator<HostEntry> for HostList {
+    fn from_iter<I: IntoIterator<Item = HostEntry>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a HostList {
+    type Item = &'a HostEntry;
+    type IntoIter = std::slice::Iter<'a, HostEntry>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl fmt::Debug for HostList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for HostList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for HostList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<HostEntry>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Load balancing algorithm across backend upstream hosts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2221,7 +2285,7 @@ pub enum LbStrategy {
 pub struct BackendConfig {
     /// List of upstream base URLs (plain strings or `{ url, weight }` objects; mutually exclusive with `discovery`)
     #[serde(default)]
-    pub hosts: Vec<HostEntry>,
+    pub hosts: HostList,
     /// Load balancing algorithm across hosts: "round_robin" (default), "least_connections", or "hrw"
     #[serde(default)]
     pub lb_strategy: LbStrategy,
@@ -2341,7 +2405,7 @@ fn default_retry_backoff() -> Duration {
 impl Default for BackendConfig {
     fn default() -> Self {
         Self {
-            hosts: Vec::new(),
+            hosts: HostList::default(),
             lb_strategy: LbStrategy::default(),
             discovery: None,
             url_pattern: None,
