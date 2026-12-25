@@ -801,7 +801,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         .config
         .endpoints
         .iter()
-        .find(|e| e.path == "/")
+        .find(|e| e.path == "/" && e.static_status.is_none())
         .unwrap();
     let mut resp_hdrs = http::HeaderMap::new();
     compiled_root.apply_response_headers(&mut resp_hdrs);
@@ -812,12 +812,10 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         .collect();
     assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/"]);
 
-    // 2. Duplicate filter route must be rejected with IncompatibleFilters and install no endpoints
-    assert!(!out
-        .config
-        .endpoints
-        .iter()
-        .any(|e| e.hosts.iter().any(|h| h == "dup.example.com")));
+    // 2. Duplicate filter route must be rejected with IncompatibleFilters and only answer with errors
+    let mut endpoints = out.config.endpoints.iter();
+    let dup_ep = endpoints.find(|e| e.hosts == ["dup.example.com"]).unwrap();
+    assert_eq!(dup_ep.static_status, Some(500));
     let dup_patch = out
         .status_patches
         .iter()
@@ -1014,7 +1012,10 @@ fn backends_of_one_rule_can_differ_in_their_protocols() {
 #[test]
 fn a_rule_that_cannot_be_used_leaves_the_others_alone() {
     let path = |path: &str| json!([{ "path": { "type": "PathPrefix", "value": path } }]);
-    let exact = json!([{ "path": { "type": "Exact", "value": "/exact" } }]);
+    let exact = json!([
+        { "path": { "type": "PathPrefix", "value": "/prefix" } },
+        { "path": { "type": "Exact", "value": "/exact" } }
+    ]);
     let to_app = json!([to("app", 1)]);
     let external = json!([{ "type": "ExtensionRef" }]);
     let replace = json!({ "type": "ReplacePrefixMatch", "replacePrefixMatch": "/x" });
@@ -1034,6 +1035,8 @@ fn a_rule_that_cannot_be_used_leaves_the_others_alone() {
     // Never the rule for all paths, as the filter could be what protects this one.
     assert_eq!(status("/admin/x"), Some(500));
     assert_eq!(status("/exact"), Some(500));
+    // Of all matches of the rule, as its status tells.
+    assert_eq!(status("/prefix"), Some(500));
     assert_eq!(out.route_accepted("infra", "r").0, "True");
     let condition = out.route_condition("PartiallyInvalid").unwrap();
     assert_eq!(condition["status"], "True");
@@ -1041,12 +1044,37 @@ fn a_rule_that_cannot_be_used_leaves_the_others_alone() {
     assert!(message.starts_with("Dropped Rule(s) 2, 3 "), "{message}");
     assert!(out.has_issue("HTTPRoute infra/r", "rule 2 answers with a 500"));
 
-    let invalid = cluster(json!([bad]));
+    // Without any rule left, the route is not accepted. Requests for it do not go on to other routes.
+    let mut invalid = cluster(json!([bad]));
+    let (key, other) = object::<HttpRoute>(json!({
+        "metadata": { "name": "other", "namespace": "infra", "creationTimestamp": time(1) },
+        "spec": {
+            "parentRefs": [parent("infra")], "hostnames": ["r.org"], "rules": [good]
+        }
+    }));
+    invalid.snap.http_routes.insert(key, other);
     let out = invalid.translate();
     let expected = ("False".to_string(), "UnsupportedValue".to_string());
     assert_eq!(out.route_accepted("infra", "r"), expected);
     assert!(out.route_condition("PartiallyInvalid").is_none());
-    assert!(out.endpoint("GET", "r.org", "/admin").is_none());
+    let status = |path: &str| {
+        let endpoint = out.endpoint("GET", "r.org", path).unwrap();
+        endpoint.static_status.map(|status| status.as_u16())
+    };
+    assert_eq!(status("/admin/x"), Some(500));
+    assert_eq!(status("/x"), None);
+    let listeners = &out.status("infra/gateways/gw")["listeners"];
+    assert_eq!(listeners[0]["attachedRoutes"], 1);
+
+    // It also keeps its hostname, which a wildcard would answer for otherwise.
+    let alone = cluster(json!([bad])).ingress(
+        "infra",
+        "wild",
+        json!({ "rules": rules(&[("*.org", "/")]) }),
+    );
+    let out = alone.translate();
+    assert_eq!(out.target("http", "r.org", "/admin"), "500");
+    assert_eq!(out.target("http", "r.org", "/"), "404");
 }
 
 #[test]

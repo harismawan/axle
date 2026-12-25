@@ -56,6 +56,9 @@ pub(super) struct RouteRuleAccumulator {
     pub(super) exceeded: Option<&'static str>,
     /// Rules that cannot be used, by their number from 1, whose requests get a `500`.
     pub(super) failed_rules: BTreeMap<usize, &'static str>,
+    /// Why none of the rules can be used. The route is not accepted then, but its requests still get a `500`,
+    /// and do not go on to other routes, as the filters could be what protects them.
+    pub(super) all_failed: Option<&'static str>,
     /// Services that the route refers to, if there are policies for any.
     pub(super) services: BTreeSet<UsedService>,
 }
@@ -79,6 +82,7 @@ impl RouteRuleAccumulator {
             charged: Cost::default(),
             exceeded: None,
             failed_rules: BTreeMap::new(),
+            all_failed: None,
             services: BTreeSet::new(),
         }
     }
@@ -192,8 +196,7 @@ fn stage_route<'a>(
         stage_rules(&mut rules);
         if rules.failed_rules.len() == identity.rule_count {
             let first = rules.failed_rules.first_key_value();
-            let reason = first.map(|(_, reason)| *reason);
-            rules.rule_validation_error = rules.rule_validation_error.or(reason);
+            rules.all_failed = first.map(|(_, reason)| *reason);
         }
         if rules.staged_endpoints.is_empty() && rules.rule_validation_error.is_none() {
             rules.charge(ctx, identity.ns, Ok(host_cost));
@@ -300,6 +303,14 @@ pub(super) fn stage_http_routes<'a>(
                         parsed_filters: &parsed_filters,
                         force_grpc: false,
                     };
+                    let redirect = parsed_filters.redirect.as_ref();
+                    let replaces_prefix = redirect.is_some_and(|r| r.replace_prefix.is_some())
+                        || parsed_filters.rewrite_replace_prefix.is_some();
+                    let mut paths = rule.matches.iter().flat_map(|m| &m.path);
+                    if replaces_prefix && paths.any(|p| p.match_type.as_deref() == Some("Exact")) {
+                        let reason = "replacePrefixMatch needs a PathPrefix in each match";
+                        rule_acc.fail(ctx, &object, number, "IncompatibleFilters", reason);
+                    }
                     let is_failed = rule_acc.failed_rules.contains_key(&number);
                     let Some(target) = resolve_rule(ctx, &spec, is_failed, rule_acc) else {
                         return;
@@ -369,15 +380,6 @@ pub(super) fn stage_http_routes<'a>(
                             }
                         };
 
-                        let redirect = parsed_filters.redirect.as_ref();
-                        let has_prefix = redirect.is_some_and(|r| r.replace_prefix.is_some())
-                            || parsed_filters.rewrite_replace_prefix.is_some();
-                        let is_incompatible = has_prefix && path_type != PathType::Prefix;
-                        if is_incompatible {
-                            let reason = "replacePrefixMatch needs a PathPrefix match";
-                            rule_acc.fail(ctx, &object, number, "IncompatibleFilters", reason);
-                        }
-
                         let method = match m.method.as_deref().filter(|s| !s.is_empty()) {
                             Some(meth) => {
                                 let up = meth.to_uppercase();
@@ -406,10 +408,6 @@ pub(super) fn stage_http_routes<'a>(
                             input_query_strings: Some(vec!["*".to_string()]),
                             shared: shared.clone(),
                             ..Default::default()
-                        };
-                        let target = match is_incompatible {
-                            true => &RuleTarget::status(500),
-                            false => &target,
                         };
                         let filters = &parsed_filters;
                         let Some(endpoint) =

@@ -191,8 +191,12 @@ impl Choices {
         let kind = if is_grpc { "GRPCRoute" } else { "HTTPRoute" };
         let origin = json!({ "name": "x-origin", "value": format!("{kind} {ns}/{name}") });
         rule["filters"] = json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": { "set": [origin] } }]);
-        if self.one_in(10) {
-            rule["filters"] = json!([{ "type": "ExtensionRef" }]);
+        if !is_grpc {
+            // Is left of a rule whose filters cannot be used.
+            rule["timeouts"] = json!({ "request": format!("{}s", mark(ns, &name)) });
+            if self.one_in(10) {
+                rule["filters"] = json!([{ "type": "ExtensionRef" }]);
+            }
         }
         json!({
             "metadata": self.meta(ns, name, ages),
@@ -294,6 +298,21 @@ impl Choices {
     }
 }
 
+const NAMESPACES: [&str; 3] = ["infra", "owner", ATTACKER];
+const ROUTE_NAMES: [&str; 7] = ["i0", "i1", "i2", "i3", "same", "first", "added"];
+
+/// A number for a route.
+fn mark(ns: &str, name: &str) -> usize {
+    let index = |all: &[&str], one: &str| all.iter().position(|other| *other == one).unwrap();
+    1000 + 10 * index(&NAMESPACES, ns) + index(&ROUTE_NAMES, name)
+}
+
+/// The route with a number.
+fn marked(mark: usize) -> String {
+    let (ns, name) = ((mark - 1000) / 10, (mark - 1000) % 10);
+    format!("HTTPRoute {}/{}", NAMESPACES[ns], ROUTE_NAMES[name])
+}
+
 fn copy(cluster: &Cluster) -> Cluster {
     Cluster {
         snap: cluster.snap.clone(),
@@ -357,7 +376,9 @@ fn common<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
 
 /// The object of an endpoint, from what [`Choices::ingress`] and [`Choices::route`] set.
 fn origin(ep: &EndpointConfig) -> String {
-    let shared = ep.shared.as_ref().unwrap();
+    let Some(shared) = &ep.shared else {
+        return marked(ep.timeout.unwrap().as_secs() as usize);
+    };
     match &shared.cors {
         Some(cors) => cors.allow_origins[0].replace("http://", "Ingress "),
         None => shared.request_headers["x-origin"].clone(),

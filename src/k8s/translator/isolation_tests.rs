@@ -611,7 +611,7 @@ fn a_wildcard_or_rejected_route_takes_no_hosts_of_an_ingress() {
         "spec": {
             "parentRefs": [parent("infra")],
             "hostnames": ["a.example.com"],
-            "rules": [{ "filters": [{ "type": "ExtensionRef" }] }]
+            "rules": [{ "matches": [{ "path": { "type": "RegularExpression", "value": "/" } }] }]
         }
     }));
     cluster.snap.http_routes.insert(key, route);

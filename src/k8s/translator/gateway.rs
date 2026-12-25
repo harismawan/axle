@@ -1273,7 +1273,8 @@ fn attach_route<'a>(
         }));
     }
 
-    for key in &attached {
+    // Routes that are not accepted do not count.
+    for key in attached.iter().filter(|_| rules.all_failed.is_none()) {
         if let Some(state) = gw_state.listeners.get_mut(key) {
             state.attached += 1;
         }
@@ -1399,6 +1400,7 @@ fn emit_route_status(
         ref_error_reason,
         exceeded,
         ref failed_rules,
+        all_failed,
         ..
     } = *rules;
     if let Some(reason) = over_limit {
@@ -1413,7 +1415,7 @@ fn emit_route_status(
     // preserving earlier parent rejection reasons like NotAllowedByListeners).
     for ps in &mut parent_statuses {
         if let Some(conds) = ps.get_mut("conditions").and_then(|c| c.as_array_mut()) {
-            if let Some(err_reason) = rule_validation_error {
+            if let Some(err_reason) = rule_validation_error.or(all_failed) {
                 if let Some(accepted) = conds.iter_mut().find(|c| c["type"] == "Accepted") {
                     if accepted["status"] == "True" {
                         accepted["status"] = serde_json::json!("False");
