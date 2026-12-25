@@ -74,7 +74,7 @@ kubectl apply -f deploy/k8s/controller/networkpolicy-cilium.yaml
 
 If the CRDs are installed later, add the `GatewayClass` then: `kubectl apply -f deploy/k8s/controller/gatewayclass.yaml`. Axle notices both within a minute.
 
-> **With Cilium, also apply `networkpolicy-cilium.yaml`.** In its default settings, Cilium does not apply the `ipBlock` of a `NetworkPolicy` to addresses inside of the cluster, so `networkpolicy.yaml` alone does not allow the API server, and Axle never becomes ready. The same goes for services that are based on Cilium, such as Azure CNI Powered by Cilium, where you may have to allow the address of the API server in another way if they do not offer `CiliumNetworkPolicy`. The alternative is to set `policyCIDRMatchMode` of Cilium to `nodes`, for the whole cluster.
+> **With Cilium, also apply `networkpolicy-cilium.yaml`.** In its default settings, Cilium does not apply the `ipBlock` of a `NetworkPolicy` to addresses inside of the cluster, so `networkpolicy.yaml` alone does not allow the API server, and Axle never becomes ready. It allows the ports 443 and 6443 of the API server, so adapt it if yours has another one. Backends with `hostNetwork: true` need the rule that is commented out there, with their ports. The same goes for services that are based on Cilium, such as Azure CNI Powered by Cilium, where you may have to allow the address of the API server in another way if they do not offer `CiliumNetworkPolicy`. The alternative is to set `policyCIDRMatchMode` of Cilium to `nodes`, for the whole cluster.
 
 #### Permissions
 

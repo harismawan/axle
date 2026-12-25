@@ -2,8 +2,8 @@
 # clusters do not have this resource.
 #
 # With default settings, Cilium does not apply the `ipBlock` of a NetworkPolicy to the API server, to nodes,
-# or to pods. networkpolicy.yaml allows pods by a selector. This allows the rest: without the API server,
-# Axle never becomes ready.
+# or to pods. networkpolicy.yaml allows pods by a selector. This allows the API server, without which Axle
+# never becomes ready.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -16,9 +16,22 @@ spec:
     matchLabels:
       app.kubernetes.io/name: axle-controller
   egress:
+    # The port of the Service `kubernetes`, and the one behind it. Some distributions have another one, such
+    # as 16443 for MicroK8s: see `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes`.
     - toEntities:
         - kube-apiserver
-    # Pods with `hostNetwork: true` have the addresses of their nodes. Remove this if no backend is one.
-    - toEntities:
-        - host
-        - remote-node
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+    # Only for backends that are pods with `hostNetwork: true`, which have the address of their node. This
+    # also allows everything else that listens on a node, such as the kubelet, so add only their ports.
+    # - toEntities:
+    #     - host
+    #     - remote-node
+    #   toPorts:
+    #     - ports:
+    #         - port: "8080"
+    #           protocol: TCP
