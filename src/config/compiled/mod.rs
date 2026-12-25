@@ -57,7 +57,7 @@ use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
 use crate::middleware::health::{HostHealthPool, HostInFlightGuard, HostSlot, WeightedSchedule};
-use crate::middleware::rate_limit::{EffectiveRateLimiter, EntryBudget, RateLimiter};
+use crate::middleware::rate_limit::{ClientTable, EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::l7::client::{
     build_custom_sharded_upstream_client_with_mode, ShardedUpstreamClient, UpstreamClient,
@@ -534,7 +534,7 @@ impl CompiledGateway {
 
         let global_rate_limit = match &cfg.rate_limit {
             Some(rl) if !rl.disabled => {
-                let fp = RateLimitFingerprint::from_cfg(rl);
+                let fp = RateLimitFingerprint::from_cfg(rl, None);
                 let reused = carryover
                     .prev
                     .and_then(|p| p.global_rate_limit.as_ref())

@@ -306,21 +306,17 @@ pub struct CarryoverState<'a> {
 pub type CompiledHosts = (Arc<[String]>, Option<Arc<WeightedSchedule>>);
 
 impl CarryoverState<'_> {
-    /// The limit for the entries of all rate limiters in a group, which outlives a reload like them.
-    fn rate_limit_budget(&mut self, group: &Arc<str>) -> Arc<EntryBudget> {
+    /// The clients of all rate limiters in a group, which outlive a reload like those of each limiter.
+    fn client_table(&mut self, group: &Arc<str>) -> Arc<ClientTable> {
         /// As many as a single limiter may have.
-        const MAX_ENTRIES: usize = 100_000;
-        let prev = self
-            .prev
-            .and_then(|prev| prev.rate_limit_budgets.get(group));
-        let budgets = &mut self.next.rate_limit_budgets;
-        let budget = budgets
-            .entry(Arc::clone(group))
-            .or_insert_with(|| match prev {
-                Some(budget) => Arc::clone(budget),
-                None => Arc::new(EntryBudget::new(MAX_ENTRIES)),
-            });
-        Arc::clone(budget)
+        const MAX_CLIENTS: usize = 100_000;
+        let prev = self.prev.and_then(|prev| prev.client_tables.get(group));
+        let table = self.next.client_tables.entry(Arc::clone(group));
+        let table = table.or_insert_with(|| match prev {
+            Some(table) => Arc::clone(table),
+            None => Arc::new(ClientTable::new(MAX_CLIENTS)),
+        });
+        Arc::clone(table)
     }
 
     fn shared_settings(
@@ -348,7 +344,7 @@ impl CarryoverState<'_> {
 pub struct ReloadStateRegistry {
     pub(super) global_rate_limit: Option<(RateLimitFingerprint, Arc<RateLimiter>)>,
     pub(super) endpoint_rate_limits: HashMap<EndpointId, (RateLimitFingerprint, Arc<RateLimiter>)>,
-    pub(super) rate_limit_budgets: HashMap<Arc<str>, Arc<EntryBudget>>,
+    pub(super) client_tables: HashMap<Arc<str>, Arc<ClientTable>>,
     pub(super) circuit_breakers:
         HashMap<(EndpointId, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
     pub(super) jwks_caches: HashMap<JwksCacheKey, Arc<JwksCache>>,
@@ -681,9 +677,10 @@ impl CompiledEndpoint {
         let rate_limit = match &cfg.rate_limit {
             Some(rl) if rl.disabled => None,
             Some(rl) => {
-                let fp = RateLimitFingerprint::from_cfg(rl);
                 let group = cfg.rate_limit_group.as_ref();
-                let budget = group.map(|group| carryover.rate_limit_budget(group));
+                let group = group.filter(|_| rl.strategy == RateLimitStrategy::Ip);
+                let fp = RateLimitFingerprint::from_cfg(rl, group);
+                let table = group.map(|group| carryover.client_table(group));
                 let limiter = reuse_or_init_fingerprinted(
                     ep_id.clone(),
                     fp,
@@ -693,8 +690,10 @@ impl CompiledEndpoint {
                     || format!("endpoint {metrics_key} rate_limit"),
                     || {
                         let overflow = registry.rate_limit_overflow_counter();
-                        let limiter = RateLimiter::from_config_with_overflow_counter(rl, overflow);
-                        Arc::new(limiter.with_budget(budget))
+                        Arc::new(match table {
+                            Some(table) => RateLimiter::for_group(rl, table, overflow),
+                            None => RateLimiter::from_config_with_overflow_counter(rl, overflow),
+                        })
                     },
                 );
                 Some(wrap_rate_limit(

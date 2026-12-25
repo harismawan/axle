@@ -202,17 +202,18 @@ impl GatewayState {
         }));
     }
 
-    /// Forget clients whose rate limit has recovered.
+    /// Forget clients whose rate limit has recovered, or was replaced.
     pub(crate) fn clean_rate_limiters(&self) {
-        let mut budgets = std::collections::HashMap::new();
-        for endpoint in self.config.all_endpoints() {
-            let limiter = endpoint.rate_limit.as_ref();
-            if let Some((budget, left)) = limiter.and_then(|l| l.local().remove_recovered()) {
-                budgets.entry(Arc::as_ptr(budget)).or_insert((budget, 0)).1 += left;
-            }
+        use std::collections::{HashMap, HashSet};
+        let limiters = self.config.all_endpoints().map(|ep| &ep.rate_limit);
+        let mut groups: HashMap<_, (_, HashSet<u64>)> = HashMap::new();
+        for (table, limiter) in limiters.flatten().filter_map(|l| l.local().group()) {
+            let group = groups.entry(Arc::as_ptr(table));
+            let group = group.or_insert_with(|| (table, HashSet::new()));
+            group.1.insert(limiter);
         }
-        for (budget, left) in budgets.into_values() {
-            budget.set_used(left);
+        for (table, limiters) in groups.values() {
+            table.remove_recovered(limiters);
         }
     }
 

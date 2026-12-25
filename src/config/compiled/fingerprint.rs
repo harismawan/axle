@@ -9,11 +9,14 @@ pub(super) struct RateLimitFingerprint {
     pub(super) header: Option<String>,
     pub(super) claim: Option<String>,
     pub(super) overflow_multiplier: u32,
+    /// The clients belong to it.
+    pub(super) group: Option<Arc<str>>,
 }
 
 impl RateLimitFingerprint {
-    pub(super) fn from_cfg(cfg: &RateLimitConfig) -> Self {
+    pub(super) fn from_cfg(cfg: &RateLimitConfig, group: Option<&Arc<str>>) -> Self {
         Self {
+            group: group.cloned(),
             per_second_bits: cfg.per_second.to_bits(),
             burst: cfg.burst,
             strategy: cfg.strategy,
