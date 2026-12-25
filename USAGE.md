@@ -197,7 +197,7 @@ All `duration` fields use human-readable `humantime` syntax (capped at `365d`):
 | `compression` | `CompressionConfig` | `null` | **Yes** (`endpoints[].compression`) | Automatic response compression (`br` / `gzip`) for buffered responses. |
 | `access_log` | `bool` | `false` | **Yes** (`endpoints[].access_log`) | Emits structured per-request access logs (`request_id`, `client_ip`, `method`, `path`, `status`, `latency_ms`). Defaults to `false` for maximum throughput. |
 | `request_id_header` | `string` | `"X-Request-Id"` | No | Correlation ID header name. If absent on the incoming request, Axle generates a lock-free per-thread unique ID, forwards it to backends, and returns it on the response. |
-| `header_read_timeout` | `duration` | `"10s"` | No | Timeout for reading HTTP/1.1 request headers and for closing silent TCP connections before their first request (Slowloris protection). Must be `> 0`. HTTP/1.1 headers of up to 64 KiB are always accepted, and requests with 128 KiB or more get a `431`. |
+| `header_read_timeout` | `duration` | `"10s"` | No | Timeout for reading HTTP/1.1 request headers and for closing silent TCP connections before their first request (Slowloris protection). Must be `> 0`. |
 | `tls_handshake_timeout` | `duration` | `"10s"` | No | Timeout for completing incoming TLS handshakes when `server.tls` is enabled. Must be `> 0`. |
 | `http2_keep_alive_interval` | `duration` | `"30s"` | No | Interval for sending HTTP/2 PING keep-alive frames to clients. Must be `> 0`. |
 | `http2_keep_alive_timeout` | `duration` | `"10s"` | No | Timeout waiting for an HTTP/2 PING acknowledgement before closing the connection. Must be `> 0`. |

@@ -210,12 +210,17 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 | Each request | Takes until the answer |
 | --- | --- |
 | Small | 70 KiB |
-| With the largest headers over HTTP/1.1, about 110 KiB | 360 KiB |
+| With headers of 240 KiB over HTTP/1.1. Up to 128 KiB are always accepted, and up to 256 KiB if enough of them arrives at once | 700 KiB |
 | With a body of 64 KiB, the largest that is kept for `axle.io/retries` | 230 KiB |
 | Whose answer of 256 KiB, the largest that is not streamed, nobody reads | 130 KiB, up to `--write-timeout` |
+| An upload over HTTP/2 to a backend that does not read it. The client can send 1 MiB for all uploads of a connection | 1.5 MiB |
+| Whose large answer from an `h2c` or gRPC backend nobody reads | 850 KiB, up to `--write-timeout` |
+| HTTP/3 connection with 8 uploads to backends that do not read them. The client can send 2 MiB for all uploads of a connection | 5.5 MiB |
 | Each one since a change of its route | up to 200 KiB more, for the settings and addresses it was sent with |
 
-Bodies for mirrors take 32 MiB for all requests together. Beyond that, requests are answered but not mirrored. The buffers of the kernel for connections are not part of these numbers, although they count for the memory limit of a container. To measure this yourself, run `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`.
+Bodies for mirrors take 32 MiB for all requests together. Beyond that, requests are answered but not mirrored. To measure this yourself, run `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`.
+
+> **The buffers of the kernel are not part of these numbers, but count for the memory limit of the container.** They take up to 2.5 MiB for each connection whose other side does not read, which is more than Axle itself needs for it. With a limit of 512 MiB, 200 uploads to a backend that does not read them, or 200 clients that do not read a large answer, were enough for the kernel to end the process. The third value of the sysctl `net.ipv4.tcp_wmem` limits this, 4 MiB by default, but also the throughput of connections with a high latency.
 
 `--max-connections` limits them only roughly, and has a price, so **more memory is the better choice if you do not trust all users**:
 
