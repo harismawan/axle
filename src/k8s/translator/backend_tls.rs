@@ -485,6 +485,7 @@ impl<'a> BackendTlsPolicies<'a> {
             format!(
                 "/apis/gateway.networking.k8s.io/{version}/namespaces/{ns}/{POLICIES}/{name}/status"
             ),
+            &checked.policy.metadata.uid,
             &serde_json::json!({ "status": { "ancestors": entries } }),
         ));
     }

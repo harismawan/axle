@@ -4,6 +4,7 @@ mod decode;
 pub mod leader;
 pub mod limits;
 pub mod retained;
+mod status;
 pub mod tls_secret;
 pub mod translator;
 pub mod types;

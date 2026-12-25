@@ -526,6 +526,7 @@ fn emit_ingress_status(
     let enc_name = percent_encode_component(name);
     acc.status_patches.push(StatusPatch::new(
         format!("/apis/networking.k8s.io/v1/namespaces/{enc_ns}/ingresses/{enc_name}/status"),
+        &ing.metadata.uid,
         &serde_json::json!({ "status": { "loadBalancer": { "ingress": ingress } } }),
     ));
 }

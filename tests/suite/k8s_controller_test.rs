@@ -87,6 +87,27 @@ struct MockKubeApi {
     list_limits: Mutex<Vec<(String, usize)>>,
     /// Paths that there is no permission for.
     forbidden: Mutex<Vec<&'static str>>,
+    /// Called before each write of a status with its path, and tells how long it takes.
+    before_status: Mutex<Option<BeforeStatus>>,
+}
+
+type BeforeStatus = Arc<dyn Fn(&str) -> Duration + Send + Sync>;
+
+/// The path of the list that an object is in, for all namespaces, with its namespace and the rest.
+fn split_namespace(path: &str) -> (String, Option<String>) {
+    match path.split_once("/namespaces/") {
+        Some((group, rest)) if rest.contains('/') => {
+            let (namespace, rest) = rest.split_once('/').unwrap();
+            (format!("{group}/{rest}"), Some(namespace.to_string()))
+        }
+        _ => (path.to_string(), None),
+    }
+}
+
+fn is_named(object: &Value, namespace: Option<&str>, name: &str) -> bool {
+    let metadata = &object["metadata"];
+    let is_in = |ns: &str| metadata["namespace"].as_str().unwrap_or("default") == ns;
+    metadata["name"] == name && namespace.is_none_or(is_in)
 }
 
 impl MockKubeApi {
@@ -100,6 +121,7 @@ impl MockKubeApi {
             list_gate: Mutex::new(None),
             list_limits: Mutex::new(Vec::new()),
             forbidden: Mutex::new(Vec::new()),
+            before_status: Mutex::new(None),
         })
     }
 
@@ -117,7 +139,61 @@ impl MockKubeApi {
         );
     }
 
+    /// Change the object with this name, which the controller is not told.
+    fn change(&self, path: &str, name: &str, change: impl FnOnce(&mut Value)) {
+        let mut lists = self.lists.lock();
+        let items = lists.get_mut(path).unwrap()["items"].as_array_mut();
+        let object = items.unwrap().iter_mut().find(|o| is_named(o, None, name));
+        change(object.unwrap());
+    }
+
+    fn object(&self, path: &str, name: &str) -> Value {
+        let mut object = Value::Null;
+        self.change(path, name, |found| object = found.clone());
+        object
+    }
+
+    /// Merge a status into its object, unless that has changed.
+    fn write_status(&self, path: &str, body: &Value) -> StatusCode {
+        let (path, namespace) = split_namespace(path.strip_suffix("/status").unwrap());
+        let (path, name) = path.rsplit_once('/').unwrap();
+        let mut lists = self.lists.lock();
+        let items = lists.get_mut(path).and_then(|l| l["items"].as_array_mut());
+        let mut items = items.into_iter().flatten();
+        let Some(object) = items.find(|o| is_named(o, namespace.as_deref(), name)) else {
+            return StatusCode::NOT_FOUND;
+        };
+        let version = object["metadata"]["resourceVersion"].take();
+        let expected = &body["metadata"]["resourceVersion"];
+        if !expected.is_null() && *expected != version {
+            object["metadata"]["resourceVersion"] = version;
+            return StatusCode::CONFLICT;
+        }
+        let version = version.as_str().map_or(0, |v| v.parse::<u64>().unwrap());
+        object["metadata"]["resourceVersion"] = json!((version + 1).to_string());
+        if !object["status"].is_object() {
+            object["status"] = json!({});
+        }
+        for (field, value) in body["status"].as_object().unwrap() {
+            object["status"][field] = value.clone();
+        }
+        StatusCode::OK
+    }
+
     fn emit_watch(&self, path: &str, event: Value) {
+        if let Some(list) = self.lists.lock().get_mut(path) {
+            let object = &event["object"];
+            let name = object["metadata"]["name"].as_str().unwrap_or("");
+            let namespace = object["metadata"]["namespace"].as_str();
+            let items = list["items"].as_array_mut().unwrap();
+            let known = items.iter().position(|o| is_named(o, namespace, name));
+            match (event["type"].as_str().unwrap(), known) {
+                ("ADDED" | "MODIFIED", Some(index)) => items[index] = object.clone(),
+                ("ADDED" | "MODIFIED", None) => items.push(object.clone()),
+                ("DELETED", Some(index)) => drop(items.remove(index)),
+                _ => {}
+            }
+        }
         let line = format!("{}\n", serde_json::to_string(&event).unwrap());
         let _ = self.watch_tx.send((path.to_string(), line));
     }
@@ -157,8 +233,15 @@ impl MockKubeApi {
         if method == Method::PATCH && path.ends_with("/status") {
             let body = req.into_body().collect().await.unwrap().to_bytes();
             let val: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-            self.status_patches.lock().push((path, val));
-            return json_resp(StatusCode::OK, json!({ "status": "ok" }));
+            let before = self.before_status.lock().clone();
+            if let Some(before) = before {
+                tokio::time::sleep(before(&path)).await;
+            }
+            let status = self.write_status(&path, &val);
+            if status == StatusCode::OK {
+                self.status_patches.lock().push((path, val));
+            }
+            return json_resp(status, json!({ "message": status.as_str() }));
         }
 
         // Lease CRUD (`coordination.k8s.io/v1`)
@@ -250,6 +333,20 @@ impl MockKubeApi {
             };
             let limit = param("limit=").unwrap_or(usize::MAX);
             let start = param("continue=").unwrap_or(0);
+            if let Some(name) = query.strip_prefix("fieldSelector=metadata.name%3D") {
+                if !query.contains("limit=") {
+                    let (list, namespace) = match self.lists.lock().contains_key(&path) {
+                        true => (path, None),
+                        false => split_namespace(&path),
+                    };
+                    let lists = self.lists.lock();
+                    let items = lists.get(&list).and_then(|list| list["items"].as_array());
+                    let mut items = items.into_iter().flatten();
+                    let found = items.find(|o| is_named(o, namespace.as_deref(), name));
+                    let items: Vec<&Value> = found.into_iter().collect();
+                    return json_resp(StatusCode::OK, json!({ "metadata": {}, "items": items }));
+                }
+            }
             let page = self.lists.lock().get(&path).map(|list| {
                 let items = list["items"].as_array().unwrap();
                 let mut metadata = list["metadata"].clone();
@@ -3343,4 +3440,168 @@ async fn a_slow_upload_keeps_the_client_for_its_backend_when_the_cas_change() {
     let mut answer = String::new();
     slow.read_to_string(&mut answer).await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+fn gateway_with_routes(routes: Vec<Value>) -> Vec<(&'static str, Vec<Value>)> {
+    let allowed = json!({ "namespaces": { "from": "All" } });
+    let listener =
+        json!({ "name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": allowed });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "infra", "uid": "gw-1" },
+        "spec": { "gatewayClassName": "axle", "listeners": [listener] }
+    });
+    vec![(GATEWAYS, vec![gateway]), (HTTP_ROUTES, routes)]
+}
+
+const GATEWAYS: &str = "/apis/gateway.networking.k8s.io/v1/gateways";
+const HTTP_ROUTES: &str = "/apis/gateway.networking.k8s.io/v1/httproutes";
+
+fn route(ns: &str, name: &str, uid: &str) -> Value {
+    json!({
+        "metadata": { "name": name, "namespace": ns, "uid": uid, "resourceVersion": "1" },
+        "spec": {
+            "parentRefs": [{ "name": "gw", "namespace": "infra" }],
+            "hostnames": [format!("{name}.{ns}.example.com")],
+            "rules": [{}]
+        }
+    })
+}
+
+fn accepted_at(route: &Value) -> Option<&str> {
+    let parents = route["status"]["parents"].as_array()?;
+    let own = parents
+        .iter()
+        .find(|p| p["controllerName"] == "axle.io/gateway-controller")?;
+    own["conditions"][0]["lastTransitionTime"].as_str()
+}
+
+#[tokio::test]
+async fn an_object_that_is_created_again_gets_a_status() {
+    let api = MockKubeApi::new();
+    let objects = gateway_with_routes(vec![route("team", "r", "1")]);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    let has_status = || accepted_at(&api.object(HTTP_ROUTES, "r")).is_some();
+    eventually("the status", has_status).await;
+    // With the same content, so that only the UID differs.
+    let event = json!({ "type": "MODIFIED", "object": route("team", "r", "2") });
+    api.emit_watch(HTTP_ROUTES, event);
+    assert!(!has_status());
+    eventually("the status of the new one", has_status).await;
+    drop(handles);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn entries_of_other_controllers_are_not_lost() {
+    let api = MockKubeApi::new();
+    let theirs = json!({
+        "controllerName": "example.com/other", "parentRef": { "name": "theirs" }, "conditions": []
+    });
+    // Another controller writes its entry just before each write of Axle arrives, as long as it misses.
+    let (weak, entry) = (Arc::downgrade(&api), theirs.clone());
+    *api.before_status.lock() = Some(Arc::new(move |path: &str| {
+        let is_route = path.ends_with("/httproutes/r/status");
+        if let Some(api) = weak.upgrade().filter(|_| is_route) {
+            api.change(HTTP_ROUTES, "r", |route| {
+                if !route["status"].is_object() {
+                    route["status"] = json!({ "parents": [entry] });
+                    route["metadata"]["resourceVersion"] = json!("5");
+                }
+            });
+        }
+        Duration::ZERO
+    }));
+    let objects = gateway_with_routes(vec![route("team", "r", "1")]);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    let current = || api.object(HTTP_ROUTES, "r");
+    eventually("the status", || accepted_at(&current()).is_some()).await;
+    assert_eq!(current()["status"]["parents"][0], theirs);
+    assert_eq!(current()["status"]["parents"].as_array().unwrap().len(), 2);
+    drop(handles);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn a_new_leader_keeps_what_is_right() {
+    let api = MockKubeApi::new();
+    let routes = vec![route("team", "same", "1"), route("team", "changed", "2")];
+    let objects = gateway_with_routes(routes);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    let status = |name: &str| api.object(HTTP_ROUTES, name)["status"].clone();
+    let has_status = |name: &str| accepted_at(&api.object(HTTP_ROUTES, name)).is_some();
+    eventually("the status", || has_status("same") && has_status("changed")).await;
+    let _ = stop.send(true);
+    drop(handles);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Whoever was the leader before had written something else.
+    api.change(HTTP_ROUTES, "changed", |route| {
+        let parent = &mut route["status"]["parents"][0];
+        parent["conditions"][1]["status"] = json!("True");
+        for condition in parent["conditions"].as_array_mut().unwrap() {
+            condition["lastTransitionTime"] = json!("2026-01-02T03:04:05Z");
+        }
+    });
+    let same = status("same");
+    let written = api.status_patches().len();
+    let client = test_kube_client(Arc::clone(&api).start().await);
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: false,
+        ..Default::default()
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let _handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
+    eventually("the correction", || api.status_patches().len() > written).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(status("same"), same);
+    let patches = api.status_patches().split_off(written);
+    let paths: Vec<&String> = patches.iter().map(|(path, _)| path).collect();
+    assert!(
+        matches!(&paths[..], [path] if path.contains("/changed/")),
+        "{paths:?}"
+    );
+    let conditions = &status("changed")["parents"][0]["conditions"];
+    assert_eq!(conditions[0]["lastTransitionTime"], "2026-01-02T03:04:05Z");
+    assert_eq!(conditions[1]["status"], "False");
+    assert_ne!(conditions[1]["lastTransitionTime"], "2026-01-02T03:04:05Z");
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn many_statuses_of_one_namespace_do_not_delay_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const EACH: Duration = Duration::from_millis(40);
+    let api = MockKubeApi::new();
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (now, peak) = (Arc::clone(&running), Arc::clone(&most));
+    *api.before_status.lock() = Some(Arc::new(move |_: &str| {
+        peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        let now = Arc::clone(&now);
+        tokio::spawn(async move {
+            tokio::time::sleep(EACH).await;
+            now.fetch_sub(1, Ordering::SeqCst);
+        });
+        EACH
+    }));
+    let busy = (0..1500).map(|i| route("busy", &format!("r{i:04}"), &i.to_string()));
+    // Its routes are the last ones by name and age.
+    let routes = busy.chain([route("quiet", "z", "z")]).collect();
+    let objects = gateway_with_routes(routes);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("the first status", || !api.status_patches().is_empty()).await;
+    let started = std::time::Instant::now();
+    let quiet = || accepted_at(&api.object(HTTP_ROUTES, "z")).is_some();
+    eventually("the status of the other namespace", quiet).await;
+    let waited = started.elapsed();
+    let before = api.status_patches().len();
+    assert!(
+        before < 60 && waited < Duration::from_secs(2),
+        "{before}, {waited:?}"
+    );
+    let most = most.load(Ordering::SeqCst);
+    assert!((2..=8).contains(&most), "{most}");
+    drop(handles);
+    let _ = stop.send(true);
 }

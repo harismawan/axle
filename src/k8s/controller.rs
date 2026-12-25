@@ -2,11 +2,10 @@ use crate::config::{ConfigError, GatewayConfig};
 use crate::k8s::client::{
     percent_encode_component, Availability, Decoded, KubeClient, WatchAction, WatchSink,
 };
-use crate::k8s::leader::{format_rfc3339_utc, run_leader_election};
+use crate::k8s::leader::run_leader_election;
 use crate::k8s::limits::{content_hash, Admission, Admitted, Footprint, NamespaceBudget};
-use crate::k8s::translator::{
-    translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch, TRANSITION_TIME_PLACEHOLDER,
-};
+use crate::k8s::status::run_status_worker;
+use crate::k8s::translator::{translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch};
 use crate::k8s::types::{
     BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute,
     Ingress, IngressClass, KubeObject, Namespace, ReferenceGrant, ResourceKey, Secret, Service,
@@ -26,7 +25,7 @@ use std::future::Future;
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -320,6 +319,7 @@ pub fn spawn_kube_reconciler(
     let (status_tx, status_rx) = watch::channel::<Arc<Vec<StatusPatch>>>(Arc::new(Vec::new()));
     tokio::spawn(run_status_worker(
         client,
+        cfg.controller_name.clone(),
         status_rx,
         leader_rx,
         keep_leader_tx,
@@ -555,263 +555,6 @@ pub fn spawn_kube_reconciler(
         reconciled,
         leader_task,
     })
-}
-
-async fn run_status_worker(
-    client: KubeClient,
-    mut status_rx: watch::Receiver<Arc<Vec<StatusPatch>>>,
-    mut leader_rx: watch::Receiver<bool>,
-    _keep_leader_tx: Option<watch::Sender<bool>>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    // Hashes of what was written, by path, as there can be megabytes of it.
-    let mut last_status_cache: HashMap<String, u64> = HashMap::new();
-    let mut transition_times: HashMap<String, TransitionTimes> = HashMap::new();
-    let hasher = RandomState::new();
-    let mut was_leader = *leader_rx.borrow_and_update();
-    let mut retry_after: Option<tokio::time::Instant> = None;
-    let mut retry_backoff = std::time::Duration::from_secs(2);
-    const MAX_STATUS_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
-
-    loop {
-        let retry_sleep = async {
-            match retry_after {
-                Some(dl) => tokio::time::sleep_until(dl).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let mut leader_event = false;
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            res = status_rx.changed() => {
-                if res.is_err() {
-                    return;
-                }
-                retry_backoff = std::time::Duration::from_secs(2);
-            }
-            res = leader_rx.changed() => {
-                if res.is_err() {
-                    return;
-                }
-                leader_event = true;
-            }
-            _ = retry_sleep => {}
-        }
-
-        let leader_changed = match leader_rx.has_changed() {
-            Ok(changed) => leader_event || changed,
-            Err(_) => return,
-        };
-        let is_leader = *leader_rx.borrow_and_update();
-        if !is_leader {
-            if was_leader {
-                last_status_cache.clear();
-            }
-            was_leader = false;
-            retry_after = None;
-            retry_backoff = std::time::Duration::from_secs(2);
-            continue;
-        }
-        if !was_leader || leader_changed {
-            // Freshly acquired leadership (or observed a `true -> false -> true` flap):
-            // clear cache so all statuses are re-synchronized cleanly.
-            last_status_cache.clear();
-            was_leader = true;
-            retry_backoff = std::time::Duration::from_secs(2);
-        }
-
-        let patches = Arc::clone(&*status_rx.borrow_and_update());
-        let active_paths: HashSet<&str> = patches.iter().map(|p| p.status_path.as_str()).collect();
-        last_status_cache.retain(|k, _| active_paths.contains(k.as_str()));
-        transition_times.retain(|p, _| active_paths.contains(p.as_str()));
-
-        let mut any_failed = false;
-        let mut lost_leadership = false;
-        for patch in patches.iter() {
-            if *shutdown.borrow() {
-                return;
-            }
-            let leader_changed = match leader_rx.has_changed() {
-                Ok(changed) => changed,
-                Err(_) => return,
-            };
-            if !*leader_rx.borrow_and_update() {
-                lost_leadership = true;
-                break;
-            }
-            if leader_changed {
-                last_status_cache.clear();
-                retry_backoff = std::time::Duration::from_secs(2);
-                any_failed = true;
-                break;
-            }
-            let hash = hasher.hash_one(&patch.body);
-            if last_status_cache.get(&patch.status_path) == Some(&hash) {
-                continue;
-            }
-            // Only after comparing, as the times change with nothing but the conditions.
-            let mut body = serde_json::from_str(&patch.body).unwrap_or_default();
-            let times = transition_times.entry(patch.status_path.clone());
-            stamp_transition_times(&mut body, times.or_default(), &hasher);
-            let patch_res = tokio::select! {
-                _ = shutdown.changed() => return,
-                res = leader_rx.changed() => {
-                    if res.is_err() {
-                        return;
-                    }
-                    if !*leader_rx.borrow_and_update() {
-                        lost_leadership = true;
-                    } else {
-                        // Observed a `true -> false -> true` leadership flap while `patch_status`
-                        // was in flight: clear cached statuses so another leader's writes are reconciled.
-                        last_status_cache.clear();
-                        retry_backoff = std::time::Duration::from_secs(2);
-                        any_failed = true;
-                    }
-                    break;
-                }
-                res = client.patch_status(&patch.status_path, &body) => res,
-            };
-            match patch_res {
-                Ok(()) => {
-                    last_status_cache.insert(patch.status_path.clone(), hash);
-                }
-                Err(crate::k8s::client::KubeError::Api { status, message })
-                    if status == http::StatusCode::NOT_FOUND
-                        || status == http::StatusCode::UNPROCESSABLE_ENTITY =>
-                {
-                    // Permanent error for the current resource/payload: cache body so we wait
-                    // for the next reconcile instead of hammering the API server.
-                    last_status_cache.insert(patch.status_path.clone(), hash);
-                    warn!(
-                        path = %patch.status_path,
-                        status = status.as_u16(),
-                        message = %message,
-                        "permanent error patching Kubernetes resource status; skipping retry until next reconcile"
-                    );
-                }
-                Err(err) => {
-                    any_failed = true;
-                    warn!(
-                        path = %patch.status_path,
-                        error = %err,
-                        backoff_secs = retry_backoff.as_secs(),
-                        "failed to patch Kubernetes resource status; will retry with backoff"
-                    );
-                }
-            }
-        }
-        if lost_leadership {
-            last_status_cache.clear();
-            was_leader = false;
-            retry_after = None;
-            retry_backoff = std::time::Duration::from_secs(2);
-        } else if any_failed {
-            retry_after = Some(Instant::now() + retry_backoff);
-            retry_backoff = (retry_backoff * 2).min(MAX_STATUS_RETRY_BACKOFF);
-        } else {
-            retry_after = None;
-            retry_backoff = std::time::Duration::from_secs(2);
-        }
-    }
-}
-
-/// Since when the conditions of one object have their status, by the hash of what they are about.
-type TransitionTimes = HashMap<u64, (ConditionStatus, SystemTime)>;
-
-#[derive(Clone, Copy, PartialEq)]
-enum ConditionStatus {
-    True,
-    False,
-    Unknown,
-}
-
-fn stamp_transition_times(
-    val: &mut serde_json::Value,
-    cache: &mut TransitionTimes,
-    hasher: &RandomState,
-) {
-    stamp_transition_times_inner("", val, cache, hasher);
-}
-
-fn stamp_transition_times_inner(
-    scope: &str,
-    val: &mut serde_json::Value,
-    cache: &mut TransitionTimes,
-    hasher: &RandomState,
-) {
-    match val {
-        serde_json::Value::Object(map) => {
-            if let (Some(cond_type), Some(cond_status), Some(lt)) = (
-                map.get("type").and_then(|v| v.as_str()),
-                map.get("status").and_then(|v| v.as_str()),
-                map.get("lastTransitionTime").and_then(|v| v.as_str()),
-            ) {
-                if lt == TRANSITION_TIME_PLACEHOLDER {
-                    let status = match cond_status {
-                        "True" => ConditionStatus::True,
-                        "False" => ConditionStatus::False,
-                        _ => ConditionStatus::Unknown,
-                    };
-                    let entry = cache.entry(hasher.hash_one((scope, cond_type)));
-                    let last = entry.or_insert_with(|| (status, SystemTime::now()));
-                    if last.0 != status {
-                        *last = (status, SystemTime::now());
-                    }
-                    map.insert(
-                        "lastTransitionTime".to_string(),
-                        serde_json::Value::String(format_rfc3339_utc(last.1)),
-                    );
-                    return;
-                }
-            }
-            let sub_name = map.get("name").and_then(|v| v.as_str()).map(str::to_string);
-            for (k, v) in map.iter_mut() {
-                let next_scope = match &sub_name {
-                    Some(n) => format!("{scope}/{n}/{k}"),
-                    None => format!("{scope}/{k}"),
-                };
-                stamp_transition_times_inner(&next_scope, v, cache, hasher);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for (idx, item) in arr.iter_mut().enumerate() {
-                // Derive stable scope keys from object identity (listener `name` or route `parentRef`
-                // + `controllerName`) so reordering/inserting sibling entries does not reset `lastTransitionTime`.
-                let elem_id = item
-                    .as_object()
-                    .and_then(|obj| {
-                        if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                            return Some(format!("name={name}"));
-                        }
-                        let parent = obj.get("parentRef").or_else(|| obj.get("ancestorRef"));
-                        if let Some(pref) = parent.and_then(|v| v.as_object()) {
-                            let ns = pref.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
-                            let name = pref.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let sec = pref
-                                .get("sectionName")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let port = pref
-                                .get("port")
-                                .and_then(|v| v.as_u64())
-                                .map(|p| p.to_string())
-                                .unwrap_or_default();
-                            let ctrl = obj
-                                .get("controllerName")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            return Some(format!("parent={ns}/{name}/{sec}:{port}@{ctrl}"));
-                        }
-                        None
-                    })
-                    .unwrap_or_else(|| idx.to_string());
-                let next_scope = format!("{scope}[{elem_id}]");
-                stamp_transition_times_inner(&next_scope, item, cache, hasher);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Namespaces with changes that no reconcile has seen yet. That of cluster-scoped objects is empty, and
@@ -1406,37 +1149,6 @@ endpoints:
         let fp_a = config_fingerprint(&cfg_a).expect("fingerprint A");
         let fp_b = config_fingerprint(&cfg_b).expect("fingerprint B");
         assert_eq!(fp_a, fp_b);
-    }
-
-    #[test]
-    fn stamp_transition_times_distinguishes_parent_ref_ports() {
-        let mut cache = HashMap::new();
-        let mut body = serde_json::json!({
-            "status": {
-                "parents": [
-                    {
-                        "parentRef": { "namespace": "default", "name": "gw", "port": 80 },
-                        "controllerName": "axle.dev/gateway-controller",
-                        "conditions": [
-                            { "type": "Accepted", "status": "True", "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER }
-                        ]
-                    },
-                    {
-                        "parentRef": { "namespace": "default", "name": "gw", "port": 443 },
-                        "controllerName": "axle.dev/gateway-controller",
-                        "conditions": [
-                            { "type": "Accepted", "status": "False", "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER }
-                        ]
-                    }
-                ]
-            }
-        });
-        stamp_transition_times(&mut body, &mut cache, &RandomState::new());
-        assert_eq!(
-            cache.len(),
-            2,
-            "distinct parentRef ports must not collide in transition_times cache"
-        );
     }
 
     #[test]

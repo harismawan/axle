@@ -187,6 +187,26 @@ impl TokenSource {
     }
 }
 
+/// What has to be known of an object to write its status.
+#[derive(Deserialize)]
+pub(super) struct LiveObject {
+    pub(super) metadata: LiveMeta,
+    #[serde(default)]
+    pub(super) status: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LiveMeta {
+    pub(super) uid: Option<String>,
+    pub(super) resource_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LiveObjects {
+    items: Vec<LiveObject>,
+}
+
 type K8sHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// Pure-Rust Kubernetes API client built on Axle's `hyper-rustls` + `aws-lc-rs` stack.
@@ -863,16 +883,49 @@ impl KubeClient {
     ) -> Result<(), KubeError> {
         let bytes = serde_json::to_vec(patch_body)
             .map_err(|e| KubeError::Decode(format!("encode PATCH {status_path}: {e}")))?;
-        self.send_api_request(
-            Method::PATCH,
-            status_path,
-            Some("application/merge-patch+json"),
-            Bytes::from(bytes),
-            1024 * 1024,
-            REQUEST_TIMEOUT,
-        )
-        .await?;
-        Ok(())
+        let answer = self
+            .send_api_request(
+                Method::PATCH,
+                status_path,
+                Some("application/merge-patch+json"),
+                Bytes::from(bytes),
+                MAX_OBJECT_RESPONSE_BYTES,
+                REQUEST_TIMEOUT,
+            )
+            .await;
+        match answer {
+            // Repeats the whole object, which nobody needs.
+            Ok(_) | Err(KubeError::TooLarge(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The current version of the object that `status_path` is for, if it exists. Asks for a list of one
+    /// object, which needs no more permissions than to watch it.
+    pub(super) async fn find_live(
+        &self,
+        status_path: &str,
+    ) -> Result<Option<LiveObject>, KubeError> {
+        let object_path = status_path.strip_suffix("/status").unwrap_or(status_path);
+        let (list_path, name) = object_path.rsplit_once('/').unwrap_or(("", object_path));
+        let url = format!("{list_path}?fieldSelector=metadata.name%3D{name}");
+        let body = self
+            .send_api_request(
+                Method::GET,
+                &url,
+                None,
+                Bytes::new(),
+                MAX_OBJECT_RESPONSE_BYTES,
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        let len = body.len();
+        let decode = move || {
+            let list = serde_json::from_slice::<LiveObjects>(&body);
+            list.map_err(|e| KubeError::Decode(format!("GET {url}: {e}")))
+        };
+        let list = run_decode(len, decode).await??;
+        Ok(list.items.into_iter().next())
     }
 
     /// Whether the cluster has none of these paths, which are for versions of one custom resource, or

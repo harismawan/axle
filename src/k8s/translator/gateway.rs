@@ -274,6 +274,7 @@ pub(super) struct RouteIdentity<'a> {
     pub(super) meta: &'a RouteKindMeta,
     pub(super) ns: &'a str,
     pub(super) name: &'a str,
+    pub(super) uid: &'a Option<String>,
     pub(super) generation: i64,
     pub(super) existing_parents: Option<&'a [serde_json::Value]>,
     pub(super) over_limit: Option<&'static str>,
@@ -294,6 +295,7 @@ impl<'a> RouteIdentity<'a> {
             meta: kind,
             ns: meta.namespace.as_deref().unwrap_or("default"),
             name: meta.name.as_deref().unwrap_or(""),
+            uid: &meta.uid,
             generation: meta.generation.unwrap_or(1),
             existing_parents: status.map(|s| s.parents.as_slice()),
             over_limit: meta.over_limit,
@@ -342,6 +344,7 @@ pub(super) fn translate_gateway_api<'a>(
                 let enc_name = percent_encode_component(name);
                 acc.status_patches.push(StatusPatch::new(
                     format!("/apis/gateway.networking.k8s.io/v1/gatewayclasses/{enc_name}/status"),
+                    &gc.metadata.uid,
                     &serde_json::json!({
                         "status": {
                             "conditions": [{
@@ -1001,6 +1004,7 @@ fn emit_gateway_status(
         format!(
             "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/gateways/{enc_name}/status"
         ),
+        &gw.metadata.uid,
         &serde_json::json!({
             "status": {
                 "addresses": addresses,
@@ -1359,13 +1363,18 @@ fn report_lost_hosts(
 }
 
 pub(super) fn emit_detached_route_status_cleanup(
-    meta: &RouteKindMeta,
-    route_ns: &str,
-    route_name: &str,
-    existing_parents: Option<&[serde_json::Value]>,
+    route: &RouteIdentity<'_>,
     controller_name: &str,
     status_patches: &mut Vec<StatusPatch>,
 ) {
+    let RouteIdentity {
+        meta,
+        ns: route_ns,
+        name: route_name,
+        uid,
+        existing_parents,
+        ..
+    } = *route;
     if route_name.is_empty() {
         return;
     }
@@ -1390,6 +1399,7 @@ pub(super) fn emit_detached_route_status_cleanup(
             "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
             meta.plural
         ),
+        uid,
         &serde_json::json!({
             "status": {
                 "parents": remaining
@@ -1490,6 +1500,7 @@ fn emit_route_status(
                 "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
                 meta.plural
             ),
+            route.uid,
             &serde_json::json!({
                 "status": {
                     "parents": merged_parents

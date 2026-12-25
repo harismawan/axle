@@ -1836,7 +1836,11 @@ impl Api {
                 continue;
             }
             let mut status = "200 OK";
-            let body = if request.starts_with("GET") {
+            let one = query.strip_prefix("fieldSelector=metadata.name%3D");
+            let body = if let Some(name) = one.filter(|query| !query.contains('&')) {
+                // For the current status, which nobody else writes.
+                format!(r#"{{"items":[{{"metadata":{{"name":"{name}"}}}}]}}"#)
+            } else if request.starts_with("GET") {
                 let lists = self.lists.lock();
                 match lists.get(path) {
                     Some(items) => {

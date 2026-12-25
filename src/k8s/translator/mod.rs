@@ -70,16 +70,26 @@ pub struct KubeSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusPatch {
     pub status_path: String,
+    /// Of the object that this is about, as another one can have the same name later.
+    pub uid: Option<String>,
     /// JSON as text, which takes a fraction of the memory of a [`serde_json::Value`].
     pub body: Box<str>,
 }
 
 impl StatusPatch {
-    fn new(status_path: String, body: &serde_json::Value) -> Self {
+    fn new(status_path: String, uid: &Option<String>, body: &serde_json::Value) -> Self {
         Self {
             status_path,
+            uid: uid.clone(),
             body: body.to_string().into(),
         }
+    }
+
+    /// Empty for a cluster-scoped object.
+    pub(super) fn namespace(&self) -> &str {
+        let path = self.status_path.split_once("/namespaces/");
+        path.and_then(|(_, rest)| rest.split('/').next())
+            .unwrap_or("")
     }
 }
 

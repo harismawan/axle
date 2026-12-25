@@ -161,10 +161,7 @@ fn stage_route<'a>(
     let (parents, charged) = gw_state.candidates(ctx, names, &identity, parent_refs);
     if parents.is_empty() {
         emit_detached_route_status_cleanup(
-            identity.meta,
-            identity.ns,
-            identity.name,
-            identity.existing_parents,
+            &identity,
             &ctx.ctrl.controller_name,
             &mut acc.status_patches,
         );
