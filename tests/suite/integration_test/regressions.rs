@@ -2781,3 +2781,84 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+/// Requests are held in memory until they are answered.
+#[tokio::test]
+async fn headers_and_mirrored_bodies_of_waiting_requests_are_bounded() {
+    let counting = |count: &Arc<AtomicUsize>| {
+        let count = Arc::clone(count);
+        spawn_mock_server(move |req| {
+            let count = Arc::clone(&count);
+            async move {
+                let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+                count.fetch_add(1, Ordering::SeqCst);
+                Response::new(Full::new(Bytes::from_static(b"ok")))
+            }
+        })
+    };
+    let [main, mirrored] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+    let (backend, mirror) = (counting(&main).await, counting(&mirrored).await);
+    let yaml = format!(
+        r#"
+version: 1
+server: {{ listen: "127.0.0.1:0", timeout: "60s" }}
+endpoints:
+  - path: "/"
+    path_type: prefix
+    method: ANY
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends: [{{ hosts: ["{backend}"] }}]
+    mirror: {{ backend: {{ hosts: ["{mirror}"] }} }}
+"#
+    );
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+    let status = async |request: String| {
+        let mut stream = TcpStream::connect(gw_addr).await.unwrap();
+        let _ = stream.write_all(request.as_bytes()).await;
+        let mut answer = [0; 12];
+        stream.read_exact(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer[9..]).to_string()
+    };
+    let with_headers = |kib: usize| {
+        let headers = (0..kib).map(|i| format!("x-{i:03}: {}\r\n", "v".repeat(1015)));
+        let headers: String = headers.collect();
+        format!("GET / HTTP/1.1\r\nhost: a\r\n{headers}\r\n")
+    };
+    assert_eq!(status(with_headers(60)).await, "200");
+    assert_eq!(status(with_headers(130)).await, "431");
+
+    let mirrors = async |expected: usize| {
+        for _ in 0..200 {
+            if mirrored.load(Ordering::SeqCst) == expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("{} instead of {expected}", mirrored.load(Ordering::SeqCst));
+    };
+    let post = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 2000\r\n\r\n".to_string();
+    let post = post + &"b".repeat(2000);
+    mirrors(1).await;
+    assert_eq!(status(post.clone()).await, "200");
+    mirrors(2).await;
+
+    // Uploads that take all of the room, although none of them is complete.
+    let head = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\nb";
+    let mut uploads = Vec::new();
+    for _ in 0..32 {
+        let mut stream = TcpStream::connect(gw_addr).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        uploads.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(status(post.clone()).await, "200");
+    assert_eq!(main.load(Ordering::SeqCst), 3);
+    drop(uploads);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(mirrored.load(Ordering::SeqCst), 2, "one was only answered");
+    assert_eq!(status(post).await, "200");
+    mirrors(3).await;
+    let _ = shutdown.send(());
+}

@@ -8,13 +8,55 @@ use http_body_util::BodyExt;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// What all mirrored requests may have at the same time. Beyond it, requests are only sent to their
+/// backend.
+pub(super) struct MirrorLimits {
+    requests: Arc<Semaphore>,
+    body_kib: Arc<Semaphore>,
+}
+
+impl Default for MirrorLimits {
+    fn default() -> Self {
+        const MAX_REQUESTS: usize = 256;
+        const MAX_BODY_KIB: usize = 32 * 1024;
+        Self {
+            requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            body_kib: Arc::new(Semaphore::new(MAX_BODY_KIB)),
+        }
+    }
+}
+
+impl MirrorLimits {
+    pub(super) fn request(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.requests).try_acquire_owned().ok()
+    }
+
+    /// Room for a body, to be taken before it is read.
+    pub(super) fn body(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).ok()?;
+        Arc::clone(&self.body_kib).try_acquire_many_owned(kib).ok()
+    }
+}
+
+/// A body that gives back its room with the last clone. The backend can need it until it answers.
+pub(super) fn counted_body(body: Bytes, room: OwnedSemaphorePermit) -> Bytes {
+    struct Counted(Bytes, #[allow(dead_code)] OwnedSemaphorePermit);
+    impl AsRef<[u8]> for Counted {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    Bytes::from_owner(Counted(body, room))
+}
 
 /// Fire-and-forget bounded shadow request for traffic mirroring (Gateway API `RequestMirror`).
 /// Errors and responses are discarded; primary request latency and status are never affected.
 pub(super) fn spawn_mirror_request(
     state: &GatewayState,
     mirror: Arc<CompiledMirror>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     req: &UpstreamRequestCtx<'_>,
     req_body: Bytes,
 ) {
@@ -126,4 +168,30 @@ pub(super) fn spawn_mirror_request(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_body_has_its_room_until_the_last_clone_is_gone() {
+        let limits = MirrorLimits::default();
+        let mib = 1024 * 1024;
+        let bodies: Vec<Bytes> = (0..32)
+            .map(|_| counted_body(Bytes::from_static(b"body"), limits.body(mib).unwrap()))
+            .collect();
+        assert!(limits.body(1).is_none());
+        assert!(
+            limits.body(0).is_some(),
+            "without a body there is always room"
+        );
+        let clone = bodies[0].clone();
+        drop(bodies);
+        assert_eq!(clone, "body");
+        assert!(limits.body(31 * mib).is_some());
+        assert!(limits.body(32 * mib).is_none());
+        drop(clone);
+        assert!(limits.body(32 * mib).is_some());
+    }
 }

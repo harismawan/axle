@@ -27,7 +27,7 @@ use self::headers::{
     rate_limit_response, resolve_effective_scheme,
 };
 pub(crate) use self::headers::{error_json, is_grpc_content_type, otel_normalized_method};
-use self::mirror::spawn_mirror_request;
+use self::mirror::{counted_body, spawn_mirror_request};
 pub use self::ops::handle_admin_request;
 #[cfg(feature = "pangolin")]
 pub use self::ops::handle_traefik_api_request;
@@ -2216,8 +2216,9 @@ async fn dispatch_request<'a>(
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
     // Only inspect Content-Type and mirror permits when the endpoint actually configures a mirror.
-    let mut mirror_targets: SmallVec<[(Arc<crate::config::compiled::CompiledMirror>, usize); 2]> =
-        SmallVec::new();
+    let mut mirror_targets: SmallVec<
+        [(Arc<crate::config::compiled::CompiledMirror>, usize, _); 2],
+    > = SmallVec::new();
     let is_unbounded_grpc_stream = (endpoint.mirror.is_some()
         || !endpoint.extra_mirrors.is_empty()
         || !endpoint.fallback_backends.is_empty())
@@ -2227,7 +2228,6 @@ async fn dispatch_request<'a>(
     if (endpoint.mirror.is_some() || !endpoint.extra_mirrors.is_empty())
         && client_upgrade.is_none()
         && !is_unbounded_grpc_stream
-        && state.mirror_semaphore.available_permits() > 0
     {
         for mirror in endpoint.mirror.iter().chain(endpoint.extra_mirrors.iter()) {
             let cap = mirror
@@ -2235,11 +2235,27 @@ async fn dispatch_request<'a>(
                 .map_or(MAX_MIRROR_BODY_BYTES, |s| s.min(MAX_MIRROR_BODY_BYTES));
             let too_large = parsed_content_length.is_some_and(|cl| cl > cap as u64);
             if !too_large && mirror.should_mirror() {
-                mirror_targets.push((Arc::clone(mirror), cap));
+                if let Some(permit) = state.mirror_limits.request() {
+                    mirror_targets.push((Arc::clone(mirror), cap, permit));
+                }
             }
         }
     }
-    let max_selected_mirror_cap = mirror_targets.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    let max_selected_mirror_cap = mirror_targets.iter().map(|(_, c, _)| *c).max().unwrap_or(0);
+    // Before the body is read, so that clients that send slowly count as well.
+    let mut mirror_room = None;
+    if has_incoming_body && !mirror_targets.is_empty() {
+        let length = parsed_content_length.map_or(usize::MAX, |cl| cl as usize);
+        let most = length.min(max_body).min(max_selected_mirror_cap);
+        mirror_room = state.mirror_limits.body(most);
+        if mirror_room.is_none() {
+            mirror_targets.clear();
+        }
+    }
+    let mut count = |body: Bytes| match mirror_room.take() {
+        Some(room) => counted_body(body, room),
+        None => body,
+    };
     let can_buffer_for_failover = !endpoint.fallback_backends.is_empty()
         && client_upgrade.is_none()
         && !is_unbounded_grpc_stream
@@ -2288,7 +2304,7 @@ async fn dispatch_request<'a>(
                     )
                     .await
                     {
-                        Ok(b) => b,
+                        Ok(b) => count(b),
                         Err(resp) => return (resp, matched_ep),
                     };
                     if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
@@ -2305,7 +2321,7 @@ async fn dispatch_request<'a>(
                 Bytes::new()
             } else {
                 match read_incoming_body_bounded(incoming_body, max_body, endpoint_deadline).await {
-                    Ok(b) => b,
+                    Ok(b) => count(b),
                     Err(resp) => return (resp, matched_ep),
                 }
             };
@@ -2345,13 +2361,10 @@ async fn dispatch_request<'a>(
         retry_counter: ctx.retry_counter,
     };
 
-    // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror(s)
+    // 8b. Spawn mirror(s)
     if let Some(m_body) = mirror_body {
-        for (mirror, cap) in mirror_targets {
-            if m_body.len() > cap {
-                continue;
-            }
-            if let Ok(permit) = state.mirror_semaphore.clone().try_acquire_owned() {
+        for (mirror, cap, permit) in mirror_targets {
+            if m_body.len() <= cap {
                 spawn_mirror_request(state, mirror, permit, &up_req, m_body.clone());
             }
         }

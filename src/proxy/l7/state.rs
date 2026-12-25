@@ -47,8 +47,6 @@ impl Drop for SwrLifecycle {
     }
 }
 
-const MAX_INFLIGHT_MIRROR_REQUESTS: usize = 256;
-
 pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
@@ -61,7 +59,7 @@ pub struct GatewayState {
     /// Connections whose handshake asked for a client certificate.
     pub(crate) client_connections: Arc<ClientConnections>,
     pub cluster: Option<Arc<ClusterHandle>>,
-    pub(super) mirror_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(super) mirror_limits: Arc<super::mirror::MirrorLimits>,
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     pub(super) swr_lifecycle: SwrLifecycle,
@@ -287,7 +285,7 @@ impl GatewayState {
             metrics: Arc::clone(&self.metrics),
             client_connections: Arc::clone(&self.client_connections),
             cluster: self.cluster.clone(),
-            mirror_semaphore: Arc::clone(&self.mirror_semaphore),
+            mirror_limits: Arc::clone(&self.mirror_limits),
             pool_fingerprint: self.pool_fingerprint.clone(),
             pool_bg_tasks: Default::default(),
             swr_lifecycle: SwrLifecycle::new(),
@@ -647,7 +645,9 @@ impl GatewayState {
                 .map(|prev| Arc::clone(&prev.client_connections))
                 .unwrap_or_default(),
             cluster,
-            mirror_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_MIRROR_REQUESTS)),
+            mirror_limits: prev
+                .map(|prev| Arc::clone(&prev.mirror_limits))
+                .unwrap_or_default(),
             pool_fingerprint,
             pool_bg_tasks,
             swr_lifecycle: SwrLifecycle::new(),
