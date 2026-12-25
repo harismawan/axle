@@ -165,7 +165,7 @@ pub(super) fn resolve_service_endpoints(
     }
     let resolved = lookup_service_endpoints(ctx, q);
     let bytes = resolved.as_ref().map_or(0, |service| service.bytes);
-    ctx.refund(route_ns, Cost::bytes(expected - bytes));
+    ctx.refund(route_ns, Cost::bytes(expected.saturating_sub(bytes)));
     let (_, key) = refused_key;
     ctx.services.borrow_mut().insert(key, resolved.clone());
     resolved
