@@ -164,7 +164,7 @@ fn address(i: usize, j: usize) -> String {
 }
 
 /// A Secret with a certificate for these names, which is `chain` times in its file.
-fn certificate(names: &[String], chain: usize) -> Value {
+pub(crate) fn certificate(names: &[String], chain: usize) -> Value {
     type Known = Mutex<HashMap<(Vec<String>, usize), Value>>;
     static KNOWN: OnceLock<Known> = OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);
@@ -1500,7 +1500,7 @@ struct Measured {
 }
 
 /// None that the system gives to connections, as there are thousands of them meanwhile.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let start = u64::from(std::process::id()) * 7;
     let mut ports = std::iter::repeat_with(|| {
@@ -1940,19 +1940,24 @@ const MOSTLY_BUFFERS: &str = "Secret.data x IngressSpec.tls";
 /// For 2 MiB of objects, 1 MiB of settings and 312 routes.
 const MAX_KEPT_MIB: f64 = 29.0;
 
-/// Takes about four minutes, besides the build. For the numbers in `deploy/k8s/README.md`:
-/// `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`
+/// Tests with the default limits take gigabytes together, so only one of them runs at a time.
+pub(crate) static FULL_SIZE: Semaphore = Semaphore::const_new(1);
+
+/// Takes about 15 minutes, besides the build. For the numbers in `deploy/k8s/README.md`:
+/// `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`,
+/// best with a memory limit, such as with `systemd-run --user --scope -p MemoryMax=4G`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes, see above"]
 async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest() {
     const MANIFEST_MIB: f64 = 512.0;
+    let _slot = FULL_SIZE.acquire().await.unwrap();
     let idle = measure(DEFAULT, Vec::new(), Traffic::None)
         .await
         .unwrap()
         .peaks[2];
     println!("idle {idle:.0} MiB");
     let traffic = Traffic::WaitingAndScrapes(1000);
-    check_all(DEFAULT, traffic, 4, 1, |m| m.peaks[2] <= MANIFEST_MIB).await;
+    check_all(DEFAULT, traffic, 1, 1, |m| m.peaks[2] <= MANIFEST_MIB).await;
 }
 
 /// Objects as they are usual, of which a large namespace has many.

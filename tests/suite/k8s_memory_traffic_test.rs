@@ -1,8 +1,14 @@
 //! What requests can make `axle kube` occupy, when a user of one namespace has the routes, the backends
 //! and the clients. The namespace has the default limits.
 
-use crate::k8s_memory_test::{annotate, each, service, slice, text_of};
-use crate::k8s_memory_test::{Axle, Kind, Objects, DEFAULT};
+use crate::common::build_insecure_tls_connector;
+use crate::k8s_memory_test::{annotate, certificate, each, free_port, service, slice, text_of};
+use crate::k8s_memory_test::{Axle, Kind, Objects, DEFAULT, FULL_SIZE};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::client::conn::http2;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -92,8 +97,19 @@ async fn run<F: Future<Output = Result<(), String>>>(
     min_routes: usize,
     traffic: impl FnOnce(Arc<Axle>, u16, Waiting) -> F,
 ) -> [f64; 2] {
-    static SLOTS: Semaphore = Semaphore::const_new(2);
-    let _slot = SLOTS.acquire().await.unwrap();
+    run_with(&[], name, len, objects, min_routes, traffic).await
+}
+
+/// The same with more flags for `axle kube`.
+async fn run_with<F: Future<Output = Result<(), String>>>(
+    flags: &[String],
+    name: &str,
+    len: usize,
+    objects: impl FnOnce(u16) -> Objects,
+    min_routes: usize,
+    traffic: impl FnOnce(Arc<Axle>, u16, Waiting) -> F,
+) -> [f64; 2] {
+    let _slot = FULL_SIZE.acquire().await.unwrap();
     let start = Instant::now();
     let mut connections = JoinSet::new();
     let waiting = Waiting::default();
@@ -103,10 +119,12 @@ async fn run<F: Future<Output = Result<(), String>>>(
     objects.push((Kind::Service, text_of(&service("evil", "web"))));
     objects.push((Kind::EndpointSlice, text_of(&addresses)));
     let axle = Axle::start(DEFAULT, objects, |command| {
-        command.arg("--trusted-proxies=127.0.0.1/32");
+        command.arg("--trusted-proxies=127.0.0.1/32").args(flags);
         command.env("TOKIO_WORKER_THREADS", "16");
     });
     let axle = Arc::new(axle.await.unwrap());
+    let loaded = start.elapsed();
+    assert!(loaded < Duration::from_secs(20), "{name}: {loaded:.0?}");
     let routes = axle.routes().await.unwrap();
     assert!(routes >= min_routes, "{name}: only {routes} routes");
     let before = axle.peak().unwrap();
@@ -485,18 +503,42 @@ async fn headers_of_a_request_are_limited() {
     run("limited headers", 1, |_| one_ingress(&[]), 1, traffic).await;
 }
 
+/// Beyond 128 KiB, headers only pass if enough of them arrives at once, so a client may have to try again.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes"]
 async fn large_headers() {
-    let make = |_| {
-        // Close to the most that is accepted.
-        let headers: String = (0..18)
-            .map(|i| format!("a{i}: {}\r\n", "v".repeat(6000)))
-            .collect();
-        format!("GET /wait HTTP/1.1\r\nhost: w.org\r\n{headers}\r\n").into_bytes()
+    const COUNT: usize = 300;
+    let headers = (0..40).map(|i| format!("a{i}: {}\r\n", "v".repeat(6000)));
+    let headers: String = headers.collect();
+    let request = format!("GET /wait HTTP/1.1\r\nhost: w.org\r\n{headers}\r\n");
+    let traffic = |axle: Arc<Axle>, _, waiting: Waiting| async move {
+        let (mut connections, mut refused) = (Vec::new(), 0);
+        while connections.len() < COUNT {
+            if refused > 100 * COUNT {
+                return Err(format!("only {} requests wait", connections.len()));
+            }
+            let Ok(stream) = axle.send(request.as_bytes()).await else {
+                refused += 1;
+                continue;
+            };
+            let arrived = waiting.reach(connections.len() + 1);
+            tokio::select! {
+                arrived = arrived => arrived?,
+                _ = stream.readable() => {
+                    refused += 1;
+                    continue;
+                }
+            }
+            connections.push(stream);
+        }
+        println!("{refused} requests with large headers were refused");
+        Ok(())
     };
-    let each = each_takes("large headers", 1000, 1, one_ingress(&[]), make, false).await;
-    assert!(each <= 500.0, "{each}");
+    let objects = |_| one_ingress(&[]);
+    let [before, peak] = run("large headers", 1, objects, 1, traffic).await;
+    let each = (peak - before) * 1024.0 / COUNT as f64;
+    println!("{each:.0} KiB each  large headers");
+    assert!(each <= 1024.0, "{each}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -543,14 +585,217 @@ async fn refused_lists_of_addresses_take_little_time() {
         (Kind::Ingress, text_of(&ingress)),
     ];
     let objects = slices.chain(own).collect();
-    let start = Instant::now();
-    run(
-        "refused lists",
-        1,
-        |_| objects,
-        1000,
-        |_, _, _| async { Ok(()) },
-    )
-    .await;
-    assert!(start.elapsed() < Duration::from_secs(20));
+    let traffic = |_, _, _| async { Ok(()) };
+    run("refused lists", 1, |_| objects, 1000, traffic).await;
+}
+
+/// Requests of `w.org` go to a Service of its own with this address and protocol.
+fn one_ingress_to(port: u16, protocol: &str) -> Objects {
+    let mut ingress = ingress("w", &["/".into()]);
+    annotate(&mut ingress, "axle.io/backend-protocol", protocol.into());
+    each(&mut ingress, "/spec/rules/0/http/paths", |_, path| {
+        path["backend"]["service"]["name"] = json!("own");
+    });
+    ingress["spec"]["tls"] = json!([{ "hosts": ["w.org"], "secretName": "cert" }]);
+    let mut secret = Kind::Secret.object(0, 1);
+    secret["metadata"]["name"] = json!("cert");
+    secret["data"] = certificate(&["w.org".into()], 1)["data"].take();
+    vec![
+        (Kind::Ingress, text_of(&ingress)),
+        (Kind::Secret, text_of(&secret)),
+        (Kind::Service, text_of(&service("evil", "own"))),
+        (
+            Kind::EndpointSlice,
+            text_of(&slice("evil", "own", &["127.0.0.1".into()], port)),
+        ),
+    ]
+}
+
+/// Accepts connections, and never reads from them.
+async fn deaf_backend(connections: &mut JoinSet<()>) -> (u16, Arc<AtomicUsize>) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let listener = socket.listen(1024).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    connections.spawn(async move {
+        let mut kept = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_zero_linger();
+            count.fetch_add(1, Ordering::AcqRel);
+            kept.push(stream);
+        }
+    });
+    (port, accepted)
+}
+
+/// Until the memory does not grow any more.
+async fn settle(axle: &Axle) -> Result<(), String> {
+    let mut last = 0.0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let peak = axle.peak()?;
+        if peak <= last {
+            return Ok(());
+        }
+        last = peak;
+    }
+}
+
+/// An HTTP/2 connection to `axle` with uploads of 4 MiB, of which nobody reads anything.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn uploads_over_http2() {
+    const CLIENTS: usize = 200;
+    let mut backends = JoinSet::new();
+    let (port, accepted) = deaf_backend(&mut backends).await;
+    let traffic = |axle: Arc<Axle>, _, _| async move {
+        let body = Bytes::from(vec![b'a'; 4 * 1024 * 1024]);
+        let mut clients = JoinSet::new();
+        for _ in 0..CLIENTS {
+            let stream = TcpStream::connect(("127.0.0.1", axle.http_port)).await;
+            let stream = TokioIo::new(stream.map_err(|e| e.to_string())?);
+            let client = http2::handshake(TokioExecutor::new(), stream).await;
+            let (mut requests, connection) = client.map_err(|e| e.to_string())?;
+            clients.spawn(async move {
+                let _ = connection.await;
+            });
+            let body = body.clone();
+            clients.spawn(async move {
+                let request = http::Request::post("http://w.org/").body(Full::new(body));
+                let _ = requests.send_request(request.unwrap()).await;
+            });
+        }
+        settle(&axle).await?;
+        let accepted = accepted.load(Ordering::Acquire);
+        (accepted >= CLIENTS)
+            .then_some(())
+            .ok_or(format!("only {accepted} uploads"))
+    };
+    let objects = |_| one_ingress_to(port, "http");
+    let [before, peak] = run("HTTP/2 uploads", 1, objects, 1, traffic).await;
+    let each = (peak - before) * 1024.0 / CLIENTS as f64;
+    println!("{each:.0} KiB each  HTTP/2 uploads");
+    assert!(each <= 2048.0, "{each}");
+}
+
+/// Large answers of an h2c backend, which the clients do not read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn answers_over_http2() {
+    const CLIENTS: usize = 200;
+    // Few of them share a connection to a backend.
+    let addresses: Vec<String> = (1..=100).map(|i| format!("127.0.0.{i}")).collect();
+    let body = Bytes::from(vec![b'a'; 4 * 1024 * 1024]);
+    let mut backends = JoinSet::new();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let mut port = 0;
+    for address in &addresses {
+        let listener = TcpListener::bind((address.as_str(), port)).await.unwrap();
+        port = listener.local_addr().unwrap().port();
+        let (body, count) = (body.clone(), Arc::clone(&connections));
+        backends.spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::AcqRel);
+                let body = body.clone();
+                let service = service_fn(move |_| {
+                    let answer = http::Response::new(Full::new(body.clone()));
+                    async { Ok::<_, std::convert::Infallible>(answer) }
+                });
+                let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                connections.spawn(async move {
+                    let _ = builder
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+    }
+    let traffic = |axle: Arc<Axle>, _, _| async move {
+        let mut clients = Vec::new();
+        for i in 0..CLIENTS {
+            let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+            let _ = socket.set_recv_buffer_size(4096);
+            let address = ([127, 0, 0, 1], axle.http_port).into();
+            let mut stream = socket.connect(address).await.map_err(|e| e.to_string())?;
+            let sent = stream.write_all(request("w", "/", i).as_bytes()).await;
+            sent.map_err(|e| e.to_string())?;
+            stream.readable().await.map_err(|e| e.to_string())?;
+            clients.push(stream);
+        }
+        settle(&axle).await
+    };
+    let objects = |_| {
+        let mut objects = one_ingress_to(port, "h2c");
+        let own = slice("evil", "own", &addresses, port);
+        objects.last_mut().unwrap().1 = text_of(&own);
+        objects
+    };
+    let [before, peak] = run("HTTP/2 answers", 1, objects, 1, traffic).await;
+    let each = (peak - before) * 1024.0 / CLIENTS as f64;
+    let connections = connections.load(Ordering::Acquire);
+    println!("{each:.0} KiB each  HTTP/2 answers over {connections} connections");
+    assert!(connections >= 50 && each <= 1024.0, "{each}");
+}
+
+/// Eight uploads over each HTTP/3 connection, of which nobody reads anything.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn uploads_over_http3() {
+    const CLIENTS: usize = 40;
+    const UPLOADS: usize = 8;
+    let mut backends = JoinSet::new();
+    let (port, accepted) = deaf_backend(&mut backends).await;
+    let https_port = free_port();
+    let traffic = |axle: Arc<Axle>, _, _| async move {
+        let mut tls = (**build_insecure_tls_connector().config()).clone();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut endpoint = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(tls)));
+        let body = Bytes::from(vec![b'a'; 4 * 1024 * 1024]);
+        let mut clients = JoinSet::new();
+        for _ in 0..CLIENTS {
+            let address = ([127, 0, 0, 1], https_port).into();
+            let connection = endpoint.connect(address, "w.org").unwrap().await;
+            let connection = h3_quinn::Connection::new(connection.map_err(|e| e.to_string())?);
+            let client = h3::client::new(connection)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (mut driver, requests) = client;
+            clients.spawn(async move {
+                std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            });
+            for _ in 0..UPLOADS {
+                let (mut requests, body) = (requests.clone(), body.clone());
+                clients.spawn(async move {
+                    let request = http::Request::post("https://w.org/");
+                    let request = request.header("content-length", body.len());
+                    let stream = requests.send_request(request.body(()).unwrap()).await;
+                    let mut stream = stream.unwrap();
+                    let _ = stream.send_data(body).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        }
+        settle(&axle).await?;
+        // Some do not start before others are read.
+        let accepted = accepted.load(Ordering::Acquire);
+        (accepted >= 2 * CLIENTS)
+            .then_some(())
+            .ok_or(format!("only {accepted} uploads"))
+    };
+    let flags = [
+        "--http3".to_string(),
+        format!("--listen=127.0.0.1:{https_port}"),
+    ];
+    let objects = |_| one_ingress_to(port, "http");
+    let [before, peak] = run_with(&flags, "HTTP/3 uploads", 1, objects, 1, traffic).await;
+    let each = (peak - before) * 1024.0 / CLIENTS as f64;
+    println!("{each:.0} KiB for each connection  HTTP/3 uploads");
+    // The window of the connection, and what is read for each upload.
+    assert!(each <= 7168.0, "{each}");
 }
