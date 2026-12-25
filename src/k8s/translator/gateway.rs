@@ -3,7 +3,7 @@ use super::hosts::{find_covering, ByPattern, RouteHost};
 use super::ingress::SelectedIngresses;
 use super::routes::{
     stage_grpc_routes, stage_http_routes, RouteKindMeta, RouteRuleAccumulator, StagedMatch,
-    StagedRoute,
+    StagedRoute, ROUTE_LIMIT_EXCEEDED,
 };
 use super::*;
 use crate::k8s::types::{GatewayListener, HttpRouteStatus, ObjectMeta};
@@ -483,7 +483,7 @@ fn check_listener(
     };
     if let Err(message) = ctx.charge(&gw_key.namespace, cost) {
         ctx.issue(&object, message);
-        state.reject("RouteLimitExceeded", message);
+        state.reject(ROUTE_LIMIT_EXCEEDED, message);
     }
     state
 }
@@ -862,7 +862,7 @@ impl<'a> GatewayTranslateState<'a> {
                 age: sort_meta_key(&gw.metadata),
                 parent_ref,
                 listeners: Vec::new(),
-                reason: "RouteLimitExceeded",
+                reason: ROUTE_LIMIT_EXCEEDED,
                 lost_hosts: HashSet::new(),
             };
             Some((candidate, gw))
@@ -891,7 +891,7 @@ impl<'a> GatewayTranslateState<'a> {
                 charged = ctx.charge(route.ns, Cost::bytes(bytes));
                 if charged.is_err() {
                     parent.listeners = Vec::new();
-                    parent.reason = "RouteLimitExceeded";
+                    parent.reason = ROUTE_LIMIT_EXCEEDED;
                 }
             }
             parent
@@ -1076,6 +1076,9 @@ fn attach_route<'a>(
             parent_ref_json["port"] = serde_json::json!(port);
         }
         let message = match (accepted, lost.is_empty()) {
+            (false, _) if reason == ROUTE_LIMIT_EXCEEDED => {
+                format!("Route {}", rules.exceeded.unwrap_or_default())
+            }
             (true, true) => identity.meta.accepted_msg.to_string(),
             (true, false) => format!("{}, but {lost}", identity.meta.accepted_msg),
             (false, true) => identity.meta.rejected_msg.to_string(),
@@ -1212,12 +1215,13 @@ fn emit_route_status(
         rule_validation_error,
         all_refs_resolved,
         ref_error_reason,
+        exceeded,
         ..
     } = *rules;
     if let Some(reason) = over_limit {
         ctx.issue(&route.object(), reason);
     }
-    let invalid_message = match over_limit {
+    let invalid_message = match over_limit.or(exceeded) {
         Some(reason) => format!("Route {reason}"),
         None => meta.invalid_rules_msg.to_string(),
     };

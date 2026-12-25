@@ -124,7 +124,8 @@ pub(super) fn select_ingresses<'a>(
             continue;
         }
         // Counted for the whole Ingress, so that it is used completely or not at all.
-        let charged = ctx.charge(ns, ingress_cost(ctx, ingress, spec, ns));
+        let cost = ingress_cost(ctx, ingress, spec, ns);
+        let charged = cost.and_then(|cost| ctx.charge(ns, cost));
         let is_over_limit = charged.is_err();
         if let Err(limit) = charged {
             ctx.issue(&object, limit);
@@ -167,7 +168,12 @@ pub(super) fn select_ingresses<'a>(
 }
 
 /// What an Ingress costs in [`TranslatorCtx::charge`].
-fn ingress_cost(ctx: &TranslatorCtx<'_>, ingress: &Ingress, spec: &IngressSpec, ns: &str) -> Cost {
+fn ingress_cost(
+    ctx: &TranslatorCtx<'_>,
+    ingress: &Ingress,
+    spec: &IngressSpec,
+    ns: &str,
+) -> Result<Cost, &'static str> {
     let annotations = &ingress.metadata.annotations;
     let prefix = |key: &str| annotations.get(key).map_or(0, |prefix| text_bytes(prefix));
     let for_each_path = prefix("axle.io/strip-prefix") + prefix("axle.io/add-prefix");
@@ -197,11 +203,12 @@ fn ingress_cost(ctx: &TranslatorCtx<'_>, ingress: &Ingress, spec: &IngressSpec, 
     };
     let names: usize = spec.tls.iter().map(cert_names).sum();
     let shared = ingress_shared_settings(annotations);
-    cost + Cost {
+    let shared = settings_cost(shared.map_or(0, |shared| shared_bytes(&shared)))?;
+    let names = Cost {
         routes: names.div_ceil(ROUTE_NAMES),
-        bytes: shared.map_or(0, |shared| shared_bytes(&shared)),
-        pairs: 0,
-    }
+        ..Cost::default()
+    };
+    Ok(cost + shared + names)
 }
 
 fn ingress_shared_settings(annotations: &BTreeMap<String, String>) -> Option<SharedSettings> {

@@ -113,6 +113,10 @@ pub(super) struct TranslatorCtx<'a> {
     pub(super) slices_by_svc: HashMap<(String, String), Vec<&'a EndpointSlice>>,
     /// Resolved Service ports, so that all routes to one share its address list.
     services: RefCell<HashMap<endpoints::ServiceKey, endpoints::ServiceResult>>,
+    /// What the addresses of a Service take for one of its ports.
+    address_bytes: RefCell<HashMap<(String, String), usize>>,
+    /// Lists that a namespace had no room for, with the limit, as many routes can ask for each of them.
+    refused_services: RefCell<HashMap<(String, endpoints::ServiceKey), &'static str>>,
     /// Counted so far, by namespace.
     used: RefCell<HashMap<String, Cost>>,
     /// Hosts kept of Ingresses beyond the limit, by namespace.
@@ -180,6 +184,17 @@ impl TranslatorCtx<'_> {
 /// forms than in the objects, and for a while twice while the configuration is replaced.
 const SETTINGS_SHARE: usize = 2;
 
+/// What the settings of one Ingress, rule or match may take. Each request that waits can keep those of
+/// another version.
+const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+
+fn settings_cost(bytes: usize) -> Result<Cost, &'static str> {
+    match bytes <= MAX_SETTINGS_BYTES {
+        true => Ok(Cost::bytes(bytes)),
+        false => Err("has settings of more than 64 KiB for one Ingress, rule or match"),
+    }
+}
+
 /// Pairs of hostnames and listeners for each route of `--max-namespace-routes`, which only cost time. A
 /// route for a Gateway with 64 listeners has a few hundred.
 const ROUTE_PAIRS: usize = 1000;
@@ -242,39 +257,137 @@ pub(super) fn address_bytes(hosts: &HostList) -> usize {
 
 /// The table that spreads requests over weighted addresses has a place for each unit of weight, up to a
 /// limit.
-pub(super) fn schedule_bytes(hosts: &HostList) -> usize {
+pub(super) fn schedule_bytes(addresses: usize, total_weight: usize) -> usize {
     const MAX_PLACES: usize = 4096;
-    let weights = hosts.iter().map(|host| host.weight() as usize);
-    2 * weights.fold(0, usize::saturating_add).min(MAX_PLACES) + 8 * hosts.len()
+    2 * total_weight.min(MAX_PLACES) + 8 * addresses
 }
 
-/// What the settings of an endpoint take, without those that it shares.
+/// What the settings of an endpoint take, without those that it shares. A new field does not compile
+/// until it is listed here.
 pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
-    let backend = |b: &BackendConfig| {
-        let BackendConfig {
-            url_pattern,
-            strip_prefix,
-            add_prefix,
-            host_header,
-            replace_prefix,
-            ..
-        } = b;
-        optional_bytes([url_pattern, strip_prefix, add_prefix, host_header])
-            + replace_prefix
-                .iter()
-                .map(|(a, b)| pair_bytes((a, b)))
-                .sum::<usize>()
-    };
-    let headers = ep.match_headers.iter().map(|m| (&m.name, &m.value));
-    let params = ep.match_query_params.iter().map(|m| (&m.name, &m.value));
-    let redirect = ep.redirect.iter();
-    text_bytes(&ep.path)
+    let EndpointConfig {
+        path,
+        match_headers,
+        match_query_params,
+        backends,
+        mirror,
+        redirect,
+        // Without memory of their own, or the same few bytes for each endpoint.
+        path_type: _,
+        listener_protocol: _,
+        method: _,
+        timeout: _,
+        max_body_bytes: _,
+        access_log: _,
+        output_encoding: _,
+        input_headers: _,
+        input_query_strings: _,
+        rate_limit: _,
+        rate_limit_group: _,
+        static_status: _,
+        // Counted for all endpoints that share them, and with the hostnames of the route.
+        shared: _,
+        hosts: _,
+        // Not used for routes of Kubernetes.
+        compression: _,
+        cors: _,
+        request_headers: _,
+        add_request_headers: _,
+        remove_request_headers: _,
+        response_headers: _,
+        set_response_headers: _,
+        remove_response_headers: _,
+        cache_ttl: _,
+        cache_max_bytes: _,
+        cache_stale_while_revalidate: _,
+        auth: _,
+        authorization: _,
+        static_files: _,
+        extra_mirrors: _,
+        fallback_backends: _,
+        precompiled: _,
+    } = ep;
+    let headers = match_headers.iter().map(|m| (&m.name, &m.value));
+    let params = match_query_params.iter().map(|m| (&m.name, &m.value));
+    let mirror = mirror.iter().map(|m| {
+        let MirrorConfig {
+            backend,
+            percentage: _,
+            max_body_size: _,
+        } = m;
+        backend
+    });
+    let redirect = redirect.iter().map(redirect_bytes);
+    text_bytes(path)
         + headers.chain(params).map(pair_bytes).sum::<usize>()
-        + ep.backends.iter().map(backend).sum::<usize>()
-        + ep.mirror.iter().map(|m| backend(&m.backend)).sum::<usize>()
-        + redirect
-            .map(|r| optional_bytes([&r.scheme, &r.hostname, &r.path, &r.replace_prefix]))
+        + backends
+            .iter()
+            .chain(mirror)
+            .map(backend_bytes)
             .sum::<usize>()
+        + redirect.sum::<usize>()
+}
+
+fn redirect_bytes(redirect: &RedirectConfig) -> usize {
+    let RedirectConfig {
+        status_code: _,
+        scheme,
+        hostname,
+        port: _,
+        path,
+        replace_prefix,
+    } = redirect;
+    optional_bytes([scheme, hostname, path, replace_prefix])
+}
+
+/// Without its hosts, which routes share.
+fn backend_bytes(backend: &BackendConfig) -> usize {
+    let BackendConfig {
+        url_pattern,
+        strip_prefix,
+        add_prefix,
+        replace_prefix,
+        host_header,
+        hosts: _,
+        // Without memory of their own.
+        lb_strategy: _,
+        keeps_little: _,
+        timeout: _,
+        is_collection: _,
+        on_error: _,
+        retries: _,
+        retry_backoff: _,
+        retry_non_idempotent: _,
+        http2_only: _,
+        http1_only: _,
+        connect_timeout: _,
+        pool_max_idle_per_host: _,
+        pool_idle_timeout: _,
+        http2_keep_alive_interval: _,
+        http2_keep_alive_timeout: _,
+        preserve_host: _,
+        // Not used for routes of Kubernetes.
+        discovery: _,
+        method: _,
+        group: _,
+        target: _,
+        allow: _,
+        deny: _,
+        mapping: _,
+        extra_headers: _,
+        remove_request_headers: _,
+        fallback: _,
+        retry_on_status: _,
+        retry_budget: _,
+        circuit_breaker: _,
+        tls: _,
+        health_check: _,
+        outlier_detection: _,
+    } = backend;
+    let replaced = replace_prefix
+        .iter()
+        .map(|(from, to)| pair_bytes((from, to)));
+    optional_bytes([url_pattern, strip_prefix, add_prefix, host_header]) + replaced.sum::<usize>()
 }
 
 /// What settings take that several endpoints share.
@@ -348,6 +461,8 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         ctrl,
         slices_by_svc,
         services: RefCell::default(),
+        address_bytes: RefCell::default(),
+        refused_services: RefCell::default(),
         used: RefCell::default(),
         refused_hosts: RefCell::default(),
         issues: RefCell::default(),

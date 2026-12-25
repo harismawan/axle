@@ -25,7 +25,20 @@ pub(super) type ServiceResult = Result<ResolvedServiceEndpoints, BackendResolveE
 #[derive(Clone)]
 pub(super) struct ResolvedServiceEndpoints {
     pub(super) hosts: HostList,
+    /// What the list takes.
+    pub(super) bytes: usize,
     pub(super) http2_only: bool,
+}
+
+impl ResolvedServiceEndpoints {
+    fn new(urls: Vec<String>, http2_only: bool) -> Self {
+        let hosts: HostList = urls.into_iter().map(HostEntry::Url).collect();
+        Self {
+            bytes: address_bytes(&hosts),
+            hosts,
+            http2_only,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -140,13 +153,46 @@ pub(super) fn resolve_service_endpoints(
     if let Some(known) = ctx.services.borrow().get(&key) {
         return known.clone();
     }
-    let resolved = lookup_service_endpoints(ctx, q);
-    if let Ok(service) = &resolved {
-        ctx.charge(route_ns, Cost::bytes(address_bytes(&service.hosts)))
-            .map_err(BackendResolveErr::OverLimit)?;
+    let refused_key = (route_ns.to_string(), key);
+    if let Some(limit) = ctx.refused_services.borrow().get(&refused_key) {
+        return Err(BackendResolveErr::OverLimit(limit));
     }
+    // Before the list is built, as a Service can have many addresses for each of a thousand ports.
+    let expected = expected_address_bytes(ctx, q);
+    if let Err(limit) = ctx.charge(route_ns, Cost::bytes(expected)) {
+        ctx.refused_services.borrow_mut().insert(refused_key, limit);
+        return Err(BackendResolveErr::OverLimit(limit));
+    }
+    let resolved = lookup_service_endpoints(ctx, q);
+    let bytes = resolved.as_ref().map_or(0, |service| service.bytes);
+    ctx.refund(route_ns, Cost::bytes(expected - bytes));
+    let (_, key) = refused_key;
     ctx.services.borrow_mut().insert(key, resolved.clone());
     resolved
+}
+
+/// The most that the list for one port of a Service can take.
+fn expected_address_bytes(ctx: &TranslatorCtx<'_>, q: &ServiceEndpointQuery<'_>) -> usize {
+    /// Of an address with the longest scheme and port.
+    const URL: &str = "https://[]:65535";
+    let service = (q.ns.to_string(), q.svc_name.to_string());
+    if let Some(known) = ctx.address_bytes.borrow().get(&service) {
+        return *known;
+    }
+    let slices = ctx.slices_by_svc.get(&service).into_iter().flatten();
+    let addresses = slices.flat_map(|slice| &slice.endpoints);
+    let addresses = addresses.flat_map(|endpoint| &endpoint.addresses);
+    /// IPv6 addresses can be shorter here than in the URL.
+    const LONGEST: usize = "ffff:".len() * 8;
+    let bytes = |address: &String| match address.contains(':') {
+        true => 2 * (text_bytes(URL) + LONGEST),
+        false => 2 * (text_bytes(URL) + address.len()),
+    };
+    // At least that of the Service itself.
+    let cluster_ip = 2 * (text_bytes(URL) + LONGEST);
+    let expected = addresses.map(bytes).sum::<usize>().max(cluster_ip);
+    ctx.address_bytes.borrow_mut().insert(service, expected);
+    expected
 }
 
 fn lookup_service_endpoints(
@@ -273,10 +319,7 @@ fn lookup_service_endpoints(
     urls.dedup();
 
     if !urls.is_empty() {
-        return Ok(ResolvedServiceEndpoints {
-            hosts: urls.into_iter().map(HostEntry::Url).collect(),
-            http2_only,
-        });
+        return Ok(ResolvedServiceEndpoints::new(urls, http2_only));
     }
 
     // If EndpointSlices exist for this Service and have 0 ready pods, return 503 (never route to dead VIP)
@@ -300,10 +343,7 @@ fn lookup_service_endpoints(
                     IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{}", svc_port.port),
                 };
                 urls.push(url);
-                return Ok(ResolvedServiceEndpoints {
-                    hosts: urls.into_iter().map(HostEntry::Url).collect(),
-                    http2_only,
-                });
+                return Ok(ResolvedServiceEndpoints::new(urls, http2_only));
             }
         }
     }

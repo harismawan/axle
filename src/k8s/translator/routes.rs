@@ -53,7 +53,7 @@ pub(super) struct RouteRuleAccumulator {
 }
 
 /// Status reason of a route that the limits of its namespace leave no room for.
-const ROUTE_LIMIT_EXCEEDED: &str = "RouteLimitExceeded";
+pub(super) const ROUTE_LIMIT_EXCEEDED: &str = "RouteLimitExceeded";
 
 impl RouteRuleAccumulator {
     fn new(hosts: Cost) -> Self {
@@ -73,9 +73,15 @@ impl RouteRuleAccumulator {
         self.exceeded = Some(limit);
     }
 
-    fn charge(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, cost: Cost) -> bool {
-        match ctx.charge(route_ns, cost) {
-            Ok(()) => self.charged = self.charged + cost,
+    /// Returns false if there is no room, or if the cost is beyond a limit of its own.
+    fn charge(
+        &mut self,
+        ctx: &TranslatorCtx<'_>,
+        route_ns: &str,
+        cost: Result<Cost, &'static str>,
+    ) -> bool {
+        match cost.and_then(|cost| ctx.charge(route_ns, cost).map(|()| cost)) {
+            Ok(cost) => self.charged = self.charged + cost,
             Err(limit) => self.exceed(limit),
         }
         self.exceeded.is_none()
@@ -83,7 +89,9 @@ impl RouteRuleAccumulator {
 
     /// Returns false if the namespace has no room, in which case the route is rejected.
     fn stage(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, ep: EndpointConfig) -> bool {
-        let fits = self.charge(ctx, route_ns, Cost::bytes(endpoint_bytes(&ep)) + self.hosts);
+        let hosts = self.hosts;
+        let cost = settings_cost(endpoint_bytes(&ep)).map(|cost| cost + hosts);
+        let fits = self.charge(ctx, route_ns, cost);
         if fits {
             self.staged_endpoints.push(ep);
         }
@@ -102,7 +110,7 @@ impl RouteRuleAccumulator {
         if bytes == 0 {
             return Some(None);
         }
-        let fits = self.charge(ctx, route_ns, Cost::bytes(bytes));
+        let fits = self.charge(ctx, route_ns, settings_cost(bytes));
         fits.then(|| Some(Arc::new(shared)))
     }
 }
@@ -168,7 +176,7 @@ fn stage_route<'a>(
     } else if !hosts.is_empty() {
         stage_rules(&mut rules);
         if rules.staged_endpoints.is_empty() && rules.rule_validation_error.is_none() {
-            rules.charge(ctx, identity.ns, host_cost);
+            rules.charge(ctx, identity.ns, Ok(host_cost));
         }
     }
     if rules.rule_validation_error.is_some() {
@@ -280,6 +288,10 @@ pub(super) fn stage_http_routes<'a>(
                             rule_acc,
                         )
                     else {
+                        // Nothing else of a route is used that is beyond a limit.
+                        if rule_acc.exceeded.is_some() {
+                            return;
+                        }
                         continue;
                     };
 
@@ -482,6 +494,10 @@ pub(super) fn stage_grpc_routes<'a>(
                             rule_acc,
                         )
                     else {
+                        // Nothing else of a route is used that is beyond a limit.
+                        if rule_acc.exceeded.is_some() {
+                            return;
+                        }
                         continue;
                     };
 
@@ -598,7 +614,7 @@ fn resolve_rule_backends_and_mirror(
     let (resolved_backend, static_status) = if spec.parsed_filters.redirect.is_some() {
         (None, None)
     } else {
-        match resolve_route_backend(ctx, spec) {
+        match resolve_route_backend(ctx, spec, rule_acc) {
             Ok((b, warn_reason)) => {
                 if let Some(r) = warn_reason {
                     super::gateway::record_ref_error(
@@ -647,7 +663,7 @@ fn resolve_rule_backends_and_mirror(
             }
             Err(BackendResolveErr::OverLimit(limit)) => {
                 rule_acc.exceed(limit);
-                None
+                return None;
             }
             Err(BackendResolveErr::StatusReason(reason)) => {
                 super::gateway::record_ref_error(
@@ -858,12 +874,13 @@ fn resolve_mirror_filter(
 fn resolve_route_backend(
     ctx: &TranslatorCtx<'_>,
     spec: &RuleBackendSpec<'_>,
+    rule_acc: &mut RouteRuleAccumulator,
 ) -> Result<(BackendConfig, Option<&'static str>), BackendResolveErr> {
     if spec.backend_refs.is_empty() {
         return Err(BackendResolveErr::StatusReason("BackendNotFound"));
     }
 
-    let mut per_svc: Vec<(HostList, u32, bool)> = Vec::new();
+    let mut per_svc: Vec<(ResolvedServiceEndpoints, u32)> = Vec::new();
     let mut ref_err: Option<&'static str> = None;
     let mut saw_no_ready = false;
     let mut saw_zero_weight_valid = false;
@@ -889,11 +906,7 @@ fn resolve_route_backend(
         ) {
             Ok(resolved) => {
                 if weight > 0 {
-                    per_svc.push((
-                        resolved.hosts,
-                        weight,
-                        spec.force_grpc || resolved.http2_only,
-                    ));
+                    per_svc.push((resolved, weight));
                 } else {
                     saw_zero_weight_valid = true;
                 }
@@ -930,20 +943,31 @@ fn resolve_route_backend(
         return Err(BackendResolveErr::StatusReason("BackendNotFound"));
     }
 
-    let all_http2 = per_svc.iter().all(|(_, _, h2)| *h2);
-    let any_http2 = per_svc.iter().any(|(_, _, h2)| *h2);
+    let is_http2 =
+        |(service, _): &(ResolvedServiceEndpoints, u32)| spec.force_grpc || service.http2_only;
+    let all_http2 = per_svc.iter().all(is_http2);
+    let any_http2 = per_svc.iter().any(is_http2);
     if any_http2 && !all_http2 {
         return Err(BackendResolveErr::MixedProtocols);
     }
 
     let hosts = match per_svc.as_slice() {
-        [(hosts, _, _)] => hosts.clone(),
+        [(service, _)] => service.hosts.clone(),
         _ => {
-            let hosts = weighted_hosts(&per_svc);
-            let cost = Cost::bytes(address_bytes(&hosts) + schedule_bytes(&hosts));
-            ctx.charge(spec.route_ns, cost)
-                .map_err(BackendResolveErr::OverLimit)?;
-            hosts
+            let weighted = weights(&per_svc);
+            let of_all = |f: fn(&ResolvedServiceEndpoints, u32) -> usize| -> usize {
+                let services = weighted.iter().map(|(service, weight)| f(service, *weight));
+                services.sum()
+            };
+            let addresses = of_all(|service, _| service.hosts.len());
+            let total_weight = of_all(|service, weight| service.hosts.len() * weight as usize);
+            let bytes = of_all(|service, _| service.bytes);
+            let cost = Cost::bytes(bytes + schedule_bytes(addresses, total_weight));
+            if !rule_acc.charge(ctx, spec.route_ns, Ok(cost)) {
+                let limit = rule_acc.exceeded.unwrap_or_default();
+                return Err(BackendResolveErr::OverLimit(limit));
+            }
+            weighted_hosts(&weighted)
         }
     };
 
@@ -966,24 +990,30 @@ fn resolve_route_backend(
     ))
 }
 
-/// Spread the weight of each Service over its pods.
-fn weighted_hosts(per_svc: &[(HostList, u32, bool)]) -> HostList {
-    let mut pod_lcm: u64 = 1;
-    for (hosts, _, _) in per_svc {
-        pod_lcm = lcm_capped(pod_lcm, (hosts.len() as u64).max(1), 1024);
-    }
-    let mut out: Vec<HostEntry> = Vec::new();
-    for (hosts, svc_weight, _) in per_svc {
-        let count = (hosts.len() as u64).max(1);
-        let weight =
-            ((u64::from(*svc_weight).saturating_mul(pod_lcm)) / count).clamp(1, 10_000) as u32;
-        out.extend(hosts.iter().map(|host| match weight {
+/// The weight for each address, so that the weight of a Service is spread over them.
+fn weights<'a>(
+    services: &'a [(ResolvedServiceEndpoints, u32)],
+) -> Vec<(&'a ResolvedServiceEndpoints, u32)> {
+    let count = |service: &ResolvedServiceEndpoints| (service.hosts.len() as u64).max(1);
+    let lcm = services
+        .iter()
+        .fold(1, |lcm, (service, _)| lcm_capped(lcm, count(service), 1024));
+    let weight = |(service, weight): &'a (ResolvedServiceEndpoints, u32)| {
+        let of_each = u64::from(*weight).saturating_mul(lcm) / count(service);
+        (service, of_each.clamp(1, 10_000) as u32)
+    };
+    services.iter().map(weight).collect()
+}
+
+fn weighted_hosts(services: &[(&ResolvedServiceEndpoints, u32)]) -> HostList {
+    let hosts = services.iter().flat_map(|(service, weight)| {
+        service.hosts.iter().map(|host| match *weight {
             1 => host.clone(),
-            _ => HostEntry::Weighted {
+            weight => HostEntry::Weighted {
                 url: host.url().to_string(),
                 weight,
             },
-        }));
-    }
-    out.into()
+        })
+    });
+    hosts.collect()
 }

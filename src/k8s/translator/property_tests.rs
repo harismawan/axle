@@ -797,6 +797,13 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
                 r["namespace"] == gateway_ns && r["sectionName"] == json!(parent.section_name)
             });
             let (accepted, reason) = find_condition(&status.unwrap()["conditions"], "Accepted");
+            if reason == "RouteLimitExceeded" {
+                let conditions = status.unwrap()["conditions"].as_array().unwrap();
+                let accepted = conditions.iter().find(|c| c["type"] == "Accepted");
+                let message = accepted.unwrap()["message"].as_str().unwrap();
+                let is_named = message.starts_with("Route ") && message.contains(" its namespace");
+                assert!(is_named, "{context}: {object} {message}");
+            }
             // One that a limit refuses says so, and nothing about single hostnames.
             let is_refused = out.has_issue(&object, "of its namespace");
             if is_refused || ["UnsupportedValue", "RouteLimitExceeded"].contains(&reason.as_str()) {

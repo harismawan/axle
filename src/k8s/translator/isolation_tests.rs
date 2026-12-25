@@ -251,6 +251,13 @@ impl Outcome<'_> {
         find_condition(&status["parents"][0]["conditions"], "Accepted")
     }
 
+    fn route_message(&self, ns: &str, name: &str) -> &str {
+        let status = self.status(&format!("{ns}/httproutes/{name}"));
+        let conditions = status["parents"][0]["conditions"].as_array().unwrap();
+        let accepted = conditions.iter().find(|c| c["type"] == "Accepted");
+        accepted.unwrap()["message"].as_str().unwrap()
+    }
+
     /// The Secret whose certificate a TLS client gets for `host`.
     fn cert(&self, host: &str) -> Option<String> {
         self.certificates()(host)
@@ -2293,6 +2300,104 @@ fn settings_are_shared_and_count_against_a_limit() {
             false => ("False".into(), "RouteLimitExceeded".into()),
         };
         assert_eq!(out.route_accepted("a", "r"), expected);
+    }
+}
+
+/// An HTTPRoute `ns/name` for a Gateway `a/gw` with these rules.
+fn route_with_rules(
+    ns: &str,
+    name: &str,
+    second: u32,
+    rules: Value,
+) -> (ResourceKey, Arc<HttpRoute>) {
+    object(json!({
+        "metadata": { "name": name, "namespace": ns, "creationTimestamp": time(second) },
+        "spec": {
+            "parentRefs": [parent("a")],
+            "hostnames": [format!("{name}.example.com")],
+            "rules": rules
+        }
+    }))
+}
+
+#[test]
+fn a_refused_route_names_the_limit_and_returns_what_it_was_charged() {
+    let gateway = json!([listener("web", "HTTP", "", "Same")]);
+    let mut cluster = Cluster::new().services(&["a"]).gateway("a", 1, gateway);
+    for name in ["one", "two"] {
+        let addresses = (1..=40).map(|i| format!("10.2.0.{i}"));
+        let addresses = addresses.map(|a| json!({ "addresses": [a] }));
+        let (key, service) = object(json!({
+            "metadata": { "name": name, "namespace": "a" }, "spec": { "ports": [{ "port": 80 }] }
+        }));
+        cluster.snap.services.insert(key, service);
+        let (key, slice) = object(json!({
+            "metadata": { "name": name, "namespace": "a",
+                "labels": { "kubernetes.io/service-name": name } },
+            "endpoints": addresses.collect::<Vec<_>>(),
+            "ports": [{ "port": 80 }]
+        }));
+        cluster.snap.endpoint_slices.insert(key, slice);
+    }
+    let both = json!([
+        { "name": "one", "port": 80, "weight": 1 }, { "name": "two", "port": 80, "weight": 3 }
+    ]);
+    let header = |len: usize| {
+        let add = json!([{ "name": "x", "value": "v".repeat(len) }]);
+        json!([{ "type": "RequestHeaderModifier", "requestHeaderModifier": { "add": add } }])
+    };
+    // The addresses of both Services take 10 KB, and as much again in the list for a rule with both.
+    let large = json!([
+        { "backendRefs": both }, { "backendRefs": both }, { "backendRefs": both, "filters": header(60_000) }
+    ]);
+    let small = json!([{ "backendRefs": both }]);
+    let too_large = json!([{ "backendRefs": both, "filters": header(66_000) }]);
+    for (name, second, rules) in [
+        ("large", 1, large),
+        ("too-large", 2, too_large),
+        ("small", 3, small),
+    ] {
+        let (key, route) = route_with_rules("a", name, second, rules);
+        cluster.snap.http_routes.insert(key, route);
+    }
+    cluster.ctrl.max_namespace_bytes = 24 * 1024 * SETTINGS_SHARE;
+    let out = cluster.translate();
+    let refused = |name: &str, limit: &str| {
+        let refused = ("False".to_string(), "RouteLimitExceeded".to_string());
+        assert_eq!(out.route_accepted("a", name), refused);
+        assert_eq!(out.route_message("a", name), format!("Route {limit}"));
+    };
+    refused(
+        "large",
+        "has settings that do not fit into --max-namespace-bytes of its namespace",
+    );
+    refused(
+        "too-large",
+        "has settings of more than 64 KiB for one Ingress, rule or match",
+    );
+    assert_eq!(out.route_accepted("a", "small"), accepted());
+}
+
+#[test]
+fn an_ingress_with_too_many_settings_is_refused_as_a_whole() {
+    let origins = |count: usize| {
+        let origins: Vec<String> = (0..count).map(|i| format!("https://{i}.org")).collect();
+        origins.join(",")
+    };
+    for (count, fits) in [(500, true), (700, false)] {
+        let mut cluster = Cluster::new().services(&["a"]).ingress(
+            "a",
+            "i",
+            json!({ "rules": rules(&[("i.example.com", "/")]) }),
+        );
+        let key = ResourceKey::new("a", "i");
+        let ingress = Arc::make_mut(cluster.snap.ingresses.get_mut(&key).unwrap());
+        let annotations = &mut ingress.metadata.annotations;
+        annotations.insert("axle.io/cors-allow-origins".into(), origins(count));
+        let out = cluster.translate();
+        let expected = if fits { "a" } else { "404" };
+        assert_eq!(out.target("http", "i.example.com", "/"), expected);
+        assert_eq!(out.has_issue("Ingress a/i", "more than 64 KiB"), !fits);
     }
 }
 
