@@ -20,6 +20,8 @@ mod integration_test;
 mod k8s_controller_test;
 #[cfg(all(feature = "k8s", target_os = "linux"))]
 mod k8s_memory_test;
+#[cfg(all(feature = "k8s", target_os = "linux"))]
+mod k8s_memory_traffic_test;
 #[cfg(feature = "pangolin")]
 mod pangolin_test;
 

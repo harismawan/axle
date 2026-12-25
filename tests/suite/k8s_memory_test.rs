@@ -5,7 +5,7 @@
 //! Estimates were wrong too often: what is short in an object can be repeated for each path, address or
 //! listener.
 
-use axle::k8s::limits::{DEFAULT_NAMESPACE_BYTES, DEFAULT_NAMESPACE_ROUTES};
+use axle::k8s::limits::{DEFAULT_NAMESPACE_BYTES, DEFAULT_NAMESPACE_ROUTES, MAX_OBJECT_ENTRIES};
 use axle::k8s::retained::OBJECT_FIELDS;
 use axle::k8s::types::USED_ANNOTATIONS;
 use base64::Engine as _;
@@ -25,13 +25,13 @@ const GATEWAY_API: &str = "/apis/gateway.networking.k8s.io/v1";
 const INGRESS_API: &str = "/apis/networking.k8s.io/v1";
 
 #[derive(Clone, Copy)]
-struct Limits {
+pub(crate) struct Limits {
     bytes: usize,
     routes: usize,
 }
 
 /// Those of `axle kube` without flags.
-const DEFAULT: Limits = Limits {
+pub(crate) const DEFAULT: Limits = Limits {
     bytes: DEFAULT_NAMESPACE_BYTES,
     routes: DEFAULT_NAMESPACE_ROUTES,
 };
@@ -51,7 +51,7 @@ impl Limits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+pub(crate) enum Kind {
     Ingress,
     HttpRoute,
     GrpcRoute,
@@ -77,7 +77,7 @@ impl Kind {
     }
 
     /// An object that is used, with `entries` of what it can have most of.
-    fn object(self, i: usize, entries: usize) -> Value {
+    pub(crate) fn object(self, i: usize, entries: usize) -> Value {
         let mut object = match self {
             Kind::Ingress => {
                 let paths = (0..entries).map(|j| {
@@ -183,10 +183,33 @@ fn certificate(names: &[String], chain: usize) -> Value {
     secret
 }
 
-/// As text, because a `Value` takes many times as much memory.
-type Objects = Vec<(Kind, Arc<str>)>;
+/// A Secret with a private key of the largest size that is accepted.
+fn large_key() -> &'static Value {
+    static KNOWN: OnceLock<Value> = OnceLock::new();
+    KNOWN.get_or_init(|| {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let key: Pkcs8V1Der<'_> = KeyPair::generate(KeySize::Rsa8192)
+            .unwrap()
+            .as_der()
+            .unwrap();
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            encode(key.as_ref())
+        );
+        let rsa = &rcgen::PKCS_RSA_SHA256;
+        let key = rcgen::KeyPair::from_pem_and_sign_algo(&pem, rsa).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["a.org".into()]).unwrap();
+        let cert = cert.self_signed(&key).unwrap();
+        json!({ "tls.crt": encode(cert.pem().as_bytes()), "tls.key": encode(pem.as_bytes()) })
+    })
+}
 
-fn text_of(object: &Value) -> Arc<str> {
+/// As text, because a `Value` takes many times as much memory.
+pub(crate) type Objects = Vec<(Kind, Arc<str>)>;
+
+pub(crate) fn text_of(object: &Value) -> Arc<str> {
     object.to_string().into()
 }
 
@@ -208,6 +231,17 @@ struct Case {
     fields: Vec<&'static str>,
     name: String,
     make: Make,
+    /// Its objects are served as routes. Otherwise it is enough that they are in memory.
+    is_served: bool,
+}
+
+/// Entries of all lists in an object.
+fn list_entries(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items.len() + items.iter().map(list_entries).sum::<usize>(),
+        Value::Object(fields) => fields.values().map(list_entries).sum(),
+        _ => 0,
+    }
 }
 
 #[derive(Default)]
@@ -223,6 +257,14 @@ impl Cases {
         self.fixed.extend(fields);
     }
 
+    /// Fields of routes that keep them from being served.
+    fn not_served(&mut self, _reason: &str, fields: &[&str]) {
+        let cases = self.cases.iter_mut();
+        for case in cases.filter(|case| case.fields.iter().any(|field| fields.contains(field))) {
+            case.is_served = false;
+        }
+    }
+
     /// Fill one field with each of the sizes, in many objects with one entry and few with many.
     fn field(
         &mut self,
@@ -235,17 +277,22 @@ impl Cases {
             for is_deep in [false, true] {
                 let shape = if is_deep { "deep" } else { "wide" };
                 let make = move |limits: Limits| {
-                    let entries = if is_deep { limits.per_object() } else { 1 };
-                    fill(limits, kind, |i| {
+                    let object = |i: usize, entries: usize| {
                         let mut object = kind.object(i, entries);
                         edit(&mut object, size);
                         object
-                    })
+                    };
+                    let mut entries = if is_deep { limits.per_object() } else { 1 };
+                    while list_entries(&object(0, entries)) > MAX_OBJECT_ENTRIES {
+                        entries = entries * 9 / 10;
+                    }
+                    fill(limits, kind, |i| object(i, entries))
                 };
                 self.cases.push(Case {
                     fields: vec![field],
                     name: format!("{field} {kind:?} {size} {shape}"),
                     make: Box::new(make),
+                    is_served: matches!(kind, Kind::Ingress | Kind::HttpRoute | Kind::GrpcRoute),
                 });
             }
         }
@@ -261,12 +308,13 @@ impl Cases {
             fields: fields.to_vec(),
             name: fields.join(" x "),
             make: Box::new(make),
+            is_served: true,
         });
     }
 }
 
 /// Text of a length, which starts with something of its own for each `i`.
-fn text(i: usize, len: usize) -> String {
+pub(crate) fn text(i: usize, len: usize) -> String {
     let mut text = format!("a{i}");
     text.truncate(len.max(1));
     text + &"x".repeat(len.saturating_sub(format!("a{i}").len()))
@@ -282,7 +330,7 @@ fn hostname(i: usize, len: usize) -> String {
     name + ".org"
 }
 
-fn each(object: &mut Value, list: &str, mut edit: impl FnMut(usize, &mut Value)) {
+pub(crate) fn each(object: &mut Value, list: &str, mut edit: impl FnMut(usize, &mut Value)) {
     let entries = object.pointer_mut(list).unwrap().as_array_mut().unwrap();
     entries.iter_mut().enumerate().for_each(|(i, e)| edit(i, e));
 }
@@ -428,10 +476,20 @@ fn cases() -> Cases {
     gateways(&mut c);
     routes(&mut c);
     pairs(&mut c);
+    c.not_served(
+        "of another class, or unsupported as a whole",
+        &[
+            "IngressSpec.ingress_class_name",
+            "HttpRouteRule.filters",
+            "GrpcRouteRule.filters",
+            "HttpBackendRef.filters",
+        ],
+    );
+    c.not_served("a `404` has no metrics", &["IngressSpec.rules"]);
     c
 }
 
-fn annotate(o: &mut Value, key: &str, value: String) {
+pub(crate) fn annotate(o: &mut Value, key: &str, value: String) {
     o["metadata"]["annotations"][key] = json!(value);
 }
 
@@ -445,7 +503,7 @@ fn annotations(c: &mut Cases) {
     c.field(
         "axle.io/cors-allow-origins",
         Ingress,
-        &[1300, 60_000],
+        &[1, 700],
         |o, size| {
             let origins: Vec<String> = (0..size).map(|i| format!("{i:x}")).collect();
             annotate(o, "axle.io/cors-allow-origins", origins.join(","));
@@ -646,6 +704,9 @@ fn services(c: &mut Cases) {
     c.field("Secret.data", Secret, &[150], move |o, size| {
         secret(o, vec!["a.org".into()], size);
     });
+    c.field("Secret.data", Secret, &[8192], |o, _| {
+        o["data"] = large_key().clone();
+    });
 }
 
 fn gateways(c: &mut Cases) {
@@ -755,7 +816,8 @@ fn routes(c: &mut Cases) {
     let parents = |o: &mut Value, make: &dyn Fn(usize) -> Value| {
         let parents = (0..32).map(|i| {
             let mut parent = json!({ "name": "gw", "namespace": "infra", "sectionName": "web" });
-            let changed = make(i);
+            // The first one takes the route.
+            let changed = if i == 0 { json!({}) } else { make(i) };
             let changed = changed.as_object().unwrap().clone();
             parent.as_object_mut().unwrap().extend(changed);
             parent
@@ -780,6 +842,9 @@ fn routes(c: &mut Cases) {
             let first = name.unwrap() * 64;
             let hostnames = (first..first + 64).map(|i| hostname(i, size));
             o["spec"]["hostnames"] = json!(hostnames.collect::<Vec<_>>());
+            // Each of them counts for each match.
+            let matches = o.pointer_mut(MATCHES).unwrap().as_array_mut().unwrap();
+            matches.truncate((matches.len() / 64).max(1));
         });
     }
     c.field(
@@ -820,17 +885,19 @@ fn routes(c: &mut Cases) {
         o["status"] = json!({ "parents": vec![parent; size] });
     });
 
-    c.field("HttpRouteSpec.rules", HttpRoute, &[1000], |o, size| {
-        o["spec"]["rules"] = json!(vec![json!({}); size]);
+    c.field("HttpRouteSpec.rules", HttpRoute, &[1], |o, _| {
+        let count = o.pointer(MATCHES).unwrap().as_array().unwrap().len();
+        o["spec"]["rules"] = json!(vec![json!({}); count]);
     });
-    c.field("GrpcRouteSpec.rules", GrpcRoute, &[1000], |o, size| {
-        o["spec"]["rules"] = json!(vec![json!({}); size]);
+    c.field("GrpcRouteSpec.rules", GrpcRoute, &[1], |o, _| {
+        let count = o.pointer(MATCHES).unwrap().as_array().unwrap().len();
+        o["spec"]["rules"] = json!(vec![json!({}); count]);
     });
-    c.field("HttpRouteRule.matches", HttpRoute, &[1000], |o, size| {
-        o["spec"]["rules"][0]["matches"] = json!(vec![json!({}); size]);
+    c.field("HttpRouteRule.matches", HttpRoute, &[1], |o, _| {
+        each(o, MATCHES, |_, m| *m = json!({}));
     });
-    c.field("GrpcRouteRule.matches", GrpcRoute, &[1000], |o, size| {
-        o["spec"]["rules"][0]["matches"] = json!(vec![json!({}); size]);
+    c.field("GrpcRouteRule.matches", GrpcRoute, &[1], |o, _| {
+        each(o, MATCHES, |_, m| *m = json!({}));
     });
     c.field("HttpPathMatch.value", HttpRoute, &[1000], |o, size| {
         each(o, MATCHES, |i, m| {
@@ -937,7 +1004,7 @@ fn routes(c: &mut Cases) {
                 filter(o, name, key, json!({ "add": headers(size, 1) }));
             }
         });
-        c.field("HttpHeaderFilter.remove", kind, &[500], |o, size| {
+        c.field("HttpHeaderFilter.remove", kind, &[350], |o, size| {
             let names: Vec<String> = (0..size).map(|i| format!("a{i}")).collect();
             for (name, key) in MODIFIERS {
                 filter(o, name, key, json!({ "remove": names }));
@@ -1115,6 +1182,7 @@ fn pairs(c: &mut Cases) {
                 fields: Vec::new(),
                 name: format!("{name} {shape}"),
                 make: Box::new(move |limits| rewrite(with_mirror, limits)),
+                is_served: true,
             });
         }
     }
@@ -1148,7 +1216,7 @@ fn pairs(c: &mut Cases) {
             for s in 0..64usize {
                 let name = format!("many{s}");
                 objects.push(service(&name, 1));
-                objects.push(addresses(&name, 63));
+                objects.push(addresses(&name, 63 * limits.bytes / DEFAULT.bytes));
             }
             objects.extend(fill(limits, HttpRoute, |i| {
                 let mut route = HttpRoute.object(i, 1);
@@ -1181,7 +1249,10 @@ fn pairs(c: &mut Cases) {
                 route["spec"]["parentRefs"] = json!((0..32).map(parent).collect::<Vec<_>>());
                 let suffix = vec!["x"; 64].join(".");
                 let hostname = |j| format!("h{}.{suffix}", i * 64 + j);
-                route["spec"]["hostnames"] = json!((0..64).map(hostname).collect::<Vec<_>>());
+                // With more, not even one route fits if all listeners match.
+                let count = if shape == "own" { 4 } else { 64 };
+                let count = (count * limits.routes / DEFAULT.routes).max(1);
+                route["spec"]["hostnames"] = json!((0..count).map(hostname).collect::<Vec<_>>());
                 route
             }));
             objects
@@ -1190,6 +1261,7 @@ fn pairs(c: &mut Cases) {
             fields: Vec::new(),
             name: format!("HttpRouteSpec.parent_refs x GatewaySpec.listeners x HttpRouteSpec.hostnames {shape}"),
             make: Box::new(make),
+            is_served: true,
         });
     }
     // As much as possible of everything that is kept for each route, and Secrets for the rest.
@@ -1381,26 +1453,10 @@ impl Api {
             }
         }
     }
-
-    /// Wait until the configuration with this generation of the marker is in use.
-    async fn observe(
-        &self,
-        generation: u64,
-        peak: &impl Fn() -> Result<f64, String>,
-    ) -> Result<(), String> {
-        for _ in 0..6000 {
-            peak()?;
-            if self.observed.load(Ordering::Acquire) >= generation {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Err(format!("no status for generation {generation}"))
-    }
 }
 
 /// A route of the operator, whose status tells which configuration is in use.
-fn marker(generation: u64) -> Value {
+pub(crate) fn marker(generation: u64) -> Value {
     let mut route = Kind::HttpRoute.object(0, 1);
     route["metadata"]["name"] = json!("marker");
     route["metadata"]["namespace"] = json!("infra");
@@ -1492,131 +1548,232 @@ async fn scrape(port: u16) -> std::io::Result<usize> {
     Ok(routes)
 }
 
-async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<Measured, String> {
-    // They end with this measurement, and what they serve is freed.
-    let mut servers = JoinSet::new();
-    let (slow_port, arrived) = slow_backend(&mut servers).await;
-    let api = Arc::new(Api::default());
-    let mut infra = Kind::Gateway.object(0, 40);
-    infra["metadata"]["name"] = json!("gw");
-    infra["metadata"]["namespace"] = json!("infra");
-    infra["metadata"]["creationTimestamp"] = json!("2026-01-01T00:00:00Z");
-    let web = json!({
-        "name": "web", "port": 80, "protocol": "HTTP",
-        "allowedRoutes": { "namespaces": { "from": "All" } }
-    });
-    let listeners = infra["spec"]["listeners"].as_array_mut().unwrap();
-    listeners.push(web);
-    let class = |field: &str, controller: &str| {
-        let mut class = json!({ "metadata": { "name": "axle" }, "spec": {} });
-        class["spec"][field] = json!(controller);
-        text_of(&class)
-    };
-    let service = |namespace: &str| {
-        let service = json!({ "metadata": { "name": "app", "namespace": namespace },
-            "spec": { "ports": [{ "port": 80 }] } });
-        text_of(&service)
-    };
-    let slice = |namespace: &str, address: &str, port: u16| {
-        let labels = json!({ "kubernetes.io/service-name": "app" });
-        let slice = json!({
-            "metadata": { "name": "app", "namespace": namespace, "labels": labels },
-            "addressType": "IPv4",
-            "endpoints": [{ "addresses": [address] }],
-            "ports": [{ "port": port }]
-        });
-        text_of(&slice)
-    };
-    let mut lists: HashMap<String, Vec<Arc<str>>> = HashMap::from([
-        (
-            format!("{GATEWAY_API}/gatewayclasses"),
-            vec![class("controllerName", "axle.io/gateway-controller")],
-        ),
-        (
-            format!("{INGRESS_API}/ingressclasses"),
-            vec![class("controller", "axle.io/ingress-controller")],
-        ),
-        (Kind::Gateway.path(), vec![text_of(&infra)]),
-        (
-            Kind::Service.path(),
-            vec![service("evil"), service("infra")],
-        ),
-        (
-            Kind::EndpointSlice.path(),
-            vec![
-                slice("evil", "10.0.0.1", 80),
-                slice("infra", "127.0.0.1", slow_port),
-            ],
-        ),
-        (Kind::HttpRoute.path(), vec![text_of(&marker(1))]),
-    ]);
-    for kind in [
-        Kind::Ingress,
-        Kind::GrpcRoute,
-        Kind::Secret,
-        Kind::ReferenceGrant,
-    ] {
-        lists.insert(kind.path(), Vec::new());
-    }
-    for (kind, object) in objects {
-        lists.get_mut(&kind.path()).unwrap().push(object);
-    }
-    let kinds: Vec<String> = lists.keys().cloned().collect();
-    *api.lists.lock() = lists;
+/// `axle kube` with a namespace `evil`, next to one of the operator with a Gateway and a slow backend.
+pub(crate) struct Axle {
+    child: Child,
+    api: Arc<Api>,
+    /// They end with this, and what they serve is freed.
+    _servers: JoinSet<()>,
+    pub(crate) http_port: u16,
+    admin_port: u16,
+    /// Requests at the slow backend.
+    arrived: Arc<AtomicU64>,
+}
 
-    let url = Arc::clone(&api).serve(&mut servers).await;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    let file = |name: &str| {
-        let name = format!("axle_memory_{}_{number}.{name}", std::process::id());
-        std::env::temp_dir().join(name)
-    };
-    let (kubeconfig, log) = (file("json"), file("log"));
-    let config = json!({
-        "apiVersion": "v1", "kind": "Config", "current-context": "c",
-        "contexts": [{ "name": "c", "context": { "cluster": "c", "user": "c" } }],
-        "clusters": [{ "name": "c", "cluster": { "server": url } }],
-        "users": [{ "name": "c", "user": {} }]
-    });
-    std::fs::write(&kubeconfig, config.to_string()).map_err(|e| e.to_string())?;
-    let (http_port, admin_port) = (free_port(), free_port());
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axle"));
-    if traffic == Traffic::None {
-        // Give back what is freed at once, to see what is kept.
+impl Axle {
+    pub(crate) async fn start(
+        limits: Limits,
+        objects: Objects,
+        change: impl FnOnce(&mut std::process::Command),
+    ) -> Result<Self, String> {
+        let mut servers = JoinSet::new();
+        let (slow_port, arrived) = slow_backend(&mut servers).await;
+        let api = Arc::new(Api::default());
+        let mut infra = Kind::Gateway.object(0, 40);
+        infra["metadata"]["name"] = json!("gw");
+        infra["metadata"]["namespace"] = json!("infra");
+        infra["metadata"]["creationTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let web = json!({
+            "name": "web", "port": 80, "protocol": "HTTP",
+            "allowedRoutes": { "namespaces": { "from": "All" } }
+        });
+        let listeners = infra["spec"]["listeners"].as_array_mut().unwrap();
+        listeners.push(web);
+        let class = |field: &str, controller: &str| {
+            let mut class = json!({ "metadata": { "name": "axle" }, "spec": {} });
+            class["spec"][field] = json!(controller);
+            text_of(&class)
+        };
+        let mut lists: HashMap<String, Vec<Arc<str>>> = HashMap::from([
+            (
+                format!("{GATEWAY_API}/gatewayclasses"),
+                vec![class("controllerName", "axle.io/gateway-controller")],
+            ),
+            (
+                format!("{INGRESS_API}/ingressclasses"),
+                vec![class("controller", "axle.io/ingress-controller")],
+            ),
+            (Kind::Gateway.path(), vec![text_of(&infra)]),
+            (
+                Kind::Service.path(),
+                vec![
+                    text_of(&service("evil", "app")),
+                    text_of(&service("infra", "app")),
+                ],
+            ),
+            (
+                Kind::EndpointSlice.path(),
+                vec![
+                    text_of(&slice("evil", "app", &["10.0.0.1".into()], 80)),
+                    text_of(&slice("infra", "app", &["127.0.0.1".into()], slow_port)),
+                ],
+            ),
+            (Kind::HttpRoute.path(), vec![text_of(&marker(1))]),
+        ]);
+        for kind in [
+            Kind::Ingress,
+            Kind::GrpcRoute,
+            Kind::Secret,
+            Kind::ReferenceGrant,
+        ] {
+            lists.insert(kind.path(), Vec::new());
+        }
+        for (kind, object) in objects {
+            lists.get_mut(&kind.path()).unwrap().push(object);
+        }
+        *api.lists.lock() = lists;
+
+        let url = Arc::clone(&api).serve(&mut servers).await;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let file = |name: &str| {
+            let name = format!("axle_memory_{}_{number}.{name}", std::process::id());
+            std::env::temp_dir().join(name)
+        };
+        let (kubeconfig, log) = (file("json"), file("log"));
+        let config = json!({
+            "apiVersion": "v1", "kind": "Config", "current-context": "c",
+            "contexts": [{ "name": "c", "context": { "cluster": "c", "user": "c" } }],
+            "clusters": [{ "name": "c", "cluster": { "server": url } }],
+            "users": [{ "name": "c", "user": {} }]
+        });
+        std::fs::write(&kubeconfig, config.to_string()).map_err(|e| e.to_string())?;
+        let (http_port, admin_port) = (free_port(), free_port());
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axle"));
         command
-            .env("MIMALLOC_PURGE_DELAY", "0")
-            .env("MIMALLOC_ARENA_EAGER_COMMIT", "0")
-            .env("MIMALLOC_ABANDONED_PAGE_PURGE", "1");
+            .args(["kube", "--no-leader-election", "--log-level=warn", "--tls"])
+            .args(["--listen=127.0.0.1:0", "--allow-loopback-endpoints"])
+            .arg(format!("--http-listen=127.0.0.1:{http_port}"))
+            .arg(format!("--admin-listen=127.0.0.1:{admin_port}"))
+            .args(["--gateway-http-ports=80", "--gateway-https-ports=443"])
+            .arg(format!("--kubeconfig={}", kubeconfig.display()))
+            .arg(format!("--max-namespace-bytes={}", limits.bytes))
+            .arg(format!("--max-namespace-routes={}", limits.routes))
+            .stdout(std::fs::File::create(&log).map_err(|e| e.to_string())?)
+            .stderr(Stdio::null());
+        change(&mut command);
+        let child = command.spawn().map_err(|e| e.to_string())?;
+        let axle = Self {
+            child: Child(child, [kubeconfig, log]),
+            api,
+            _servers: servers,
+            http_port,
+            admin_port,
+            arrived,
+        };
+        axle.observe(1).await?;
+        Ok(axle)
     }
-    let child = command
-        .args(["kube", "--no-leader-election", "--log-level=warn", "--tls"])
-        .args(["--listen=127.0.0.1:0", "--allow-loopback-endpoints"])
-        .arg(format!("--http-listen=127.0.0.1:{http_port}"))
-        .arg(format!("--admin-listen=127.0.0.1:{admin_port}"))
-        .args(["--gateway-http-ports=80", "--gateway-https-ports=443"])
-        .arg(format!("--kubeconfig={}", kubeconfig.display()))
-        .arg(format!("--max-namespace-bytes={}", limits.bytes))
-        .arg(format!("--max-namespace-routes={}", limits.routes))
-        // The counters of a route have a part for each thread, up to 16.
-        .env(
-            "TOKIO_WORKER_THREADS",
-            if traffic == Traffic::None { "2" } else { "16" },
-        )
-        .stdout(std::fs::File::create(&log).map_err(|e| e.to_string())?)
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let child = Child(child, [kubeconfig, log]);
-    let status = format!("/proc/{}/status", child.0.id());
-    let memory = |field: &str| {
+
+    fn memory(&self, field: &str) -> Result<f64, String> {
+        let status = format!("/proc/{}/status", self.child.0.id());
         let status = std::fs::read_to_string(&status).map_err(|_| "the process ended")?;
         let line = status.lines().find_map(|l| l.strip_prefix(field));
         let line = line.ok_or("the process ended")?;
         let kib: f64 = line.trim_end_matches("kB").trim().parse().unwrap();
-        Ok::<f64, String>(kib / 1024.0)
-    };
-    let peak = || memory("VmHWM:");
-    api.observe(1, &peak).await?;
+        Ok(kib / 1024.0)
+    }
+
+    /// In MiB.
+    pub(crate) fn peak(&self) -> Result<f64, String> {
+        self.memory("VmHWM:")
+    }
+
+    pub(crate) fn log(&self) -> Result<String, String> {
+        std::fs::read_to_string(&self.child.1[1]).map_err(|e| e.to_string())
+    }
+
+    /// A request whose answer nobody reads.
+    pub(crate) async fn send(&self, request: &[u8]) -> Result<TcpStream, String> {
+        let mut stream = connect(self.http_port).await.map_err(|e| e.to_string())?;
+        let sent = stream.write_all(request).await;
+        sent.map_err(|e| e.to_string())?;
+        Ok(stream)
+    }
+
+    /// Wait until about this many requests are at the slow backend. Some can fail on a busy machine.
+    pub(crate) async fn wait_for_arrivals(&self, count: usize) -> Result<(), String> {
+        for _ in 0..3000 {
+            if 100 * self.arrived.load(Ordering::Relaxed) as usize >= 95 * count {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let arrived = self.arrived.load(Ordering::Relaxed);
+        Err(format!(
+            "only {arrived} of {count} requests reached the backend"
+        ))
+    }
+
+    /// Wait until the configuration with this generation of the marker is in use.
+    pub(crate) async fn observe(&self, generation: u64) -> Result<(), String> {
+        for _ in 0..6000 {
+            self.peak()?;
+            if self.api.observed.load(Ordering::Acquire) >= generation {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Err(format!("no status for generation {generation}"))
+    }
+
+    /// Replace an object, or add it, and tell it to whoever watches.
+    pub(crate) fn apply(&self, kind: Kind, object: &Value) {
+        let name = |object: &Value| {
+            let meta = &object["metadata"];
+            (meta["namespace"].clone(), meta["name"].clone())
+        };
+        let mut lists = self.api.lists.lock();
+        let list = lists.get_mut(&kind.path()).unwrap();
+        let known = list
+            .iter_mut()
+            .find(|known| name(&serde_json::from_str(known).unwrap()) == name(object));
+        match known {
+            Some(known) => *known = text_of(object),
+            None => list.push(text_of(object)),
+        }
+        drop(lists);
+        let event = json!({ "type": "MODIFIED", "object": object });
+        self.api.emit(&kind.path(), event);
+    }
+
+    /// Number of routes that are served.
+    pub(crate) async fn routes(&self) -> Result<usize, String> {
+        scrape(self.admin_port).await.map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) fn service(namespace: &str, name: &str) -> Value {
+    json!({ "metadata": { "name": name, "namespace": namespace },
+        "spec": { "ports": [{ "port": 80 }] } })
+}
+
+/// The addresses of a Service of this name.
+pub(crate) fn slice(namespace: &str, name: &str, addresses: &[String], port: u16) -> Value {
+    json!({
+        "metadata": { "name": name, "namespace": namespace,
+            "labels": { "kubernetes.io/service-name": name } },
+        "addressType": "IPv4",
+        "endpoints": addresses.iter().map(|a| json!({ "addresses": [a] })).collect::<Vec<_>>(),
+        "ports": [{ "port": port }]
+    })
+}
+
+async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<Measured, String> {
+    let axle = Axle::start(limits, objects, |command| {
+        if traffic == Traffic::None {
+            // Give back what is freed at once, to see what is kept.
+            command
+                .env("MIMALLOC_PURGE_DELAY", "0")
+                .env("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+                .env("MIMALLOC_ABANDONED_PAGE_PURGE", "1");
+        }
+        // The counters of a route have a part for each thread, up to 16.
+        let threads = if traffic == Traffic::None { "2" } else { "16" };
+        command.env("TOKIO_WORKER_THREADS", threads);
+    });
+    let axle = axle.await?;
+    let api = &axle.api;
     let mut scrapes = JoinSet::new();
     let mut waiting = Vec::new();
     if let Traffic::WaitingAndScrapes(count) = traffic {
@@ -1626,26 +1783,10 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
             "c".repeat(1000)
         );
         for _ in 0..count {
-            let stream = connect(http_port).await;
-            let mut stream = stream.map_err(|e| e.to_string())?;
-            stream
-                .write_all(request.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            waiting.push(stream);
+            waiting.push(axle.send(request.as_bytes()).await?);
         }
-        // Some can fail on a busy machine.
-        let is_enough = || 100 * arrived.load(Ordering::Relaxed) as usize >= 95 * count;
-        for _ in 0..3000 {
-            if is_enough() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if !is_enough() {
-            let arrived = arrived.load(Ordering::Relaxed);
-            return Err(format!("only {arrived} requests reached the backend"));
-        }
+        axle.wait_for_arrivals(count).await?;
+        let admin_port = axle.admin_port;
         for _ in 0..2 {
             // With pauses, as the status is written by the thread that also answers these.
             scrapes.spawn(async move {
@@ -1658,46 +1799,41 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let first = peak()?;
-    let change = |generation| {
-        let route = marker(generation);
-        api.lists.lock().get_mut(&Kind::HttpRoute.path()).unwrap()[0] = text_of(&route);
-        route
-    };
-    let event = json!({ "type": "MODIFIED", "object": change(2) });
-    api.emit(&Kind::HttpRoute.path(), event);
-    api.observe(2, &peak).await?;
-    let second = peak()?;
-    change(3);
+    let first = axle.peak()?;
+    axle.apply(Kind::HttpRoute, &marker(2));
+    axle.observe(2).await?;
+    let second = axle.peak()?;
+    api.lists.lock().get_mut(&Kind::HttpRoute.path()).unwrap()[0] = text_of(&marker(3));
+    let kinds: Vec<String> = api.lists.lock().keys().cloned().collect();
     let expired = json!({ "type": "ERROR", "object": { "code": 410, "reason": "Expired" } });
     for path in &kinds {
         api.emit(path, expired.clone());
     }
-    api.observe(3, &peak).await?;
-    let third = peak()?;
+    axle.observe(3).await?;
+    let third = axle.peak()?;
     // Until the allocator has given back what was only needed for a moment.
-    let mut kept = memory("RssAnon:")?;
+    let mut kept = axle.memory("RssAnon:")?;
     if traffic == Traffic::None {
         loop {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let now = memory("RssAnon:")?;
+            let now = axle.memory("RssAnon:")?;
             if now > kept - 0.2 {
                 break;
             }
             kept = now;
         }
     }
-    let routes = match traffic {
-        Traffic::None => 0,
-        _ => scrape(admin_port).await.map_err(|e| e.to_string())?,
-    };
+    let routes = axle.routes().await?;
     Ok(Measured {
         peaks: [first, second, third],
         kept,
-        log: std::fs::read_to_string(&child.1[1]).map_err(|e| e.to_string())?,
+        log: axle.log()?,
         routes,
     })
 }
+
+/// Of a case whose objects are routes. The marker is one of them.
+const MIN_ROUTES: usize = 3;
 
 /// Measure all cases, `slots` at a time. Those that need too much are measured again, up to `attempts`
 /// times and when less is going on, as what the allocator does not give back differs, and only adds to
@@ -1709,6 +1845,20 @@ async fn check_all(
     attempts: usize,
     is_allowed: impl Fn(&Measured) -> bool,
 ) {
+    let empty = measure(limits, Vec::new(), traffic).await.unwrap();
+    println!("nothing: {:.1} kept", empty.kept);
+    // Otherwise nothing was measured, for example because a limit refuses all objects.
+    let min_kept = empty.kept + 10.0 * (limits.bytes as f64 / DEFAULT.bytes as f64);
+    let is_allowed = |case: &Case, measured: &Measured| {
+        let is_used = match case.is_served {
+            true => measured.routes >= MIN_ROUTES,
+            false => measured.kept > min_kept,
+        };
+        if !is_used {
+            println!("NOT USED {}", case.name);
+        }
+        is_used && is_allowed(measured)
+    };
     let filter = std::env::var("AXLE_MEMORY_FILTER").unwrap_or_default();
     let mut cases = cases().cases;
     cases.retain(|case| {
@@ -1716,7 +1866,7 @@ async fn check_all(
     });
     for attempt in 0..attempts {
         let slots = if attempt == 0 { slots } else { 4 };
-        cases = measure_all(limits, traffic, slots, cases, &is_allowed).await;
+        cases = measure_all(limits, traffic, slots, cases, is_allowed).await;
     }
     let over: Vec<&String> = cases.iter().map(|case| &case.name).collect();
     assert!(over.is_empty(), "failed or too much: {over:#?}");
@@ -1728,7 +1878,7 @@ async fn measure_all(
     traffic: Traffic,
     slots: usize,
     cases: Vec<Case>,
-    is_allowed: impl Fn(&Measured) -> bool,
+    is_allowed: impl Fn(&Case, &Measured) -> bool,
 ) -> Vec<Case> {
     let slots = Arc::new(Semaphore::new(slots));
     let mut running = JoinSet::new();
@@ -1745,7 +1895,8 @@ async fn measure_all(
                 Ok(measured) => {
                     let ([first, second, third], kept) = (measured.peaks, measured.kept);
                     let peaks = format!("{third:.0} MiB (load {first:.0}, reload {second:.0})");
-                    println!("{peaks}, {kept:.1} kept  {name}");
+                    let routes = measured.routes;
+                    println!("{peaks}, {kept:.1} kept, {routes} routes  {name}");
                 }
                 Err(reason) => println!("FAILED {name}: {reason}"),
             }
@@ -1755,7 +1906,7 @@ async fn measure_all(
     let mut over = Vec::new();
     while let Some(result) = running.join_next().await {
         let (measured, case) = result.unwrap();
-        if !measured.is_ok_and(|measured| is_allowed(&measured)) {
+        if !measured.is_ok_and(|measured| is_allowed(&case, &measured)) {
             over.push(case);
         }
     }
