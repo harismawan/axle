@@ -185,17 +185,19 @@ An object beyond one of these limits is ignored as a whole. The reason is logged
 
 As a user can create any number of objects, there are two limits for all objects of a namespace together:
 
-- `--max-namespace-bytes` (`32Mi`) for the memory that the objects take, which can be many times their size as YAML. Labels, annotations and Secret keys that Axle does not use are not kept. The status counts with 2 KiB for each `parentRef` and listener, and each name in a certificate with 64 bytes more. Objects that do not fit are ignored. Which ones can differ between replicas, and once there is room again it takes up to five minutes until they are used. Up to 200 of them for each kind, and 512 KiB together, are kept without their content to report this in their status. Hosts of ignored objects are not known, so requests for them can reach a wildcard of someone else.
-- Half of `--max-namespace-bytes` for the settings of the routes that are made of these objects, such as hostnames, paths, prefixes, matches, headers, CORS origins, and 120 bytes for each address of a `Service`. What all matches of a rule, all paths of an Ingress, or all routes to a `Service` share counts once.
+- `--max-namespace-bytes` (`32Mi`) for the memory that the objects take, which can be many times their size as YAML. Labels, annotations and Secret keys that Axle does not use are not kept. The status counts with 2 KiB for each `parentRef` and listener, each name in a certificate with 64 bytes more, and its private key with three times its file. Objects that do not fit are ignored. Which ones can differ between replicas, and once there is room again it takes up to five minutes until they are used. Up to 200 of them for each kind, and 512 KiB together, are kept without their content to report this in their status. Hosts of ignored objects are not known, so requests for them can reach a wildcard of someone else.
+- Half of `--max-namespace-bytes` for the settings of the routes that are made of these objects, such as hostnames, paths, prefixes, matches, headers, CORS origins, and 120 bytes for each address of a `Service`. What all matches of a rule, all paths of an Ingress, or all routes to a `Service` share counts once. The settings of one Ingress, rule or match may take 64 KiB, which is enough for about 500 CORS origins. An Ingress or route with more is refused as a whole.
 - `--max-namespace-routes` (`5000`) for the pairs of hostname and path that its Ingresses and routes add. These also count as one route each: a rule without paths, a listener, and 16 names in `spec.tls[].hosts` or in its certificate, whichever are more. Of hostnames that routes have to compare with those of listeners, a namespace may have 1000 pairs for each route of this limit.
 
-Routes of Gateways count first, then Ingresses, the oldest ones first. A route that does not fit gets `Accepted: False` with reason `RouteLimitExceeded`. An Ingress that does not fit keeps the address in its status, so that DNS records which depend on it are not deleted, but its hosts get a `404`, up to as many of them as the limit for routes.
+Routes of Gateways count first, then Ingresses, the oldest ones first. A route that does not fit gets `Accepted: False` with reason `RouteLimitExceeded` and the limit in the message. An Ingress that does not fit keeps the address in its status, so that DNS records which depend on it are not deleted, but its hosts get a `404`, up to as many of them as the limit for routes. If only the addresses of a `Service` do not fit, the paths to it get a `503`.
+
+> **A route that does not fit does not keep its hostnames** on a listener without `hostname`. Then others can take them, or a wildcard of someone else answers. For names that must stay with a team in any case, add a listener with this `hostname` to the Gateway.
 
 **As a rule of thumb**, an application with an Ingress, a `Service`, an `EndpointSlice` and a certificate takes 15 KiB, so that a namespace has room for about 2000 of them. One with 500 Ingresses of 4 paths each, 500 Services, 200 certificates and 2000 EndpointSlices for 40,000 pods fits into half of the default limits.
 
-Rate limits of Ingresses remember up to 100,000 clients for all routes of a namespace together, which takes up to 15 MiB. They are forgotten once their limit has recovered completely. Further clients share one limit until then, ten times as high.
+Rate limits of Ingresses remember up to 100,000 clients for all routes of a namespace together, which takes up to 8 MiB. They are forgotten once their limit has recovered completely, or was changed. Further clients share one limit until then, ten times as high.
 
-Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 requests wait for an answer, and two clients read the metrics:
+Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 small requests wait for an answer, and two clients read the metrics:
 
 | Untrusted namespaces | Filled with the worst single field | Filled with the worst combination found |
 | --- | --- | --- |
@@ -203,7 +205,17 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 | 3 | 850 MiB | 1.0 GiB |
 | 10 | 1.9 GiB | 2.4 GiB |
 
-**The memory limit of 512 MiB in the manifest is enough for one such namespace and 1000 waiting requests, but not for 2000**, which took 550 MiB. Each further 1000 take up to 80 MiB. Anyone who has a slow backend can cause them, as there is no limit of waiting requests for each namespace. To measure this yourself, run `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`.
+**The memory limit of 512 MiB in the manifest is enough for one such namespace and 1000 small waiting requests, but not for 2000**, which took 550 MiB. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
+
+| Each request | Takes until the answer |
+| --- | --- |
+| Small | 70 KiB |
+| With the largest headers over HTTP/1.1, about 110 KiB | 360 KiB |
+| With a body of 64 KiB, the largest that is kept for `axle.io/retries` | 230 KiB |
+| Whose answer of 256 KiB, the largest that is not streamed, nobody reads | 130 KiB, up to `--write-timeout` |
+| Each one since a change of its route | up to 200 KiB more, for the settings and addresses it was sent with |
+
+Bodies for mirrors take 32 MiB for all requests together. Beyond that, requests are answered but not mirrored. The buffers of the kernel for connections are not part of these numbers, although they count for the memory limit of a container. To measure this yourself, run `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`.
 
 `--max-connections` limits them only roughly, and has a price, so **more memory is the better choice if you do not trust all users**:
 
