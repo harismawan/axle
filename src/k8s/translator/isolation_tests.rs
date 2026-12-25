@@ -125,7 +125,7 @@ impl Cluster {
     }
 
     /// Change when the Ingresses and routes with this name were created.
-    fn created(mut self, ns: &str, name: &str, second: u32) -> Self {
+    pub(super) fn created(mut self, ns: &str, name: &str, second: u32) -> Self {
         let key = ResourceKey::new(ns, name);
         let created = Some(time(second));
         if let Some(ingress) = self.snap.ingresses.get_mut(&key) {

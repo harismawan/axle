@@ -21,7 +21,12 @@ struct Choices {
     state: u64,
     /// By namespace and names, as creating a certificate takes long.
     secrets: HashMap<(String, Vec<&'static str>), Arc<Secret>>,
+    /// Certificate authorities for clients.
+    config_maps: Vec<Arc<ConfigMap>>,
 }
+
+/// What a listener demands of its clients: nothing, a CA, or one that does not exist.
+const DEMANDS: [&str; 6] = ["", "", "", "ca0", "ca1", "gone"];
 
 const PATTERNS: &[&str] = &[
     "a.x.org",
@@ -205,6 +210,12 @@ impl Choices {
                 if protocol == "HTTPS" {
                     let secret = self.of(&["s0", "s0", "s0", "s1", "s1", "s1", "gone"]);
                     l["tls"] = json!({ "certificateRefs": [{ "name": secret }] });
+                    let demand = self.of(&DEMANDS);
+                    if !demand.is_empty() {
+                        let reference = json!({ "group": "", "kind": "ConfigMap", "name": demand });
+                        l["tls"]["frontendValidation"] =
+                            json!({ "caCertificateRefs": [reference] });
+                    }
                 }
                 l
             })
@@ -214,6 +225,10 @@ impl Choices {
             "spec": { "gatewayClassName": "axle", "listeners": listeners }
         }));
         cluster.snap.gateways.insert(key, gw);
+        for (i, config_map) in self.config_maps.iter().enumerate() {
+            let key = ResourceKey::new(ns, format!("ca{i}"));
+            cluster.snap.config_maps.insert(key, Arc::clone(config_map));
+        }
     }
 
     /// The same cluster without and with the attacker, whose objects have other ages than the others.
@@ -389,6 +404,106 @@ impl Outcome<'_> {
             status: endpoint.static_status,
         })
     }
+}
+
+/// What clients of a hostname have to present, by the names of [`DEMANDS`].
+fn demanded(out: &Outcome<'_>, host: &str) -> &'static str {
+    use crate::net::tls::HostClients;
+    let policies = &out.out.client_policies;
+    let mut found: Vec<(usize, &HostClients)> = vec![(0, &policies.default)];
+    for (pattern, (clients, is_one_label)) in &policies.hosts {
+        let is_covered = match is_one_label {
+            true => covers_one_label(pattern, host),
+            false => covers(pattern, host),
+        };
+        if is_covered {
+            found.push((width(pattern), clients));
+        }
+    }
+    let clients = found.into_iter().max_by_key(|(width, _)| *width).unwrap().1;
+    match clients {
+        HostClients::Any => "",
+        HostClients::Refused => "gone",
+        HostClients::Verified(validation) => {
+            let mut config_maps = out.cluster.snap.config_maps.iter();
+            let known = config_maps.find(|(_, ca)| *ca.ca().unwrap() == validation.roots);
+            if known.unwrap().0.name == "ca0" {
+                "ca0"
+            } else {
+                "ca1"
+            }
+        }
+    }
+}
+
+/// Whether a listener decides about its hostname. One that cannot verify clients does, but serves nobody.
+fn has_hostname(out: &Outcome<'_>, gateway_ns: &str, listener: &str) -> bool {
+    let (status, reason) = out.listener(gateway_ns, listener, "Accepted");
+    status == "True" || reason == "NoValidCACertificate"
+}
+
+fn demand_of(l: &GatewayListener) -> &str {
+    let validation = l
+        .tls
+        .as_ref()
+        .and_then(|tls| tls.frontend_validation.as_ref());
+    validation.map_or("", |validation| &validation.ca_certificate_refs[0].name)
+}
+
+/// Whoever is served by a route has met the demands of a listener that takes it.
+fn check_that_clients_are_verified(out: &Outcome<'_>, context: &str) -> usize {
+    let snap = &out.cluster.snap;
+    let routes = snap.http_routes.values();
+    let routes = routes.map(|r| ("HTTPRoute", &r.metadata, &r.spec.parent_refs));
+    let grpc_routes = snap.grpc_routes.values();
+    let grpc_routes = grpc_routes.map(|r| ("GRPCRoute", &r.metadata, &r.spec.parent_refs));
+    let routes = routes.chain(grpc_routes).map(|(kind, meta, parents)| {
+        let (_, ns, name) = age(meta);
+        (format!("{kind} {ns}/{name}"), (ns, parents))
+    });
+    let routes: HashMap<String, _> = routes.collect();
+    let mut verified = 0;
+    for host in PROBED_HOSTS {
+        for (method, path) in probes() {
+            let answer = out.answer("https", host, &method, path);
+            let Some(answer) = answer else {
+                continue;
+            };
+            let Some((ns, parents)) = routes.get(&answer.object) else {
+                continue;
+            };
+            // Of the listeners for the host in each namespace, those with the narrowest hostname.
+            let mut allowed = BTreeSet::new();
+            for parent in *parents {
+                let gateway_ns = parent.namespace.as_deref().unwrap();
+                let Some(gw) = snap.gateways.get(&ResourceKey::new(gateway_ns, "gw")) else {
+                    continue;
+                };
+                let listeners = gw.spec.listeners.iter().filter(|l| {
+                    let hostname = l.hostname.as_deref().unwrap_or("");
+                    let has_hostname = || has_hostname(out, gateway_ns, &l.name);
+                    l.protocol == "HTTPS" && covers(hostname, host) && has_hostname()
+                });
+                let hostname = |l: &GatewayListener| width(l.hostname.as_deref().unwrap_or(""));
+                let listeners: Vec<&GatewayListener> = listeners.collect();
+                let narrowest = listeners.iter().map(|l| hostname(l)).max();
+                let deciding = listeners.iter().filter(|l| Some(hostname(l)) == narrowest);
+                let deciding = deciding.filter(|l| takes(out.cluster, l, gateway_ns, ns));
+                allowed.extend(deciding.map(|l| demand_of(l)));
+            }
+            let demanded = demanded(out, host);
+            if !allowed.contains(demanded) || demanded == "gone" {
+                panic!(
+                    "{context}: {method} https://{host}{path} by {answer:?} demands {demanded:?} \
+                     instead of {allowed:?}\n{:#?}\n{:#?}",
+                    out.out.client_policies,
+                    out.cluster.describe()
+                );
+            }
+            verified += usize::from(!demanded.is_empty());
+        }
+    }
+    verified
 }
 
 /// The sentences of the documentation that allow an attacker to change something for others.
@@ -670,6 +785,8 @@ struct Tally {
     changed: BTreeMap<Exception, usize>,
     certificates: usize,
     changed_certificates: BTreeMap<Exception, usize>,
+    /// Requests whose clients have to present a certificate.
+    verified: usize,
 }
 
 impl Tally {
@@ -686,6 +803,9 @@ impl Tally {
     }
 
     fn compare(&mut self, before: &Outcome<'_>, after: &Outcome<'_>, context: &str) {
+        for out in [before, after] {
+            self.verified += check_that_clients_are_verified(out, context);
+        }
         let certs = [before, after].map(|out| out.certificates());
         for host in PROBED_HOSTS {
             let facts = HostFacts::new(before, after, host);
@@ -695,6 +815,15 @@ impl Tally {
                     let is = after.answer(scheme, host, &method, path);
                     self.requests += 1;
                     if was == is {
+                        // Only with a name can somebody decide who may be a client.
+                        let demands = [before, after].map(|out| demanded(out, host));
+                        let has_name = facts.is_of_attacker() || facts.is_attacker_older;
+                        let is_of_listener = facts.listeners.is_some() && !facts.is_of_route;
+                        assert!(
+                            is.is_none() || demands[0] == demands[1] || has_name && !is_of_listener,
+                            "{context}: {host} {demands:?}\n{:#?}",
+                            after.cluster.describe()
+                        );
                         continue;
                     }
                     let Some(exception) = facts.exception(was.as_ref(), is.as_ref()) else {
@@ -901,7 +1030,7 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
             let mut is_anywhere = false;
             let accepted_listeners = listeners
                 .clone()
-                .filter(|l| out.listener(gateway_ns, &l.name, "Accepted").0 == "True");
+                .filter(|l| has_hostname(out, gateway_ns, &l.name));
             for l in accepted_listeners.filter(is_named).filter(|l| !takes(l)) {
                 let own = l.hostname.as_deref().unwrap_or("");
                 for pattern in hostnames.iter().filter_map(|h| common(own, h)) {
@@ -935,14 +1064,13 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
                     }
                     // Other listeners can exclude the route from a part of that.
                     for other in listeners.clone() {
-                        let is_accepted =
-                            out.listener(gateway_ns, &other.name, "Accepted").0 == "True";
+                        let is_accepted = has_hostname(out, gateway_ns, &other.name);
                         let host = other.hostname.as_deref().unwrap_or("");
                         let is_narrower = host != own && covers(own, host) && !host.is_empty();
                         let mut same = listeners.clone();
                         let is_taken = same.any(|s| {
                             s.hostname == other.hostname && takes(s) && {
-                                out.listener(gateway_ns, &s.name, "Accepted").0 == "True"
+                                has_hostname(out, gateway_ns, &s.name)
                             }
                         });
                         let Some(pattern) = common(host, pattern) else {
@@ -998,6 +1126,12 @@ fn for_seeds(count: u64, rare: &[u64], mut check: impl FnMut(&mut Choices, &str)
     let mut choices = Choices {
         state: 0,
         secrets: HashMap::new(),
+        config_maps: (0..2)
+            .map(|i| {
+                let ca = rcgen::generate_simple_self_signed(vec![format!("ca{i}")]).unwrap();
+                object(json!({ "data": { "ca.crt": ca.cert.pem() } })).1
+            })
+            .collect(),
     };
     for seed in (1..=count).chain(rare.iter().copied()) {
         choices.state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -1022,6 +1156,7 @@ fn what_a_newer_namespace_changes_is_documented() {
             tally.compare(&before, &after, context);
         },
     );
+    assert!(tally.verified > 2000, "{tally:?}");
     // An exception that covers too much would hide everything.
     let changed = &tally.changed;
     assert!(!changed.contains_key(&Exception::OlderObject), "{tally:?}");
@@ -1231,6 +1366,7 @@ impl Cluster {
                     from.0,
                     from.1
                 ));
+                out.push(format!("  with clients verified by {:?}", demand_of(l)));
             }
         }
         let mut route =

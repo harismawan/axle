@@ -158,9 +158,9 @@ struct H3ConnCtx {
     state_holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     peer_ip_header: http::HeaderValue,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     negotiated_sni: Option<Arc<str>>,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     handshake_mtls_policy: u64,
     handshake_listener_mtls_policy: u64,
     client_cert: Option<ClientCertIdentity>,
@@ -280,7 +280,7 @@ pub async fn serve_http3_listener(
                 let max_field_section_size = state_snap.config.server.http3_max_field_section_size;
                 drop(state_snap);
 
-                #[cfg(feature = "pangolin")]
+                #[cfg(any(feature = "k8s", feature = "pangolin"))]
                 let handshake_mtls_policy: u64;
                 let asks_for_certificate: bool;
                 let (quic_cfg, handshake_listener_mtls_policy) = {
@@ -293,7 +293,7 @@ pub async fn serve_http3_listener(
                     let policy_hash = crate::tls::listener_mtls_policy_hash_for_config(rustls_cfg);
                     asks_for_certificate =
                         crate::tls::client_auth_for_config(rustls_cfg).asks_for_certificate();
-                    #[cfg(feature = "pangolin")]
+                    #[cfg(any(feature = "k8s", feature = "pangolin"))]
                     {
                         handshake_mtls_policy =
                             crate::tls::default_mtls_policy_hash_for_config(rustls_cfg);
@@ -370,7 +370,7 @@ pub async fn serve_http3_listener(
                 let st_holder = Arc::clone(&state_holder);
                 let conn_stop_rx = conn_stop_tx.subscribe();
                 let conn_cfg = H3ConnConfig {
-                    #[cfg(feature = "pangolin")]
+                    #[cfg(any(feature = "k8s", feature = "pangolin"))]
                     handshake_mtls_policy,
                     handshake_listener_mtls_policy,
                     asks_for_certificate,
@@ -414,7 +414,7 @@ pub async fn serve_http3_listener(
 }
 
 struct H3ConnConfig {
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     handshake_mtls_policy: u64,
     handshake_listener_mtls_policy: u64,
     asks_for_certificate: bool,
@@ -433,7 +433,7 @@ async fn serve_h3_connection<S: RequestState>(
     mut conn_stop_rx: watch::Receiver<bool>,
 ) {
     let H3ConnConfig {
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         handshake_mtls_policy,
         handshake_listener_mtls_policy,
         asks_for_certificate,
@@ -480,7 +480,7 @@ async fn serve_h3_connection<S: RequestState>(
     let peer_addr = conn.remote_address();
     let peer_ip_header = ip_to_header_value(peer_addr.ip());
 
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     let negotiated_sni: Option<Arc<str>> = conn
         .handshake_data()
         .and_then(|hd| hd.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
@@ -496,12 +496,12 @@ async fn serve_h3_connection<S: RequestState>(
         .and_then(|der| ClientCertIdentity::from_der(der.as_ref()));
     let _open_connection = if asks_for_certificate {
         // HTTP/3 only uses the default policy of the listener.
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let policy = match handshake_listener_mtls_policy {
             0 => handshake_mtls_policy,
             policy => policy,
         };
-        #[cfg(not(feature = "pangolin"))]
+        #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let policy = handshake_listener_mtls_policy;
         let handle = Ok(ConnectionHandle::Quic(conn.clone()));
         let client = AcceptedClient {
@@ -524,9 +524,9 @@ async fn serve_h3_connection<S: RequestState>(
         state_holder,
         peer_addr,
         peer_ip_header,
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         negotiated_sni,
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         handshake_mtls_policy,
         handshake_listener_mtls_policy,
         client_cert,
@@ -1237,9 +1237,9 @@ async fn handle_h3_stream_inner<S: RequestState>(
         peer_ip_header: &ctx.peer_ip_header,
         is_tls: true,
         is_h3: true,
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         negotiated_sni: ctx.negotiated_sni.as_deref(),
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         handshake_mtls_policy: ctx.handshake_mtls_policy,
         handshake_listener_mtls_policy: ctx.handshake_listener_mtls_policy,
         client_cert: ctx.client_cert.as_ref(),

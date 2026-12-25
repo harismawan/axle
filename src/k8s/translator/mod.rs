@@ -1,5 +1,6 @@
 mod backend_tls;
 mod certs;
+mod clients;
 mod endpoints;
 mod filters;
 mod gateway;
@@ -30,6 +31,7 @@ use crate::k8s::types::{
     ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
+use crate::net::tls::ClientPolicies;
 use crate::net::trusted_roots::TrustedRoots;
 use certs::CertTable;
 use hosts::{HostOwners, IngressHosts, Protocols};
@@ -100,6 +102,7 @@ pub struct Issue {
 pub struct TranslatedState {
     pub config: GatewayConfig,
     pub tls_certs: Vec<SniCert>,
+    pub client_policies: ClientPolicies,
     pub status_patches: Vec<StatusPatch>,
     pub issues: BTreeSet<Issue>,
 }
@@ -441,6 +444,7 @@ pub(super) struct TranslatorAcc<'a> {
     matches: Vec<routes::StagedMatch<'a>>,
     pub(super) default_endpoint: Option<Box<EndpointConfig>>,
     certs: CertTable<'a>,
+    clients: clients::ClientsByListener,
     pub(super) status_patches: Vec<StatusPatch>,
     owners: HostOwners,
     ingress_hosts: IngressHosts,
@@ -510,6 +514,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         .emit_status(&ctx, &mut acc.status_patches);
     ingress::translate_ingresses(&ctx, &mut acc, ingresses);
     let host_scopes = acc.owners.scopes(&acc.ingress_hosts);
+    let client_policies = acc.clients.policies(&acc.owners, &host_scopes);
     let hosts = acc.ingress_hosts.https_hosts();
     let hosts = hosts.chain(acc.owners.gateway_hosts());
     let servers = acc.owners.https_servers(&acc.ingress_hosts);
@@ -543,6 +548,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
     TranslatedState {
         config,
         tls_certs,
+        client_policies,
         status_patches: acc.status_patches,
         issues: ctx
             .issues

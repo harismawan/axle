@@ -3017,3 +3017,198 @@ async fn an_ingress_verifies_its_backend_by_the_ca_of_a_secret() {
     assert_eq!(answer, (200, "app.good.svc".to_string()));
     assert_eq!(get(address, "wrong.org", "/").await.0, 502);
 }
+
+type ClientCert = (
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+);
+
+/// An HTTP/1.1 connection over TLS that can send several requests, or `None` if it is refused.
+async fn connect_tls(
+    address: SocketAddr,
+    server_name: &str,
+    cert: Option<&ClientCert>,
+) -> Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+    let builder = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::common::NoVerifyCertVerifier));
+    let config = match cert {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain.clone(), key.clone_key())
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let stream = TcpStream::connect(address).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap();
+    let stream = connector.connect(name, stream).await.ok()?;
+    let io = TokioIo::new(stream);
+    let (sender, connection) = hyper::client::conn::http1::handshake(io).await.ok()?;
+    tokio::spawn(connection);
+    Some(sender)
+}
+
+/// Status and body, or `None` if the connection is closed instead.
+async fn send(
+    connection: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    host: &str,
+) -> Option<(u16, String)> {
+    let request = Request::get("/").header("host", host);
+    // Nobody may claim to be somebody else.
+    let request = request.header("x-client-cert-san", "forged");
+    let request = request.body(Full::new(Bytes::new())).unwrap();
+    connection.ready().await.ok()?;
+    let response = connection.send_request(request).await.ok()?;
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.ok()?.to_bytes();
+    Some((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+#[tokio::test]
+async fn a_gateway_verifies_clients_by_hostname() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (ca, other) = (Ca::new(), Ca::new());
+    // Answers with the names in the certificate of the client.
+    let pod = spawn_pod(|req| async move {
+        let names = req.headers().get("x-client-cert-san");
+        let names = names.map_or("nobody", |names| names.to_str().unwrap());
+        Response::new(Full::new(Bytes::from(names.to_string())))
+    })
+    .await;
+    let reference = json!([{ "group": "", "kind": "ConfigMap", "name": "clients" }]);
+    let validation =
+        |mode: &str| json!({ "validation": { "caCertificateRefs": reference, "mode": mode } });
+    let listener = |host: &str, port: u16| {
+        json!({
+            "name": format!("l{port}"), "port": port, "protocol": "HTTPS", "hostname": host,
+            "tls": { "certificateRefs": [{ "name": "cert" }] }
+        })
+    };
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "infra" },
+        "spec": {
+            "gatewayClassName": "axle",
+            "tls": { "frontend": {
+                "default": validation("AllowValidOnly"),
+                "perPort": [
+                    { "port": 8443, "tls": {} },
+                    { "port": 9443, "tls": validation("AllowInsecureFallback") }
+                ]
+            } },
+            "listeners": [
+                listener("*.strict.org", 443),
+                listener("open.org", 8443),
+                listener("loose.org", 9443)
+            ]
+        }
+    });
+    let route = json!({
+        "metadata": { "name": "r", "namespace": "infra" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "rules": [{ "backendRefs": [{ "name": "app", "port": 80 }] }]
+        }
+    });
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["*.org".into(), "a.b.strict.org".into()]).unwrap();
+    let secret = json!({
+        "metadata": { "name": "cert", "namespace": "infra" },
+        "type": "kubernetes.io/tls",
+        "data": {
+            "tls.crt": B64.encode(cert.cert.pem()),
+            "tls.key": B64.encode(cert.signing_key.serialize_pem())
+        }
+    });
+    let [service, slice] = service_with_pod("infra", "app", pod);
+    let objects = [
+        (service.0, vec![service.1]),
+        (slice.0, vec![slice.1]),
+        ("/api/v1/secrets", vec![secret]),
+        (
+            "/api/v1/configmaps",
+            vec![ca.config_map("infra", "clients")],
+        ),
+        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
+        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
+    ];
+    let cfg = KubeControllerConfig {
+        tls_enabled: true,
+        gateway_https_ports: vec![443, 8443, 9443],
+        ..Default::default()
+    };
+    let api = MockKubeApi::new();
+    let (handles, _stop) = start_gateway_controller(&api, &objects, cfg).await;
+    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    let (address, _server) =
+        spawn_tls_gw_listener(&handles.state_holder, &handles.tls_holder).await;
+
+    let (valid, foreign) = (ca.issue("alice"), other.issue("mallory"));
+    let answer = async |name: &str, host: &str, cert: Option<&ClientCert>| {
+        let mut connection = connect_tls(address, name, cert).await?;
+        send(&mut connection, host).await
+    };
+    let ok = |body: &str| Some((200, body.to_string()));
+    for host in ["a.strict.org", "a.b.strict.org"] {
+        assert_eq!(answer(host, host, Some(&valid)).await, ok("alice"));
+        assert_eq!(answer(host, host, Some(&foreign)).await, None);
+        assert_eq!(answer(host, host, None).await, None);
+    }
+    assert_eq!(answer("open.org", "open.org", None).await, ok("nobody"));
+    // The name of another host does not lead around the verification.
+    for host in ["a.strict.org", "A.Strict.org.", "a.strict.org:443"] {
+        let status = answer("open.org", host, None).await.unwrap().0;
+        assert_eq!(status, 421, "{host}");
+    }
+    let loose = |cert| answer("loose.org", "loose.org", cert);
+    assert_eq!(loose(Some(&valid)).await, ok("alice"));
+    assert_eq!(loose(None).await, ok("nobody"));
+    // Served, but without a name that nobody has confirmed.
+    assert_eq!(loose(Some(&foreign)).await, ok("nobody"));
+
+    // Another CA also counts for open connections.
+    let mut open = connect_tls(address, "a.strict.org", Some(&valid))
+        .await
+        .unwrap();
+    assert_eq!(send(&mut open, "a.strict.org").await, ok("alice"));
+    let event = json!({ "type": "MODIFIED", "object": other.config_map("infra", "clients") });
+    api.emit_watch("/api/v1/configmaps", event);
+    let mut is_changed = false;
+    for _ in 0..500 {
+        is_changed = answer("a.strict.org", "a.strict.org", Some(&foreign))
+            .await
+            .is_some();
+        if is_changed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(is_changed);
+    let last = send(&mut open, "a.strict.org").await;
+    assert!(last.is_none_or(|(status, _)| status == 421));
+    assert_eq!(
+        answer("a.strict.org", "a.strict.org", Some(&valid)).await,
+        None
+    );
+
+    // Without the CA nobody is let in, but other hostnames go on.
+    let event = json!({ "type": "DELETED", "object": other.config_map("infra", "clients") });
+    api.emit_watch("/api/v1/configmaps", event);
+    for _ in 0..500 {
+        let refused = answer("a.strict.org", "a.strict.org", Some(&foreign)).await;
+        if refused.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        answer("a.strict.org", "a.strict.org", Some(&foreign)).await,
+        None
+    );
+    assert_eq!(answer("open.org", "open.org", None).await, ok("nobody"));
+    eventually("the status tells it", || {
+        let conditions = "/status/listeners/0/conditions";
+        let accepted = last_condition(&api, "gateways/gw", conditions, "Accepted");
+        accepted.is_some_and(|(_, reason, _)| reason == "NoValidCACertificate")
+    })
+    .await;
+}

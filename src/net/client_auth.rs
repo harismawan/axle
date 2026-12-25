@@ -19,6 +19,9 @@ pub(crate) enum ClientAuth {
     None,
     /// To be accepted by this verifier, which also knows whether there must be one.
     Verify(Arc<dyn ClientCertVerifier>),
+    /// Any certificate is accepted, but only one that this verifier accepts tells who the client is.
+    #[cfg(feature = "k8s")]
+    Unverified(Arc<dyn ClientCertVerifier>),
     /// The CAs cannot be loaded, or the options are invalid. Handshakes are rejected, but that says
     /// nothing about certificates that were accepted before.
     #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
@@ -30,11 +33,27 @@ impl ClientAuth {
         !matches!(self, Self::None)
     }
 
+    /// Whether the certificate in `chain` tells who the client is, after a handshake that accepted it.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn identifies(&self, chain: &[CertificateDer<'static>]) -> bool {
+        match (self, chain) {
+            (Self::Unverified(verifier), [leaf, intermediates @ ..]) => {
+                let now = UnixTime::now();
+                verifier
+                    .verify_client_cert(leaf, intermediates, now)
+                    .is_ok()
+            }
+            _ => true,
+        }
+    }
+
     /// Whether a client that presented `chain` when it connected `at` this time may stay. A
     /// certificate that has expired since then does not matter, as for any open connection.
     fn accepts(&self, chain: &[CertificateDer<'static>], at: UnixTime) -> bool {
         match (self, chain) {
             (Self::None | Self::Unavailable, _) => true,
+            #[cfg(feature = "k8s")]
+            (Self::Unverified(_), _) => true,
             (Self::Verify(verifier), []) => !verifier.client_auth_mandatory(),
             (Self::Verify(verifier), [leaf, intermediates @ ..]) => {
                 verifier.verify_client_cert(leaf, intermediates, at).is_ok()

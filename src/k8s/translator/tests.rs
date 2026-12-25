@@ -282,6 +282,7 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                 ..Default::default()
             },
             spec: GatewaySpec {
+                tls: None,
                 gateway_class_name: "axle".into(),
                 listeners: vec![GatewayListener {
                     name: "http".into(),
@@ -648,6 +649,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
                 ..Default::default()
             },
             spec: GatewaySpec {
+                tls: None,
                 gateway_class_name: "axle".into(),
                 listeners: vec![GatewayListener {
                     name: "http".into(),
@@ -1751,4 +1753,319 @@ fn an_ingress_can_tell_how_its_backends_are_verified() {
     ] {
         assert_eq!(backend(refused.clone()), "503", "{refused}");
     }
+}
+
+/// Validation of clients by these ConfigMaps in the namespace of the Gateway.
+fn clients_by(names: &[&str]) -> Value {
+    let reference = |name: &&str| json!({ "group": "", "kind": "ConfigMap", "name": name });
+    json!({ "caCertificateRefs": names.iter().map(reference).collect::<Vec<_>>() })
+}
+
+/// A Gateway in `infra` with these listeners and settings for clients, and ConfigMaps `ca` and `ca2`.
+fn verifying(listeners: Value, frontend: Value) -> Cluster {
+    let mut cluster = Cluster::new()
+        .services(&["infra", "team"])
+        .secret("infra", "cert", &["*.a.org", "a.org"])
+        .config_map("ca", &ca_pem("ca"))
+        .config_map("ca2", &ca_pem("ca2"))
+        .gateway("infra", 1, listeners);
+    cluster.ctrl.gateway_https_ports = vec![443, 8443];
+    let gateway = cluster.snap.gateways.values_mut().next().unwrap();
+    let tls = json!({ "frontend": frontend });
+    Arc::make_mut(gateway).spec.tls = serde_json::from_value(tls).unwrap();
+    cluster
+}
+
+impl Outcome<'_> {
+    /// The CA that verifies clients of a hostname, as the TLS handshake finds it.
+    fn clients(&self, host: &str) -> String {
+        use crate::net::tls::{HostClients, PerHostTlsConfig, SniCertResolver};
+        let table = |policies: &ClientPolicies| {
+            let resolver = Arc::new(SniCertResolver::empty());
+            PerHostTlsConfig::for_patterns(resolver, policies).unwrap()
+        };
+        let used = table(&self.out.client_policies).policy_hash_for_host(Some(host));
+        let hash = |default: HostClients| {
+            let hosts = BTreeMap::new();
+            table(&ClientPolicies { default, hosts }).default_policy_hash()
+        };
+        if used == hash(HostClients::Any) {
+            return "any".into();
+        }
+        if used == hash(HostClients::Refused) {
+            return "none".into();
+        }
+        for name in ["ca", "ca2"] {
+            let config_map = &self.cluster.snap.config_maps[&ResourceKey::new("infra", name)];
+            for is_required in [true, false] {
+                let roots = config_map.ca().unwrap().clone();
+                let validation = crate::net::tls::ClientValidation { roots, is_required };
+                if used == hash(HostClients::Verified(validation)) {
+                    let suffix = if is_required { "" } else { " or any" };
+                    return format!("{name}{suffix}");
+                }
+            }
+        }
+        panic!("unknown policy");
+    }
+}
+
+#[test]
+fn clients_are_verified_as_the_listener_for_their_hostname_demands() {
+    let mut other_port = listener("port", "HTTPS", "port.a.org", "Same");
+    other_port["port"] = json!(8443);
+    let mut own = listener("own", "HTTPS", "own.a.org", "Same");
+    own["tls"]["frontendValidation"] = clients_by(&["ca2"]);
+    let listeners = json!([
+        listener("wild", "HTTPS", "*.a.org", "All"),
+        other_port,
+        own,
+        listener("http", "HTTP", "plain.a.org", "All"),
+        listener("web", "HTTP", "", "All")
+    ]);
+    let frontend = json!({
+        "default": { "validation": clients_by(&["ca"]) },
+        "perPort": [{ "port": 8443, "tls": {} }]
+    });
+    let cluster = verifying(listeners, frontend)
+        .route(
+            "team",
+            "r",
+            parent("infra"),
+            &["x.a.org", "y.x.a.org", "plain.a.org"],
+            "/",
+        )
+        // Whoever has a narrower name by an Ingress in the namespace of the Gateway is still behind it.
+        .ingress("infra", "i", json!({ "rules": rules(&[("i.a.org", "/")]) }))
+        .ingress("team", "i", json!({ "rules": rules(&[("b.org", "/")]) }));
+    let out = cluster.translate();
+    for (host, clients) in [
+        ("x.a.org", "ca"),
+        ("y.x.a.org", "ca"),
+        ("new.x.a.org", "ca"),
+        ("i.a.org", "ca"),
+        // Only a listener for HTTP has this name, so the wider one answers.
+        ("plain.a.org", "ca"),
+        ("port.a.org", "any"),
+        ("own.a.org", "ca2"),
+        ("a.org", "any"),
+        ("b.org", "any"),
+        ("other.net", "any"),
+    ] {
+        assert_eq!(out.clients(host), clients, "{host}");
+    }
+    assert_eq!(out.target("https", "x.a.org", "/"), "team");
+    assert_eq!(out.listener("infra", "wild", "Programmed").0, "True");
+}
+
+#[test]
+fn listeners_without_hostname_verify_clients_of_all_their_routes() {
+    let frontend = json!({ "default": { "validation": clients_by(&["ca"]) } });
+    let listeners = json!([listener("tls", "HTTPS", "", "All")]);
+    let cluster = verifying(listeners, frontend)
+        .route("team", "named", parent("infra"), &["x.org", "*.y.org"], "/")
+        .route("infra", "all", parent("infra"), &[], "/")
+        .ingress("team", "i", json!({ "rules": rules(&[("i.org", "/")]) }));
+    let out = cluster.translate();
+    for host in ["x.org", "a.y.org", "a.b.y.org", "other.net"] {
+        assert_eq!(out.clients(host), "ca", "{host}");
+    }
+    assert_eq!(out.clients("i.org"), "any");
+}
+
+#[test]
+fn a_route_beside_an_older_ingress_does_not_escape_verification() {
+    let frontend = json!({ "default": { "validation": clients_by(&["ca"]) } });
+    let listeners = json!([
+        listener("tls", "HTTPS", "", "All"),
+        listener("web", "HTTP", "", "All")
+    ]);
+    let cluster = verifying(listeners, frontend)
+        .ingress(
+            "team",
+            "i",
+            json!({ "rules": rules(&[("x.org", "/ingress")]) }),
+        )
+        .created("team", "i", 10)
+        .route("team", "r", parent("infra"), &["x.org"], "/route");
+    let out = cluster.translate();
+    assert_eq!(out.clients("x.org"), "any");
+    assert_eq!(out.target("https", "x.org", "/ingress"), "team");
+    assert_eq!(out.target("https", "x.org", "/route"), "404");
+    assert_eq!(out.target("http", "x.org", "/route"), "team");
+    let lost = "not used for x.org over HTTPS: it belongs to an older Ingress, whose clients";
+    assert!(out.has_issue("HTTPRoute team/r", lost));
+}
+
+#[test]
+fn a_listener_that_cannot_verify_clients_serves_nobody_and_keeps_its_hostname() {
+    let reference = |kind: &str, name: &str, ns: &str| json!({ "caCertificateRefs": [{ "group": "", "kind": kind, "name": name, "namespace": ns }] });
+    let mut mode = clients_by(&["ca"]);
+    mode["mode"] = json!("Sometimes");
+    for (validation, accepted, resolved) in [
+        (
+            clients_by(&["gone"]),
+            "NoValidCACertificate",
+            "InvalidCACertificateRef",
+        ),
+        (
+            clients_by(&[]),
+            "NoValidCACertificate",
+            "InvalidCACertificateRef",
+        ),
+        (
+            reference("Service", "infra", ""),
+            "NoValidCACertificate",
+            "InvalidCACertificateKind",
+        ),
+        (
+            reference("Secret", "cert", ""),
+            "NoValidCACertificate",
+            "InvalidCACertificateRef",
+        ),
+        (
+            reference("ConfigMap", "ca", "team"),
+            "NoValidCACertificate",
+            "RefNotPermitted",
+        ),
+        (mode, "UnsupportedValue", ""),
+    ] {
+        let listeners = json!([
+            listener("wild", "HTTPS", "*.a.org", "All"),
+            listener("bad", "HTTPS", "x.a.org", "All"),
+            listener("web", "HTTP", "x.a.org", "All")
+        ]);
+        let mut cluster = verifying(listeners, json!({}))
+            .route("infra", "r", parent("infra"), &["x.a.org", "y.a.org"], "/")
+            .ingress(
+                "infra",
+                "i",
+                json!({ "rules": rules(&[("x.a.org", "/ingress")]) }),
+            );
+        let gateway = cluster.snap.gateways.values_mut().next().unwrap();
+        let bad = &mut Arc::make_mut(gateway).spec.listeners[1];
+        let own = serde_json::from_value(validation.clone()).unwrap();
+        bad.tls.as_mut().unwrap().frontend_validation = Some(own);
+        let out = cluster.translate();
+        let expected = ("False".to_string(), accepted.to_string());
+        assert_eq!(
+            out.listener("infra", "bad", "Accepted"),
+            expected,
+            "{validation}"
+        );
+        assert_eq!(out.listener("infra", "bad", "Programmed").0, "False");
+        if !resolved.is_empty() {
+            let expected = ("False".to_string(), resolved.to_string());
+            assert_eq!(out.listener("infra", "bad", "ResolvedRefs"), expected);
+        }
+        assert!(!out.out.issues.is_empty());
+        // Otherwise the wider listener would serve it to everybody.
+        assert_eq!(out.clients("x.a.org"), "none");
+        assert_eq!(out.target("https", "x.a.org", "/"), "404");
+        assert_eq!(out.clients("y.a.org"), "any");
+        assert_eq!(out.target("https", "y.a.org", "/"), "infra");
+        // Plain HTTP has no client certificates.
+        assert_eq!(out.target("http", "x.a.org", "/"), "infra");
+        assert_eq!(out.listener("infra", "web", "Programmed").0, "True");
+    }
+}
+
+#[test]
+fn references_to_other_namespaces_need_a_grant() {
+    let grant = json!({ "spec": {
+        "from": [{ "group": "gateway.networking.k8s.io", "kind": "Gateway", "namespace": "infra" }],
+        "to": [{ "group": "", "kind": "ConfigMap", "name": "theirs" }]
+    } });
+    let references = json!({ "caCertificateRefs": [
+        { "group": "", "kind": "ConfigMap", "name": "theirs", "namespace": "team" },
+        { "group": "", "kind": "ConfigMap", "name": "other", "namespace": "team" }
+    ] });
+    let listeners = json!([listener("tls", "HTTPS", "x.a.org", "All")]);
+    let frontend = json!({ "default": { "validation": references } });
+    let mut cluster = verifying(listeners, frontend);
+    let (key, granted) = object::<ReferenceGrant>({
+        let mut grant = grant;
+        grant["metadata"] = json!({ "name": "g", "namespace": "team" });
+        grant
+    });
+    cluster.snap.reference_grants.insert(key, granted);
+    // The same CA as `ca`, to recognize it.
+    let ca = Arc::clone(&cluster.snap.config_maps[&ResourceKey::new("infra", "ca")]);
+    for name in ["theirs", "other"] {
+        let key = ResourceKey::new("team", name);
+        cluster.snap.config_maps.insert(key, Arc::clone(&ca));
+    }
+    let out = cluster.translate();
+    // One that can be used is enough, but the status tells of the other one.
+    assert_eq!(out.clients("x.a.org"), "ca");
+    let expected = ("False".to_string(), "RefNotPermitted".to_string());
+    assert_eq!(out.listener("infra", "tls", "ResolvedRefs"), expected);
+    assert_eq!(out.listener("infra", "tls", "Programmed").0, "True");
+}
+
+#[test]
+fn listeners_for_one_hostname_cannot_demand_different_things_of_clients() {
+    let mut other = listener("other", "HTTPS", "x.a.org", "All");
+    other["port"] = json!(8443);
+    let listeners = json!([listener("first", "HTTPS", "x.a.org", "All"), other]);
+    let of_port = |port: u16| {
+        let tls = json!({ "validation": clients_by(&["ca"]) });
+        json!({ "default": {}, "perPort": [{ "port": port, "tls": tls }] })
+    };
+    for (port, clients) in [(443, "ca"), (8443, "any")] {
+        let cluster = verifying(listeners.clone(), of_port(port)).route(
+            "infra",
+            "r",
+            parent("infra"),
+            &[],
+            "/",
+        );
+        let out = cluster.translate();
+        assert_eq!(out.listener("infra", "first", "Programmed").0, "True");
+        let expected = ("False".to_string(), "HostnameConflict".to_string());
+        assert_eq!(out.listener("infra", "other", "Accepted"), expected);
+        assert_eq!(out.clients("x.a.org"), clients);
+    }
+    // With the same demands both are used.
+    let frontend = json!({ "default": { "validation": clients_by(&["ca"]) } });
+    let cluster = verifying(listeners, frontend);
+    let out = cluster.translate();
+    assert_eq!(out.listener("infra", "other", "Programmed").0, "True");
+}
+
+#[test]
+fn an_insecure_fallback_is_told_in_the_status() {
+    let mut validation = clients_by(&["ca"]);
+    validation["mode"] = json!("AllowInsecureFallback");
+    let listeners = json!([listener("tls", "HTTPS", "x.a.org", "All")]);
+    let condition = |frontend: Value| {
+        let cluster = verifying(listeners.clone(), frontend);
+        let out = cluster.translate();
+        let conditions = &out.status("infra/gateways/gw")["conditions"];
+        let mut conditions = conditions.as_array().unwrap().iter();
+        let found = conditions.find(|c| c["type"] == "InsecureFrontendValidationMode");
+        (out.clients("x.a.org"), found.map(|c| c["reason"].clone()))
+    };
+    let (clients, reason) = condition(json!({ "default": { "validation": validation } }));
+    assert_eq!(
+        (clients.as_str(), reason.unwrap()),
+        ("ca or any", json!("ConfigurationChanged"))
+    );
+    let (clients, reason) = condition(json!({ "default": { "validation": clients_by(&["ca"]) } }));
+    assert_eq!((clients.as_str(), reason), ("ca", None));
+}
+
+#[test]
+fn config_maps_that_may_not_be_read_are_named_as_the_cause() {
+    let frontend = json!({ "default": { "validation": clients_by(&["ca"]) } });
+    let mut cluster = verifying(
+        json!([listener("tls", "HTTPS", "x.a.org", "All")]),
+        frontend,
+    );
+    cluster.snap.config_maps.clear();
+    cluster.snap.unreadable.insert("configmaps");
+    let out = cluster.translate();
+    let object = "Gateway infra/gw listener tls";
+    assert!(out.has_issue(object, "no permission to list and watch ConfigMaps"));
+    assert_eq!(out.listener("infra", "tls", "Accepted").0, "False");
 }

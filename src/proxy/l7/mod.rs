@@ -195,9 +195,9 @@ pub struct RequestConnCtx<'a> {
     pub peer_ip_header: &'a HeaderValue,
     pub is_tls: bool,
     pub is_h3: bool,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     pub negotiated_sni: Option<&'a str>,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     pub handshake_mtls_policy: u64,
     pub handshake_listener_mtls_policy: u64,
     pub client_cert: Option<&'a ClientCertIdentity>,
@@ -473,7 +473,7 @@ async fn handle_request_parts(
         && (!is_tls
             || state.config.listener_mtls_policy_hash == conn.handshake_listener_mtls_policy)
     {
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let per_host_ok = !is_tls
             || state.per_host_tls.as_ref().is_none_or(|ph_holder| {
                 ph_holder.load().as_ref().as_ref().is_none_or(|ph| {
@@ -489,7 +489,7 @@ async fn handle_request_parts(
                             })
                 })
             });
-        #[cfg(not(feature = "pangolin"))]
+        #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let per_host_ok = true;
 
         if per_host_ok {
@@ -606,7 +606,7 @@ async fn handle_request_parts(
 
     // Enforce per-host mTLS SNI/Host binding and live CA policy match: reject TLS connection
     // coalescing, domain fronting, or stale keep-alive connections across live CA rotations (RFC 9110 §15.5.22).
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     if is_tls {
         if let Some(ph_holder) = &state.per_host_tls {
             if let Some(ph) = ph_holder.load().as_ref() {
@@ -1064,15 +1064,15 @@ async fn handle_request_parts(
         // Suppress Alt-Svc only for hosts with a distinct per-host mTLS policy (different from
         // the listener's default policy already enforced by QUIC) so clients stay on HTTP/2 TCP
         // instead of hitting 421 Misdirected Request over H3.
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let host_has_per_host_mtls = state.per_host_tls.as_ref().is_some_and(|ph_holder| {
             let guard = ph_holder.load();
-            guard.as_ref().as_ref().is_some_and(|ph| {
-                ph.has_mtls_hosts()
-                    && ph.policy_hash_for_host(validated_host) != ph.default_policy_hash()
-            })
+            guard
+                .as_ref()
+                .as_ref()
+                .is_some_and(|ph| ph.has_mtls_hosts() && !ph.allows_quic(validated_host))
         });
-        #[cfg(not(feature = "pangolin"))]
+        #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let host_has_per_host_mtls = false;
 
         if !host_has_per_host_mtls && !resp.headers().contains_key(ALT_SVC) {

@@ -674,6 +674,55 @@ pub struct GatewaySpec {
     pub gateway_class_name: String,
     #[serde(default, deserialize_with = "deserialize_items")]
     pub listeners: Vec<GatewayListener>,
+    #[serde(default)]
+    pub tls: Option<GatewayTls>,
+}
+
+/// TLS settings for all listeners of a Gateway.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayTls {
+    #[serde(default)]
+    pub frontend: Option<FrontendTls>,
+    /// Only noticed, as it is not supported.
+    #[serde(default)]
+    pub backend: Option<UnsupportedFilter>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendTls {
+    #[serde(default)]
+    pub default: Option<FrontendTlsConfig>,
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub per_port: Vec<FrontendTlsPort>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendTlsPort {
+    pub port: u16,
+    /// Instead of the default, even if it is empty.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tls: FrontendTlsConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendTlsConfig {
+    #[serde(default)]
+    pub validation: Option<FrontendValidation>,
+}
+
+/// How clients are verified.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendValidation {
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub ca_certificate_refs: Vec<SecretObjectReference>,
+    /// `"AllowValidOnly"` (default) or `"AllowInsecureFallback"`
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -697,6 +746,9 @@ pub struct GatewayTlsConfig {
     pub mode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_items")]
     pub certificate_refs: Vec<SecretObjectReference>,
+    /// Where earlier versions of the Gateway API have it.
+    #[serde(default)]
+    pub frontend_validation: Option<FrontendValidation>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1502,6 +1554,8 @@ kube_object!(Gateway {
             Some("has more than 64 listeners")
         } else if listeners.iter().any(|l| refs(l) > MAX_LISTENER_CERTIFICATE_REFS) {
             Some("has a listener with more than 64 certificateRefs")
+        } else if client_validations(&self.spec).any(|v| v.ca_certificate_refs.len() > MAX_CA_CERTIFICATE_REFS) {
+            Some("has more than 16 caCertificateRefs for clients of one port")
         } else if listeners.iter().any(|l| selector_terms(l) > MAX_SELECTOR_TERMS) {
             Some("has a listener that selects namespaces by more than 1000 labels and values")
         } else {
@@ -1510,8 +1564,22 @@ kube_object!(Gateway {
     }
     fn clear(&mut self) {
         self.spec.listeners = Vec::new();
+        self.spec.tls = None;
     }
 });
+
+fn client_validations(spec: &GatewaySpec) -> impl Iterator<Item = &FrontendValidation> {
+    let frontend = spec.tls.iter().flat_map(|tls| &tls.frontend);
+    let of_ports = frontend
+        .clone()
+        .flat_map(|f| f.per_port.iter().map(|port| &port.tls));
+    let configs = frontend.flat_map(|f| &f.default).chain(of_ports);
+    let of_listeners = spec.listeners.iter().flat_map(|l| &l.tls);
+    let of_listeners = of_listeners.flat_map(|tls| &tls.frontend_validation);
+    configs
+        .flat_map(|config| &config.validation)
+        .chain(of_listeners)
+}
 
 fn selector_terms(listener: &GatewayListener) -> usize {
     let namespaces = listener

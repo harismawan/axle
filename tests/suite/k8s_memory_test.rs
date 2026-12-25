@@ -198,8 +198,8 @@ pub(crate) fn certificate(names: &[String], chain: usize) -> Value {
     secret
 }
 
-/// This many different certificates.
-fn ca_bundle(count: usize) -> String {
+/// One of 300 different certificates.
+fn ca_certificate(i: usize) -> &'static str {
     static KNOWN: OnceLock<Vec<String>> = OnceLock::new();
     let known = KNOWN.get_or_init(|| {
         let make = |i| {
@@ -208,7 +208,12 @@ fn ca_bundle(count: usize) -> String {
         };
         (0..300).map(make).map(|ca| ca.cert.pem()).collect()
     });
-    known[..count].concat()
+    &known[i]
+}
+
+/// This many different certificates.
+fn ca_bundle(count: usize) -> String {
+    (0..count).map(ca_certificate).collect()
 }
 
 /// A Secret with a private key of the largest size that is accepted.
@@ -419,6 +424,8 @@ fn cases() -> Cases {
             "GatewayListener.port",
             "GatewayListener.protocol",
             "GatewayTlsConfig.mode",
+            "GatewayTls.backend",
+            "FrontendTlsPort.port",
             "RouteNamespaces.from",
             "ParentReference.port",
             "HttpHeaderMatch.match_type",
@@ -470,6 +477,11 @@ fn cases() -> Cases {
             "IngressBackend.service",
             "IngressServiceBackend.port",
             "GatewayListener.tls",
+            "GatewaySpec.tls",
+            "GatewayTls.frontend",
+            "FrontendTls.default",
+            "FrontendTlsPort.tls",
+            "FrontendTlsConfig.validation",
             "GatewayListener.allowed_routes",
             "AllowedRoutes.namespaces",
             "RouteNamespaces.selector",
@@ -1044,6 +1056,79 @@ fn gateways(c: &mut Cases) {
         },
     );
     c.fixed("like the key", &["LabelSelectorRequirement.operator"]);
+
+    let references = |size: usize| {
+        let reference = |i| json!({ "group": "", "kind": "ConfigMap", "name": text(i, 253) });
+        json!((0..size).map(reference).collect::<Vec<_>>())
+    };
+    c.field(
+        "FrontendTls.per_port",
+        Gateway,
+        &[1, 1000],
+        move |o, size| {
+            let port = |i| json!({ "port": i + 1, "tls": {} });
+            let ports: Vec<Value> = (0..size).map(port).collect();
+            o["spec"]["tls"] = json!({ "frontend": { "default": {}, "perPort": ports } });
+        },
+    );
+    c.field("FrontendValidation.ca_certificate_refs", Gateway, &[16], move |o, size| {
+        let port = |i| json!({
+            "port": i + 1, "tls": { "validation": { "caCertificateRefs": references(size) } }
+        });
+        let ports: Vec<Value> = (0..64).map(port).collect();
+        o["spec"]["tls"] = json!({ "frontend": { "default": {}, "perPort": ports } });
+    });
+    c.field("FrontendValidation.mode", Gateway, &[4000], |o, size| {
+        let validation = json!({ "caCertificateRefs": [], "mode": text(1, size) });
+        o["spec"]["tls"] = json!({ "frontend": { "default": { "validation": validation } } });
+    });
+    c.field(
+        "GatewayTlsConfig.frontend_validation",
+        Gateway,
+        &[16],
+        move |o, size| {
+            each(o, LISTENERS, |_, l| {
+                l["tls"] =
+                    json!({ "frontendValidation": { "caCertificateRefs": references(size) } });
+            });
+        },
+    );
+    // Each hostname has a CA of its own, and routes.
+    c.together(
+        &["ConfigMap.data", "GatewayTlsConfig.frontend_validation"],
+        |limits| {
+            let mut secret = Kind::Secret.object(0, 1);
+            secret["metadata"]["name"] = json!("cert");
+            let mut objects = vec![(Kind::Secret, text_of(&secret))];
+            for i in 0..limits.routes.min(300) {
+                let mut ca = Kind::ConfigMap.object(i, 1);
+                ca["data"]["ca.crt"] = json!(ca_certificate(i));
+                objects.push((Kind::ConfigMap, text_of(&ca)));
+            }
+            // A listener counts like each of its routes.
+            for i in 0..limits.routes / 130 {
+                let mut gateway = Gateway.object(i, 60);
+                each(&mut gateway, LISTENERS, |j, l| {
+                    let ca = format!("o{}", (i * 60 + j) % 300);
+                    let reference = json!({ "group": "", "kind": "ConfigMap", "name": ca });
+                    l["protocol"] = json!("HTTPS");
+                    l["port"] = json!(443);
+                    l["tls"] = json!({
+                        "certificateRefs": [{ "name": "cert" }],
+                        "frontendValidation": { "caCertificateRefs": [reference] }
+                    });
+                });
+                let mut route = Kind::HttpRoute.object(i, 1);
+                route["spec"]["parentRefs"] = json!([{ "name": format!("o{i}") }]);
+                route["spec"]["hostnames"] = json!([]);
+                objects.extend([
+                    (Gateway, text_of(&gateway)),
+                    (Kind::HttpRoute, text_of(&route)),
+                ]);
+            }
+            objects
+        },
+    );
 }
 
 /// A filter of the first rule, which applies to all of its matches.

@@ -69,7 +69,7 @@ pub struct GatewayState {
     pub bound_http3_alt_svc: Arc<arc_swap::ArcSwap<Option<HeaderValue>>>,
     #[cfg(feature = "pangolin")]
     pub acme_challenges: Option<Arc<crate::acme::challenge::AcmeChallengeStore>>,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     pub per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
     #[cfg(feature = "pangolin")]
     pub pangolin_access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
@@ -308,7 +308,7 @@ impl GatewayState {
             bound_http3_alt_svc: Arc::clone(&self.bound_http3_alt_svc),
             #[cfg(feature = "pangolin")]
             acme_challenges: self.acme_challenges.clone(),
-            #[cfg(feature = "pangolin")]
+            #[cfg(any(feature = "k8s", feature = "pangolin"))]
             per_host_tls: self.per_host_tls.clone(),
             #[cfg(feature = "pangolin")]
             pangolin_access_log: self.pangolin_access_log.clone(),
@@ -675,7 +675,7 @@ impl GatewayState {
                 .unwrap_or_else(|| Arc::new(arc_swap::ArcSwap::from_pointee(None))),
             #[cfg(feature = "pangolin")]
             acme_challenges: prev.and_then(|p| p.acme_challenges.clone()),
-            #[cfg(feature = "pangolin")]
+            #[cfg(any(feature = "k8s", feature = "pangolin"))]
             per_host_tls: prev.and_then(|p| p.per_host_tls.clone()),
             #[cfg(feature = "pangolin")]
             pangolin_access_log: prev.and_then(|p| p.pangolin_access_log.clone()),

@@ -155,9 +155,14 @@ object_fields! {
     GatewayClass { metadata, spec }
     GatewayClassSpec { controller_name }
     Gateway { metadata, spec }
-    GatewaySpec { gateway_class_name, listeners }
+    GatewaySpec { gateway_class_name, listeners, tls }
+    GatewayTls { frontend, backend }
+    FrontendTls { default, per_port }
+    FrontendTlsPort { port, tls }
+    FrontendTlsConfig { validation }
+    FrontendValidation { ca_certificate_refs, mode }
     GatewayListener { name, hostname, port, protocol, tls, allowed_routes }
-    GatewayTlsConfig { mode, certificate_refs }
+    GatewayTlsConfig { mode, certificate_refs, frontend_validation }
     SecretObjectReference { group, kind, name, namespace }
     AllowedRoutes { namespaces, kinds }
     RouteGroupKind { group, kind }

@@ -1,4 +1,4 @@
-use crate::config::GatewayConfig;
+use crate::config::{ConfigError, GatewayConfig};
 use crate::k8s::client::{
     percent_encode_component, Availability, Decoded, KubeClient, WatchAction, WatchSink,
 };
@@ -14,7 +14,10 @@ use crate::k8s::types::{
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use crate::proxy::l7::GatewayState;
 use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
-use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
+use crate::tls::{
+    build_tls_acceptor_with_resolver, ClientPolicies, DynamicSniCertResolver, PerHostTlsConfig,
+    SniCertResolver,
+};
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -346,6 +349,10 @@ pub fn spawn_kube_reconciler(
     tokio::spawn(async move {
         let mut last_cert_fingerprint: Vec<u8> = cert_fingerprint(&[]);
         let mut last_config_fingerprint: Option<Vec<u8>> = None;
+        // Hostnames whose clients are verified have TLS configurations that outlive certificates.
+        let certificates = Arc::new(ArcSwap::from_pointee(SniCertResolver::empty()));
+        let mut client_policies = ClientPolicies::default();
+        let mut host_tls: Option<Arc<PerHostTlsConfig>> = None;
         let mut marked_ready = false;
         let mut known_issues = HashSet::new();
         let hasher = RandomState::new();
@@ -396,6 +403,7 @@ pub fn spawn_kube_reconciler(
             if tls_mode && cert_fp != last_cert_fingerprint {
                 let tls_certs = translated.tls_certs;
                 let client_auth_cfg = cfg.server.tls.as_ref().and_then(|t| t.client_auth.clone());
+                let certificates = Arc::clone(&certificates);
                 let build_res = tokio::task::spawn_blocking(move || {
                     let resolver = if tls_certs.is_empty() {
                         SniCertResolver::empty()
@@ -406,7 +414,13 @@ pub fn spawn_kube_reconciler(
                             .collect();
                         SniCertResolver::from_certified_keys(&entries)?
                     };
-                    build_tls_acceptor_with_resolver(Arc::new(resolver), client_auth_cfg.as_ref())
+                    let resolver = Arc::new(resolver);
+                    let acceptor = build_tls_acceptor_with_resolver(
+                        Arc::clone(&resolver),
+                        client_auth_cfg.as_ref(),
+                    )?;
+                    certificates.store(resolver);
+                    Ok::<_, std::io::Error>(acceptor)
                 })
                 .await;
                 match build_res {
@@ -434,21 +448,50 @@ pub fn spawn_kube_reconciler(
 
             // 2. Compile and atomically swap GatewayState ONLY when translated config changed
             let mut compile_ok = true;
+            let new_policies = translated.client_policies;
+            let has_new_policies = new_policies != client_policies;
             let should_compile = match (&last_config_fingerprint, &cfg_fp) {
-                (Some(prev), Some(curr)) => prev != curr,
+                (Some(prev), Some(curr)) => prev != curr || has_new_policies,
                 _ => true,
             };
             if should_compile {
                 let current = rec_state.load_full();
                 let new_cfg = translated.config;
+                let known_host_tls = host_tls.clone().filter(|_| !has_new_policies);
+                let resolver = DynamicSniCertResolver(Arc::clone(&certificates));
+                let policies = new_policies.clone();
                 let compile_res = tokio::task::spawn_blocking(move || {
+                    let host_tls = match known_host_tls {
+                        None if !policies.is_empty() => {
+                            let built =
+                                PerHostTlsConfig::for_patterns(Arc::new(resolver), &policies);
+                            let failed = |e: std::io::Error| ConfigError::Compile(e.to_string());
+                            Some(Arc::new(built.map_err(failed)?))
+                        }
+                        known => known,
+                    };
                     let mut state = GatewayState::from_config_reloading(&new_cfg, &current)?;
+                    // Part of the state, so that routes are never served with the policies of others.
+                    state.per_host_tls = host_tls
+                        .clone()
+                        .map(|tls| Arc::new(ArcSwap::from_pointee(Some(tls))));
                     state.separate_routes();
-                    Ok::<_, crate::config::ConfigError>(state)
+                    Ok::<_, ConfigError>((state, host_tls))
                 })
                 .await;
                 match compile_res {
-                    Ok(Ok(new_state)) => {
+                    Ok(Ok((new_state, new_host_tls))) => {
+                        if has_new_policies {
+                            // First, as handshakes of the new state must find its policies.
+                            let connections = Arc::clone(&new_state.client_connections);
+                            let policies = new_host_tls.clone();
+                            connections.set_policies(move |name| match &policies {
+                                Some(policies) => policies.client_auth_policy(name),
+                                None => Default::default(),
+                            });
+                            client_policies = new_policies;
+                        }
+                        host_tls = new_host_tls;
                         let ep_count = new_state.config.endpoints.len();
                         let has_default = new_state.config.default_backend.is_some();
                         rec_state.store(Arc::new(new_state));
