@@ -42,7 +42,7 @@ Key flags (run `axle kube --help` for the complete list):
 - `--http3` / `--http3-advertised-port <1..65535>`: Enable HTTP/3 (QUIC) on the TLS listener and configure the `Alt-Svc` advertised port.
 - `--controller-name` / `--ingress-class`: Match `GatewayClass.spec.controllerName` (`axle.io/gateway-controller`) and `IngressClass.metadata.name` (`axle`).
 - `--namespace <NS>`: Restrict watching to a single namespace (defaults to cluster-wide). See [Permissions](#permissions).
-- `--tls-secret-namespaces <NS,...>`: Read Secrets only in these namespaces, at most 100, instead of all. See [Fewer permissions](#fewer-permissions).
+- `--tls-secret-namespaces <NS,...>`: Read Secrets only in these namespaces, at most 64, instead of all. See [Fewer permissions](#fewer-permissions).
 - `--gateway-http-ports <PORT,...>` / `--gateway-https-ports <PORT,...>`: Ports outside of the pod that reach the plain-HTTP and the HTTPS listener. Only `Gateway` listeners on these ports are programmed. See [Gateway listener ports](#gateway-listener-ports).
 - `--gateway-namespaces <NS,...>`: Namespaces whose Gateways are used (default all). Whoever may create or edit a Gateway there is trusted with all hostnames, so set this in clusters that several teams share. See [Who owns a hostname](#who-owns-a-hostname).
 - `--allow-ingress-on-gateway-hosts`: Let Ingresses of any namespace add paths and certificates to hostnames that belong to a Gateway (off by default). See [Who owns a hostname](#who-owns-a-hostname).
@@ -107,6 +107,8 @@ If you run both files next to each other during a change, remove the old `Cluste
 ##### Status
 
 Only one replica, the leader, writes the status of objects. It reads each object again before, with the permission for `list` that it has anyway, to keep the entries of other controllers and the `lastTransitionTime` of conditions that did not change, and writes nothing if the status is right already. So a change of the leader leaves no trace in the objects. It writes to up to 8 objects at the same time, and to 4 of one namespace. Namespaces take turns, so that thousands of changes in one of them do not delay the status in others.
+
+Whoever may write the status of an object can also replace what Axle has written there. Axle does not notice this at once, as it does not watch the status of Ingresses and Gateways, and does not take the loss of its own entry in a route or policy for a change. The leader therefore compares every status with what it should be once in five to ten minutes, one after another and only while there is nothing else to write, and corrects it. A change of the object, of the leader, or a restart does the same at once.
 
 #### Example
 

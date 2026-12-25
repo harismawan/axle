@@ -307,6 +307,39 @@ impl MockKubeApi {
         format!("http://{addr}")
     }
 
+    /// The same over HTTP/2 like a real one, with a limit of requests at a time for each connection.
+    async fn start_http2(self: Arc<Self>, max_streams: u32) -> String {
+        let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let key = certificate.signing_key.serialize_der().into();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key);
+        let server = rustls::ServerConfig::builder().with_no_client_auth();
+        let mut server = server
+            .with_single_cert(vec![certificate.cert.der().clone()], key)
+            .unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (api, acceptor) = (Arc::clone(&self), acceptor.clone());
+                tokio::spawn(async move {
+                    let io = TokioIo::new(acceptor.accept(stream).await.unwrap());
+                    let service = service_fn(move |req| {
+                        let api = Arc::clone(&api);
+                        async move { Ok::<_, Infallible>(api.handle(req).await) }
+                    });
+                    let executor = hyper_util::rt::TokioExecutor::new();
+                    let _ = hyper::server::conn::http2::Builder::new(executor)
+                        .max_concurrent_streams(max_streams)
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        format!("https://{addr}")
+    }
+
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<MockBody> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
@@ -3702,6 +3735,40 @@ async fn many_statuses_of_one_namespace_do_not_delay_others() {
     let most = most.load(Ordering::SeqCst);
     assert!((2..=8).contains(&most), "{most}");
     drop(handles);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn watches_do_not_keep_the_leader_and_statuses_waiting() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let api = MockKubeApi::new();
+    for (path, objects) in application("team-a") {
+        api.set_list(path, objects, "1");
+    }
+    // As many as there are watches in this mode.
+    const WATCHES: u32 = 5;
+    let client = KubeClient::from_config(KubeClientConfig {
+        base_url: Arc::clone(&api).start_http2(WATCHES).await,
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_tls_verify: true,
+        bearer_token: None,
+        bearer_token_file: None,
+    });
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Ingress,
+        lease_namespace: "axle-system".into(),
+        publish_address: Some("192.0.2.1".into()),
+        // Until all of them are open.
+        reconcile_debounce: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let _handles = spawn_kube_reconciler(client.unwrap(), cfg, stop_rx).unwrap();
+    eventually("a leader", || !api.leases.lock().is_empty()).await;
+    eventually("a status", || !api.status_patches().is_empty()).await;
+    assert_eq!(api.watch_tx.receiver_count(), WATCHES as usize);
     let _ = stop.send(true);
 }
 

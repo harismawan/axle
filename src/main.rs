@@ -731,9 +731,12 @@ mod tests {
         assert_eq!(namespaces, Some(&["a".into(), "b".into()][..]));
         let both = ["--tls-secret-namespaces=a", "--namespace=a"];
         assert_eq!(parse(&both).err(), Some(2));
-        let many: Vec<String> = (0..101).map(|i| format!("n{i}")).collect();
-        let many = format!("--tls-secret-namespaces={}", many.join(","));
-        assert_eq!(parse(&[&many]).err(), Some(2));
+        let many = |count: usize| {
+            let names: Vec<String> = (0..count).map(|i| format!("n{i}")).collect();
+            parse(&[&format!("--tls-secret-namespaces={}", names.join(","))])
+        };
+        assert!(many(64).is_ok());
+        assert_eq!(many(65).err(), Some(2));
     }
 
     #[cfg(feature = "pangolin")]

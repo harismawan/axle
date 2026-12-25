@@ -304,8 +304,9 @@ pub(super) fn parse_kube_flags(
         }
     }
     if let Some(namespaces) = &tls_secret_namespaces {
-        // Each of them is one request that stays open, on the same connection as all others.
-        const MAX_SECRET_NAMESPACES: usize = 100;
+        // Each of them is a request that stays open, like those for up to 13 kinds of objects, on a
+        // connection for which the API server allows 100 at a time by default.
+        const MAX_SECRET_NAMESPACES: usize = 64;
         if namespace.is_some() {
             eprintln!("error: --tls-secret-namespaces cannot be used with --namespace, which already limits the Secrets to that namespace");
             return Err(2);

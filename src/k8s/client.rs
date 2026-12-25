@@ -1,7 +1,7 @@
 pub use crate::k8s::decode::Decoded;
 use crate::k8s::decode::{
-    decode_event, decode_page, object_name, peek_page, unreadable, ClearedBuf, LineSplitter,
-    WatchEvent,
+    decode_event, decode_page, object_name, peek_page, unreadable, BoundedValue, ClearedBuf,
+    LineSplitter, WatchEvent,
 };
 use crate::k8s::types::{KubeObject, KubeStatusObj, ResourceKey};
 use crate::util::ZeroizingBytes;
@@ -119,6 +119,12 @@ impl TokenSource {
             })?
             .trim()
             .to_string();
+        if tok.is_empty() {
+            return Err(KubeError::Config(format!(
+                "the token file '{}' is empty",
+                path.display()
+            )));
+        }
         Ok(Self::File {
             path,
             cached: RwLock::new((Instant::now(), tok)),
@@ -192,7 +198,7 @@ impl TokenSource {
 pub(super) struct LiveObject {
     pub(super) metadata: LiveMeta,
     #[serde(default)]
-    pub(super) status: serde_json::Value,
+    pub(super) status: BoundedValue,
 }
 
 #[derive(Deserialize)]
@@ -209,11 +215,23 @@ struct LiveObjects {
 
 type K8sHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
+fn http_client(connector: &HttpsConnector<HttpConnector>) -> K8sHttpClient {
+    Client::builder(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .build(connector.clone())
+}
+
 /// Pure-Rust Kubernetes API client built on Axle's `hyper-rustls` + `aws-lc-rs` stack.
 #[derive(Clone)]
 pub struct KubeClient {
     base_url: String,
     token: Arc<TokenSource>,
+    /// To open another connection.
+    connector: HttpsConnector<HttpConnector>,
     client: K8sHttpClient,
     /// For one page of a LIST.
     page_timeout: Duration,
@@ -361,7 +379,8 @@ impl KubeClient {
                 ctx_entry.name
             )));
         }
-        if let Some(user) = user {
+        let user = user.map(KubeConfigUser::without_empty);
+        if let Some(user) = &user {
             user.check_supported(user_name)?;
         }
 
@@ -387,7 +406,7 @@ impl KubeClient {
         let mut bearer_token = None;
         let mut bearer_token_file = None;
 
-        if let Some(u) = user {
+        if let Some(u) = &user {
             client_cert_pem = load_pem_data_or_file(
                 u.client_certificate_data.as_deref(),
                 u.client_certificate.as_deref(),
@@ -402,7 +421,7 @@ impl KubeClient {
             )?;
 
             // As other clients do it, since only the file can have a newer token.
-            if let Some(tf) = u.token_file.as_deref().filter(|f| !f.is_empty()) {
+            if let Some(tf) = &u.token_file {
                 bearer_token_file = Some(resolve_path(tf));
             } else {
                 bearer_token = u.token.clone();
@@ -489,21 +508,23 @@ impl KubeClient {
             .enable_http2()
             .wrap_connector(http_conn);
 
-        let client = Client::builder(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
-            .build(https);
-
         Ok(Self {
             base_url,
             token: Arc::new(token),
-            client,
+            client: http_client(&https),
+            connector: https,
             page_timeout: REQUEST_TIMEOUT,
             gone_after: Duration::from_secs(60),
         })
+    }
+
+    /// The same with connections of its own. Requests on a connection wait while there are as many as the
+    /// API server allows, which are 100 by default, and each watch is one of them for minutes.
+    pub(super) fn with_own_connections(&self) -> Self {
+        Self {
+            client: http_client(&self.connector),
+            ..self.clone()
+        }
     }
 
     pub fn base_url(&self) -> &str {
@@ -1646,6 +1667,20 @@ struct KubeConfigUser {
 }
 
 impl KubeConfigUser {
+    /// Without credentials that are there, but empty, which is the same as none.
+    fn without_empty(&self) -> Self {
+        let text = |value: &Option<String>| value.clone().filter(|v| !v.trim().is_empty());
+        Self {
+            token: text(&self.token),
+            token_file: text(&self.token_file),
+            client_certificate: text(&self.client_certificate),
+            client_certificate_data: text(&self.client_certificate_data),
+            client_key: text(&self.client_key),
+            client_key_data: text(&self.client_key_data),
+            ..*self
+        }
+    }
+
     fn check_supported(&self, name: &str) -> Result<(), KubeError> {
         let error = |what: &str| {
             let hint = "use a token, tokenFile or client certificate";
@@ -1931,7 +1966,21 @@ mod tests {
                 "{ name: u, user: { token: hunter2, as-groups: [g] } }",
                 "(as)",
             ),
+            (
+                "{ name: u, user: { token: '', exec: { command: aws } } }",
+                "(exec)",
+            ),
+            (
+                "{ name: u, user: { tokenFile: ' ', auth-provider: { name: gcp } } }",
+                "auth-provider",
+            ),
+            (
+                "{ name: u, user: { client-certificate-data: '', client-certificate: '', exec: {} } }",
+                "(exec)",
+            ),
+            ("{ name: u, user: { tokenFile: empty } }", "is empty"),
         ] {
+            std::fs::write(dir.0.join("empty"), "\n").unwrap();
             let error = dir.load(user).unwrap_err();
             assert!(error.contains(expected), "{user}: {error}");
             assert!(!error.contains("hunter2"), "{error}");

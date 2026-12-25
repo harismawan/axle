@@ -1779,6 +1779,8 @@ struct Api {
     watches: Mutex<Vec<(String, mpsc::UnboundedSender<String>)>>,
     /// Generation in the last status of the object that shows when a configuration is in use.
     observed: AtomicU64,
+    /// How often a status of an Ingress was written.
+    ingress_statuses: AtomicU64,
 }
 
 impl Api {
@@ -1838,8 +1840,17 @@ impl Api {
             let mut status = "200 OK";
             let one = query.strip_prefix("fieldSelector=metadata.name%3D");
             let body = if let Some(name) = one.filter(|query| !query.contains('&')) {
-                // For the current status, which nobody else writes.
-                format!(r#"{{"items":[{{"metadata":{{"name":"{name}"}}}}]}}"#)
+                let name = json!(name);
+                let metadata = format!(r#""name":{name}"#);
+                let is_wanted = |object: &&Arc<str>| object.contains(&metadata);
+                let lists = self.lists.lock();
+                let ingresses = lists.get(&Kind::Ingress.path());
+                let ingresses = ingresses.filter(|_| path.ends_with("/ingresses"));
+                match ingresses.and_then(|list| list.iter().find(is_wanted)) {
+                    Some(ingress) => format!(r#"{{"items":[{ingress}]}}"#),
+                    // Of the others, nobody else writes the status.
+                    None => format!(r#"{{"items":[{{"metadata":{{"name":{name}}}}}]}}"#),
+                }
             } else if request.starts_with("GET") {
                 let lists = self.lists.lock();
                 match lists.get(path) {
@@ -1866,6 +1877,9 @@ impl Api {
                     let condition = &body["status"]["parents"][0]["conditions"][0];
                     let generation = condition["observedGeneration"].as_u64()?;
                     self.observed.store(generation, Ordering::Release);
+                }
+                if path.contains("/ingresses/") {
+                    self.ingress_statuses.fetch_add(1, Ordering::Release);
                 }
                 "{}".into()
             };
@@ -2464,4 +2478,42 @@ async fn an_ordinary_large_namespace_is_accepted_completely() {
     assert_eq!(measured.log, "", "warnings");
     // With the one that shows which configuration is in use.
     assert_eq!(measured.routes, 500 * 4 + 1);
+}
+
+/// Whoever may write the status of an Ingress can put anything into it, which the leader reads for several
+/// objects at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_takes_little_whatever_is_in_it() {
+    const INGRESSES: usize = 8;
+    let junk = vec![json!({ "ip": "10.0.0.1" }); 60_000];
+    let objects = || -> Objects {
+        let ingress = |i: usize| {
+            let mut ingress = Kind::Ingress.object(i, 1);
+            ingress["metadata"]["name"] = json!(format!("ingress-{i}"));
+            ingress["metadata"]["namespace"] = json!(format!("n{i}"));
+            ingress["status"] = json!({ "loadBalancer": { "ingress": junk } });
+            (Kind::Ingress, text_of(&ingress))
+        };
+        (0..INGRESSES).map(ingress).collect()
+    };
+    let peak = async |flags: &[&str], statuses: usize| {
+        let axle = Axle::start(DEFAULT, objects(), |command| {
+            command.args(flags).env("TOKIO_WORKER_THREADS", "2");
+            command.env("MIMALLOC_PURGE_DELAY", "0");
+        });
+        let axle = axle.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while (axle.api.ingress_statuses.load(Ordering::Acquire) as usize) < statuses {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        axle.peak().unwrap()
+    };
+    let without = peak(&[], 0).await;
+    let with = peak(&["--publish-address=192.0.2.1"], INGRESSES).await;
+    println!("{with:.0} MiB with statuses, {without:.0} MiB without");
+    assert!(
+        with < without + 60.0,
+        "{with:.0} MiB, {without:.0} MiB without"
+    );
 }

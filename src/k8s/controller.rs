@@ -129,7 +129,7 @@ pub fn spawn_kube_reconciler(
 
     // Optional Lease leader election (gates `.status` writes)
     let (leader_task, keep_leader_tx) = if cfg.leader_election {
-        let le_client = client.clone();
+        let le_client = client.with_own_connections();
         let le_ns = cfg.lease_namespace.clone();
         let le_name = cfg.lease_name.clone();
         let le_id = cfg.holder_identity.clone();
@@ -338,7 +338,7 @@ pub fn spawn_kube_reconciler(
     // Dedicated background status-patch worker (never blocks data-plane EndpointSlice / TLS hot-swaps!)
     let (status_tx, status_rx) = watch::channel::<Arc<Vec<StatusPatch>>>(Arc::new(Vec::new()));
     tokio::spawn(run_status_worker(
-        client,
+        client.with_own_connections(),
         cfg.controller_name.clone(),
         status_rx,
         leader_rx,

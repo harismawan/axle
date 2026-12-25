@@ -9,7 +9,7 @@ use crate::k8s::translator::{StatusPatch, TRANSITION_TIME_PLACEHOLDER};
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use http::StatusCode;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -24,6 +24,9 @@ const MAX_RUNNING: usize = 8;
 const MAX_RUNNING_PER_NAMESPACE: usize = 4;
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+/// How long a status that was written counts at most until it is compared again, as whoever may write it
+/// can replace it, and not all of that is seen.
+const LAST_CHECK: Duration = Duration::from_secs(600);
 
 pub(super) async fn run_status_worker(
     client: KubeClient,
@@ -58,7 +61,7 @@ pub(super) async fn run_status_worker(
         let wake_at = match paused_until {
             Some(until) => Some(until),
             // Otherwise it goes on as soon as one of them has ended.
-            None if running.len() < MAX_RUNNING => queue.next_retry(),
+            None if running.len() < MAX_RUNNING => queue.next_wake(),
             None => None,
         };
         let wake = async {
@@ -99,7 +102,7 @@ pub(super) async fn run_status_worker(
                 } else if result.is_ok() {
                     pause = Duration::ZERO;
                 }
-                queue.finish(&job, result);
+                queue.finish(&job, result, Instant::now());
             }
             _ = wake => {}
         }
@@ -120,6 +123,8 @@ struct Job {
     patches: Arc<Vec<StatusPatch>>,
     index: usize,
     key: Key,
+    /// Nothing is known to have changed.
+    is_check: bool,
 }
 
 impl Job {
@@ -130,6 +135,13 @@ impl Job {
     fn namespace(&self) -> &str {
         self.patches[self.index].namespace()
     }
+}
+
+/// What an object has in its status.
+struct Written {
+    /// Hash of the body, as there can be megabytes of them.
+    body: u64,
+    check_at: Instant,
 }
 
 struct Failure {
@@ -147,8 +159,11 @@ struct Queue {
     keys: Vec<Key>,
     /// Index of what is wanted for a path.
     by_path: HashMap<u64, usize>,
-    /// Hash of the body by object, as there can be megabytes of them.
-    written: HashMap<u64, u64>,
+    /// By object.
+    written: HashMap<u64, Written>,
+    /// When to compare what was written for a path, one object at a time and only while nothing waits.
+    checks: BTreeSet<(Instant, u64)>,
+    is_checking: bool,
     waiting: HashMap<String, VecDeque<usize>>,
     /// The namespaces in `waiting`, the next one first.
     turns: VecDeque<String>,
@@ -192,7 +207,8 @@ impl Queue {
     /// Queue a patch, unless there is nothing to do for it now.
     fn wait_for_turn(&mut self, index: usize) {
         let key = self.keys[index];
-        let is_done = self.written.get(&key.object) == Some(&key.body);
+        let written = self.written.get(&key.object);
+        let is_done = written.is_some_and(|written| written.body == key.body);
         let failure = self.failures.get(&key.path);
         let has_to_pause = failure.is_some_and(|failure| failure.retry_at.is_some());
         if is_done || has_to_pause || self.running.contains(&key.path) {
@@ -208,8 +224,12 @@ impl Queue {
         }
     }
 
-    fn next_retry(&self) -> Option<Instant> {
-        self.failures.values().filter_map(|f| f.retry_at).min()
+    /// When there can be something to do without any news.
+    fn next_wake(&self) -> Option<Instant> {
+        let retry = self.failures.values().filter_map(|f| f.retry_at).min();
+        let can_check = !self.is_checking && self.turns.is_empty();
+        let check = self.checks.first().filter(|_| can_check);
+        retry.into_iter().chain(check.map(|(at, _)| *at)).min()
     }
 
     fn next(&mut self, now: Instant) -> Option<Job> {
@@ -237,22 +257,55 @@ impl Queue {
             } else {
                 self.turns.push_back(namespace.clone());
             }
-            let key = self.keys[index];
-            self.running.insert(key.path);
-            *self.running_in.entry(namespace).or_default() += 1;
-            let patches = Arc::clone(&self.wanted);
-            return Some(Job {
-                patches,
-                index,
-                key,
-            });
+            return Some(self.start(index, false));
+        }
+        while !self.is_checking && self.turns.is_empty() {
+            let (at, path) = self.checks.first().copied().filter(|(at, _)| *at <= now)?;
+            self.checks.remove(&(at, path));
+            let index = self.by_path.get(&path).copied();
+            let is_written = |index: &usize| {
+                let key = self.keys[*index];
+                let written = self.written.get(&key.object);
+                written.is_some_and(|w| w.body == key.body && w.check_at == at)
+            };
+            let index = index.filter(is_written);
+            if let Some(index) = index.filter(|_| !self.running.contains(&path)) {
+                self.is_checking = true;
+                return Some(self.start(index, true));
+            }
         }
         None
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), KubeError>) {
-        let Key { path, object, body } = job.key;
+    fn start(&mut self, index: usize, is_check: bool) -> Job {
+        let key = self.keys[index];
+        let namespace = self.wanted[index].namespace().to_string();
+        self.running.insert(key.path);
+        *self.running_in.entry(namespace).or_default() += 1;
+        Job {
+            patches: Arc::clone(&self.wanted),
+            index,
+            key,
+            is_check,
+        }
+    }
+
+    fn set_written(&mut self, key: Key, now: Instant) {
+        // Each object has its own period, so that those written together are not compared together.
+        let share = (key.path % 1000) as u32;
+        let check_at = now + LAST_CHECK / 2 + LAST_CHECK / 2000 * share;
+        let body = key.body;
+        let written = Written { body, check_at };
+        if let Some(previous) = self.written.insert(key.object, written) {
+            self.checks.remove(&(previous.check_at, key.path));
+        }
+        self.checks.insert((check_at, key.path));
+    }
+
+    fn finish(&mut self, job: &Job, result: Result<(), KubeError>, now: Instant) {
+        let path = job.key.path;
         self.running.remove(&path);
+        self.is_checking &= !job.is_check;
         if let Some(running) = self.running_in.get_mut(job.namespace()) {
             *running -= 1;
             if *running == 0 {
@@ -262,9 +315,7 @@ impl Queue {
         let previous = self.failures.remove(&path);
         let status_path = &job.patches[job.index].status_path;
         match result {
-            Ok(()) => {
-                self.written.insert(object, body);
-            }
+            Ok(()) => self.set_written(job.key, now),
             Err(KubeError::Api { status, message })
                 if matches!(
                     status,
@@ -272,7 +323,7 @@ impl Queue {
                 ) =>
             {
                 // Another attempt with the same body would fail as well.
-                self.written.insert(object, body);
+                self.set_written(job.key, now);
                 warn!(
                     path = %status_path,
                     status = status.as_u16(),
@@ -281,6 +332,7 @@ impl Queue {
                 );
             }
             Err(err) => {
+                self.written.remove(&job.key.object);
                 let previous = previous.filter(|failure| failure.key == job.key);
                 let pause = previous.map_or(FIRST_RETRY, |f| (f.pause * 2).min(LAST_RETRY));
                 // Without permission, there can be thousands of them.
@@ -298,7 +350,7 @@ impl Queue {
                 let failure = Failure {
                     key: job.key,
                     pause,
-                    retry_at: Some(Instant::now() + pause),
+                    retry_at: Some(now + pause),
                 };
                 self.failures.insert(path, failure);
             }
@@ -363,12 +415,13 @@ fn status_to_write(
 ) -> Option<Value> {
     let mut patch: Value = serde_json::from_str(body).ok()?;
     let status = patch.get_mut("status")?.as_object_mut()?;
-    let times = transition_times(&live.status);
+    let known_status = &live.status.value;
+    let times = transition_times(known_status);
     let is_own = |entry: &Value| entry["controllerName"] == controller_name;
-    let mut is_current = true;
+    let mut is_current = live.status.is_complete;
     for (field, wanted) in status.iter_mut() {
         set_transition_times(field, wanted, &times, now);
-        let known = live.status.get(field);
+        let known = known_status.get(field);
         let entries = match SHARED_LISTS.contains(&field.as_str()) {
             true => wanted.as_array_mut(),
             false => None,
@@ -405,66 +458,90 @@ fn is_up_to_date(live: Option<&Value>, wanted: &Value) -> bool {
 }
 
 /// Status and `lastTransitionTime` of conditions, by what they are about.
-type TransitionTimes = HashMap<String, (String, String)>;
+type TransitionTimes<'a> = HashMap<String, (&'a str, &'a str)>;
 
-fn transition_times(status: &Value) -> TransitionTimes {
+fn transition_times(status: &Value) -> TransitionTimes<'_> {
     let mut times = TransitionTimes::new();
     for (field, value) in status.as_object().into_iter().flatten() {
-        visit_conditions(field, &mut value.clone(), &mut |scope, condition| {
-            let text = |field: &str| condition.get(field)?.as_str().map(str::to_string);
-            let known = text("status").zip(text("lastTransitionTime"));
-            times.extend(known.map(|known| (scope, known)));
-        });
+        collect_times(field, value, &mut times);
     }
     times
 }
 
-/// Replace the placeholders for the times of conditions: with the current time if their status changes,
-/// and with that of the last change otherwise.
-fn set_transition_times(field: &str, value: &mut Value, known: &TransitionTimes, now: SystemTime) {
-    visit_conditions(field, value, &mut |scope, condition| {
-        if condition.get("lastTransitionTime") == Some(&TRANSITION_TIME_PLACEHOLDER.into()) {
-            let known = known.get(&scope);
-            let known = known.filter(|(status, _)| condition["status"] == **status);
-            let time = known.map(|(_, time)| time.clone());
-            let time = time.unwrap_or_else(|| format_rfc3339_utc(now));
-            condition.insert("lastTransitionTime".into(), time.into());
-        }
-    });
-}
-
-/// Calls `visit` for each condition in `value` with a text that tells which one it is, whatever the order
-/// of the entries around it.
-fn visit_conditions(
-    scope: &str,
-    value: &mut Value,
-    visit: &mut impl FnMut(String, &mut serde_json::Map<String, Value>),
-) {
+fn collect_times<'a>(scope: &str, value: &'a Value, times: &mut TransitionTimes<'a>) {
     match value {
         Value::Object(fields) => {
-            if let (Some(Value::String(kind)), true) =
-                (fields.get("type"), fields.contains_key("status"))
-            {
-                visit(format!("{scope}/{kind}"), fields);
+            if let Some(kind) = condition_type(fields) {
+                let text = |field: &str| fields.get(field)?.as_str();
+                let known = text("status").zip(text("lastTransitionTime"));
+                times.extend(known.map(|known| (format!("{scope}/{kind}"), known)));
                 return;
             }
             for (field, value) in fields {
-                visit_conditions(&format!("{scope}/{field}"), value, visit);
+                collect_times(&format!("{scope}/{field}"), value, times);
             }
         }
         Value::Array(items) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                let id = entry_id(item).unwrap_or_else(|| index.to_string());
-                visit_conditions(&format!("{scope}[{id}]"), item, visit);
+            for (index, item) in items.iter().enumerate() {
+                collect_times(&entry_scope(scope, index, item), item, times);
             }
         }
         _ => {}
     }
 }
 
-/// What tells an entry of a list from the others: the name of a listener, or the parent of a route or
-/// policy with the controller that wrote it. Conditions are told apart by their type.
+/// Replace the placeholders for the times of conditions: with the current time if their status changes,
+/// and with that of the last change otherwise.
+fn set_transition_times(
+    scope: &str,
+    value: &mut Value,
+    known: &TransitionTimes<'_>,
+    now: SystemTime,
+) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(kind) = condition_type(fields) {
+                if fields.get("lastTransitionTime") == Some(&TRANSITION_TIME_PLACEHOLDER.into()) {
+                    let known = known.get(&format!("{scope}/{kind}"));
+                    let known = known.filter(|(status, _)| fields["status"] == **status);
+                    let time = known.map(|(_, time)| time.to_string());
+                    let time = time.unwrap_or_else(|| format_rfc3339_utc(now));
+                    fields.insert("lastTransitionTime".into(), time.into());
+                }
+                return;
+            }
+            for (field, value) in fields {
+                set_transition_times(&format!("{scope}/{field}"), value, known, now);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                set_transition_times(&entry_scope(scope, index, item), item, known, now);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The type of a condition, and `None` for anything else.
+fn condition_type(fields: &serde_json::Map<String, Value>) -> Option<&str> {
+    fields.get("status")?;
+    fields.get("type")?.as_str()
+}
+
+fn entry_scope(scope: &str, index: usize, entry: &Value) -> String {
+    match entry_id(entry) {
+        Some(id) => format!("{scope}[{id}]"),
+        None => format!("{scope}[{index}]"),
+    }
+}
+
+/// What tells an entry of a list from the others, wherever it is in there: the type of a condition, the
+/// name of a listener, or the parent of a route or policy with the controller that wrote it.
 fn entry_id(entry: &Value) -> Option<String> {
+    if let Some(kind) = entry["type"].as_str() {
+        return Some(format!("type={kind}"));
+    }
     if let Some(name) = entry["name"].as_str() {
         return Some(format!("name={name}"));
     }
@@ -516,7 +593,7 @@ mod tests {
         for _ in 0..8 {
             let job = queue.next(now).unwrap();
             order.push(job.namespace().to_string());
-            queue.finish(&job, Ok(()));
+            queue.finish(&job, Ok(()), now);
         }
         assert_eq!(
             order,
@@ -533,7 +610,7 @@ mod tests {
             queue.want(Arc::new(wanted.collect()));
             let job = queue.next(now).unwrap();
             seen.insert(job.namespace().to_string());
-            queue.finish(&job, Ok(()));
+            queue.finish(&job, Ok(()), now);
         }
         assert_eq!(seen.len(), 50);
 
@@ -545,7 +622,7 @@ mod tests {
         queue.want(Arc::new([many("busy", 1000), many("other", 1)].concat()));
         assert_eq!(queue.next(now).unwrap().namespace(), "other");
         assert!(queue.next(now).is_none());
-        queue.finish(&running[0], Ok(()));
+        queue.finish(&running[0], Ok(()), now);
         assert_eq!(queue.next(now).unwrap().namespace(), "busy");
     }
 
@@ -555,7 +632,7 @@ mod tests {
         let mut queue = Queue::default();
         let write = |queue: &mut Queue| {
             let job = queue.next(now)?;
-            queue.finish(&job, Ok(()));
+            queue.finish(&job, Ok(()), now);
             Some(job.patch())
         };
         let first = patch("a", "x", "1", "first");
@@ -575,7 +652,7 @@ mod tests {
         let third = patch("a", "x", "2", "third");
         queue.want(Arc::new(vec![third.clone()]));
         assert!(queue.next(now).is_none());
-        queue.finish(&job, Ok(()));
+        queue.finish(&job, Ok(()), now);
         assert_eq!(write(&mut queue), Some(third));
         assert_eq!(write(&mut queue), None);
     }
@@ -589,31 +666,70 @@ mod tests {
         for pause in [2, 4, 8, 16, 32, 60, 60] {
             let job = queue.next(now).unwrap();
             assert_eq!(job.patch(), bad);
-            queue.finish(&job, failed(StatusCode::FORBIDDEN));
+            queue.finish(&job, failed(StatusCode::FORBIDDEN), now);
             if let Some(good) = queue.next(now) {
-                queue.finish(&good, Ok(()));
+                queue.finish(&good, Ok(()), now);
             }
             assert!(queue.next(now).is_none());
             // The same list again does not change that.
             queue.want(Arc::clone(&queue.wanted));
             assert!(queue.next(now).is_none());
-            let retry_at = queue.next_retry().unwrap();
-            let left = retry_at - Instant::now();
+            let retry_at = queue.next_wake().unwrap();
+            let left = retry_at - now;
             let pause = Duration::from_secs(pause);
-            assert!(
-                left <= pause && left > pause - Duration::from_secs(1),
-                "{left:?}"
-            );
+            assert_eq!(left, pause);
             now = retry_at;
         }
         // Something else can be accepted.
         let better = patch("a", "bad", "1", "y");
         queue.want(Arc::new(vec![better.clone()]));
-        let job = queue.next(Instant::now()).unwrap();
+        let job = queue.next(now).unwrap();
         assert_eq!(job.patch(), better);
         // This says that it is not.
-        queue.finish(&job, failed(StatusCode::UNPROCESSABLE_ENTITY));
-        assert!(queue.next(now).is_none() && queue.next_retry().is_none());
+        queue.finish(&job, failed(StatusCode::UNPROCESSABLE_ENTITY), now);
+        assert!(queue.next(now).is_none());
+        assert!(queue.failures.is_empty());
+    }
+
+    #[test]
+    fn what_was_written_is_compared_again_after_a_while() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        let wanted: Vec<_> = (0..200)
+            .map(|i| patch(&format!("n{}", i % 10), &i.to_string(), "u", "x"))
+            .collect();
+        queue.want(Arc::new(wanted));
+        while let Some(job) = queue.next(start) {
+            queue.finish(&job, Ok(()), start);
+        }
+        // Not all of them at the same time.
+        let early = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        assert!(queue.next_wake().unwrap() >= early(5));
+        assert!(queue.next(early(4)).is_none());
+        let due = queue.checks.range(..(early(7), 0)).count();
+        assert!((20..160).contains(&due), "{due}");
+
+        // One after another, and only if nothing else is to be done.
+        let end = early(11);
+        let job = queue.next(end).unwrap();
+        assert!(job.is_check && queue.next(end).is_none() && queue.next_wake().is_none());
+        let mut changed = (*queue.wanted).clone();
+        changed[7].body = "y".into();
+        queue.want(Arc::new(changed));
+        let news = queue.next(end).unwrap();
+        assert!(!news.is_check);
+        queue.finish(&news, Ok(()), end);
+        queue.finish(&job, failed(StatusCode::INTERNAL_SERVER_ERROR), end);
+        // The one that failed is tried again like any other.
+        assert_eq!(queue.failures.len(), 1);
+        let mut checked = HashSet::new();
+        while let Some(job) = queue.next(end) {
+            assert!(checked.insert(job.key.path), "only once");
+            queue.finish(&job, Ok(()), end);
+        }
+        assert_eq!(checked.len(), 198);
+        assert_eq!(queue.checks.len(), queue.written.len());
+        assert!(queue.checks.first().unwrap().0 >= end + LAST_CHECK / 2);
     }
 
     const OURS: &str = "axle.io/gateway-controller";
@@ -675,6 +791,73 @@ mod tests {
         let patch = status_to_write(&none, &object, OURS, now).unwrap();
         assert_eq!(patch["status"]["parents"], json!([other]));
         assert_eq!(status_to_write(&none, &live(Value::Null), OURS, now), None);
+    }
+
+    #[test]
+    fn a_condition_keeps_its_time_when_another_one_is_added_before_it() {
+        const OLD: &str = "2026-01-02T03:04:05Z";
+        let now = SystemTime::now();
+        let route = |kinds: &[&str], time: &str| {
+            let mut parent = entry(OURS, json!({ "name": "gw" }), "True", time);
+            let conditions = kinds
+                .iter()
+                .map(|kind| json!({ "type": kind, "status": "True", "lastTransitionTime": time }));
+            parent["conditions"] = conditions.collect();
+            json!({ "parents": [parent] })
+        };
+        let object = live(route(&["Accepted", "ResolvedRefs"], OLD));
+        let kinds = ["Accepted", "PartiallyInvalid", "ResolvedRefs"];
+        let wanted = json!({ "status": route(&kinds, TRANSITION_TIME_PLACEHOLDER) }).to_string();
+        let patch = status_to_write(&wanted, &object, OURS, now).unwrap();
+        let conditions = patch["status"]["parents"][0]["conditions"].as_array();
+        let times = conditions
+            .unwrap()
+            .iter()
+            .map(|c| c["lastTransitionTime"].as_str());
+        let new = format_rfc3339_utc(now);
+        assert_eq!(times.flatten().collect::<Vec<_>>(), [OLD, &new, OLD]);
+    }
+
+    #[test]
+    fn a_status_of_any_size_is_replaced_without_reading_all_of_it() {
+        let now = SystemTime::now();
+        let address = json!({ "ip": "192.0.2.1" });
+        let wanted = json!({ "status": { "loadBalancer": { "ingress": [address] } } });
+        let object = live(json!({ "loadBalancer": { "ingress": vec![address.clone(); 100_000] } }));
+        assert!(!object.status.is_complete);
+        let read = object.status.value["loadBalancer"]["ingress"].as_array();
+        assert!(read.unwrap().len() < 3000);
+        let patch = status_to_write(&wanted.to_string(), &object, OURS, now).unwrap();
+        assert_eq!(patch["status"], wanted["status"]);
+        // Also if the part that was read happens to be right.
+        let mut junk = vec![json!("x"); 100_000];
+        junk[0] = json!("y");
+        let object = live(json!({ "loadBalancer": { "ingress": [address] }, "other": junk }));
+        assert!(status_to_write(&wanted.to_string(), &object, OURS, now).is_some());
+
+        // The largest ones that the API server accepts are read completely.
+        let condition = |i: usize| {
+            json!({ "type": format!("T{i}"), "status": "True", "observedGeneration": 1,
+                "reason": "R", "message": "m", "lastTransitionTime": "2026-01-02T03:04:05Z" })
+        };
+        let conditions: Vec<Value> = (0..8).map(condition).collect();
+        let kinds = vec![json!({ "group": "g", "kind": "k" }); 8];
+        let listener = |i: usize| {
+            json!({ "name": format!("l{i}"), "attachedRoutes": 1, "supportedKinds": kinds,
+                "conditions": conditions })
+        };
+        let parent = json!({ "controllerName": "example.com/other", "conditions": conditions,
+            "parentRef": { "group": "g", "kind": "k", "namespace": "n", "name": "x",
+                "sectionName": "s", "port": 80 } });
+        for status in [
+            json!({ "listeners": (0..64).map(listener).collect::<Vec<_>>(),
+                "conditions": conditions, "addresses": vec![address; 16] }),
+            json!({ "parents": vec![parent; 32] }),
+        ] {
+            let object = live(status.clone());
+            assert!(object.status.is_complete);
+            assert_eq!(object.status.value, status);
+        }
     }
 
     #[test]
