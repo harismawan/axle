@@ -161,7 +161,7 @@ struct Queue {
     by_path: HashMap<u64, usize>,
     /// By object.
     written: HashMap<u64, Written>,
-    /// When to compare what was written for a path, one object at a time and only while nothing waits.
+    /// When to compare what was written for a path, one object at a time.
     checks: BTreeSet<(Instant, u64)>,
     is_checking: bool,
     waiting: HashMap<String, VecDeque<usize>>,
@@ -227,8 +227,7 @@ impl Queue {
     /// When there can be something to do without any news.
     fn next_wake(&self) -> Option<Instant> {
         let retry = self.failures.values().filter_map(|f| f.retry_at).min();
-        let can_check = !self.is_checking && self.turns.is_empty();
-        let check = self.checks.first().filter(|_| can_check);
+        let check = self.checks.first().filter(|_| !self.is_checking);
         retry.into_iter().chain(check.map(|(at, _)| *at)).min()
     }
 
@@ -242,6 +241,11 @@ impl Queue {
         }
         for index in due {
             self.wait_for_turn(index);
+        }
+        // It takes one place at most. If it waited for all others, one namespace could prevent it.
+        if let Some(index) = self.next_check(now) {
+            self.is_checking = true;
+            return Some(self.start(index, true));
         }
         for _ in 0..self.turns.len() {
             let namespace = self.turns.pop_front()?;
@@ -259,7 +263,12 @@ impl Queue {
             }
             return Some(self.start(index, false));
         }
-        while !self.is_checking && self.turns.is_empty() {
+        None
+    }
+
+    /// What was written long enough ago to compare it.
+    fn next_check(&mut self, now: Instant) -> Option<usize> {
+        while !self.is_checking {
             let (at, path) = self.checks.first().copied().filter(|(at, _)| *at <= now)?;
             self.checks.remove(&(at, path));
             let index = self.by_path.get(&path).copied();
@@ -269,9 +278,8 @@ impl Queue {
                 written.is_some_and(|w| w.body == key.body && w.check_at == at)
             };
             let index = index.filter(is_written);
-            if let Some(index) = index.filter(|_| !self.running.contains(&path)) {
-                self.is_checking = true;
-                return Some(self.start(index, true));
+            if index.is_some() && !self.running.contains(&path) {
+                return index;
             }
         }
         None
@@ -709,7 +717,7 @@ mod tests {
         let due = queue.checks.range(..(early(7), 0)).count();
         assert!((20..160).contains(&due), "{due}");
 
-        // One after another, and only if nothing else is to be done.
+        // One after another, next to what else is to be done.
         let end = early(11);
         let job = queue.next(end).unwrap();
         assert!(job.is_check && queue.next(end).is_none() && queue.next_wake().is_none());
@@ -730,6 +738,18 @@ mod tests {
         assert_eq!(checked.len(), 198);
         assert_eq!(queue.checks.len(), queue.written.len());
         assert!(queue.checks.first().unwrap().0 >= end + LAST_CHECK / 2);
+
+        // A namespace that always has something to write does not prevent it.
+        let later = end + LAST_CHECK * 2;
+        let busy = many("busy", 1000);
+        queue.want(Arc::new([(*queue.wanted).clone(), busy].concat()));
+        let running: Vec<Job> = std::iter::from_fn(|| queue.next(later)).collect();
+        let count = |is: &dyn Fn(&Job) -> bool| running.iter().filter(|job| is(job)).count();
+        assert_eq!(count(&|job| job.is_check), 1);
+        assert_eq!(
+            count(&|job| job.namespace() == "busy"),
+            MAX_RUNNING_PER_NAMESPACE
+        );
     }
 
     const OURS: &str = "axle.io/gateway-controller";
