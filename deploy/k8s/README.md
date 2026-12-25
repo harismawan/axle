@@ -6,18 +6,18 @@ Axle supports two Kubernetes deployment topologies depending on whether you want
 
 ## Option A: Embedded Ingress & Gateway API Controller (`axle kube`)
 
-Axle ships with an embedded, zero-external-dependency Kubernetes control plane enabled by default (`k8s` Cargo feature). Every replica watches Kubernetes resources directly, compiles them into an immutable `CompiledGateway` + SNI TLS map, and swaps them atomically via `ArcSwap` without dropping active connections. Status writes (`Ingress.status`, `Gateway.status`, `HTTPRoute.status`, `GRPCRoute.status`) are coordinated via `coordination.k8s.io/v1` `Lease` leader election.
+Axle ships with an embedded, zero-external-dependency Kubernetes control plane enabled by default (`k8s` Cargo feature). Every replica watches Kubernetes resources directly, compiles them into an immutable `CompiledGateway` + SNI TLS map, and swaps them atomically via `ArcSwap` without dropping active connections. Status writes (`Ingress.status`, `Gateway.status`, `HTTPRoute.status`, `GRPCRoute.status`, `BackendTLSPolicy.status`) are coordinated via `coordination.k8s.io/v1` `Lease` leader election.
 
 ### Supported Kubernetes Resources
 
 | API Group | Resources | Capabilities |
 | --- | --- | --- |
-| `networking.k8s.io/v1` | `Ingress`, `IngressClass` | `Exact` / `Prefix` / `ImplementationSpecific` paths, `defaultBackend` for the hosts of the Ingress, multi-host TLS `Secret` SNI termination (including deferred SAN extraction for hostless TLS blocks), `axle.io/*` annotations (`timeout`, `max-body-bytes`, `backend-protocol`, `preserve-host`, `retries`, `strip-prefix`, `add-prefix`, `rate-limit-rps`, `rate-limit-burst`, `rate-limit-strategy`, `cors-allow-origins`) |
-| `gateway.networking.k8s.io/v1` | `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute` | Multi-listener HTTP/HTTPS + SNI TLS with listener isolation, `allowedRoutes.kinds` & `namespaces`, weighted canary `backendRefs`, `Exact` / `PathPrefix` path matching, header & query-parameter matching with Gateway API precedence, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect`, `URLRewrite`, `RequestMirror` fractional shadowing, `timeouts`, HTTP/2 `h2c`/`https` gRPC routing with trailer preservation |
-| `gateway.networking.k8s.io/v1beta1` | `ReferenceGrant` | Fail-closed cross-namespace authorization for backend `Service`s (including mirror targets) and TLS `Secret`s |
-| `v1` / `discovery.k8s.io/v1` / `coordination.k8s.io/v1` | `Service`, `EndpointSlice`, `Secret`, `Lease` | Direct Pod IP routing from ready `EndpointSlice` endpoints, automatic `https`/`h2c` detection (`appProtocol`), in-memory PEM TLS rotation, leader-elected status publishing |
+| `networking.k8s.io/v1` | `Ingress`, `IngressClass` | `Exact` / `Prefix` / `ImplementationSpecific` paths, `defaultBackend` for the hosts of the Ingress, multi-host TLS `Secret` SNI termination (including deferred SAN extraction for hostless TLS blocks), `axle.io/*` annotations (`timeout`, `max-body-bytes`, `backend-protocol`, `preserve-host`, `retries`, `strip-prefix`, `add-prefix`, `rate-limit-rps`, `rate-limit-burst`, `rate-limit-strategy`, `cors-allow-origins`, `backend-ca-secret`, `backend-server-name`) |
+| `gateway.networking.k8s.io/v1` | `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`, `BackendTLSPolicy` | Multi-listener HTTP/HTTPS + SNI TLS with listener isolation, `allowedRoutes.kinds` & `namespaces` (`All`, `Same`, `Selector`), [verification of clients](#client-certificates) (`spec.tls.frontend`) and [of backends](#tls-to-backends), weighted canary `backendRefs`, `Exact` / `PathPrefix` path matching, header & query-parameter matching with Gateway API precedence, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect`, `URLRewrite`, up to 16 `RequestMirror` filters per rule with fractional shadowing, `timeouts`, HTTP/2 `h2c`/`https` gRPC routing with trailer preservation |
+| `gateway.networking.k8s.io/v1beta1` | `ReferenceGrant` | Fail-closed cross-namespace authorization for backend `Service`s (including mirror targets), TLS `Secret`s, and `ConfigMap`s or `Secret`s with the CAs of clients |
+| `v1` / `discovery.k8s.io/v1` / `coordination.k8s.io/v1` | `Service`, `EndpointSlice`, `Secret`, `ConfigMap`, `Namespace`, `Lease` | Direct Pod IP routing from ready `EndpointSlice` endpoints, automatic `https`/`h2c` detection (`appProtocol`), in-memory PEM TLS rotation, CAs in the key `ca.crt`, labels of namespaces for `Selector`, leader-elected status publishing |
 
-Missing Gateway API CRDs (HTTP `404`) are handled gracefully in `--mode=auto` (with periodic re-probing if CRDs are installed later).
+Missing Gateway API CRDs (HTTP `404`) are handled gracefully in `--mode=auto` (with periodic re-probing if CRDs are installed later). `BackendTLSPolicy` needs those of v1.4 or later (`v1alpha3` is read as well), and `spec.tls.frontend` of a Gateway v1.5: older ones drop this field without an error, and then clients are **not** verified.
 
 ### CLI Flags (`axle kube`)
 
@@ -41,7 +41,7 @@ Key flags (run `axle kube --help` for the complete list):
 - `--listen` / `--tls` / `--http-listen` / `--https-redirect` / `--https-redirect-port`: Serve TLS SNI on `--listen` with optional plain-HTTP listener and automatic `308` HTTP-to-HTTPS redirects (`/.well-known/acme-challenge/` excluded).
 - `--http3` / `--http3-advertised-port <1..65535>`: Enable HTTP/3 (QUIC) on the TLS listener and configure the `Alt-Svc` advertised port.
 - `--controller-name` / `--ingress-class`: Match `GatewayClass.spec.controllerName` (`axle.io/gateway-controller`) and `IngressClass.metadata.name` (`axle`).
-- `--namespace <NS>`: Restrict watching to a single namespace (defaults to cluster-wide).
+- `--namespace <NS>`: Restrict watching to a single namespace (defaults to cluster-wide). See [Permissions](#permissions).
 - `--gateway-http-ports <PORT,...>` / `--gateway-https-ports <PORT,...>`: Ports outside of the pod that reach the plain-HTTP and the HTTPS listener. Only `Gateway` listeners on these ports are programmed. See [Gateway listener ports](#gateway-listener-ports).
 - `--gateway-namespaces <NS,...>`: Namespaces whose Gateways are used (default all). Whoever may create or edit a Gateway there is trusted with all hostnames, so set this in clusters that several teams share. See [Who owns a hostname](#who-owns-a-hostname).
 - `--allow-ingress-on-gateway-hosts`: Let Ingresses of any namespace add paths and certificates to hostnames that belong to a Gateway (off by default). See [Who owns a hostname](#who-owns-a-hostname).
@@ -60,11 +60,23 @@ Kustomize-ready manifests live in [controller/](./controller/) (`namespace.yaml`
 
 ```bash
 # Optional: install Gateway API CRDs first if using Gateway / HTTPRoute / GRPCRoute
-# kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml
+# kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/standard-install.yaml
 
 # Deploy Axle controller (uses ghcr.io/harismawan/axle full image)
 kubectl apply -k deploy/k8s/controller
 ```
+
+#### Permissions
+
+**Apply `rbac.yaml` before you update the image**, as newer versions can need more. These are for the Gateway API only, so not needed with `--mode=ingress`. They need `list` and `watch`, and `patch` for `status`:
+
+| Resource | Used for | Without permission |
+| --- | --- | --- |
+| `namespaces` | Labels, for listeners with `allowedRoutes.namespaces.from: Selector` | Such listeners take no routes and say so |
+| `configmaps` | `ca.crt`, for clients and backends. Others are not kept | A `ConfigMap` with a CA counts as invalid, with this reason |
+| `backendtlspolicies`, `backendtlspolicies/status` | [TLS to backends](#tls-to-backends) | Axle does not become ready, as it would not know which backends it has to verify. For the status alone, the log says so |
+
+With `--namespace`, a `Role` in this namespace is enough, except for `ingressclasses`, `gatewayclasses` and `namespaces`, which need a `ClusterRole`. Axle then only asks for the `Namespace` with this name, so the rule for it can have `resourceNames`.
 
 Example `Gateway` + `HTTPRoute`:
 
@@ -128,7 +140,7 @@ All Gateways and Ingresses share the same listeners of Axle, so these rules deci
 - A route counts from when both it and its Gateway exist. A route without `hostnames` only gets requests for names that nothing else uses, and leaves the paths it does not match to `--default-backend-ingress`.
 - Routes that a listener takes from several namespaces share its hostnames, as the Gateway API defines: the more specific match wins, which is an exact path, then the longer one, then one for a method, then more headers, then more query parameters. Between equal matches it is the oldest object, whatever its kind. So every namespace in `allowedRoutes` can take single requests from the others.
 - A route lists in its status and in the log up to 20 hostnames that it does not get and why, such as `not used for *.example.com over HTTP: listener tls of Gateway gw does not allow namespace team`. This includes the hostnames of listeners that it could use if they allowed its namespace. If nothing is left because of this, it gets `Accepted: False` with reason `NotAllowedByListeners`.
-- `allowedRoutes.namespaces.from: Selector` is not supported yet. Such a listener keeps its hostname, but takes no routes, not even over the other protocol, and says so in its status (`Programmed: False`) and in the log. Use `All` or `Same`.
+- `allowedRoutes.namespaces.from: Selector` takes routes of the namespaces with matching labels (`matchLabels` and `matchExpressions`), and changes with them. **Whoever may label a namespace thus decides which listeners it can use**, so select by `kubernetes.io/metadata.name`, which nobody can change, if namespaces do not trust each other. An empty selector selects all namespaces. One that is missing or invalid, or that Axle has no permission to check, selects none: the listener then keeps its hostname, but takes no routes, not even over the other protocol, and says so in its status (`Programmed: False`) and in the log.
 - A listener without a usable certificate serves nothing, but keeps its hostnames.
 
 **Ingresses**
@@ -140,7 +152,8 @@ All Gateways and Ingresses share the same listeners of Axle, so these rules deci
 > **Before you delete the old Ingress of a hostname that moved to a route**, make sure that nobody else gets it. The hostname belongs to that Ingress, and then to the oldest object that is left, which can be an Ingress that another namespace added before your route. Your route then stops working. A Gateway listener with this `hostname` that allows your namespace prevents it, so add that first. The listener takes the hostname on HTTP and HTTPS at once, also from the old Ingress, so your route has to serve both before you add it. Otherwise look for other rules with the hostname: `kubectl get ingress -A -o json | jq -r '.items[] | select(any(.spec.rules[]?; .host == "shop.example.com")) | .metadata.namespace + "/" + .metadata.name'`, and do the same for routes.
 - Ingresses of different namespaces can share a host, as Kubernetes does not forbid it. Their paths are merged, the longest matching path wins, and for the same path the oldest Ingress does. Use an admission policy to limit which hosts a namespace may use, or a Gateway.
 - A request for a host that has rules is only matched against a wildcard host if the oldest rules for both are from the same namespace, and never against rules without `host`. **A single path for `a.example.com` therefore takes this whole name from a wildcard of another namespace**, also if it is for a route on a listener without `hostname`.
-- `spec.defaultBackend` counts as a last path `/` for the hosts in the rules of the same Ingress. So the path `/` of a newer Ingress does not replace it, and that of an older one does. Only the Ingress that `--default-backend-ingress` names answers for all hosts, except for those of Gateways. If its Service has no ready endpoints, the answer is `503`.
+- A wildcard host stands for one label, as Kubernetes defines it: `*.example.com` is for `a.example.com`, but not for `a.b.example.com`. Names below it still belong to it in the rules above, so nobody else gets them by surprise. Wildcards of Gateways and routes stand for any number of labels.
+- `spec.defaultBackend` counts as a last path `/` for the hosts in the rules of the same Ingress. So the path `/` of a newer Ingress does not replace it, and that of an older one does. Only the Ingress that `--default-backend-ingress` names answers for all hosts, except for those of Gateways. If its Service has no ready endpoints, the answer is `503`. The `axle.io/*` annotations of the Ingress count for it too, as for a path.
 - `--allow-ingress-on-gateway-hosts` turns the protection of Gateways off. Then an Ingress of any namespace can take single paths and the certificate of a Gateway hostname, and whole names below a wildcard. Who owns a hostname is still decided by the rules above.
 
 **Certificates**
@@ -167,6 +180,73 @@ Axle has one plain-HTTP and one HTTPS listener, and does not know which ports of
 - A Gateway that uses both ports of a protocol gets only 80 or 443, because Axle cannot tell requests to them apart.
 - With another mapping, such as a `Service` port 8888 or a `NodePort`, list all ports that lead to Axle: `--gateway-http-ports=80,8888`. This replaces the defaults, and listeners on all these ports are served on all of them.
 
+### Client certificates
+
+`spec.tls.frontend` of a Gateway verifies the clients of its HTTPS listeners, for all ports (`default`) or single ones (`perPort`):
+
+```yaml
+spec:
+  gatewayClassName: axle
+  tls:
+    frontend:
+      default:
+        validation:
+          caCertificateRefs:
+            - { group: "", kind: ConfigMap, name: client-ca } # key ca.crt
+          mode: AllowValidOnly
+```
+
+- `caCertificateRefs` name ConfigMaps, or Secrets of type `kubernetes.io/tls`, with the CAs as PEM in the key `ca.crt`. Those in other namespaces need a `ReferenceGrant`. Changes apply at once, also to open connections. There are no revocation lists.
+- `AllowValidOnly`, the default, refuses the TLS handshake of all others. `AllowInsecureFallback` serves everybody, and the Gateway then has the condition `InsecureFrontendValidationMode`.
+- Backends get the identity in the certificate as `X-Client-Cert-Subject` and `X-Client-Cert-San`, but only if it is valid. What clients send in these headers is removed. With `AllowInsecureFallback`, a backend has to check for them itself.
+- **If none of the CAs can be used, the listener refuses all clients**, reports `Accepted: False` with reason `NoValidCACertificate`, and keeps its hostname. If only some cannot be used, the others count, and `ResolvedRefs` is `False`.
+- Clients are verified **for each hostname**, as Axle serves all ports together. Of listeners in one namespace with the same hostname but other CAs or modes, only the first one is used, and the others report `HostnameConflict`. So use different hostnames for ports with different settings.
+- A request for such a hostname on a connection that was made for another one, or over HTTP/3, gets a `421`, whereupon browsers connect again. Its answers do not offer HTTP/3. Other hostnames still use it.
+- **Plain HTTP has no certificates**, so do not add a listener for it with the same routes, except to redirect. A hostname that belongs to an older Ingress is not served over HTTPS by routes of such a listener, since the clients of the Ingress are not verified.
+- `spec.tls.backend`, a client certificate of Axle for backends, is not supported, which is logged.
+
+### TLS to backends
+
+Axle connects to a backend over TLS if there is a `BackendTLSPolicy` for its Service, or if `appProtocol` of its port is `https`, `wss` or `grpcs`, or `axle.io/backend-protocol` is. **It always verifies the certificate.** Without the settings below, this needs one from a public CA that is valid for the *addresses of the pods*, which hardly any has. This is logged for the Service, and requests get a `502`.
+
+A `BackendTLSPolicy` is for all routes and Ingresses that use a Service in its namespace:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: orders
+spec:
+  targetRefs:
+    - { group: "", kind: Service, name: orders, sectionName: https } # name of a port, or all without it
+  validation:
+    hostname: orders.internal.example.com # in the certificate, and sent as SNI
+    caCertificateRefs:
+      - { group: "", kind: ConfigMap, name: internal-ca } # key ca.crt
+    # or for public CAs: wellKnownCACertificates: System
+```
+
+- One with a `sectionName` comes before one for the whole Service. Between equal ones, the oldest counts, and the others report `Accepted: False` with reason `Conflicted`.
+- **A Service with a policy is never reached without TLS or verification.** If the policy cannot be used, because no CA is valid or it uses `subjectAltNames` or `options`, which Axle does not support, requests to the Service fail: with a `500` for routes, and a `503` for Ingresses. The reason is in the status and in the log.
+- The status names each Gateway with a route to the Service. A policy that only Ingresses use has none.
+
+For a backend of an Ingress, annotations do the same without the Gateway API, and come before a policy:
+
+| Annotation | Meaning |
+| --- | --- |
+| `axle.io/backend-ca-secret` | Secret with the CAs in the key `ca.crt`, in the namespace of the Ingress and of type `kubernetes.io/tls`, as cert-manager creates them. Without it, public CAs count |
+| `axle.io/backend-server-name` | The name in the certificate of the backend, which is also sent as SNI. The default is `<service>.<namespace>.svc` |
+
+One of them is enough for TLS, also without `axle.io/backend-protocol`. If the Secret or name cannot be used, or the protocol is one without TLS, all paths of the Ingress answer with a `503`.
+
+### Answers without a backend
+
+- **Weights** of `backendRefs` are shares of the requests, from 0 to 1,000,000, whatever number of pods the Services have. Each Service keeps its share if it cannot be used: requests for it get a `500` if the reference is wrong (missing Service or port, missing `ReferenceGrant`, unknown kind, unusable `BackendTLSPolicy`), and a `503` if no endpoint is ready. They do not go to the others. If all weights are 0, the answer is `500`.
+- **Rules of a route with a filter that Axle does not support** answer with a `500`. The other rules are served, and the route has the condition `PartiallyInvalid`, which names them. A route with a *match* that is not supported, such as a regular expression, is refused as a whole.
+- A request that no match of a route is for gets a `404`, also if only its method differs. A match for `GET` is not for `HEAD`.
+- `timeouts` of `0s` mean no timeout. `backendRequest` alone also replaces a shorter `--default-timeout`.
+- **An annotation that cannot be read** is logged, and those that protect something close the Ingress: with an invalid `axle.io/rate-limit-*`, `backend-protocol`, `backend-ca-secret` or `backend-server-name`, all of its paths answer with a `503`. This includes a burst or strategy without `rate-limit-rps`. Others are not used.
+
 ### Limits
 
 An object beyond one of these limits is ignored as a whole. The reason is logged, and reported in its status if it has one. Others are not affected.
@@ -175,9 +255,12 @@ An object beyond one of these limits is ignored as a whole. The reason is logged
 | --- | --- |
 | Any | 8 MiB as JSON, 20000 entries in all of its lists |
 | TLS `Secret` | 128 KiB `tls.crt`, 32 KiB `tls.key` (PEM), 1000 DNS names in the certificate |
+| CAs in `ca.crt` | 512 KiB (PEM), 500 certificates. A Secret or ConfigMap with more is not used for CAs |
 | `Ingress` | 1000 paths, 1000 `spec.tls` entries, 1000 `spec.tls` hosts |
 | Path in an `Ingress` or route | 1024 bytes. Of an Ingress, only this path is ignored |
-| `Gateway` | 64 listeners, 64 `certificateRefs` per listener |
+| `Gateway` | 64 listeners, 64 `certificateRefs` per listener, 1000 labels and values in the selector of a listener, 16 `caCertificateRefs` for each port and the default |
+| `BackendTLSPolicy` | 16 `targetRefs`, 16 `caCertificateRefs`. If one of a namespace is beyond a limit, Services in it without another policy cannot be used, as it could be for them |
+| `Namespace` | 1000 labels. One with more is not selected by any listener |
 | `HTTPRoute`, `GRPCRoute` | 1000 matches, 64 hostnames, 32 `parentRefs`, 64 `backendRefs` per rule |
 | `Service` | 1000 ports |
 | `EndpointSlice` | 1000 endpoints, 1000 ports |
@@ -186,7 +269,7 @@ An object beyond one of these limits is ignored as a whole. The reason is logged
 As a user can create any number of objects, there are two limits for all objects of a namespace together:
 
 - `--max-namespace-bytes` (`32Mi`) for the memory that the objects take, which can be many times their size as YAML. Labels, annotations and Secret keys that Axle does not use are not kept. The status counts with 2 KiB for each `parentRef` and listener, each name in a certificate with 64 bytes more, and its private key with three times its file. Objects that do not fit are ignored. Which ones can differ between replicas, and once there is room again it takes up to five minutes until they are used. Up to 200 of them for each kind, and 512 KiB together, are kept without their content to report this in their status. Hosts of ignored objects are not known, so requests for them can reach a wildcard of someone else.
-- Half of `--max-namespace-bytes` for the settings of the routes that are made of these objects, such as hostnames, paths, prefixes, matches, headers, CORS origins, and 120 bytes for each address of a `Service`. What all matches of a rule, all paths of an Ingress, or all routes to a `Service` share counts once. The settings of one Ingress, rule or match may take 64 KiB, which is enough for about 500 CORS origins. An Ingress or route with more is refused as a whole.
+- Half of `--max-namespace-bytes` for the settings of the routes that are made of these objects, such as hostnames, paths, prefixes, matches, headers, CORS origins, and 120 bytes for each address of a `Service`. What all matches of a rule, all paths of an Ingress, or all routes to a `Service` share counts once. A Service with a `BackendTLSPolicy` or the annotations for TLS counts with about 16 KiB more, a listener that verifies clients with 8 KiB, and a combination of several CA references with twice the size of their certificates. The settings of one Ingress, rule or match may take 64 KiB, which is enough for about 500 CORS origins. An Ingress or route with more is refused as a whole.
 - `--max-namespace-routes` (`5000`) for the pairs of hostname and path that its Ingresses and routes add. These also count as one route each: a rule without paths, a listener, and 16 names in `spec.tls[].hosts` or in its certificate, whichever are more. Of hostnames that routes have to compare with those of listeners, a namespace may have 1000 pairs for each route of this limit.
 
 Routes of Gateways count first, then Ingresses, the oldest ones first. A route that does not fit gets `Accepted: False` with reason `RouteLimitExceeded` and the limit in the message. An Ingress that does not fit keeps the address in its status, so that DNS records which depend on it are not deleted, but its hosts get a `404`, up to as many of them as the limit for routes. If only the addresses of a `Service` do not fit, the paths to it get a `503`.
@@ -197,7 +280,7 @@ Routes of Gateways count first, then Ingresses, the oldest ones first. A route t
 
 Rate limits of Ingresses remember up to 100,000 clients for all routes of a namespace together, which takes up to 8 MiB. They are forgotten once their limit has recovered completely, or was changed. Further clients share one limit until then, ten times as high.
 
-Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 small requests wait for an answer, and two clients read the metrics:
+Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 small requests wait for an answer, and two clients read the metrics. This was before `BackendTLSPolicy`, client certificates and `Selector` were added, which count for the limits by what they take:
 
 | Untrusted namespaces | Filled with the worst single field | Filled with the worst combination found |
 | --- | --- | --- |
