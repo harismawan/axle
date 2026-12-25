@@ -1699,50 +1699,67 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
     })
 }
 
-/// Measure all cases, `slots` at a time. A case can have more `attempts`, because what the allocator does
-/// not give back differs, and only adds to what is really kept.
+/// Measure all cases, `slots` at a time. Those that need too much are measured again, up to `attempts`
+/// times and when less is going on, as what the allocator does not give back differs, and only adds to
+/// what is really kept.
 async fn check_all(
     limits: Limits,
     traffic: Traffic,
     slots: usize,
     attempts: usize,
-    is_allowed: impl Fn(&Measured) -> bool + Copy + Send + 'static,
+    is_allowed: impl Fn(&Measured) -> bool,
 ) {
     let filter = std::env::var("AXLE_MEMORY_FILTER").unwrap_or_default();
+    let mut cases = cases().cases;
+    cases.retain(|case| {
+        case.name.contains(&filter) && (traffic != Traffic::None || case.name != MOSTLY_BUFFERS)
+    });
+    for attempt in 0..attempts {
+        let slots = if attempt == 0 { slots } else { 4 };
+        cases = measure_all(limits, traffic, slots, cases, &is_allowed).await;
+    }
+    let over: Vec<&String> = cases.iter().map(|case| &case.name).collect();
+    assert!(over.is_empty(), "failed or too much: {over:#?}");
+}
+
+/// Returns the cases that failed or need too much.
+async fn measure_all(
+    limits: Limits,
+    traffic: Traffic,
+    slots: usize,
+    cases: Vec<Case>,
+    is_allowed: impl Fn(&Measured) -> bool,
+) -> Vec<Case> {
     let slots = Arc::new(Semaphore::new(slots));
     let mut running = JoinSet::new();
-    let cases = cases().cases.into_iter();
-    for case in cases.filter(|case| case.name.contains(&filter)) {
+    for case in cases {
         let slots = Arc::clone(&slots);
         running.spawn(async move {
             let _slot = slots.acquire_owned().await.unwrap();
-            let make = case.make;
-            let objects = tokio::task::spawn_blocking(move || make(limits)).await;
-            let objects = objects.unwrap();
-            for _ in 0..attempts {
-                let start = Instant::now();
-                let measured = measure(limits, objects.clone(), traffic).await;
-                let name = format!("{} ({:.0?})", case.name, start.elapsed());
-                match &measured {
-                    Ok(measured) => {
-                        let ([first, second, third], kept) = (measured.peaks, measured.kept);
-                        let peaks = format!("{third:.0} MiB (load {first:.0}, reload {second:.0})");
-                        println!("{peaks}, {kept:.1} kept  {name}");
-                    }
-                    Err(reason) => println!("FAILED {name}: {reason}"),
+            let make = move || ((case.make)(limits), case);
+            let (objects, case) = tokio::task::spawn_blocking(make).await.unwrap();
+            let start = Instant::now();
+            let measured = measure(limits, objects, traffic).await;
+            let name = format!("{} ({:.0?})", case.name, start.elapsed());
+            match &measured {
+                Ok(measured) => {
+                    let ([first, second, third], kept) = (measured.peaks, measured.kept);
+                    let peaks = format!("{third:.0} MiB (load {first:.0}, reload {second:.0})");
+                    println!("{peaks}, {kept:.1} kept  {name}");
                 }
-                if measured.is_ok_and(|measured| is_allowed(&measured)) {
-                    return None;
-                }
+                Err(reason) => println!("FAILED {name}: {reason}"),
             }
-            Some(case.name)
+            (measured, case)
         });
     }
     let mut over = Vec::new();
     while let Some(result) = running.join_next().await {
-        over.extend(result.unwrap());
+        let (measured, case) = result.unwrap();
+        if !measured.is_ok_and(|measured| is_allowed(&measured)) {
+            over.push(case);
+        }
     }
-    assert!(over.is_empty(), "failed or too much: {over:#?}");
+    over
 }
 
 fn cores() -> usize {
@@ -1760,9 +1777,14 @@ async fn every_field_takes_about_what_it_is_charged_for() {
         .kept;
     println!("idle {idle:.1} MiB");
     let max = idle + MAX_KEPT_MIB;
-    let slots = 2 * cores().min(8);
-    check_all(limits, Traffic::None, slots, 6, move |m| m.kept <= max).await;
+    // No more, as other tests that run meanwhile depend on time.
+    let slots = cores().min(8);
+    check_all(limits, Traffic::None, slots, 6, |m| m.kept <= max).await;
 }
+
+/// Only measured at full size. Large certificates leave between 13 and 37 MiB of free memory with the
+/// allocator for the same objects, which says nothing with small limits. Each of the fields has a case.
+const MOSTLY_BUFFERS: &str = "Secret.data x IngressSpec.tls";
 
 /// For 2 MiB of objects, 1 MiB of settings and 312 routes.
 const MAX_KEPT_MIB: f64 = 29.0;
