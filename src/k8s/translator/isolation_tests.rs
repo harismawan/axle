@@ -2376,6 +2376,32 @@ fn a_refused_route_names_the_limit_and_returns_what_it_was_charged() {
         "has settings of more than 64 KiB for one Ingress, rule or match",
     );
     assert_eq!(out.route_accepted("a", "small"), accepted());
+
+    // The addresses only did not fit next to what the first route gave back.
+    let one = json!([{ "name": "one", "port": 80 }]);
+    let app = json!([{ "name": "app", "port": 80 }]);
+    let large = json!([{ "backendRefs": app, "filters": header(20_000) }, { "backendRefs": one }]);
+    let small = json!([{ "backendRefs": one }]);
+    cluster.snap.http_routes.clear();
+    for (name, second, rules) in [("large", 1, large), ("small", 2, small)] {
+        let (key, route) = route_with_rules("a", name, second, rules);
+        cluster.snap.http_routes.insert(key, route);
+    }
+    let out = cluster.translate();
+    assert_eq!(out.route_accepted("a", "large").1, "RouteLimitExceeded");
+    assert_eq!(out.route_accepted("a", "small"), accepted());
+
+    // One beyond its own cap says so, also if there is no room to compare its hostnames.
+    let key = ResourceKey::new("a", "small");
+    let route = Arc::make_mut(cluster.snap.http_routes.get_mut(&key).unwrap());
+    route.metadata.over_limit = Some("has more than 1000 matches");
+    route.spec.parent_refs = vec![route.spec.parent_refs[0].clone(); 32];
+    route.spec.hostnames = (0..64).map(|i| format!("{i}.example.com")).collect();
+    cluster.ctrl.max_namespace_routes = 1;
+    let out = cluster.translate();
+    assert_eq!(out.route_accepted("a", "small").0, "False");
+    let message = out.route_message("a", "small");
+    assert_eq!(message, "Route has more than 1000 matches");
 }
 
 #[test]

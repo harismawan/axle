@@ -113,10 +113,9 @@ pub(super) struct TranslatorCtx<'a> {
     pub(super) slices_by_svc: HashMap<(String, String), Vec<&'a EndpointSlice>>,
     /// Resolved Service ports, so that all routes to one share its address list.
     services: RefCell<HashMap<endpoints::ServiceKey, endpoints::ServiceResult>>,
-    /// What the addresses of a Service take for one of its ports.
+    /// What the addresses of a Service take for one of its ports, so that it costs little to refuse them
+    /// to many routes.
     address_bytes: RefCell<HashMap<(String, String), usize>>,
-    /// Lists that a namespace had no room for, with the limit, as many routes can ask for each of them.
-    refused_services: RefCell<HashMap<(String, endpoints::ServiceKey), &'static str>>,
     /// Counted so far, by namespace.
     used: RefCell<HashMap<String, Cost>>,
     /// Hosts kept of Ingresses beyond the limit, by namespace.
@@ -462,7 +461,6 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         slices_by_svc,
         services: RefCell::default(),
         address_bytes: RefCell::default(),
-        refused_services: RefCell::default(),
         used: RefCell::default(),
         refused_hosts: RefCell::default(),
         issues: RefCell::default(),

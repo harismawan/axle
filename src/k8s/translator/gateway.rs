@@ -972,6 +972,8 @@ fn attach_route<'a>(
         rules,
     } = route;
     let is_valid = rules.rule_validation_error.is_none();
+    // One beyond its own cap can be in a namespace without room as well.
+    let limit = identity.over_limit.or(rules.exceeded);
     let mut parent_statuses: Vec<serde_json::Value> = Vec::new();
     let mut attached: BTreeSet<ListenerKey> = BTreeSet::new();
     let mut hosts: [BTreeSet<Option<String>>; 2] = Default::default();
@@ -1077,7 +1079,7 @@ fn attach_route<'a>(
         }
         let message = match (accepted, lost.is_empty()) {
             (false, _) if reason == ROUTE_LIMIT_EXCEEDED => {
-                format!("Route {}", rules.exceeded.unwrap_or_default())
+                format!("Route {}", limit.unwrap_or("does not fit into a limit"))
             }
             (true, true) => identity.meta.accepted_msg.to_string(),
             (true, false) => format!("{}, but {lost}", identity.meta.accepted_msg),

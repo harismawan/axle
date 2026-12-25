@@ -153,20 +153,13 @@ pub(super) fn resolve_service_endpoints(
     if let Some(known) = ctx.services.borrow().get(&key) {
         return known.clone();
     }
-    let refused_key = (route_ns.to_string(), key);
-    if let Some(limit) = ctx.refused_services.borrow().get(&refused_key) {
-        return Err(BackendResolveErr::OverLimit(limit));
-    }
     // Before the list is built, as a Service can have many addresses for each of a thousand ports.
     let expected = expected_address_bytes(ctx, q);
-    if let Err(limit) = ctx.charge(route_ns, Cost::bytes(expected)) {
-        ctx.refused_services.borrow_mut().insert(refused_key, limit);
-        return Err(BackendResolveErr::OverLimit(limit));
-    }
+    ctx.charge(route_ns, Cost::bytes(expected))
+        .map_err(BackendResolveErr::OverLimit)?;
     let resolved = lookup_service_endpoints(ctx, q);
     let bytes = resolved.as_ref().map_or(0, |service| service.bytes);
     ctx.refund(route_ns, Cost::bytes(expected.saturating_sub(bytes)));
-    let (_, key) = refused_key;
     ctx.services.borrow_mut().insert(key, resolved.clone());
     resolved
 }
