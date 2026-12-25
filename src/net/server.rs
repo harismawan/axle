@@ -2423,8 +2423,15 @@ async fn serve_stream_with_tls_inner<S>(
         };
         #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let negotiated_sni: Option<Arc<str>> = tls_stream.get_ref().1.server_name().map(Arc::from);
+        let client_chain = tls_stream.get_ref().1.peer_certificates();
+        // One that is not valid counts as none, and is not kept.
+        #[cfg(feature = "k8s")]
+        let client_chain = match unverified.take() {
+            Some(client_auth) => client_chain.filter(|chain| client_auth.identifies(chain)),
+            None => client_chain,
+        };
         let _open_connection = if asks_for_certificate {
-            let (stream, tls) = tls_stream.get_ref();
+            let stream = tls_stream.get_ref().0;
             #[cfg(any(feature = "k8s", feature = "pangolin"))]
             let (name, policy) = match handshake_listener_mtls_policy {
                 0 => (negotiated_sni.clone(), handshake_mtls_policy),
@@ -2435,7 +2442,7 @@ async fn serve_stream_with_tls_inner<S>(
             let client = AcceptedClient {
                 peer: peer_addr,
                 name,
-                chain: tls.peer_certificates().unwrap_or_default().into(),
+                chain: client_chain.unwrap_or_default().into(),
                 policy,
             };
             let handle = ConnectionHandle::tcp(stream.client_socket());
@@ -2447,13 +2454,6 @@ async fn serve_stream_with_tls_inner<S>(
         } else {
             None
         };
-        let client_chain = tls_stream.get_ref().1.peer_certificates();
-        #[cfg(feature = "k8s")]
-        let client_chain = client_chain.filter(|chain| {
-            unverified
-                .as_ref()
-                .is_none_or(|client_auth| client_auth.identifies(chain))
-        });
         let client_cert = client_chain
             .and_then(|certs| certs.first())
             .and_then(|leaf| {

@@ -1990,10 +1990,17 @@ impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
 
     fn verify_client_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        /// They stay in memory as long as the connection.
+        const MAX_BYTES: usize = 16 * 1024;
+        let intermediates: usize = intermediates.iter().map(|cert| cert.len()).sum();
+        if end_entity.len() + intermediates > MAX_BYTES {
+            let reason = "client certificates of more than 16 KiB";
+            return Err(rustls::Error::General(reason.into()));
+        }
         Ok(rustls::server::danger::ClientCertVerified::assertion())
     }
 
@@ -2049,7 +2056,7 @@ impl HostTls {
             }
             HostClients::Refused => {
                 let resolver = Arc::new(RejectAllCertResolver);
-                let (hash, auth) = (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Unavailable);
+                let (hash, auth) = (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Nobody);
                 return Ok(without_verifier(resolver, hash, auth));
             }
         };
@@ -2438,6 +2445,24 @@ mod tests {
             ck.cert.pem().into_bytes(),
             ck.signing_key.serialize_pem().into_bytes(),
         )
+    }
+
+    #[cfg(feature = "k8s")]
+    #[test]
+    fn clients_without_a_valid_certificate_cannot_bring_large_ones() {
+        use rustls::server::danger::ClientCertVerifier as _;
+        ensure_crypto_provider();
+        let ca = rcgen::generate_simple_self_signed(vec!["ca".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots));
+        let any = AcceptAnyClientCert(verifier.build().unwrap());
+        let cert = |bytes: usize| CertificateDer::from(vec![0; bytes]);
+        let now = rustls::pki_types::UnixTime::now();
+        let accepts = |own, others: &[_]| any.verify_client_cert(&cert(own), others, now).is_ok();
+        assert!(accepts(1000, &[cert(4000), cert(4000)]));
+        assert!(!accepts(1000, &[cert(16 * 1024)]));
+        assert!(!accepts(17 * 1024, &[]));
     }
 
     #[test]

@@ -680,6 +680,9 @@ fn parse_ingress_rate_limit(
         };
     };
     let per_second = raw.parse::<f64>().ok();
+    if per_second == Some(0.0) {
+        return Ok(None);
+    }
     let per_second = per_second.filter(|rps| rps.is_finite() && *rps > 0.0);
     Ok(Some(RateLimitConfig {
         per_second: per_second.ok_or_else(|| invalid(RPS, raw))?,

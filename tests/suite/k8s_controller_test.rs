@@ -3224,7 +3224,11 @@ async fn a_gateway_verifies_clients_by_hostname() {
         None
     );
 
-    // Without the CA nobody is let in, but other hostnames go on.
+    // Without the CA nobody is let in or stays, but other hostnames go on.
+    let mut open = connect_tls(address, "a.strict.org", Some(&foreign))
+        .await
+        .unwrap();
+    assert_eq!(send(&mut open, "a.strict.org").await, ok("mallory"));
     let event = json!({ "type": "DELETED", "object": other.config_map("infra", "clients") });
     api.emit_watch("/api/v1/configmaps", event);
     for _ in 0..500 {
@@ -3239,6 +3243,12 @@ async fn a_gateway_verifies_clients_by_hostname() {
         None
     );
     assert_eq!(answer("open.org", "open.org", None).await, ok("nobody"));
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while open.ready().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    closed.await.expect("an open connection must be closed");
     eventually("the status tells it", || {
         let conditions = "/status/listeners/0/conditions";
         let accepted = last_condition(&api, "gateways/gw", conditions, "Accepted");

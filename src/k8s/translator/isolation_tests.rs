@@ -365,6 +365,30 @@ fn an_ingress_cannot_take_paths_or_certificates_of_a_gateway_hostname() {
     );
 }
 
+/// As if the Ingress with the wildcard did not exist.
+#[test]
+fn deeper_names_than_the_wildcard_of_an_ingress_go_on_to_wider_patterns_of_others() {
+    let wildcard = || {
+        let spec = json!({ "rules": rules(&[("*.example.com", "/")]) });
+        let listeners = json!([listener("web", "HTTP", "", "All")]);
+        Cluster::new()
+            .services(&["infra", "team", "other"])
+            .gateway("infra", 1, listeners)
+            .ingress("team", "i", spec)
+            .created("team", "i", 1)
+    };
+    let targets = |cluster: Cluster| {
+        let out = cluster.translate();
+        ["a.example.com", "a.b.example.com"].map(|host| out.target("http", host, "/"))
+    };
+    assert_eq!(targets(wildcard()), ["team", "404"]);
+    let without_host = json!({ "rules": rules(&[("", "/")]) });
+    let cluster = wildcard().ingress("other", "any", without_host);
+    assert_eq!(targets(cluster), ["team", "other"]);
+    let cluster = wildcard().route("other", "r", parent("infra"), &["*.com"], "/");
+    assert_eq!(targets(cluster), ["team", "other"]);
+}
+
 #[test]
 fn an_ingress_without_any_usable_rule_publishes_no_address() {
     let out_cluster = Cluster::new()

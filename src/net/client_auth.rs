@@ -26,6 +26,9 @@ pub(crate) enum ClientAuth {
     /// nothing about certificates that were accepted before.
     #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
     Unavailable,
+    /// Nobody may connect or stay.
+    #[cfg(feature = "k8s")]
+    Nobody,
 }
 
 impl ClientAuth {
@@ -54,6 +57,8 @@ impl ClientAuth {
             (Self::None | Self::Unavailable, _) => true,
             #[cfg(feature = "k8s")]
             (Self::Unverified(_), _) => true,
+            #[cfg(feature = "k8s")]
+            (Self::Nobody, _) => false,
             (Self::Verify(verifier), []) => !verifier.client_auth_mandatory(),
             (Self::Verify(verifier), [leaf, intermediates @ ..]) => {
                 verifier.verify_client_cert(leaf, intermediates, at).is_ok()
@@ -324,6 +329,8 @@ mod tests {
     use super::*;
     use futures_util::FutureExt as _;
     use rustls::server::WebPkiClientVerifier;
+    #[cfg(feature = "k8s")]
+    use std::time::Duration;
     use tokio::io::AsyncReadExt as _;
 
     struct Ca {
@@ -364,6 +371,24 @@ mod tests {
             let params = rcgen::CertificateParams::new(vec!["c.local".into()]).unwrap();
             Client::with_chain([self.issue(params).0].into()).await
         }
+    }
+
+    #[cfg(feature = "k8s")]
+    #[tokio::test]
+    async fn nobody_stays_if_nobody_may_connect() {
+        let (ca, connections) = (Ca::new(), Arc::new(ClientConnections::default()));
+        let verifier = ca.verifier();
+        connections.set_policies(move |_| (1, verifier.clone()));
+        let Client(client, handle, mut stream) = ca.client().await;
+        let _guard = connections.add(client, Ok(handle)).await.unwrap();
+        connections.set_policies(|_| (2, ClientAuth::Unavailable));
+        let mut byte = [0];
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, stream.read(&mut byte))
+            .await
+            .is_err());
+        connections.set_policies(|_| (3, ClientAuth::Nobody));
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
     }
 
     /// A client accepted by policy 1, and its end of the connection.

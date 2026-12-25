@@ -1210,7 +1210,7 @@ fn annotations_that_cannot_be_read_are_reported_and_leave_nothing_unprotected() 
     const INGRESS: &str = "Ingress team/x";
     for (key, value) in [
         ("axle.io/rate-limit-rps", "10r/s"),
-        ("axle.io/rate-limit-rps", "0"),
+        ("axle.io/rate-limit-rps", "-1"),
         ("axle.io/rate-limit-rps", "inf"),
         ("axle.io/rate-limit-burst", "10"),
         ("axle.io/rate-limit-strategy", "jwt"),
@@ -1240,6 +1240,17 @@ fn annotations_that_cannot_be_read_are_reported_and_leave_nothing_unprotected() 
             "{key}"
         );
     }
+}
+
+#[test]
+fn a_rate_limit_of_zero_is_none() {
+    let cluster = annotated(json!({
+        "axle.io/rate-limit-rps": "0", "axle.io/rate-limit-burst": "5"
+    }));
+    let out = cluster.translate();
+    let endpoint = &out.out.config.endpoints[0];
+    assert!(endpoint.static_status.is_none() && endpoint.rate_limit.is_none());
+    assert!(out.out.issues.is_empty());
 }
 
 #[test]
