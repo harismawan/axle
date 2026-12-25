@@ -1015,13 +1015,14 @@ impl KubeClient {
                             );
                         }
                         sink.set_readable(false);
-                        // A resource that does not exist has nothing to read.
-                        sink.set_failing(availability == Availability::MayBeForbidden);
                         // Signal initial sync completion (empty resource set) so readiness gating
                         // does not stall waiting for an uninstalled optional CRD.
                         sink.start_list();
                         sink.finish_list();
                     }
+                    // A resource that does not exist has nothing to read. Another error could have said
+                    // so since it was found missing.
+                    sink.set_failing(availability == Availability::MayBeForbidden);
                     tokio::select! {
                         _ = shutdown.changed() => return,
                         _ = tokio::time::sleep(OPTIONAL_CRD_REPROBE_INTERVAL) => {}
@@ -1903,8 +1904,13 @@ mod tests {
     async fn a_resource_without_permission_only_counts_as_missing_if_it_does_not_exist() {
         use Availability::{MayBeForbidden, MayNotExist};
         // Whether the first LIST that counts is empty.
-        let cases: [(_, &'static [_], _); 7] = [
+        let cases: [(_, &'static [_], _); 8] = [
             (MayNotExist, &[(403, Some(false))], Some(true)),
+            (
+                MayNotExist,
+                &[(404, Some(false)), (500, None), (404, Some(false))],
+                Some(true),
+            ),
             (MayNotExist, &[(404, Some(false))], Some(true)),
             (MayNotExist, &[(403, Some(true))], None),
             (MayNotExist, &[(403, None)], None),

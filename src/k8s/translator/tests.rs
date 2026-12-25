@@ -2172,8 +2172,14 @@ fn a_listener_that_a_limit_refuses_keeps_its_hostname_from_later_ones() {
     let second = limited(json!([open, strict]));
     assert_eq!(clients(&second), of("any", "team"));
 
-    // The same with Gateways, of which the older one does not fit.
-    for (age, expected) in [(1, of("none", "404")), (3, of("any", "team"))] {
+    // The same with Gateways, of which the older one does not fit. One on another port never had it.
+    for (age, port, expected) in [
+        (1, 443, of("none", "404")),
+        (3, 443, of("any", "team")),
+        (1, 9999, of("any", "team")),
+    ] {
+        let mut strict = strict.clone();
+        strict["port"] = json!(port);
         let mut cluster = route(verifying(json!([open]), json!({})));
         let gateway = cluster.snap.gateways.values_mut().next().unwrap();
         Arc::make_mut(gateway).metadata.creation_timestamp = Some(time(2));
@@ -2215,13 +2221,17 @@ fn a_gateway_beyond_a_limit_still_tells_who_may_use_its_hostnames() {
         (out.target("http", "x.a.org", "/"), is_told)
     };
     let blue = json!({ "matchLabels": { "team": "blue" } });
+    let not_in = |count: usize| {
+        let values: Vec<String> = (0..count).map(|i| format!("v{i}")).collect();
+        json!({ "matchExpressions": [{ "key": "team", "operator": "NotIn", "values": values }] })
+    };
     assert_eq!(result("All", Value::Null), ("team".into(), false));
     assert_eq!(result("Selector", blue), ("team".into(), false));
     assert_eq!(result("Same", Value::Null), ("404".into(), false));
-    let values: Vec<String> = (0..1001).map(|i| format!("v{i}")).collect();
-    let large =
-        json!({ "matchExpressions": [{ "key": "team", "operator": "NotIn", "values": values }] });
-    assert_eq!(result("Selector", large), ("404".into(), true));
+    assert_eq!(result("Selector", not_in(10)), ("team".into(), false));
+    for count in [20, 1001] {
+        assert_eq!(result("Selector", not_in(count)), ("404".into(), true));
+    }
 }
 
 #[test]

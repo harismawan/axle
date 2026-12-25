@@ -458,8 +458,14 @@ fn reject_other_clients(
                 continue;
             };
             if !state.accepted && keeps_hostname(ctx, key, gw, listener) {
-                let is_lost_to_limit =
-                    gw.metadata.over_limit.is_some() || state.reason == ROUTE_LIMIT_EXCEEDED;
+                // The port of a listener beyond a limit was not checked before.
+                let mut ports = gw.spec.listeners.iter().filter(|l| l.is_https());
+                let ports = std::iter::from_fn(|| ports.next().map(|l| l.port));
+                let has_port =
+                    ctx.ctrl
+                        .check_listener_port(ListenerProtocol::Https, listener.port, ports);
+                let is_lost_to_limit = has_port.is_ok()
+                    && (gw.metadata.over_limit.is_some() || state.reason == ROUTE_LIMIT_EXCEEDED);
                 match is_lost_to_limit {
                     true => hold_hostname(&mut known, &key.namespace, host, state),
                     false => last.push(((key.clone(), listener.name.clone()), host)),

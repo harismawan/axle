@@ -1578,7 +1578,7 @@ kube_object!(Gateway {
         // Those also decide which routes get the hostname over plain HTTP.
         let allowed_routes = |listener: &GatewayListener| {
             let mut allowed = listener.allowed_routes.clone()?;
-            if selector_terms(listener) > MAX_SELECTOR_TERMS {
+            if selector_terms(listener) > MAX_KEPT_SELECTOR_TERMS {
                 allowed.namespaces.as_mut()?.selector = None;
             }
             Some(allowed)

@@ -28,6 +28,8 @@ pub const MAX_GATEWAY_LISTENERS: usize = 64;
 pub const MAX_LISTENER_CERTIFICATE_REFS: usize = 64;
 /// Labels, expressions and values by which one listener selects namespaces.
 pub const MAX_SELECTOR_TERMS: usize = 1000;
+/// Of a listener whose Gateway is beyond a limit, as all of these have little room together.
+pub const MAX_KEPT_SELECTOR_TERMS: usize = 16;
 pub const MAX_NAMESPACE_LABELS: usize = 1000;
 pub const MAX_POLICY_TARGETS: usize = 16;
 /// References to certificate authorities in one policy, or for one port of a Gateway.
