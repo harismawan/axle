@@ -1,11 +1,12 @@
 use crate::k8s::client::{percent_encode_component, KubeClient, KubeError};
 use crate::k8s::types::{Lease, LeaseObjectMeta, LeaseSpec};
+use crate::util::LogThrottle;
 use http::StatusCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 const LEASE_DURATION_SECS: i32 = 15;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
@@ -35,6 +36,7 @@ pub async fn run_leader_election(
     let mut observed: Option<(String, String, i32, Instant)> = None;
     let mut lease_deadline: Option<Instant> = None;
 
+    let failures = ElectionFailures(LogThrottle::new(60));
     let set_leader = |val: bool| {
         let prev = is_leader.swap(val, Ordering::AcqRel);
         if prev != val {
@@ -123,11 +125,7 @@ pub async fn run_leader_election(
                     lease_deadline = None;
                     set_leader(false);
                 }
-                debug!(
-                    lease = %format!("{namespace}/{lease_name}"),
-                    error = %err,
-                    "leader election attempt failed; retrying"
-                );
+                failures.log(&format!("{namespace}/{lease_name}"), &err);
             }
         }
 
@@ -146,6 +144,24 @@ pub async fn run_leader_election(
     if is_leader.load(Ordering::Acquire) {
         set_leader(false);
         release_lease(&client, &item_path, &holder_identity).await;
+    }
+}
+
+struct ElectionFailures(LogThrottle);
+
+impl ElectionFailures {
+    fn log(&self, lease: &str, err: &KubeError) {
+        let Some(suppressed) = self.0.should_log() else {
+            return;
+        };
+        let consequence = match err {
+            KubeError::Api {
+                status: StatusCode::FORBIDDEN,
+                ..
+            } => "no status is written, as this account may not get, create or update this Lease; allow it, or set --lease-namespace and --lease-name to one that it may use",
+            _ => "no status is written while there is no leader",
+        };
+        warn!(lease, error = %err, consequence, suppressed, "leader election attempt failed; retrying");
     }
 }
 
@@ -343,6 +359,22 @@ pub(crate) fn format_rfc3339_utc(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_permission_for_the_lease_is_logged_with_what_helps() {
+        let forbidden = KubeError::Api {
+            status: StatusCode::FORBIDDEN,
+            message: "leases is forbidden".into(),
+        };
+        let logs = crate::util::captured_logs(|| {
+            let failures = ElectionFailures(LogThrottle::new(60));
+            (0..5).for_each(|_| failures.log("infra/other", &forbidden));
+        });
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        for expected in ["WARN", "infra/other", "leases is forbidden", "--lease-name"] {
+            assert!(logs.contains(expected), "{expected}: {logs}");
+        }
+    }
 
     #[test]
     fn rfc3339_formats_unix_epoch_and_modern_dates() {
