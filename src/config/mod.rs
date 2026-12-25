@@ -416,6 +416,11 @@ pub struct ServerConfig {
         with = "duration_serde"
     )]
     pub upstream_http2_keep_alive_interval: Option<Duration>,
+    /// What HTTP/2 backends may send before a client reads it, for each request and for each of their
+    /// connections, instead of 2 and 5 MiB. For control planes whose users have both the backends and the
+    /// clients.
+    #[serde(skip)]
+    pub upstream_http2_windows: Option<[u32; 2]>,
     /// Timeout waiting for upstream HTTP/2 PING keep-alive acknowledgement (default: 10s)
     #[serde(
         default = "default_upstream_h2_keep_alive_timeout",
@@ -532,6 +537,7 @@ impl Default for ServerConfig {
             connect_timeout: None,
             upstream_tcp_keepalive: default_upstream_tcp_keepalive(),
             upstream_http2_keep_alive_interval: default_upstream_h2_keep_alive_interval(),
+            upstream_http2_windows: None,
             upstream_http2_keep_alive_timeout: default_upstream_h2_keep_alive_timeout(),
             max_body_bytes: default_max_body_bytes(),
             pool_max_idle_per_host: default_pool_max_idle_per_host(),

@@ -89,6 +89,10 @@ impl Default for KubeControllerConfig {
             .unwrap_or_else(|| format!("axle-{}", std::process::id()));
         let server = ServerConfig {
             listen: "0.0.0.0:8080".to_string(),
+            // Requests that wait can fill them. One upload can use 1 MiB anyway, and HTTP/2 connections
+            // have as much for all of theirs.
+            http3_receive_window: 2 * 1024 * 1024,
+            upstream_http2_windows: Some([512 * 1024, 2 * 1024 * 1024]),
             ..Default::default()
         };
         Self {

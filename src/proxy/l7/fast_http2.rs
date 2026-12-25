@@ -54,6 +54,7 @@ pub struct FastHttp2Config {
     pub tcp_keepalive: Option<Duration>,
     pub http2_keep_alive_interval: Option<Duration>,
     pub http2_keep_alive_timeout: Duration,
+    pub http2_windows: Option<[u32; 2]>,
 }
 
 impl FastHttp2Config {
@@ -658,6 +659,11 @@ async fn dial_h2c(
 
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder.timer(TokioTimer::new());
+    if let Some([stream, connection]) = cfg.http2_windows {
+        builder
+            .initial_stream_window_size(stream)
+            .initial_connection_window_size(connection);
+    }
     if let Some(h2_ka) = cfg.http2_keep_alive_interval.filter(|d| !d.is_zero()) {
         builder
             .keep_alive_interval(h2_ka)
@@ -748,6 +754,7 @@ mod tests {
             tcp_keepalive: None,
             http2_keep_alive_interval: None,
             http2_keep_alive_timeout: Duration::from_secs(20),
+            http2_windows: None,
         });
         let uri: Uri = format!("http://{addr}/grpc.Test/Call").parse().unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -819,6 +826,7 @@ mod tests {
             tcp_keepalive: None,
             http2_keep_alive_interval: None,
             http2_keep_alive_timeout: Duration::from_secs(20),
+            http2_windows: None,
         });
         let uri: Uri = format!("http://{addr}/grpc.Test/Idle").parse().unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

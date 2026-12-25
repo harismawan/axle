@@ -484,6 +484,7 @@ impl GatewayState {
                 tcp_keepalive: compiled.server.upstream_tcp_keepalive,
                 http2_keep_alive_interval: compiled.server.upstream_http2_keep_alive_interval,
                 http2_keep_alive_timeout: compiled.server.upstream_http2_keep_alive_timeout,
+                http2_windows: compiled.server.upstream_http2_windows,
             })
         };
         let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
