@@ -6,7 +6,7 @@ use super::routes::{
     StagedRoute, ROUTE_LIMIT_EXCEEDED,
 };
 use super::*;
-use crate::k8s::types::{GatewayListener, HttpRouteStatus, ObjectMeta};
+use crate::k8s::types::{HttpRouteStatus, LabelSelector, ObjectMeta};
 
 type ListenerKey = (ResourceKey, String);
 
@@ -141,6 +141,7 @@ impl<'a> ListenerNames<'a> {
     /// What a route gets through a listener that allows it.
     pub(super) fn hosts_for(
         &self,
+        ctx: &TranslatorCtx<'_>,
         gateway_ns: &'a str,
         listener: &ListenerCandidate,
         route: &RouteIdentity<'_>,
@@ -150,7 +151,7 @@ impl<'a> ListenerNames<'a> {
         let own = listener.hosts.iter().filter(|h| decided_here(h)).cloned();
         let mut hosts: Vec<Option<String>> = own.collect();
         for name in self.stand_ins(gateway_ns, listener.protocol, listener.own_host.clone()) {
-            if self.exclusion(gateway_ns, name, route).is_none() {
+            if self.exclusion(ctx, gateway_ns, name, route).is_none() {
                 let common = intersect_hostnames(Some(name), route.hostnames).into_hosts();
                 let is_decisive = |host: &Option<String>| {
                     self.deciding(gateway_ns, host.as_deref()).as_ref() == Some(name)
@@ -162,10 +163,16 @@ impl<'a> ListenerNames<'a> {
     }
 
     /// Why none of the listeners with this hostname takes a route, if that is so.
-    fn exclusion(&self, gateway_ns: &str, name: &str, route: &RouteIdentity<'_>) -> Option<String> {
+    fn exclusion(
+        &self,
+        ctx: &TranslatorCtx<'_>,
+        gateway_ns: &str,
+        name: &str,
+        route: &RouteIdentity<'_>,
+    ) -> Option<String> {
         let mut first = None;
         for (_, listener, gateway) in self.by_namespace[gateway_ns].get(name)? {
-            let cause = exclusion_cause(gateway_ns, gateway, listener, route)?;
+            let cause = exclusion_cause(ctx, gateway_ns, gateway, listener, route)?;
             first.get_or_insert(cause);
         }
         first
@@ -176,6 +183,7 @@ impl<'a> ListenerNames<'a> {
     /// for all hostnames is excluded from each listener of others.
     fn excluded_hosts(
         &self,
+        ctx: &TranslatorCtx<'_>,
         gateway_ns: &'a str,
         listener: &ListenerCandidate,
         route: &RouteIdentity<'_>,
@@ -191,7 +199,7 @@ impl<'a> ListenerNames<'a> {
             if hosts.is_empty() {
                 continue;
             }
-            if let Some(cause) = self.exclusion(gateway_ns, name, route) {
+            if let Some(cause) = self.exclusion(ctx, gateway_ns, name, route) {
                 let decided = |host: &Option<String>| {
                     self.deciding(gateway_ns, host.as_deref()).as_ref() == Some(name)
                 };
@@ -205,15 +213,16 @@ impl<'a> ListenerNames<'a> {
 
 /// Why a listener does not take a route, if that is so.
 fn exclusion_cause(
+    ctx: &TranslatorCtx<'_>,
     gateway_ns: &str,
     gateway: &str,
     listener: &GatewayListener,
     route: &RouteIdentity<'_>,
 ) -> Option<String> {
     let (kind, ns) = (route.meta.kind, route.ns);
-    let reason = if listener_selects_namespaces(listener) {
-        "selects namespaces by labels, which is not supported".to_string()
-    } else if !listener_allows_route_ns(listener, gateway_ns, ns) {
+    let reason = if let Some(reason) = namespaces_error(ctx, listener) {
+        format!("takes no routes: {reason}")
+    } else if !listener_allows_route_ns(ctx, listener, gateway_ns, ns) {
         format!("does not allow namespace {ns}")
     } else if !listener_allows_route_kind(listener, kind) {
         format!("does not allow {kind}")
@@ -472,11 +481,8 @@ fn check_listener(
             _ => state.refs_ok = false,
         }
     }
-    if listener_selects_namespaces(listener) {
-        state.message = format!(
-            "allowedRoutes.namespaces.from {:?} is not supported, so the listener takes no routes",
-            allowed_namespaces(listener)
-        );
+    if let Some(reason) = namespaces_error(ctx, listener) {
+        state.message = format!("The listener takes no routes: {reason}");
         ctx.issue(&object, state.message.clone());
     }
     let cert_names: usize = state.certs.iter().map(|c| c.dns_names.len()).sum();
@@ -739,7 +745,7 @@ fn emit_gateway_status(
         let programmed = state.accepted
             && state.refs_ok
             && !supported_kinds.is_empty()
-            && !listener_selects_namespaces(listener);
+            && namespaces_error(ctx, listener).is_none();
         accepted_count += usize::from(state.accepted);
         programmed_count += usize::from(programmed);
         let supported_kinds: Vec<serde_json::Value> = supported_kinds
@@ -887,7 +893,7 @@ impl<'a> GatewayTranslateState<'a> {
         );
         let add_listeners = |(mut parent, gw): (ParentCandidate<'a>, &'a Gateway)| {
             if charged.is_ok() {
-                self.add_listeners(route, &mut parent, gw);
+                self.add_listeners(ctx, route, &mut parent, gw);
                 // Kept until all routes were read.
                 let hosts = parent.listeners.iter().flat_map(|l| &l.hosts);
                 let bytes = hosts.flatten().map(|host| text_bytes(host)).sum();
@@ -923,6 +929,7 @@ impl<'a> GatewayTranslateState<'a> {
 
     fn add_listeners(
         &self,
+        ctx: &TranslatorCtx<'_>,
         route: &RouteIdentity<'_>,
         candidate: &mut ParentCandidate<'a>,
         gw: &'a Gateway,
@@ -938,7 +945,7 @@ impl<'a> GatewayTranslateState<'a> {
             else {
                 continue;
             };
-            if !listener_allows_route_ns(listener, &gw_key.namespace, route.ns)
+            if !listener_allows_route_ns(ctx, listener, &gw_key.namespace, route.ns)
                 || !listener_allows_route_kind(listener, route.meta.kind)
             {
                 candidate.reason = "NotAllowedByListeners";
@@ -994,7 +1001,7 @@ fn attach_route<'a>(
             if lost.len() > unreported || rules.exceeded.is_some() {
                 break;
             }
-            let cause = exclusion_cause(namespace, &parent.gateway.name, listener, &identity);
+            let cause = exclusion_cause(ctx, namespace, &parent.gateway.name, listener, &identity);
             let (Some(cause), Some(protocol), Ok(own_host)) =
                 (cause, listener_protocol(listener), listener_host(listener))
             else {
@@ -1013,7 +1020,7 @@ fn attach_route<'a>(
                 continue;
             }
             let max = (unreported + 1).saturating_sub(lost.len()).max(1);
-            let excluded = names.excluded_hosts(namespace, listener, &identity, max);
+            let excluded = names.excluded_hosts(ctx, namespace, listener, &identity, max);
             is_excluded |= !excluded.is_empty();
             lost.extend(
                 excluded
@@ -1039,7 +1046,7 @@ fn attach_route<'a>(
             if !gw_state.listeners[&key].accepted {
                 continue;
             }
-            let mut usable = names.hosts_for(namespace, listener, &identity);
+            let mut usable = names.hosts_for(ctx, namespace, listener, &identity);
             usable.retain(|host| {
                 acc.owners
                     .allows_route(namespace, identity.ns, host.as_deref())
@@ -1310,25 +1317,94 @@ fn dropped_rules<'a>(numbers: impl Iterator<Item = &'a usize>) -> String {
     )
 }
 
-fn allowed_namespaces(listener: &GatewayListener) -> &str {
-    listener
-        .allowed_routes
-        .as_ref()
-        .and_then(|ar| ar.namespaces.as_ref())
-        .and_then(|ns| ns.from.as_deref())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Same")
+fn allowed_namespaces(listener: &GatewayListener) -> (&str, Option<&LabelSelector>) {
+    let allowed = listener.allowed_routes.as_ref();
+    let namespaces = allowed.and_then(|allowed| allowed.namespaces.as_ref());
+    let from = namespaces.and_then(|ns| ns.from.as_deref());
+    let selector = namespaces.and_then(|ns| ns.selector.as_ref());
+    (from.filter(|s| !s.is_empty()).unwrap_or("Same"), selector)
 }
 
-/// Such a listener takes no routes at all, as namespaces are not watched.
-fn listener_selects_namespaces(listener: &GatewayListener) -> bool {
-    !matches!(allowed_namespaces(listener), "All" | "Same" | "None")
+/// Which namespaces a listener selects, worked out once for each of them, as many routes can ask.
+pub(super) struct SelectedNamespaces {
+    /// Why it cannot be told, in which case the listener takes no routes.
+    error: Option<String>,
+    known: RefCell<HashMap<String, bool>>,
 }
 
-fn listener_allows_route_ns(listener: &GatewayListener, gw_ns: &str, route_ns: &str) -> bool {
-    match allowed_namespaces(listener) {
+impl SelectedNamespaces {
+    fn of(ctx: &TranslatorCtx<'_>, listener: &GatewayListener) -> Rc<Self> {
+        let mut selected = ctx.selected.borrow_mut();
+        let selected = selected.entry(std::ptr::from_ref(listener));
+        let selected = selected.or_insert_with(|| {
+            Rc::new(Self {
+                error: Self::error(ctx, listener),
+                known: RefCell::default(),
+            })
+        });
+        Rc::clone(selected)
+    }
+
+    fn error(ctx: &TranslatorCtx<'_>, listener: &GatewayListener) -> Option<String> {
+        let Some(selector) = allowed_namespaces(listener).1 else {
+            return Some("allowedRoutes.namespaces has no selector".into());
+        };
+        if ctx.snapshot.unreadable.contains("namespaces") {
+            let reason = "allowedRoutes.namespaces.selector needs the labels of namespaces, which \
+                          Axle has no permission to list and watch";
+            return Some(reason.into());
+        }
+        let reason = selector.error()?;
+        Some(format!("allowedRoutes.namespaces.selector has an {reason}"))
+    }
+
+    fn contains(
+        &self,
+        ctx: &TranslatorCtx<'_>,
+        listener: &GatewayListener,
+        namespace: &str,
+    ) -> bool {
+        if let Some(is_selected) = self.known.borrow().get(namespace) {
+            return *is_selected;
+        }
+        let object = ctx
+            .snapshot
+            .namespaces
+            .get(&ResourceKey::new("", namespace));
+        let labels = object.map(|object| &object.metadata);
+        // Nothing can be told about one with too many labels.
+        let labels = labels.filter(|meta| meta.over_limit.is_none() && self.error.is_none());
+        let selector = allowed_namespaces(listener).1;
+        let is_selected = labels.zip(selector);
+        let is_selected =
+            is_selected.is_some_and(|(meta, selector)| selector.matches(&meta.labels));
+        let mut known = self.known.borrow_mut();
+        known.insert(namespace.to_string(), is_selected);
+        is_selected
+    }
+}
+
+/// Why it cannot be told which namespaces a listener allows, in which case it takes no routes at all.
+fn namespaces_error(ctx: &TranslatorCtx<'_>, listener: &GatewayListener) -> Option<String> {
+    match allowed_namespaces(listener).0 {
+        "All" | "Same" | "None" => None,
+        "Selector" => SelectedNamespaces::of(ctx, listener).error.clone(),
+        from => Some(format!(
+            "allowedRoutes.namespaces.from {from:?} is not supported"
+        )),
+    }
+}
+
+fn listener_allows_route_ns(
+    ctx: &TranslatorCtx<'_>,
+    listener: &GatewayListener,
+    gw_ns: &str,
+    route_ns: &str,
+) -> bool {
+    match allowed_namespaces(listener).0 {
         "All" => true,
         "Same" => gw_ns == route_ns,
+        "Selector" => SelectedNamespaces::of(ctx, listener).contains(ctx, listener, route_ns),
         _ => false,
     }
 }

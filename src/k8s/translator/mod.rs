@@ -22,10 +22,10 @@ use crate::config::{
 use crate::k8s::client::percent_encode_component;
 use crate::k8s::tls_secret::{normalize_sni_host, TlsCert};
 use crate::k8s::types::{
-    EndpointSlice, Gateway, GatewayClass, GrpcRoute, GrpcRouteFilter, HttpHeaderFilter,
-    HttpHeaderMatch, HttpIngressPath, HttpPathModifier, HttpQueryParamMatch,
+    EndpointSlice, Gateway, GatewayClass, GatewayListener, GrpcRoute, GrpcRouteFilter,
+    HttpHeaderFilter, HttpHeaderMatch, HttpIngressPath, HttpPathModifier, HttpQueryParamMatch,
     HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress, IngressBackend, IngressClass,
-    IntOrString, ParentReference, ReferenceGrant, ResourceKey, Secret, Service,
+    IntOrString, Namespace, ParentReference, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use certs::CertTable;
@@ -52,6 +52,9 @@ pub struct KubeSnapshot {
     pub http_routes: BTreeMap<ResourceKey, Arc<HttpRoute>>,
     pub grpc_routes: BTreeMap<ResourceKey, Arc<GrpcRoute>>,
     pub reference_grants: BTreeMap<ResourceKey, Arc<ReferenceGrant>>,
+    pub namespaces: BTreeMap<ResourceKey, Arc<Namespace>>,
+    /// Resources that the cluster does not have, or that may not be read.
+    pub unreadable: BTreeSet<&'static str>,
 }
 
 /// Status merge-patch queued for the leader replica to push back to the Kubernetes API server.
@@ -123,6 +126,8 @@ pub(super) struct TranslatorCtx<'a> {
     used: RefCell<HashMap<String, Cost>>,
     /// Hosts kept of Ingresses beyond the limit, by namespace.
     refused_hosts: RefCell<HashMap<String, usize>>,
+    /// What listeners select by labels, by the address of the listener.
+    selected: RefCell<HashMap<*const GatewayListener, Rc<gateway::SelectedNamespaces>>>,
     issues: RefCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
@@ -467,6 +472,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         address_bytes: RefCell::default(),
         used: RefCell::default(),
         refused_hosts: RefCell::default(),
+        selected: RefCell::default(),
         issues: RefCell::default(),
     };
     let mut acc = TranslatorAcc::default();

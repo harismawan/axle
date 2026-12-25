@@ -24,6 +24,9 @@ pub const MAX_ROUTE_PARENT_REFS: usize = 32;
 pub const MAX_RULE_BACKEND_REFS: usize = 64;
 pub const MAX_GATEWAY_LISTENERS: usize = 64;
 pub const MAX_LISTENER_CERTIFICATE_REFS: usize = 64;
+/// Labels, expressions and values by which one listener selects namespaces.
+pub const MAX_SELECTOR_TERMS: usize = 1000;
+pub const MAX_NAMESPACE_LABELS: usize = 1000;
 pub const MAX_SERVICE_PORTS: usize = 1000;
 pub const MAX_SLICE_ENDPOINTS: usize = 1000;
 pub const MAX_SLICE_PORTS: usize = 1000;

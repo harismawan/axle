@@ -85,6 +85,8 @@ struct MockKubeApi {
     list_gate: Mutex<Option<(&'static str, watch::Receiver<bool>)>>,
     /// Path and `limit` of every LIST request.
     list_limits: Mutex<Vec<(String, usize)>>,
+    /// Paths that there is no permission for.
+    forbidden: Mutex<Vec<&'static str>>,
 }
 
 impl MockKubeApi {
@@ -97,6 +99,7 @@ impl MockKubeApi {
             watch_tx,
             list_gate: Mutex::new(None),
             list_limits: Mutex::new(Vec::new()),
+            forbidden: Mutex::new(Vec::new()),
         })
     }
 
@@ -195,6 +198,11 @@ impl MockKubeApi {
                 self.leases.lock().insert(path, val.clone());
                 return json_resp(StatusCode::OK, val);
             }
+        }
+
+        if self.forbidden.lock().contains(&path.as_str()) {
+            let status = json!({ "code": 403, "reason": "Forbidden", "message": "forbidden" });
+            return json_resp(StatusCode::FORBIDDEN, status);
         }
 
         // Streaming WATCH
@@ -2644,4 +2652,128 @@ async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
     }
     assert_eq!(!api.leases.lock().is_empty(), leader_election);
     let _ = stop.send(true);
+}
+
+const GATEWAY_API: &str = "/apis/gateway.networking.k8s.io/v1";
+
+/// A Gateway controller for these objects, by the end of their path. Kinds without any do not exist.
+async fn start_gateway_controller(
+    api: &Arc<MockKubeApi>,
+    objects: &[(&str, Vec<Value>)],
+    cfg: KubeControllerConfig,
+) -> (
+    axle::k8s::controller::KubeControllerHandles,
+    watch::Sender<bool>,
+) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    for core in ["services", "secrets"] {
+        api.set_list(&format!("/api/v1/{core}"), vec![], "1");
+    }
+    api.set_list("/apis/discovery.k8s.io/v1/endpointslices", vec![], "1");
+    let class = json!({
+        "metadata": { "name": "axle" },
+        "spec": { "controllerName": "axle.io/gateway-controller" }
+    });
+    api.set_list(&format!("{GATEWAY_API}/gatewayclasses"), vec![class], "1");
+    for kind in ["gateways", "httproutes"] {
+        api.set_list(&format!("{GATEWAY_API}/{kind}"), vec![], "1");
+    }
+    for (path, objects) in objects {
+        api.set_list(path, objects.clone(), "1");
+    }
+    let client = test_kube_client(Arc::clone(api).start().await);
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: false,
+        reconcile_debounce: Duration::from_millis(5),
+        allow_loopback_endpoints: true,
+        ..cfg
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
+    (handles, stop_tx)
+}
+
+/// Status, reason and message of a condition in the last status of an object. `conditions` leads to them.
+fn last_condition(
+    api: &MockKubeApi,
+    object: &str,
+    conditions: &str,
+    kind: &str,
+) -> Option<(String, String, String)> {
+    let patches = api.status_patches();
+    let path = format!("/{object}/status");
+    let (_, body) = patches.iter().rev().find(|(p, _)| p.ends_with(&path))?;
+    let conditions = body.pointer(conditions)?.as_array()?;
+    let condition = conditions.iter().find(|c| c["type"] == kind)?;
+    let text = |field: &str| condition[field].as_str().unwrap().to_string();
+    Some((text("status"), text("reason"), text("message")))
+}
+
+/// One listener for the namespaces with the label `gateway: public`, and a route in `team`.
+fn selecting_gateway() -> Vec<(&'static str, Vec<Value>)> {
+    let selector = json!({ "matchLabels": { "gateway": "public" } });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "infra" },
+        "spec": { "gatewayClassName": "axle", "listeners": [{
+            "name": "web", "port": 80, "protocol": "HTTP",
+            "allowedRoutes": { "namespaces": { "from": "Selector", "selector": selector } }
+        }] }
+    });
+    let redirect = json!({ "type": "RequestRedirect", "requestRedirect": { "scheme": "https" } });
+    let route = json!({
+        "metadata": { "name": "r", "namespace": "team" },
+        "spec": {
+            "parentRefs": [{ "name": "gw", "namespace": "infra" }],
+            "hostnames": ["team.org"],
+            "rules": [{ "filters": [redirect] }]
+        }
+    });
+    vec![
+        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
+        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
+    ]
+}
+
+#[tokio::test]
+async fn the_labels_of_a_namespace_decide_about_its_routes_as_they_change() {
+    let team = |labels: Value| json!({ "metadata": { "name": "team", "labels": labels } });
+    let api = MockKubeApi::new();
+    let mut objects = selecting_gateway();
+    objects.push(("/api/v1/namespaces", vec![team(json!({ "other": "x" }))]));
+    let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("ready without the route", || {
+        handles.state_holder.load().metrics.is_ready() && served_hosts(&handles).is_empty()
+    })
+    .await;
+    let change = |labels: Value| {
+        let event = json!({ "type": "MODIFIED", "object": team(labels) });
+        api.emit_watch("/api/v1/namespaces", event);
+    };
+    // Until the watch has started, there is nobody to tell.
+    eventually("the route is served", || {
+        change(json!({ "gateway": "public" }));
+        served_hosts(&handles) == ["team.org"]
+    })
+    .await;
+    change(json!({ "gateway": "internal" }));
+    eventually("the route is gone", || served_hosts(&handles).is_empty()).await;
+}
+
+#[tokio::test]
+async fn without_permission_for_namespaces_only_selecting_listeners_are_affected() {
+    let api = MockKubeApi::new();
+    api.forbidden.lock().push("/api/v1/namespaces");
+    let objects = selecting_gateway();
+    let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    let conditions = "/status/listeners/0/conditions";
+    eventually("the status tells it", || {
+        let accepted = last_condition(&api, "gateways/gw", conditions, "Accepted");
+        accepted.is_some_and(|(.., message)| message.contains("no permission to list and watch"))
+    })
+    .await;
+    let programmed = last_condition(&api, "gateways/gw", conditions, "Programmed");
+    assert_eq!(programmed.unwrap().0, "False");
+    assert!(served_hosts(&handles).is_empty());
 }

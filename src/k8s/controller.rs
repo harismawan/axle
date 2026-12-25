@@ -1,5 +1,7 @@
 use crate::config::GatewayConfig;
-use crate::k8s::client::{percent_encode_component, Decoded, KubeClient, WatchAction, WatchSink};
+use crate::k8s::client::{
+    percent_encode_component, Availability, Decoded, KubeClient, WatchAction, WatchSink,
+};
 use crate::k8s::leader::{format_rfc3339_utc, run_leader_election};
 use crate::k8s::limits::{content_hash, Admission, Admitted, Footprint, NamespaceBudget};
 use crate::k8s::translator::{
@@ -7,7 +9,7 @@ use crate::k8s::translator::{
 };
 use crate::k8s::types::{
     EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute, Ingress, IngressClass, KubeObject,
-    ReferenceGrant, ResourceKey, Secret, Service,
+    Namespace, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use crate::proxy::l7::GatewayState;
@@ -176,7 +178,7 @@ pub fn spawn_kube_reconciler(
         &watcher_ctx,
         "services",
         vec![format!("/api/v1{ns_prefix}/services")],
-        false,
+        Availability::Required,
         |s| &mut s.services,
     );
     spawn_typed_watcher::<EndpointSlice, _>(
@@ -185,7 +187,7 @@ pub fn spawn_kube_reconciler(
         vec![format!(
             "/apis/discovery.k8s.io/v1{ns_prefix}/endpointslices"
         )],
-        false,
+        Availability::Required,
         |s| &mut s.endpoint_slices,
     );
     spawn_typed_watcher::<Secret, _>(
@@ -194,7 +196,7 @@ pub fn spawn_kube_reconciler(
         vec![format!(
             "/api/v1{ns_prefix}/secrets?fieldSelector=type%3Dkubernetes.io%2Ftls"
         )],
-        false,
+        Availability::Required,
         |s| &mut s.secrets,
     );
 
@@ -205,25 +207,28 @@ pub fn spawn_kube_reconciler(
             &watcher_ctx,
             "ingressclasses",
             vec!["/apis/networking.k8s.io/v1/ingressclasses".to_string()],
-            false,
+            Availability::Required,
             |s| &mut s.ingress_classes,
         );
         spawn_typed_watcher::<Ingress, _>(
             &watcher_ctx,
             "ingresses",
             vec![format!("/apis/networking.k8s.io/v1{ns_prefix}/ingresses")],
-            false,
+            Availability::Required,
             |s| &mut s.ingresses,
         );
     }
 
     // Gateway API resources (`gateway.networking.k8s.io/v1` + `v1`/`v1beta1` ReferenceGrant)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Gateway) {
-        let optional = cfg.mode == KubeMode::Auto;
+        let optional = match cfg.mode {
+            KubeMode::Auto => Availability::MayNotExist,
+            _ => Availability::Required,
+        };
         // Wait for initial LIST (or confirmed 404 for optional CRDs) across all Gateway API
         // resources including GRPCRoute and ReferenceGrant so cross-namespace refs are never
         // temporarily denied before ReferenceGrant finishes syncing.
-        required_syncs.fetch_add(5, Ordering::AcqRel);
+        required_syncs.fetch_add(6, Ordering::AcqRel);
         spawn_typed_watcher::<GatewayClass, _>(
             &watcher_ctx,
             "gatewayclasses",
@@ -256,8 +261,23 @@ pub fn spawn_kube_reconciler(
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/grpcroutes"
             )],
-            true,
+            Availability::MayNotExist,
             |s| &mut s.grpc_routes,
+        );
+        // For listeners that select namespaces by their labels.
+        let namespaces = match &cfg.namespace {
+            Some(ns) => {
+                let ns = percent_encode_component(ns);
+                format!("/api/v1/namespaces?fieldSelector=metadata.name%3D{ns}")
+            }
+            None => "/api/v1/namespaces".to_string(),
+        };
+        spawn_typed_watcher::<Namespace, _>(
+            &watcher_ctx,
+            "namespaces",
+            vec![namespaces],
+            Availability::MayBeForbidden,
+            |s| &mut s.namespaces,
         );
         // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(
@@ -267,7 +287,7 @@ pub fn spawn_kube_reconciler(
                 format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/referencegrants"),
                 format!("/apis/gateway.networking.k8s.io/v1beta1{ns_prefix}/referencegrants"),
             ],
-            true,
+            Availability::MayNotExist,
             |s| &mut s.reference_grants,
         );
     }
@@ -855,7 +875,7 @@ fn spawn_typed_watcher<T, FMap>(
     ctx: &WatcherCtx,
     label: &'static str,
     paths: Vec<String>,
-    optional_crd: bool,
+    availability: Availability,
     map_selector: FMap,
 ) where
     T: KubeObject,
@@ -866,7 +886,7 @@ fn spawn_typed_watcher<T, FMap>(
     let sink = SnapshotSink::new(ctx, label, map_selector);
     tokio::spawn(async move {
         client
-            .watch_loop::<T, _>(label, paths, optional_crd, sink, shutdown)
+            .watch_loop::<T, _>(label, paths, availability, sink, shutdown)
             .await;
     });
 }
@@ -1049,6 +1069,16 @@ where
 
     fn wants_relist(&self) -> bool {
         self.admission.has_room_for_refused()
+    }
+
+    fn set_readable(&mut self, is_readable: bool) {
+        let mut snapshot = self.snapshot.write();
+        match is_readable {
+            true => snapshot.unreadable.remove(self.kind),
+            false => snapshot.unreadable.insert(self.kind),
+        };
+        drop(snapshot);
+        self.changes.add("");
     }
 }
 

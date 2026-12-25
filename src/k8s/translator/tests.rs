@@ -292,6 +292,7 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                     allowed_routes: Some(AllowedRoutes {
                         namespaces: Some(RouteNamespaces {
                             from: Some("All".into()),
+                            ..Default::default()
                         }),
                         ..Default::default()
                     }),

@@ -150,7 +150,10 @@ object_fields! {
     SecretObjectReference { group, kind, name, namespace }
     AllowedRoutes { namespaces, kinds }
     RouteGroupKind { group, kind }
-    RouteNamespaces { from }
+    RouteNamespaces { from, selector }
+    LabelSelector { match_labels, match_expressions }
+    LabelSelectorRequirement { key, operator, values }
+    Namespace { metadata }
     HttpRoute { metadata, spec, status }
     HttpRouteStatus { parents }
     HttpRouteSpec { parent_refs, hostnames, rules }

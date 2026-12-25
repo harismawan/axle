@@ -113,6 +113,16 @@ where
 /// Selects the map entries worth keeping, so that the others are never copied out of a response.
 trait KeepKey {
     fn keep(key: &str) -> bool;
+    /// What `null` stands for, unless the entry is left out.
+    const NULL: Option<&'static str> = None;
+}
+
+struct AllKeys;
+impl KeepKey for AllKeys {
+    fn keep(_: &str) -> bool {
+        true
+    }
+    const NULL: Option<&'static str> = Some("");
 }
 
 struct UsedLabels;
@@ -196,12 +206,13 @@ where
             let mut out = BTreeMap::new();
             while let Some(key) = map.next_key_seed(Key::<K>(PhantomData))? {
                 match key {
-                    Some(key) => {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
+                    Some(key) if entries::count::<(String, String)>() => {
+                        let value = map.next_value::<Option<String>>()?;
+                        if let Some(value) = value.or(K::NULL.map(str::to_string)) {
                             out.insert(key, value);
                         }
                     }
-                    None => {
+                    _ => {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
@@ -255,7 +266,7 @@ pub struct ObjectMeta {
         deserialize_with = "deserialize_kept::<_, UsedLabels>",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    /// Only the labels Axle reads.
+    /// Only the labels Axle reads, which are all of a [`Namespace`].
     pub labels: BTreeMap<String, String>,
     #[serde(
         default,
@@ -653,9 +664,113 @@ pub struct RouteGroupKind {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteNamespaces {
-    /// `"Same"` (default), `"All"`, or `"Selector"`
+    /// `"Same"` (default), `"All"`, `"None"`, or `"Selector"`
     #[serde(default)]
     pub from: Option<String>,
+    #[serde(default)]
+    pub selector: Option<LabelSelector>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSelector {
+    #[serde(default, deserialize_with = "deserialize_kept::<_, AllKeys>")]
+    pub match_labels: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub match_expressions: Vec<LabelSelectorRequirement>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSelectorRequirement {
+    pub key: String,
+    /// `"In"`, `"NotIn"`, `"Exists"`, or `"DoesNotExist"`
+    pub operator: String,
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub values: Vec<String>,
+}
+
+impl LabelSelector {
+    fn terms(&self) -> usize {
+        let expressions = self.match_expressions.iter().map(|e| 1 + e.values.len());
+        self.match_labels.len() + expressions.sum::<usize>()
+    }
+
+    /// Why it selects nothing, whatever the labels are.
+    pub fn error(&self) -> Option<String> {
+        self.match_expressions.iter().find_map(|e| {
+            let is_valid = match e.operator.as_str() {
+                "In" | "NotIn" => !e.values.is_empty(),
+                "Exists" | "DoesNotExist" => e.values.is_empty(),
+                _ => false,
+            };
+            (!is_valid).then(|| {
+                let (operator, key) = (&e.operator, &e.key);
+                format!("invalid operator {operator:?} or values for label {key:?}")
+            })
+        })
+    }
+
+    /// Whether all of its terms hold, so an empty one selects everything.
+    pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
+        let has_labels = self
+            .match_labels
+            .iter()
+            .all(|(k, v)| labels.get(k) == Some(v));
+        let holds = |e: &LabelSelectorRequirement| {
+            let value = labels.get(&e.key);
+            let is_listed = || value.is_some_and(|value| e.values.contains(value));
+            match e.operator.as_str() {
+                "In" => is_listed(),
+                "NotIn" => !is_listed(),
+                "Exists" => value.is_some(),
+                "DoesNotExist" => value.is_none(),
+                _ => false,
+            }
+        };
+        self.error().is_none() && has_labels && self.match_expressions.iter().all(holds)
+    }
+}
+
+/// A Namespace, of which only the labels matter.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "NamespaceWithLabels")]
+pub struct Namespace {
+    /// With all labels, unlike those of other objects.
+    pub metadata: ObjectMeta,
+}
+
+#[derive(Default, Deserialize)]
+struct NamespaceWithLabels {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    metadata: MetaWithLabels,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetaWithLabels {
+    name: Option<String>,
+    resource_version: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_kept::<_, AllKeys>")]
+    labels: BTreeMap<String, String>,
+}
+
+impl From<NamespaceWithLabels> for Namespace {
+    fn from(namespace: NamespaceWithLabels) -> Self {
+        let MetaWithLabels {
+            name,
+            resource_version,
+            labels,
+        } = namespace.metadata;
+        Self {
+            metadata: ObjectMeta {
+                name,
+                resource_version,
+                labels,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1200,6 +1315,8 @@ kube_object!(Gateway {
             Some("has more than 64 listeners")
         } else if listeners.iter().any(|l| refs(l) > MAX_LISTENER_CERTIFICATE_REFS) {
             Some("has a listener with more than 64 certificateRefs")
+        } else if listeners.iter().any(|l| selector_terms(l) > MAX_SELECTOR_TERMS) {
+            Some("has a listener that selects namespaces by more than 1000 labels and values")
         } else {
             None
         }
@@ -1207,6 +1324,22 @@ kube_object!(Gateway {
     fn clear(&mut self) {
         self.spec.listeners = Vec::new();
     }
+});
+
+fn selector_terms(listener: &GatewayListener) -> usize {
+    let namespaces = listener
+        .allowed_routes
+        .as_ref()
+        .and_then(|a| a.namespaces.as_ref());
+    let selector = namespaces.and_then(|namespaces| namespaces.selector.as_ref());
+    selector.map_or(0, LabelSelector::terms)
+}
+
+kube_object!(Namespace {
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        (self.metadata.labels.len() > MAX_NAMESPACE_LABELS).then_some("has more than 1000 labels")
+    }
+    fn clear(&mut self) {}
 });
 
 kube_object!(HttpRoute {

@@ -10,7 +10,7 @@ use super::isolation_tests::{
 };
 use super::*;
 use crate::k8s::tls_secret::tests::secret_data;
-use crate::k8s::types::{GatewayListener, ObjectMeta};
+use crate::k8s::types::{GatewayListener, LabelSelector, ObjectMeta};
 use serde_json::{json, Value};
 
 const ATTACKER: &str = "evil";
@@ -241,15 +241,38 @@ impl Choices {
             self.gateway(&mut attacked, ATTACKER, attacker);
         }
         let allows_ingress = self.one_in(8);
-        let selects = self.one_in(5).then(|| self.of(&["l0", "l1", "l2"]));
+        // The labels are set by the operator, and the first selector matches nothing.
+        let selects = self.one_in(3).then(|| self.of(&["l0", "l1", "l2"]));
+        let selectors = [
+            Value::Null,
+            json!({}),
+            json!({ "matchLabels": { "team": "blue" } }),
+            json!({ "matchExpressions": [{ "key": "team", "operator": "In", "values": ["blue"] }] }),
+            json!({ "matchExpressions": [{ "key": "team", "operator": "NotIn", "values": ["blue"] }] }),
+        ];
+        let selector: Option<LabelSelector> =
+            serde_json::from_value(selectors[self.below(selectors.len())].clone()).unwrap();
+        let labels = ["infra", "owner", ATTACKER].map(|ns| (ns, self.one_in(2)));
         for cluster in [&mut cluster, &mut attacked] {
             cluster.ctrl.allow_ingress_on_gateway_hosts = allows_ingress;
             for gw in cluster.snap.gateways.values_mut() {
                 let listeners = Arc::make_mut(gw).spec.listeners.iter_mut();
                 for l in listeners.filter(|l| Some(l.name.as_str()) == selects) {
                     let allowed = l.allowed_routes.as_mut().unwrap();
-                    allowed.namespaces.as_mut().unwrap().from = Some("Selector".into());
+                    let namespaces = allowed.namespaces.as_mut().unwrap();
+                    namespaces.from = Some("Selector".into());
+                    namespaces.selector = selector.clone();
                 }
+            }
+            for (ns, is_blue) in labels {
+                let labels = if is_blue {
+                    json!({ "team": "blue" })
+                } else {
+                    json!({})
+                };
+                let namespace = json!({ "metadata": { "name": ns, "labels": labels } });
+                let (key, namespace) = object(namespace);
+                cluster.snap.namespaces.insert(key, namespace);
             }
         }
         (cluster, attacked)
@@ -451,9 +474,29 @@ fn named(cluster: &Cluster) -> Vec<Named> {
     named
 }
 
-fn allows_all(l: &GatewayListener) -> bool {
-    let allowed = l.allowed_routes.as_ref().unwrap();
-    allowed.namespaces.as_ref().unwrap().from.as_deref() == Some("All")
+/// Whether a listener of a Gateway in `gateway_ns` allows routes from `ns`, for the selectors of
+/// [`Choices::clusters`].
+fn takes(cluster: &Cluster, l: &GatewayListener, gateway_ns: &str, ns: &str) -> bool {
+    let allowed = l.allowed_routes.as_ref().unwrap().namespaces.as_ref();
+    let allowed = allowed.unwrap();
+    let labels = &cluster.snap.namespaces[&ResourceKey::new("", ns)]
+        .metadata
+        .labels;
+    match (allowed.from.as_deref().unwrap(), &allowed.selector) {
+        ("All", _) => true,
+        ("Same", _) => gateway_ns == ns,
+        (_, None) => false,
+        (_, Some(selector)) => {
+            let is_blue = labels.contains_key("team");
+            let operator = selector.match_expressions.first().map(|e| &*e.operator);
+            match (operator, selector.match_labels.is_empty()) {
+                (Some("In"), _) | (None, false) => is_blue,
+                (Some("NotIn"), _) => !is_blue,
+                (_, true) => true,
+                _ => unreachable!(),
+            }
+        }
+    }
 }
 
 /// Whether a Gateway can lose this hostname to one in another namespace: to an older one, or to a route
@@ -525,7 +568,7 @@ impl HostFacts {
                 owners.insert(width, &key.namespace);
             }
             let mut deciding = listeners.iter().filter(|l| Some(hostname(l)) == narrowest);
-            is_shared |= deciding.any(|l| allows_all(l));
+            is_shared |= deciding.any(|l| takes(after.cluster, l, &key.namespace, ATTACKER));
         }
         let scopes = before.out.config.host_scopes.as_ref().unwrap();
         let used = scopes.http.iter().chain(&scopes.https);
@@ -848,11 +891,7 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
                     .as_ref()
                     .is_none_or(|name| *name == l.name)
             };
-            let takes = |l: &GatewayListener| {
-                let from = l.allowed_routes.as_ref().unwrap().namespaces.as_ref();
-                let from = from.unwrap().from.as_deref().unwrap();
-                from == "All" || from == "Same" && ns == gateway_ns
-            };
+            let takes = |l: &GatewayListener| takes(out.cluster, l, gateway_ns, &ns);
             let listeners = gw.spec.listeners.iter();
             let any = [String::new()];
             let hostnames = match hostnames.is_empty() {
@@ -1180,14 +1219,17 @@ impl Cluster {
             for l in &gw.spec.listeners {
                 let host = l.hostname.as_deref().unwrap_or("(any)");
                 let allowed = l.allowed_routes.as_ref().unwrap();
-                let from = allowed.namespaces.as_ref().unwrap().from.as_deref();
+                let allowed = allowed.namespaces.as_ref().unwrap();
+                let from = (allowed.from.as_deref().unwrap(), json!(allowed.selector));
                 let cert = l.tls.as_ref().map(|t| t.certificate_refs[0].name.as_str());
                 out.push(format!(
-                    "{} Gateway {} {} {} {host} from {from:?} {cert:?}",
+                    "{} Gateway {} {} {} {host} from {} {} {cert:?}",
                     age(&gw.metadata).0,
                     key.namespace,
                     l.name,
-                    l.protocol
+                    l.protocol,
+                    from.0,
+                    from.1
                 ));
             }
         }
@@ -1246,6 +1288,10 @@ impl Cluster {
             out.push(format!(
                 "{created} Ingress {ns}/{name} {rules:?} tls {tls:?} default {default}"
             ));
+        }
+        for (key, namespace) in &self.snap.namespaces {
+            let labels = &namespace.metadata.labels;
+            out.push(format!("Namespace {} {labels:?}", key.name));
         }
         for (key, secret) in &self.snap.secrets {
             let names = secret.tls().map(|t| t.dns_names.clone());

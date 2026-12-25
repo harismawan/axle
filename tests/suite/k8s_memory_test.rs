@@ -369,6 +369,7 @@ fn cases() -> Cases {
             "GatewayClass.metadata",
             "GatewayClass.spec",
             "GatewayClassSpec.controller_name",
+            "Namespace.metadata",
         ],
     );
     c.fixed(
@@ -434,6 +435,7 @@ fn cases() -> Cases {
             "GatewayListener.tls",
             "GatewayListener.allowed_routes",
             "AllowedRoutes.namespaces",
+            "RouteNamespaces.selector",
             "HttpRouteMatch.path",
             "HttpRouteFilter.request_header_modifier",
             "HttpRouteFilter.response_header_modifier",
@@ -798,6 +800,51 @@ fn gateways(c: &mut Cases) {
         });
     });
     c.fixed("like its group", &["RouteGroupKind.kind"]);
+    let select = |o: &mut Value, selector: Value| {
+        each(o, LISTENERS, |_, l| {
+            let namespaces = json!({ "from": "Selector", "selector": selector });
+            l["allowedRoutes"] = json!({ "namespaces": namespaces });
+        });
+    };
+    c.field(
+        "LabelSelector.match_labels",
+        Gateway,
+        &[250],
+        move |o, size| {
+            let labels = (0..size).map(|i| (i.to_string(), json!("")));
+            let labels: serde_json::Map<String, Value> = labels.collect();
+            select(o, json!({ "matchLabels": labels }));
+        },
+    );
+    c.field(
+        "LabelSelector.match_expressions",
+        Gateway,
+        &[250],
+        move |o, size| {
+            let expressions = vec![json!({ "key": "", "operator": "Exists" }); size];
+            select(o, json!({ "matchExpressions": expressions }));
+        },
+    );
+    c.field(
+        "LabelSelectorRequirement.values",
+        Gateway,
+        &[250],
+        move |o, size| {
+            let expression = json!({ "key": "a", "operator": "In", "values": vec!["a"; size] });
+            select(o, json!({ "matchExpressions": [expression] }));
+        },
+    );
+    c.field(
+        "LabelSelectorRequirement.key",
+        Gateway,
+        &[316],
+        move |o, size| {
+            let expression = |i| json!({ "key": text(i, size), "operator": "Exists" });
+            let expressions: Vec<Value> = (0..16).map(expression).collect();
+            select(o, json!({ "matchExpressions": expressions }));
+        },
+    );
+    c.fixed("like the key", &["LabelSelectorRequirement.operator"]);
 }
 
 /// A filter of the first rule, which applies to all of its matches.

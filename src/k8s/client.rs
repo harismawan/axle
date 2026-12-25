@@ -859,7 +859,7 @@ impl KubeClient {
         &self,
         resource_label: &'static str,
         resource_paths: Vec<String>,
-        optional_crd: bool,
+        availability: Availability,
         mut sink: S,
         mut shutdown: watch::Receiver<bool>,
     ) where
@@ -869,7 +869,7 @@ impl KubeClient {
         let mut skipped = HashSet::new();
         let mut backoff = Duration::from_millis(250);
         let max_backoff = Duration::from_secs(30);
-        let mut logged_missing_crd = false;
+        let mut is_missing = false;
         let mut path_idx = 0usize;
         let mut not_found_in_cycle = 0usize;
         let mut error_relist = false;
@@ -888,7 +888,9 @@ impl KubeClient {
 
             let mut rv = match list_res {
                 Ok(rv) => {
-                    logged_missing_crd = false;
+                    if std::mem::take(&mut is_missing) {
+                        sink.set_readable(true);
+                    }
                     not_found_in_cycle = 0;
                     // Preserve backoff across error-induced relists so repeated in-stream WATCH
                     // failures cannot tight-loop LIST+WATCH against the API server.
@@ -908,19 +910,25 @@ impl KubeClient {
                     path_idx = (path_idx + 1) % resource_paths.len();
                     continue;
                 }
-                Err(KubeError::Api {
-                    status: StatusCode::NOT_FOUND,
-                    ..
-                }) if optional_crd => {
+                Err(KubeError::Api { status, .. }) if availability.is_optional(status) => {
                     path_idx = 0;
                     not_found_in_cycle = 0;
-                    if !logged_missing_crd {
-                        logged_missing_crd = true;
-                        info!(
-                            resource = resource_label,
-                            path = %resource_path,
-                            "optional Kubernetes CRD not installed in cluster (404); will re-probe periodically"
-                        );
+                    if !is_missing {
+                        is_missing = true;
+                        if status == StatusCode::FORBIDDEN {
+                            warn!(
+                                resource = resource_label,
+                                path = %resource_path,
+                                "no permission to list a Kubernetes resource (403); what refers to it is not used"
+                            );
+                        } else {
+                            info!(
+                                resource = resource_label,
+                                path = %resource_path,
+                                "optional Kubernetes CRD not installed in cluster (404); will re-probe periodically"
+                            );
+                        }
+                        sink.set_readable(false);
                         // Signal initial sync completion (empty resource set) so readiness gating
                         // does not stall waiting for an uninstalled optional CRD.
                         sink.start_list();
@@ -1195,6 +1203,27 @@ impl KubeClient {
     }
 }
 
+/// What to do if a resource cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    /// Try again until it can.
+    Required,
+    /// Go on without its objects if the cluster does not have it.
+    MayNotExist,
+    /// The same if there is no permission.
+    MayBeForbidden,
+}
+
+impl Availability {
+    fn is_optional(self, status: StatusCode) -> bool {
+        match status {
+            StatusCode::NOT_FOUND => self != Self::Required,
+            StatusCode::FORBIDDEN => self == Self::MayBeForbidden,
+            _ => false,
+        }
+    }
+}
+
 pub enum WatchAction<T> {
     Apply(Decoded<T>),
     Remove(ResourceKey),
@@ -1207,6 +1236,8 @@ pub trait WatchSink<T>: Send {
     fn page(&mut self, items: Vec<Decoded<T>>);
     fn finish_list(&mut self);
     fn event(&mut self, action: WatchAction<T>);
+    /// Whether the resource can be read, if that is not the case or was not before.
+    fn set_readable(&mut self, _is_readable: bool) {}
     /// Asked when a WATCH ends, about every five minutes.
     fn wants_relist(&self) -> bool {
         false
@@ -1564,7 +1595,7 @@ mod tests {
                         "/apis/gateway.networking.k8s.io/v1/referencegrants".to_string(),
                         "/apis/gateway.networking.k8s.io/v1beta1/referencegrants".to_string(),
                     ],
-                    true,
+                    Availability::MayNotExist,
                     sink,
                     stop_rx,
                 )

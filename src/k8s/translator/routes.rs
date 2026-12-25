@@ -166,7 +166,7 @@ fn stage_route<'a>(
         for listener in &parent.listeners {
             let is_https = listener.protocol == ListenerProtocol::Https;
             // With the hostnames that other listeners have so far, as those may still lose them.
-            let used = names.hosts_for(parent.namespace(), listener, &identity);
+            let used = names.hosts_for(ctx, parent.namespace(), listener, &identity);
             let all = used.into_iter().chain(listener.hosts.iter().cloned());
             hosts.extend(all.map(|host| (is_https, host)));
         }
