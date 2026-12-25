@@ -15,17 +15,18 @@ pub enum TemplateSegment {
     },
 }
 
+/// Clones share all texts.
 #[derive(Debug, Clone)]
 pub struct CompiledUrlTemplate {
     /// `None` when `url_pattern` is omitted (forward incoming request path verbatim).
-    pub(super) segments: Option<Vec<TemplateSegment>>,
+    pub(super) segments: Option<Arc<[TemplateSegment]>>,
     has_query: bool,
     /// Normalized leading prefix stripped at a segment boundary (never trailing `'/'`).
-    strip_prefix: Option<String>,
+    strip_prefix: Option<Arc<str>>,
     /// Normalized prefix prepended after `strip_prefix` (never trailing `'/'`).
-    add_prefix: Option<String>,
+    add_prefix: Option<Arc<str>>,
     /// Gateway API `ReplacePrefixMatch` `(matched_prefix, rep_exact, rep_trimmed)`.
-    replace_prefix: Option<(String, String, String)>,
+    replace_prefix: Option<(Arc<str>, Arc<str>, Arc<str>)>,
 }
 
 /// Small stack-allocated UTF-8 buffer that spills to a heap `String` only when `N` bytes are exceeded.
@@ -270,6 +271,15 @@ pub(super) fn apply_path_prefix_rewrites<S: StrSink>(
 }
 
 impl CompiledUrlTemplate {
+    /// The same for clones.
+    #[cfg(all(test, feature = "k8s"))]
+    pub(crate) fn shared_id(&self) -> usize {
+        let replaced = self.replace_prefix.as_ref();
+        replaced.map_or(0, |(matched, ..)| {
+            Arc::as_ptr(matched).cast::<u8>() as usize
+        })
+    }
+
     pub fn compile(pattern: &str) -> Self {
         Self::compile_with_rewrites(Some(pattern), None, None)
     }
@@ -288,8 +298,8 @@ impl CompiledUrlTemplate {
         add_prefix: Option<&str>,
         replace_prefix: Option<(&str, &str)>,
     ) -> Self {
-        let strip_prefix = normalize_prefix(strip_prefix);
-        let add_prefix = normalize_prefix(add_prefix);
+        let strip_prefix = normalize_prefix(strip_prefix).map(Arc::from);
+        let add_prefix = normalize_prefix(add_prefix).map(Arc::from);
         let replace_prefix = replace_prefix.map(|(matched, rep)| {
             let matched_norm = normalize_matched_prefix(matched);
             let rep_exact = if rep.chars().all(|c| c == '/') {
@@ -298,7 +308,7 @@ impl CompiledUrlTemplate {
                 rep.to_string()
             };
             let rep_trimmed = normalize_k8s_prefix(rep);
-            (matched_norm, rep_exact, rep_trimmed)
+            (matched_norm.into(), rep_exact.into(), rep_trimmed.into())
         });
 
         let Some(pattern) = pattern else {
@@ -349,7 +359,7 @@ impl CompiledUrlTemplate {
 
         Self {
             has_query: pattern.contains('?'),
-            segments: Some(segments),
+            segments: Some(segments.into()),
             strip_prefix,
             add_prefix,
             replace_prefix,

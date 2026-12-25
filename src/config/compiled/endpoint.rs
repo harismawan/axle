@@ -851,7 +851,7 @@ impl CompiledEndpoint {
             ep_add_req_headers: &add_request_headers,
             ep_remove_req_headers: &remove_request_headers,
             registry,
-            is_unlisted: false,
+            split: None,
             cluster: defaults.cluster,
         };
 

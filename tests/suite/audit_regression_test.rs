@@ -3046,7 +3046,9 @@ endpoints:
     let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
     let per_host_holder = Arc::new(ArcSwap::from_pointee(None::<Arc<PerHostTlsConfig>>));
     let mut state = GatewayState::from_config(&cfg).unwrap();
-    state.per_host_tls = Some(Arc::clone(&per_host_holder));
+    state.per_host_tls = Some(axle::proxy::l7::HostTlsTable::Shared(Arc::clone(
+        &per_host_holder,
+    )));
 
     let holder = Arc::new(ArcSwap::from_pointee(state));
     let tls_holder = Arc::new(ArcSwap::from_pointee(Some(initial_acc)));

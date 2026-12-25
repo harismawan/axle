@@ -1,3 +1,4 @@
+use super::backend::Rewrites;
 use super::*;
 use crate::config::{SplitConfig, SplitTarget};
 
@@ -21,8 +22,9 @@ impl CompiledSplit {
         ctx: &BackendCompileCtx<'_>,
         carryover: &mut CarryoverState<'_>,
     ) -> Result<Self, ConfigError> {
+        let rewrites = Rewrites::compile(&cfg.base)?;
         let ctx = BackendCompileCtx {
-            is_unlisted: true,
+            split: Some(&rewrites),
             ..*ctx
         };
         let mut parts = Vec::with_capacity(cfg.parts.len());

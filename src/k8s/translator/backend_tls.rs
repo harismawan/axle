@@ -114,6 +114,17 @@ pub(super) fn resolve_ca_refs(
     }
 }
 
+/// Requests that wait can keep the authorities of a backend after they were replaced. All public ones take
+/// about 70 KiB.
+const MAX_BACKEND_CA_BYTES: usize = 128 * 1024;
+
+pub(super) fn check_backend_cas(roots: &TrustedRoots) -> Result<(), &'static str> {
+    match roots.heap_bytes() <= MAX_BACKEND_CA_BYTES {
+        true => Ok(()),
+        false => Err("has more CAs than fit into the 128 KiB for one backend"),
+    }
+}
+
 /// A policy with what is wrong with it, whatever it is used for.
 struct CheckedPolicy<'a> {
     policy: &'a BackendTlsPolicy,
@@ -185,7 +196,15 @@ impl<'a> CheckedPolicy<'a> {
                         ..reference.clone()
                     })
                     .collect();
-                let cas = resolve_ca_refs(ctx, from, &references);
+                let mut cas = resolve_ca_refs(ctx, from, &references);
+                let is_too_large = |roots: &TrustedRoots| check_backend_cas(roots).err();
+                if let Some(reason) = cas.roots.as_ref().and_then(is_too_large) {
+                    let reason = format!("validation.caCertificateRefs {reason}");
+                    cas = ResolvedCas {
+                        roots: None,
+                        error: Some(CaRefError::Invalid(reason)),
+                    };
+                }
                 if let Some(error) = cas.error {
                     self.resolved = Err(match error {
                         CaRefError::Kind(reason) => ("InvalidKind", reason),

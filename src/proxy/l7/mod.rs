@@ -37,6 +37,8 @@ use self::ops::try_serve_operational;
 #[cfg(feature = "pangolin")]
 pub(crate) use self::pangolin_chain::detect_basic_content_type;
 pub use self::state::GatewayState;
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+pub use self::state::HostTlsTable;
 #[cfg(feature = "k8s")]
 pub(crate) use self::state::OwnRoute;
 pub(crate) use self::state::RequestState;
@@ -52,6 +54,8 @@ use crate::middleware::cache::{CacheLookup, InFlightLeader};
 use crate::middleware::rate_limit::{EffectiveRateLimiter, IdentityBucketKey};
 #[cfg(feature = "pangolin")]
 use crate::middleware::traefik_http::grpc_web::{self, GrpcWebCors};
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+use crate::net::tls::PerHostTlsConfig;
 use crate::proxy::l7::aggregate::execute_aggregate;
 use crate::proxy::l7::client::UpstreamClient;
 use crate::proxy::l7::passthrough::{
@@ -475,8 +479,8 @@ async fn handle_request_parts(
     {
         #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let per_host_ok = !is_tls
-            || state.per_host_tls.as_ref().is_none_or(|ph_holder| {
-                ph_holder.load().as_ref().as_ref().is_none_or(|ph| {
+            || state.per_host_tls.as_ref().is_none_or(|table| {
+                let is_met = table.ask(false, |ph| {
                     !ph.has_mtls_hosts()
                         || extract_validated_request_host(&parts)
                             .ok()
@@ -487,7 +491,8 @@ async fn handle_request_parts(
                                     conn.handshake_mtls_policy,
                                 )
                             })
-                })
+                });
+                is_met != Some(false)
             });
         #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let per_host_ok = true;
@@ -608,27 +613,27 @@ async fn handle_request_parts(
     // coalescing, domain fronting, or stale keep-alive connections across live CA rotations (RFC 9110 §15.5.22).
     #[cfg(any(feature = "k8s", feature = "pangolin"))]
     if is_tls {
-        if let Some(ph_holder) = &state.per_host_tls {
-            if let Some(ph) = ph_holder.load().as_ref() {
-                if ph.has_mtls_hosts()
-                    && !ph.verify_host_policy(
+        if let Some(table) = &state.per_host_tls {
+            let is_met = table.ask(false, |ph| {
+                !ph.has_mtls_hosts()
+                    || ph.verify_host_policy(
                         conn.negotiated_sni,
                         validated_host,
                         conn.handshake_mtls_policy,
                     )
-                {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    state.metrics.record_tls_policy_rejection();
-                    let mut resp = error_json(
-                        StatusCode::MISDIRECTED_REQUEST,
-                        "TLS SNI or mTLS policy does not match Host header",
-                    );
-                    if parts.version <= http::Version::HTTP_11 {
-                        resp.headers_mut()
-                            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-                    }
-                    return Ok(finish_guard.finish_early(resp, None));
+            });
+            if is_met == Some(false) {
+                state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                state.metrics.record_tls_policy_rejection();
+                let mut resp = error_json(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    "TLS SNI or mTLS policy does not match Host header",
+                );
+                if parts.version <= http::Version::HTTP_11 {
+                    resp.headers_mut()
+                        .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                 }
+                return Ok(finish_guard.finish_early(resp, None));
             }
         }
     }
@@ -1065,12 +1070,10 @@ async fn handle_request_parts(
         // the listener's default policy already enforced by QUIC) so clients stay on HTTP/2 TCP
         // instead of hitting 421 Misdirected Request over H3.
         #[cfg(any(feature = "k8s", feature = "pangolin"))]
-        let host_has_per_host_mtls = state.per_host_tls.as_ref().is_some_and(|ph_holder| {
-            let guard = ph_holder.load();
-            guard
-                .as_ref()
-                .as_ref()
-                .is_some_and(|ph| ph.has_mtls_hosts() && !ph.allows_quic(validated_host))
+        let host_has_per_host_mtls = state.per_host_tls.as_ref().is_some_and(|table| {
+            let has_policy =
+                |ph: &PerHostTlsConfig| ph.has_mtls_hosts() && !ph.allows_quic(validated_host);
+            table.ask(true, has_policy) == Some(true)
         });
         #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let host_has_per_host_mtls = false;
@@ -1546,9 +1549,15 @@ async fn execute_split_passthrough(
         && !backend.http2_only
         && (opts.ws_mode == WsUpgradeMode::Http2Connect
             || opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers));
-    let client = match is_h1_ws_upstream {
-        true => backend.select_ws_client(&state.h1_client),
-        false => backend.select_client(&state.client, &state.h2_client),
+    let own_client = backend.client_of_config(is_h1_ws_upstream);
+    let own_client = own_client.map_err(|_| aggregate::BackendCallError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "upstream TLS settings changed".into(),
+    })?;
+    let client = match &own_client {
+        Some(client) => client,
+        None if is_h1_ws_upstream => backend.select_ws_client(&state.h1_client),
+        None => backend.select_client(&state.client, &state.h2_client),
     };
     let metrics_enabled = state.config.server.metrics_enabled;
     let rt = UpstreamRuntime {

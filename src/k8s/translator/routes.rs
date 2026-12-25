@@ -663,14 +663,15 @@ impl RuleTarget {
         };
         let split = match (&self.split, &replaced) {
             (Some(split), Some(_)) => {
-                let cost = Cost::bytes(split_bytes(split));
+                let split = SplitConfig {
+                    base: rewritten(&split.base),
+                    parts: split.parts.clone(),
+                };
+                let cost = Cost::bytes(split_bytes(&split));
                 if !rule_acc.charge(ctx, route_ns, Ok(cost)) {
                     return None;
                 }
-                Some(Arc::new(SplitConfig {
-                    base: rewritten(&split.base),
-                    parts: split.parts.clone(),
-                }))
+                Some(Arc::new(split))
             }
             (split, _) => split.clone(),
         };
@@ -700,7 +701,7 @@ impl RuleTarget {
 /// What a mirror takes for each match besides its settings, mostly for measuring it.
 const EXTRA_MIRROR_BYTES: usize = 8 * 1024;
 
-/// What a split takes, for all matches that share it.
+/// What a split takes, for all matches that share it. Its upstreams share the texts of `base`.
 fn split_bytes(split: &SplitConfig) -> usize {
     /// Of an upstream as configured and as compiled.
     const PART_BYTES: usize = 1536;
@@ -916,12 +917,17 @@ fn resolve_mirror_filter(
             port: bref.port,
         },
     )?;
+    /// All mirrored requests share a few places, which a Service that does not answer must not keep.
+    const MAX_TIME: Duration = Duration::from_secs(30);
+    let timeout = spec.backend_timeout.unwrap_or(ctx.ctrl.server.timeout);
+    let count = spec.parsed_filters.mirrors.len().max(1);
     Ok(MirrorConfig {
         backend: BackendConfig {
             hosts: resolved.hosts,
             http2_only: spec.force_grpc || resolved.http2_only,
             tls: resolved.tls,
-            ..spec.backend(1)
+            timeout: Some(timeout.min(MAX_TIME)),
+            ..spec.backend(count)
         },
         percentage,
         max_body_size: None,

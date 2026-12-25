@@ -1091,6 +1091,7 @@ fn a_rule_can_have_several_mirrors() {
         .pods("m2", 1, json!({}))
         .rules(json!([{
             "filters": [mirror("m1", 100), mirror("m2", 50)],
+            "timeouts": { "request": "0s", "backendRequest": "0s" },
             "backendRefs": [to("app", 1)]
         }]));
     let out = cluster.translate();
@@ -1100,6 +1101,10 @@ fn a_rule_can_have_several_mirrors() {
     assert_eq!(hosts, ["http://10.2.0.1:8080", "http://10.3.0.1:8080"]);
     let sampled = (0..10).filter(|_| endpoint.extra_mirrors[0].should_mirror());
     assert_eq!(sampled.count(), 5);
+    // Without a timeout for the rule, those for mirrors end nevertheless.
+    assert!(endpoint.backends[0].timeout > Duration::from_secs(3600));
+    let mut mirrors = endpoint.mirror.iter().chain(&endpoint.extra_mirrors);
+    assert!(mirrors.all(|m| m.backend.timeout == Duration::from_secs(30)));
 }
 
 #[test]
@@ -2241,4 +2246,149 @@ fn config_maps_that_may_not_be_read_are_named_as_the_cause() {
     let object = "Gateway infra/gw listener tls";
     assert!(out.has_issue(object, "no permission to list and watch ConfigMaps"));
     assert_eq!(out.listener("infra", "tls", "Accepted").0, "False");
+}
+
+/// How many hold the list of the CA `ca`.
+fn holders(cluster: &Cluster) -> usize {
+    let ca = &cluster.snap.config_maps[&ResourceKey::new("infra", "ca")];
+    Arc::strong_count(ca.ca().unwrap().store())
+}
+
+/// What a request keeps after its configuration was replaced.
+fn waiting(cluster: &Cluster, host: &str, path: &str) -> crate::proxy::l7::OwnRoute {
+    use crate::proxy::l7::RequestState;
+    let config = cluster.translate().out.config;
+    let mut state = crate::proxy::l7::GatewayState::from_config(&config).unwrap();
+    state.separate_routes();
+    let uri = http::Uri::try_from(path).unwrap();
+    let mut headers = http::HeaderMap::new();
+    headers.insert("host", host.parse().unwrap());
+    crate::proxy::l7::OwnRoute::new(Arc::new(state), false, &Method::GET, &uri, &headers)
+}
+
+#[test]
+fn a_waiting_request_keeps_no_clients_that_it_does_not_use() {
+    use crate::proxy::l7::RequestState;
+    let replace = json!({ "type": "ReplacePrefixMatch", "replacePrefixMatch": "/x" });
+    let rewrite = json!({ "type": "URLRewrite", "urlRewrite": { "path": replace } });
+    let mirror = json!({
+        "type": "RequestMirror", "requestMirror": { "backendRef": { "name": "a", "port": 80 } }
+    });
+    let path = |path: &str| json!([{ "path": { "type": "PathPrefix", "value": path } }]);
+    let cluster = Cluster::new()
+        .pods("a", 1, json!({}))
+        .pods("b", 1, json!({}))
+        .config_map("ca", &ca_pem("ca"))
+        .policy("p", 1, &[("a", ""), ("b", "")], by_ca("a.org"))
+        .rules(json!([
+            { "matches": path("/split"), "filters": [rewrite], "backendRefs": [to("a", 1), to("b", 1)] },
+            { "matches": path("/mirror"), "filters": [mirror], "backendRefs": [] },
+            { "matches": path("/one"), "backendRefs": [to("a", 1)] }
+        ]));
+    let before = holders(&cluster);
+    let request = waiting(&cluster, "r.org", "/split");
+    assert_eq!(holders(&cluster), before);
+    let endpoint = |request: &crate::proxy::l7::OwnRoute, path| {
+        let router = request.router();
+        let found = router.find_for_protocol(false, Some("r.org"), &Method::GET, path);
+        Arc::clone(found.unwrap().endpoint)
+    };
+    let split = endpoint(&request, "/split");
+    let SplitPart::Backend(backend) = split.split.as_ref().unwrap().next() else {
+        panic!("both are available");
+    };
+    // Never the client for all backends in its place.
+    assert!(backend.client_of_config(false).is_err());
+
+    let _mirrored = waiting(&cluster, "r.org", "/mirror");
+    assert_eq!(holders(&cluster), before);
+    // The one for its only backend.
+    let request = waiting(&cluster, "r.org", "/one");
+    assert!(holders(&cluster) > before);
+    let endpoint = endpoint(&request, "/one");
+    assert!(endpoint.backends[0].client.is_some());
+}
+
+#[test]
+fn upstreams_of_a_split_share_its_rewrites() {
+    let long = format!("/{}", "x".repeat(1000));
+    let templates = |services: usize| {
+        let names: Vec<String> = (0..services).map(|i| format!("s{i}")).collect();
+        let mut cluster = Cluster::new();
+        for name in &names {
+            cluster = cluster.pods(name, 1, json!({}));
+        }
+        let replace = json!({ "type": "ReplacePrefixMatch", "replacePrefixMatch": long });
+        let cluster = cluster.rules(json!([{
+            "matches": [{ "path": { "type": "PathPrefix", "value": long } }],
+            "filters": [{ "type": "URLRewrite", "urlRewrite": { "path": replace } }],
+            "backendRefs": names.iter().map(|name| to(name, 1)).collect::<Vec<_>>()
+        }]));
+        let out = cluster.translate();
+        let endpoint = out.endpoint("GET", "r.org", &long).unwrap();
+        let split = endpoint.split.as_ref().unwrap();
+        let templates: HashSet<_> = (0..services)
+            .map(|_| match split.next() {
+                SplitPart::Backend(backend) => backend.url_template.shared_id(),
+                SplitPart::Status(_) => panic!("all are available"),
+            })
+            .collect();
+        templates.len()
+    };
+    assert_eq!(templates(16), 1);
+}
+
+#[test]
+fn a_waiting_request_does_not_keep_the_cas_for_clients() {
+    let frontend = json!({ "default": { "validation": clients_by(&["ca"]) } });
+    let listeners = json!([listener("tls", "HTTPS", "x.a.org", "All")]);
+    let cluster = verifying(listeners, frontend);
+    let before = holders(&cluster);
+    let policies = cluster.translate().out.client_policies;
+    let resolver = Arc::new(crate::net::tls::SniCertResolver::empty());
+    let table = crate::net::tls::PerHostTlsConfig::for_patterns(resolver, &policies).unwrap();
+    drop(policies);
+    let table = Arc::new(table);
+    assert!(holders(&cluster) > before);
+
+    let config = translate_snapshot(&KubeSnapshot::default(), &cluster.ctrl).config;
+    let mut state = crate::proxy::l7::GatewayState::from_config(&config).unwrap();
+    state.per_host_tls = Some(crate::proxy::l7::HostTlsTable::Own(table));
+    let kept = state.per_host_tls.as_ref().unwrap().without_keeping_it();
+    let has_policy = |ph: &crate::net::tls::PerHostTlsConfig| {
+        ph.verify_host_policy(Some("other.org"), Some("x.a.org"), 0)
+    };
+    assert_eq!(kept.ask(false, has_policy), Some(false));
+    assert_eq!(kept.ask(false, |_| true), Some(true));
+    drop(state);
+    assert_eq!(holders(&cluster), before);
+    // Nobody is let in by the policies of a state that is gone.
+    assert_eq!(kept.ask(false, |_| true), Some(false));
+}
+
+#[test]
+fn a_backend_cannot_have_more_cas_than_waiting_requests_may_keep() {
+    let names: Vec<String> = (0..16).map(|i| format!("ca{i}")).collect();
+    let references = |count: usize| {
+        let name = |name: &String| json!({ "group": "", "kind": "ConfigMap", "name": name });
+        let references: Vec<Value> = names.iter().take(count).map(name).collect();
+        json!({ "hostname": "a.org", "caCertificateRefs": references })
+    };
+    let result = |count| {
+        let mut cluster = Cluster::new().pods("a", 1, json!({}));
+        for (i, name) in names.iter().enumerate() {
+            let bundle: String = (0..40).map(|j| ca_pem(&format!("ca {i} {j}"))).collect();
+            cluster = cluster.config_map(name, &bundle);
+        }
+        let cluster = cluster
+            .policy("p", 1, &[("a", "")], references(count))
+            .rules(rule_for_each(&["a"]));
+        let out = cluster.translate();
+        (out.backend_tls("/a"), out.policy("p")[0].1.clone())
+    };
+    assert_eq!(
+        result(1),
+        ("https a.org by own CA".into(), "Accepted".into())
+    );
+    assert_eq!(result(16), ("500".into(), "NoValidCACertificate".into()));
 }

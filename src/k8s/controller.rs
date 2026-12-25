@@ -12,7 +12,7 @@ use crate::k8s::types::{
     Ingress, IngressClass, KubeObject, Namespace, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
-use crate::proxy::l7::GatewayState;
+use crate::proxy::l7::{GatewayState, HostTlsTable};
 use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
 use crate::tls::{
     build_tls_acceptor_with_resolver, ClientPolicies, DynamicSniCertResolver, PerHostTlsConfig,
@@ -471,10 +471,7 @@ pub fn spawn_kube_reconciler(
                         known => known,
                     };
                     let mut state = GatewayState::from_config_reloading(&new_cfg, &current)?;
-                    // Part of the state, so that routes are never served with the policies of others.
-                    state.per_host_tls = host_tls
-                        .clone()
-                        .map(|tls| Arc::new(ArcSwap::from_pointee(Some(tls))));
+                    state.per_host_tls = host_tls.clone().map(HostTlsTable::Own);
                     state.separate_routes();
                     Ok::<_, ConfigError>((state, host_tls))
                 })

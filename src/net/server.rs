@@ -2271,13 +2271,7 @@ async fn serve_stream_with_tls_inner<S>(
         #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let (per_host_tls, acme_challenges) = {
             let st = holder.load();
-            let ph = st.per_host_tls.as_ref().and_then(|sw| {
-                sw.load()
-                    .as_ref()
-                    .as_ref()
-                    .filter(|ph| ph.has_mtls_hosts())
-                    .cloned()
-            });
+            let ph = st.per_host_tls.as_ref().and_then(|table| table.load());
             #[cfg(not(feature = "pangolin"))]
             let acme = None::<()>;
             #[cfg(feature = "pangolin")]

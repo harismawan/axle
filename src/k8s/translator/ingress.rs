@@ -1,4 +1,4 @@
-use super::backend_tls::backend_server_name;
+use super::backend_tls::{backend_server_name, check_backend_cas};
 use super::endpoints::{
     known_scheme, resolve_ingress_backend, tls_secret, BackendResolveErr, Scheme,
 };
@@ -587,6 +587,7 @@ fn parse_backend_tls(
             Some(secret) => secret.ca(),
             None => Err("does not exist or is not of type kubernetes.io/tls"),
         };
+        let ca = ca.and_then(|roots| check_backend_cas(roots).map(|()| roots));
         ca.map_err(|reason| format!("{CA_SECRET}: Secret {ns}/{name} {reason}"))
     });
     Ok(Some(IngressBackendTls {
