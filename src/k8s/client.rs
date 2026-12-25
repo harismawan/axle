@@ -991,7 +991,9 @@ impl KubeClient {
                     if !is_missing {
                         is_missing = true;
                         has_objects = false;
-                        if availability == Availability::MayBeForbidden {
+                        if (status, availability)
+                            == (StatusCode::FORBIDDEN, Availability::MayBeForbidden)
+                        {
                             warn!(
                                 resource = resource_label,
                                 path = %resource_path,
