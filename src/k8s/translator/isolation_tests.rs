@@ -2230,7 +2230,7 @@ fn settings_are_shared_and_count_against_a_limit() {
         "metadata": { "name": "i", "namespace": "a", "creationTimestamp": time(60),
             "annotations": { "axle.io/cors-allow-origins": origins.join(",") } },
         "spec": { "ingressClassName": "axle",
-            "rules": rules(&vec![("i.example.com", "/"); 1]) }
+            "rules": rules(&[("i.example.com", "/")]) }
     }));
     let mut cluster = Cluster::new().services(&["a"]).gateway(
         "a",
