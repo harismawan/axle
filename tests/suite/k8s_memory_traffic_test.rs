@@ -19,8 +19,8 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-/// The memory limit of the manifest.
-const MANIFEST_MIB: f64 = 512.0;
+/// What one namespace may take of the memory limit of the manifest, whose rest is reserve.
+const MAX_MIB: f64 = 512.0;
 
 /// Requests that a backend has read completely, and that ask it to `wait` for an answer.
 #[derive(Clone, Default)]
@@ -544,7 +544,7 @@ async fn each_takes(
         }
     };
     let [before, peak] = run(name, len, |_| objects, 1, traffic).await;
-    assert!(peak <= MANIFEST_MIB, "{name}: {peak:.0} MiB");
+    assert!(peak <= MAX_MIB, "{name}: {peak:.0} MiB");
     let each = (peak - before) * 1024.0 / count as f64;
     println!("{each:.0} KiB each  {name}");
     each

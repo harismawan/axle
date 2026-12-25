@@ -2366,8 +2366,8 @@ async fn every_field_takes_about_what_it_is_charged_for() {
 const MOSTLY_BUFFERS: &str = "Secret.data x IngressSpec.tls";
 
 /// For 2 MiB of objects, 1 MiB of settings and 312 routes. At full size it is 16 times as much, and 23 MiB
-/// for the process and 70 MiB for 1000 waiting requests come on top, which is 509 MiB of the 512 in the
-/// manifest. That this is so was measured for the worst case, which keeps 24 MiB here and had a peak of
+/// for the process and 70 MiB for 1000 waiting requests come on top, which is 509 MiB. One namespace may take
+/// 512 MiB of the 768 in the manifest, and the rest is reserve. That this is so was measured for the worst case, which keeps 24 MiB here and had a peak of
 /// 470 MiB at full size.
 const MAX_KEPT_MIB: f64 = 26.0;
 
@@ -2381,7 +2381,8 @@ pub(crate) static FULL_SIZE: Semaphore = Semaphore::const_new(1);
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes, see above"]
 async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest() {
-    const MANIFEST_MIB: f64 = 512.0;
+    /// The rest of the 768 MiB is reserve.
+    const MAX_MIB: f64 = 512.0;
     let _slot = FULL_SIZE.acquire().await.unwrap();
     let idle = measure(DEFAULT, Vec::new(), Traffic::None)
         .await
@@ -2389,7 +2390,7 @@ async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest(
         .peaks[2];
     println!("idle {idle:.0} MiB");
     let traffic = Traffic::WaitingAndScrapes(1000);
-    check_all(DEFAULT, traffic, 1, 1, |m| m.peaks[2] <= MANIFEST_MIB).await;
+    check_all(DEFAULT, traffic, 1, 1, |m| m.peaks[2] <= MAX_MIB).await;
 }
 
 /// Objects as they are usual, of which a large namespace has many.
