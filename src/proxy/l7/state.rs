@@ -866,6 +866,65 @@ mod tests {
     }
 
     #[test]
+    fn reloads_share_what_did_not_change_and_waiting_requests_keep_little_of_the_rest() {
+        use crate::config::{BackendConfig, CorsConfig, EndpointConfig, HostEntry, SharedSettings};
+        crate::tls::ensure_crypto_provider();
+        let route = |origin: &str, hosts: usize| {
+            let hosts = (0..hosts).map(|i| HostEntry::Url(format!("http://10.0.0.1:{}", 1 + i)));
+            let cors = CorsConfig {
+                allow_origins: vec![origin.into()],
+                ..Default::default()
+            };
+            EndpointConfig {
+                path: "/a".into(),
+                output_encoding: crate::config::OutputEncoding::NoOp,
+                backends: vec![BackendConfig {
+                    hosts: hosts.collect(),
+                    keeps_little: true,
+                    ..Default::default()
+                }],
+                shared: Some(Arc::new(SharedSettings {
+                    cors: Some(cors),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+        };
+        let base = "endpoints: [{ path: /x, static_status: 404 }]";
+        let config = |origin: &str, hosts: usize| GatewayConfig {
+            endpoints: vec![route(origin, hosts)],
+            ..GatewayConfig::from_yaml_str(base).unwrap()
+        };
+        let next = |endpoint: &CompiledEndpoint| {
+            let backend = &endpoint.backends[0];
+            let start = backend.next_host_index();
+            let resolved = backend.resolve_uri_with_slot(start, 0, "/a", &[], None, None);
+            resolved.unwrap().0.port_u16().unwrap()
+        };
+        let state = GatewayState::from_config(&config("http://a", 1500)).unwrap();
+        let first = Arc::clone(&state.config.endpoints[0]);
+        let seen: std::collections::HashSet<u16> = (0..1500).map(|_| next(&first)).collect();
+        assert_eq!(seen.len(), 1500, "all hosts are used");
+
+        let same = GatewayState::from_config_reloading(&config("http://a", 1500), &state).unwrap();
+        let cors = |endpoint: &CompiledEndpoint| endpoint.cors.clone().unwrap();
+        assert!(Arc::ptr_eq(&cors(&first), &cors(&same.config.endpoints[0])));
+        drop(state);
+        let seen: std::collections::HashSet<u16> = (0..1500).map(|_| next(&first)).collect();
+        assert_eq!(seen.len(), 1500, "the list is still in use");
+
+        let other = GatewayState::from_config_reloading(&config("http://b", 1400), &same).unwrap();
+        assert!(!Arc::ptr_eq(
+            &cors(&first),
+            &cors(&other.config.endpoints[0])
+        ));
+        drop(same);
+        let seen: std::collections::HashSet<u16> = (0..1500).map(|_| next(&first)).collect();
+        assert!((32..=33).contains(&seen.len()), "{}", seen.len());
+        assert_eq!(next(&other.config.endpoints[0]), 1);
+    }
+
+    #[test]
     fn a_request_gets_the_same_answers_from_its_own_route_alone() {
         crate::tls::ensure_crypto_provider();
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;

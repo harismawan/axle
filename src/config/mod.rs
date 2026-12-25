@@ -1788,6 +1788,16 @@ pub struct SharedSettings {
     pub cors: Option<CorsConfig>,
 }
 
+impl SharedSettings {
+    /// The same for equal settings.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        // By a map with an order.
+        let json = serde_json::to_value(self).unwrap_or_default();
+        Sha256::digest(json.to_string().as_bytes()).into()
+    }
+}
+
 fn default_method() -> String {
     "GET".to_string()
 }
@@ -2263,6 +2273,18 @@ impl HostList {
     pub(crate) fn shared_id(&self) -> usize {
         self.0.as_ptr() as usize
     }
+
+    /// The same for equal lists.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for host in self.iter() {
+            hasher.update((host.url().len() as u64).to_be_bytes());
+            hasher.update(host.url());
+            hasher.update(host.weight().to_be_bytes());
+        }
+        hasher.finalize().into()
+    }
 }
 
 impl Default for HostList {
@@ -2356,10 +2378,11 @@ pub struct BackendConfig {
     /// preserving exact `/` and trailing-slash semantics.
     #[serde(skip)]
     pub replace_prefix: Option<(String, String)>,
-    /// Do not keep the URI of a fixed `url_pattern` for each host, but build it for each request. For
-    /// control planes, whose users can combine many routes with many hosts.
+    /// For control planes whose users can combine many routes with many hosts, and have many requests that
+    /// wait while they change both. The URI of a fixed `url_pattern` is built for each request, and a
+    /// request does not keep a long list of hosts that was replaced.
     #[serde(skip)]
-    pub resolve_uris_late: bool,
+    pub keeps_little: bool,
     /// Optional HTTP method override (defaults to incoming request method)
     #[serde(default)]
     pub method: Option<String>,
@@ -2466,7 +2489,7 @@ impl Default for BackendConfig {
             strip_prefix: None,
             add_prefix: None,
             replace_prefix: None,
-            resolve_uris_late: false,
+            keeps_little: false,
             method: None,
             timeout: None,
             group: None,

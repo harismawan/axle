@@ -1,3 +1,4 @@
+use super::backend::{CompiledHosts, KeptHosts};
 use super::*;
 use crate::config::SharedSettings;
 
@@ -297,13 +298,10 @@ pub struct CarryoverState<'a> {
     pub file_stamps: FileStamps,
     /// Compiled upstream lists by [`HostList::shared_id`](crate::config::HostList), whose config
     /// outlives this state.
-    pub host_lists: HashMap<usize, CompiledHosts>,
+    pub(super) host_lists: HashMap<usize, CompiledHosts>,
     /// The same for [`SharedSettings`], by their address.
     pub shared_settings: HashMap<usize, PrecompiledParts>,
 }
-
-/// An upstream list with the schedule for its weights.
-pub type CompiledHosts = (Arc<[String]>, Option<Arc<WeightedSchedule>>);
 
 impl CarryoverState<'_> {
     /// The clients of all rate limiters in a group, which outlive a reload like those of each limiter.
@@ -327,14 +325,47 @@ impl CarryoverState<'_> {
         if let Some(parts) = self.shared_settings.get(&id) {
             return Ok(parts.clone());
         }
-        let cors = cfg.cors.as_ref().map(CompiledCors::compile).transpose()?;
-        let parts = PrecompiledParts {
-            headers: Some(Arc::new(StaticHeaders::compile(cfg)?)),
-            cors: cors.map(Arc::new),
-            compression: None,
+        // Requests that wait since an earlier version have the same settings then.
+        let digest = cfg.digest();
+        let prev = self.prev.map(|prev| &prev.shared_settings);
+        let known = self.next.shared_settings.get(&digest);
+        let known = known.or_else(|| prev?.get(&digest));
+        let parts = match known {
+            Some(parts) => parts.clone(),
+            None => {
+                let cors = cfg.cors.as_ref().map(CompiledCors::compile).transpose()?;
+                PrecompiledParts {
+                    headers: Some(Arc::new(StaticHeaders::compile(cfg)?)),
+                    cors: cors.map(Arc::new),
+                    compression: None,
+                }
+            }
         };
+        self.next.shared_settings.insert(digest, parts.clone());
         self.shared_settings.insert(id, parts.clone());
         Ok(parts)
+    }
+
+    pub(super) fn host_list(&mut self, cfg: &BackendConfig) -> CompiledHosts {
+        let id = cfg.hosts.shared_id();
+        if let Some(list) = self.host_lists.get(&id) {
+            return list.clone();
+        }
+        let list = match cfg.keeps_little {
+            false => CompiledHosts::compile(&cfg.hosts),
+            true => {
+                let digest = cfg.hosts.digest();
+                let prev = self.prev.map(|prev| &prev.host_lists);
+                let known = self.next.host_lists.get(&digest);
+                let known = known.or_else(|| prev?.get(&digest)).cloned();
+                let known = known.unwrap_or_else(|| KeptHosts::compile(&cfg.hosts));
+                let list = known.list.clone();
+                self.next.host_lists.insert(digest, known);
+                list
+            }
+        };
+        self.host_lists.insert(id, list.clone());
+        list
     }
 }
 
@@ -345,6 +376,10 @@ pub struct ReloadStateRegistry {
     pub(super) global_rate_limit: Option<(RateLimitFingerprint, Arc<RateLimiter>)>,
     pub(super) endpoint_rate_limits: HashMap<EndpointId, (RateLimitFingerprint, Arc<RateLimiter>)>,
     pub(super) client_tables: HashMap<Arc<str>, Arc<ClientTable>>,
+    /// By [`SharedSettings::digest`].
+    shared_settings: HashMap<[u8; 32], PrecompiledParts>,
+    /// By [`HostList::digest`](crate::config::HostList), of backends that keep little.
+    host_lists: HashMap<[u8; 32], KeptHosts>,
     pub(super) circuit_breakers:
         HashMap<(EndpointId, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
     pub(super) jwks_caches: HashMap<JwksCacheKey, Arc<JwksCache>>,

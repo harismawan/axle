@@ -669,7 +669,6 @@ fn apply_path_rewrite(
     raw_path: &str,
     parsed_filters: &ParsedRouteFilters,
 ) {
-    backend.resolve_uris_late = true;
     if let Some(rep_prefix) = &parsed_filters.rewrite_replace_prefix {
         // Use dedicated Gateway API `ReplacePrefixMatch` semantics so `/` and trailing-slash
         // replacements behave per spec without collapsing trailing slashes via `normalize_prefix`.
@@ -848,6 +847,7 @@ fn resolve_mirror_filter(
             http2_only: spec.force_grpc || resolved.http2_only,
             host_header,
             preserve_host,
+            keeps_little: true,
             ..Default::default()
         },
         percentage,
@@ -959,6 +959,7 @@ fn resolve_route_backend(
             http2_only: all_http2,
             host_header,
             preserve_host,
+            keeps_little: true,
             ..Default::default()
         },
         ref_err,

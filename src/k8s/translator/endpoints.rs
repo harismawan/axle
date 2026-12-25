@@ -362,6 +362,7 @@ pub(super) fn resolve_ingress_backend(
         retries,
         http2_only: resolved.http2_only,
         preserve_host,
+        keeps_little: true,
         ..Default::default()
     })
 }

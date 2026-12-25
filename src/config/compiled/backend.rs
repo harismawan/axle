@@ -1,7 +1,88 @@
 use super::*;
 
+/// Hosts of a backend with the schedule for their weights.
+#[derive(Clone)]
+pub(super) struct CompiledHosts {
+    /// Empty if there are [`ManyHosts`] instead.
+    hosts: Arc<[String]>,
+    schedule: Option<Arc<WeightedSchedule>>,
+    many: Option<Arc<ManyHosts>>,
+}
+
+/// A long list of hosts, which belongs to the configuration alone, so that requests that wait do not keep
+/// the lists of all earlier ones.
+pub(super) struct ManyHosts {
+    all: std::sync::Weak<AllHosts>,
+    /// For retries after the list was replaced.
+    some: Box<[String]>,
+}
+
+struct AllHosts {
+    hosts: Vec<String>,
+    schedule: WeightedSchedule,
+}
+
+/// A list of hosts as the configuration keeps it.
+#[derive(Clone)]
+pub(super) struct KeptHosts {
+    pub(super) list: CompiledHosts,
+    _all: Option<Arc<AllHosts>>,
+}
+
+fn compile_hosts(hosts: &crate::config::HostList) -> (Vec<String>, WeightedSchedule) {
+    let weights: Vec<u32> = hosts.iter().map(|h| h.weight().max(1)).collect();
+    let urls = hosts.iter().map(|h| h.url().trim_end_matches('/'));
+    let urls = urls.map(str::to_string).collect();
+    (urls, WeightedSchedule::from_weights(&weights))
+}
+
+impl CompiledHosts {
+    pub(super) fn compile(hosts: &crate::config::HostList) -> Self {
+        let (hosts, schedule) = compile_hosts(hosts);
+        Self {
+            hosts: hosts.into(),
+            schedule: match schedule {
+                WeightedSchedule::Uniform => None,
+                non_uniform => Some(Arc::new(non_uniform)),
+            },
+            many: None,
+        }
+    }
+}
+
+impl KeptHosts {
+    /// Shorter lists may stay with requests.
+    const MANY: usize = 1000;
+
+    pub(super) fn compile(hosts: &crate::config::HostList) -> Self {
+        if hosts.len() <= Self::MANY {
+            return Self {
+                list: CompiledHosts::compile(hosts),
+                _all: None,
+            };
+        }
+        let (hosts, schedule) = compile_hosts(hosts);
+        let some = hosts.iter().step_by(hosts.len() / 32).cloned().collect();
+        let all = Arc::new(AllHosts { hosts, schedule });
+        let many = ManyHosts {
+            all: Arc::downgrade(&all),
+            some,
+        };
+        Self {
+            list: CompiledHosts {
+                hosts: Default::default(),
+                schedule: None,
+                many: Some(Arc::new(many)),
+            },
+            _all: Some(all),
+        }
+    }
+}
+
 pub struct CompiledBackend {
+    /// Empty if there are `many_hosts` instead.
     pub hosts: Arc<[String]>,
+    many_hosts: Option<Arc<ManyHosts>>,
     /// Pre-computed lock-free smooth weighted schedule (`None` when all host weights are equal).
     weighted_schedule: Option<Arc<WeightedSchedule>>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
@@ -123,19 +204,11 @@ impl CompiledBackend {
         let cluster = ctx.cluster;
         let backend_idx = backend_slot.stable_index();
         let weights = || cfg.hosts.iter().map(|h| h.weight().max(1));
-        let (hosts, weighted_schedule) = carryover
-            .host_lists
-            .entry(cfg.hosts.shared_id())
-            .or_insert_with(|| {
-                let urls = cfg.hosts.iter().map(|h| h.url().trim_end_matches('/'));
-                let schedule = WeightedSchedule::from_weights(&weights().collect::<Vec<_>>());
-                let schedule = match schedule {
-                    WeightedSchedule::Uniform => None,
-                    non_uniform => Some(Arc::new(non_uniform)),
-                };
-                (urls.map(str::to_string).collect(), schedule)
-            })
-            .clone();
+        let CompiledHosts {
+            hosts,
+            schedule: weighted_schedule,
+            many: many_hosts,
+        } = carryover.host_list(cfg);
 
         let method_override = match &cfg.method {
             Some(m) => Some(
@@ -199,7 +272,7 @@ impl CompiledBackend {
         // Defense-in-depth against SSRF / authority injection and empty host panics when
         // CompiledBackend is built programmatically (e.g. Kubernetes controller) without running
         // validate_config first.
-        if hosts.is_empty() && cfg.discovery.is_none() {
+        if hosts.is_empty() && many_hosts.is_none() && cfg.discovery.is_none() {
             return Err(ConfigError::Compile(
                 "backend must configure either non-empty 'hosts' or 'discovery'".into(),
             ));
@@ -244,7 +317,7 @@ impl CompiledBackend {
                 .as_ref()
                 .map(|(m, r)| (m.as_str(), r.as_str())),
         );
-        let static_uris = if !url_template.has_params() && !cfg.resolve_uris_late {
+        let static_uris = if !url_template.has_params() && !cfg.keeps_little {
             let mut uris = Vec::with_capacity(hosts.len());
             for h in hosts.iter() {
                 let rendered = url_template.render(h, &[], None);
@@ -528,6 +601,7 @@ impl CompiledBackend {
 
         Ok(Self {
             hosts,
+            many_hosts,
             weighted_schedule,
             static_uris,
             rr_counter: AtomicUsize::new(0),
@@ -570,7 +644,7 @@ impl CompiledBackend {
         if let Some(pool) = &self.health_pool {
             pool.has_available_host()
         } else {
-            !self.hosts.is_empty()
+            !self.hosts.is_empty() || self.many_hosts.is_some()
         }
     }
 
@@ -643,7 +717,7 @@ impl CompiledBackend {
     ) -> Result<ResolvedTarget, ResolveUriError> {
         let Some(pool) = self.health_pool.as_ref() else {
             if self.hosts.is_empty() {
-                return Err(ResolveUriError::NoAvailableHosts);
+                return self.resolve_uri_from_many(incoming_path, params, extra_query);
             }
             let idx = self.host_index_for_attempt(start_idx, attempt);
             let non_empty_query = extra_query.filter(|q| !q.is_empty());
@@ -779,6 +853,27 @@ impl CompiledBackend {
         self.url_template
             .render_path_and_query_into(incoming_path, params, extra_query, &mut buf);
         buf.into_uri().map_err(ResolveUriError::InvalidUri)
+    }
+
+    /// Use the next one of a long list, also for retries.
+    #[inline(never)]
+    fn resolve_uri_from_many(
+        &self,
+        incoming_path: &str,
+        params: &[(&str, &str)],
+        extra_query: Option<&str>,
+    ) -> Result<ResolvedTarget, ResolveUriError> {
+        let many = self.many_hosts.as_deref();
+        let many = many.ok_or(ResolveUriError::NoAvailableHosts)?;
+        let cursor = self.rr_counter.fetch_add(1, Ordering::Relaxed);
+        let all = many.all.upgrade();
+        let host = match &all {
+            Some(all) => &all.hosts[all.schedule.pick(cursor, all.hosts.len())],
+            None => &many.some[cursor % many.some.len()],
+        };
+        let query = extra_query.filter(|q| !q.is_empty());
+        let uri = self.build_uri_for_host(host, incoming_path, params, query)?;
+        Ok((uri, None, None))
     }
 
     #[inline(never)]

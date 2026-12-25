@@ -1166,12 +1166,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
     for ep in &cfg.endpoints {
         if let Some(shared) = &ep.shared {
             let digest = shared_digests.entry(Arc::as_ptr(shared));
-            let digest = *digest.or_insert_with(|| {
-                // By a map with an order.
-                let json = serde_json::to_value(&**shared).unwrap_or_default();
-                Sha256::digest(json.to_string().as_bytes())
-            });
-            hasher.update(digest);
+            hasher.update(digest.or_insert_with(|| shared.digest()));
         }
         update_backends(&mut hasher, &ep.backends);
         // `fallback_backends` and `extra_mirrors` are `#[serde(skip)]` on `EndpointConfig`, so
