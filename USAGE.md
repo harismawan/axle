@@ -1359,7 +1359,7 @@ Validation and reload notes:
 Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash from `(method, path or "__global__", per_second, burst, strategy)`. For `strategy: ip`, IPv4 addresses and IPv4-mapped IPv6 addresses use the IPv4 key, IPv6 addresses use their `/64` prefix, and saturated per-IP tables settle their shared overflow bucket under `:overflow`.
 
 - **`exact` (default)**:
-  - Runs an atomic Lua GCRA script in Redis using Redis `TIME`, with an expiry for each key, on every rate-limited request. Intervals are exact to the nanosecond, like those of the local limiter. For limits that divide 2,000,000 per second, such as 100, 1000 or 5000, the script takes Redis least; for others, such as 300, about 0.8 microseconds more.
+  - Runs an atomic Lua GCRA script in Redis using Redis `TIME`, with an expiry for each key, on every rate-limited request. Intervals are exact to the nanosecond, like those of the local limiter. For limits that divide 2,000,000 per second, such as 100, 1000 or 5000, the script takes Redis least; for others, such as 300, about 0.8 microseconds more in our benchmark.
   - Adds one Redis round-trip per rate-limited request, which ends with `cluster.redis.timeout` or the `timeout` of the endpoint at the latest.
   - Enforces the exact configured `per_second` and `burst` cluster-wide while Redis is reachable.
 - **`local`**: keeps the limiter per node and never contacts Redis. Use it as a `cluster_mode` override to exempt single limiters, or as the global mode with `cluster_mode: "exact"` on the ones to share.

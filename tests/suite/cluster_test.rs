@@ -1581,6 +1581,38 @@ async fn very_high_limits_are_not_rounded() {
 }
 
 #[tokio::test]
+async fn single_requests_add_up_to_the_nanosecond() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
+    let store = &handle.store;
+    for interval_ns in [1_429, 2_500, 6_667, 1_000_000] {
+        let key = store.key("rl", "single", &format!(":{interval_ns}"));
+        let mut stored_ns = async || {
+            let mut get = redis::cmd("GET");
+            let stored: String = get.arg(&key).query_async(&mut conn).await.unwrap();
+            let (us, decimals) = stored.split_once('.').unwrap_or((&stored, ""));
+            format!("{us}{decimals:0<3}").parse::<u64>().unwrap()
+        };
+        let interval = Duration::from_nanos(interval_ns);
+        // A debt that lasts longer than the test, so that the time that passes makes no difference.
+        let debt = (Duration::from_secs(60).as_nanos() as u64).div_ceil(interval_ns) as u32;
+        store
+            .gcra(&key, interval, interval, debt, true)
+            .await
+            .unwrap();
+        let before = stored_ns().await;
+        for _ in 0..1000 {
+            store.gcra(&key, interval, interval, 1, true).await.unwrap();
+        }
+        assert_eq!(stored_ns().await - before, 1000 * interval_ns);
+    }
+}
+
+#[tokio::test]
 async fn limits_are_shared_with_nodes_of_earlier_versions() {
     let Some(url) = redis_url() else {
         return;
