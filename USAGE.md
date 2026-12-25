@@ -879,7 +879,7 @@ Enabled when `server.health_enabled: true` (readiness probe):
 
 ### `GET /__metrics`
 
-Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text format (stale per-endpoint and per-backend series removed by `SIGHUP` reload are automatically pruned). An `endpoint` label over 256 bytes is cut to its first 200 bytes and a hash of the whole:
+Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text format (stale per-endpoint and per-backend series removed by `SIGHUP` reload are automatically pruned). Of an `endpoint` label over 256 bytes only the first 120 and the last 80 bytes are left, with a hash of the whole:
 
 | Metric | Type | Description |
 | --- | --- | --- |
