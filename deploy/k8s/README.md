@@ -146,7 +146,7 @@ All Gateways and Ingresses share the same listeners of Axle, so these rules deci
 **Certificates**
 
 - The certificate for a hostname comes from whoever has it: the listener, or else `spec.tls` of the Ingresses in the namespace of its oldest rule, by `hosts` or else by the names in the certificate. Others who add paths cannot change it.
-- For a hostname that a route has on a listener without `hostname`, it is that of the Gateway if it contains the hostname, and else one from an Ingress in the namespace of the route.
+- For a hostname that a route has on a listener without `hostname`, it is that of the Gateway if it contains the hostname, else one from an Ingress in the namespace of the first route for it, and else one from an Ingress in the namespace of the Gateway. Which listeners the routes use makes no difference.
 - If they have none, it is a certificate of others that contains the hostname. **Those of Gateways always come first**, however new they are, and then the oldest Ingress. So a hostname never changes from one Ingress certificate to a newer one, and one Ingress with a wildcard certificate can be enough for the hosts of all namespaces. `spec.tls[].hosts` does not matter for this, only the names in the certificate. Whoever serves a hostname without a certificate of its own thus uses one that others can bring or remove.
 - If there is none either, it is the first certificate of a listener or `spec.tls` entry without hostname, those of Gateways first.
 

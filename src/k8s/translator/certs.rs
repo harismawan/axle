@@ -1,8 +1,9 @@
 //! Which certificate a TLS client gets for a hostname.
 //!
 //! It is that of the namespace that serves the hostname, and for one of a route on a listener without
-//! hostname, first the Gateway and then the namespace of the route. If they have none, it is the oldest
-//! one that contains the hostname, so that nobody can replace it later.
+//! hostname, first the Gateway, then the namespace of the first route, and then Ingresses beside the
+//! Gateway. If they have none, it is the oldest one that contains the hostname, so that nobody can
+//! replace it later.
 
 use super::hosts::{tls_wildcard, Server};
 use super::*;
@@ -105,25 +106,27 @@ impl<'a> CertTable<'a> {
 
     /// The certificate for a name.
     pub(super) fn select(&self, name: &str, server: Option<Server<'_>>) -> Option<&Cert> {
-        let certs = server.and_then(|server| self.namespaces.get(server.namespace));
-        let gateway_certs = certs.filter(|_| server.is_some_and(|server| server.by.is_some()));
-        let own = gateway_certs.and_then(|certs| {
+        let certs = |namespace: &str| self.namespaces.get(namespace);
+        let gateway_certs = server.filter(|server| server.by.is_some());
+        let gateway_certs = gateway_certs.and_then(|server| certs(server.namespace));
+        let of_gateway = gateway_certs.and_then(|certs| {
             let listener = certs.listeners.find(name);
             listener.or_else(|| certs.unnamed_listeners.find(name))
         });
-        let own = own.or_else(|| {
-            let ingress = certs?.ingresses.find(name);
-            ingress.or_else(|| certs?.ingress_names.find(name))
-        });
-        // Whoever has the hostname by a route can only bring a certificate with an Ingress.
-        let of_route = || {
-            let namespace = server?.route?;
-            self.namespaces.get(namespace)?.ingress_names.find(name)
+        let of_ingresses = |namespace: &str| {
+            let certs = certs(namespace)?;
+            let ingress = certs.ingresses.find(name);
+            ingress.or_else(|| certs.ingress_names.find(name))
         };
+        // Whoever has the hostname by a route can only bring a certificate with an Ingress.
+        let of_route = || of_ingresses(server?.route?);
+        let of_server = || of_ingresses(server?.namespace);
         let others = self.names.matches(name).into_iter().flatten();
         let oldest = || Some(&others.min_by_key(|(since, _)| *since)?.1);
         let first_unnamed = || gateway_certs?.first_unnamed.as_ref();
-        own.or_else(of_route)
+        of_gateway
+            .or_else(of_route)
+            .or_else(of_server)
             .or_else(oldest)
             .or_else(first_unnamed)
             .or(self.default.as_ref())

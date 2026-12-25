@@ -1123,6 +1123,29 @@ fn the_namespace_of_a_route_brings_the_certificate_that_the_gateway_lacks() {
     let cert = |names: &[&str]| build(names).translate().cert("shop.example.com");
     assert_eq!(cert(&["infra.org"]).as_deref(), Some("team/cert"));
     assert_eq!(cert(&["*.example.com"]).as_deref(), Some("infra/cert"));
+
+    // Also if its route is only for HTTP, whether others add one for HTTPS or not. An Ingress beside the
+    // Gateway comes later, as its certificate can be for other names.
+    let at = |section: &str| json!({ "name": "gw", "namespace": "infra", "sectionName": section });
+    for with_others in [false, true] {
+        let listeners = json!([
+            listener("web", "HTTP", "", "All"),
+            listener("tls", "HTTPS", "", "All")
+        ]);
+        let mut cluster = build(&["infra.org"])
+            .services(&["team", "other"])
+            .gateway("infra", 1, listeners)
+            .route("team", "app", at("web"), &["shop.example.com"], "/")
+            .ingress("infra", "i", tls("shop.example.com"));
+        if with_others {
+            let host = ["shop.example.com"];
+            cluster = cluster
+                .route("other", "late", at("tls"), &host, "/late")
+                .created("other", "late", 60);
+        }
+        let cert = cluster.translate().cert("shop.example.com");
+        assert_eq!(cert.as_deref(), Some("team/cert"), "{with_others}");
+    }
 }
 
 #[test]

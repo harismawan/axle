@@ -989,7 +989,7 @@ fn an_older_object_takes_no_hostname_of_a_listener() {
 #[test]
 fn what_an_owner_adds_is_served_as_without_others() {
     let (mut served, mut certificates) = (0, 0);
-    for_seeds(2500, &[], |choices, context| {
+    for_seeds(2500, &[10019507, 10210212], |choices, context| {
         let (mut cluster, mut attacked) = choices.clusters((5, 25), (35, 20));
         cluster.ctrl.max_namespace_routes = 5000;
         attacked.ctrl.max_namespace_routes = 5000;
@@ -1086,7 +1086,17 @@ fn what_an_owner_adds_is_served_as_without_others() {
         let is_https = [("/first", "first"), ("/added", "added")]
             .into_iter()
             .any(serves_https);
-        let is_protected = owned && !cluster.ctrl.allow_ingress_on_gateway_hosts;
+        // Hostnames of a listener belong to nobody else, so the oldest certificate counts.
+        let mut gateways = cluster.snap.gateways.values();
+        let is_of_listener = gateways.any(|gw| {
+            let mut hostnames = gw
+                .spec
+                .listeners
+                .iter()
+                .filter_map(|l| l.hostname.as_deref());
+            hostnames.any(|hostname| !hostname.is_empty() && covers(hostname, &host))
+        });
+        let is_protected = owned && !is_of_listener && !cluster.ctrl.allow_ingress_on_gateway_hosts;
         if let Some(cert) = certificate(&cluster).filter(|_| is_protected && is_https) {
             certificates += 1;
             // With a route of others on an HTTPS listener, that of the Gateway comes first.
@@ -1115,7 +1125,7 @@ fn what_an_owner_adds_is_served_as_without_others() {
         }
     });
     assert!(
-        served > 2000 && certificates > 500,
+        served > 2000 && certificates > 400,
         "{served}, {certificates}"
     );
 }

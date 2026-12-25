@@ -364,11 +364,9 @@ impl HostOwners {
         let Some(gateway) = self.owner(pattern) else {
             return ingress;
         };
-        // Where the routes for a pattern only answer over HTTP, an Ingress of their namespace can do so
-        // over HTTPS.
+        // Whether routes answer over HTTPS makes no difference, as others can add one that does.
         let claim = self.route_claim(pattern);
-        let is_left = claim.is_some_and(|claim| !claim.protocols.https);
-        let ingress = ingress.filter(|_| is_left || ingress_hosts.are_first);
+        let ingress = ingress.filter(|_| ingress_hosts.are_first);
         ingress.or(Some(Server {
             by: Some(gateway),
             namespace: &gateway.namespace,
