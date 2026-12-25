@@ -215,7 +215,7 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 | Whose answer of 256 KiB, the largest that is not streamed, nobody reads | 130 KiB, up to `--write-timeout` |
 | An upload over HTTP/2 to a backend that does not read it. The client can send 1 MiB for all uploads of a connection | 1.5 MiB |
 | Whose large answer from an `h2c` or gRPC backend nobody reads | 850 KiB, up to `--write-timeout` |
-| HTTP/3 connection with 8 uploads to backends that do not read them. The client can send 2 MiB for all uploads of a connection | 5.5 MiB |
+| HTTP/3 connection with 8 uploads to backends that do not read them. The client can send 2 MiB for all uploads of a connection, so two such uploads make its other requests wait | 5.5 MiB |
 | Each one since a change of its route | up to 200 KiB more, for the settings and addresses it was sent with |
 
 Bodies for mirrors take 32 MiB for all requests together. Beyond that, requests are answered but not mirrored. To measure this yourself, run `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`.

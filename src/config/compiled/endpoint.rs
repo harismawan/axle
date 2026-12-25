@@ -317,6 +317,17 @@ impl CarryoverState<'_> {
         Arc::clone(table)
     }
 
+    /// Keep the tables of groups that have no limiter any more until a cleanup has emptied them. Requests
+    /// that wait since an earlier version have them, and nothing else would.
+    pub(super) fn keep_client_tables(&mut self) {
+        for (group, table) in self.prev.iter().flat_map(|prev| &prev.client_tables) {
+            if !table.is_empty() {
+                let next = self.next.client_tables.entry(Arc::clone(group));
+                next.or_insert_with(|| Arc::clone(table));
+            }
+        }
+    }
+
     fn shared_settings(
         &mut self,
         cfg: &Arc<SharedSettings>,
@@ -390,6 +401,13 @@ pub struct ReloadStateRegistry {
     pub(super) response_caches: HashMap<EndpointId, (EndpointCacheFingerprint, Arc<ResponseCache>)>,
     pub(super) retry_budgets: HashMap<(EndpointId, usize), (RetryBudgetConfig, Arc<RetryBudget>)>,
     pub(super) custom_tls_clients: HashMap<CustomTlsClientKey, Arc<ShardedUpstreamClient>>,
+}
+
+impl ReloadStateRegistry {
+    #[cfg(feature = "k8s")]
+    pub(crate) fn client_tables(&self) -> impl Iterator<Item = &Arc<ClientTable>> {
+        self.client_tables.values()
+    }
 }
 
 pub(super) fn insert_header_map(

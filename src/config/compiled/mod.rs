@@ -651,6 +651,8 @@ impl CompiledGateway {
             None
         };
 
+        carryover.keep_client_tables();
+
         let any_access_log = cfg.server.access_log
             || endpoints.iter().any(|e| e.access_log)
             || default_backend.as_ref().is_some_and(|e| e.access_log);

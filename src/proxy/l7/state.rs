@@ -216,7 +216,10 @@ impl GatewayState {
         };
         use std::collections::{HashMap, HashSet};
         let limiters = self.config.all_endpoints().map(|ep| &ep.rate_limit);
-        let mut groups: HashMap<_, (_, HashSet<u64>)> = HashMap::new();
+        let tables = self.config.reload_state.client_tables();
+        let mut groups: HashMap<_, (_, HashSet<u64>)> = tables
+            .map(|table| (Arc::as_ptr(table), (table, HashSet::new())))
+            .collect();
         for (table, limiter) in limiters.flatten().filter_map(|l| l.local().group()) {
             let group = groups.entry(Arc::as_ptr(table));
             let group = group.or_insert_with(|| (table, HashSet::new()));
@@ -894,6 +897,27 @@ mod tests {
             check(&state, 1, 1),
             "those of the replaced limiter are gone"
         );
+
+        // Requests of earlier versions keep the table when the last limiter of its group is removed.
+        let table = |state: &GatewayState, route: usize| {
+            let limiter = state.config.endpoints[route].rate_limit.as_ref().unwrap();
+            Arc::clone(limiter.local().group().unwrap().0)
+        };
+        let old = table(&later, 1);
+        let mut unlimited = changed.clone();
+        unlimited.endpoints.iter_mut().for_each(|ep| {
+            ep.rate_limit = None;
+            ep.rate_limit_group = None;
+        });
+        let mut without = GatewayState::from_config_reloading(&unlimited, &later).unwrap();
+        without.separate_routes();
+        assert!(!old.is_empty());
+        let limited_again = GatewayState::from_config_reloading(&changed, &without).unwrap();
+        assert!(Arc::ptr_eq(&old, &table(&limited_again, 1)));
+        without.clean_rate_limiters();
+        assert!(old.is_empty());
+        let next = GatewayState::from_config_reloading(&unlimited, &without).unwrap();
+        assert_eq!(next.config.reload_state.client_tables().count(), 0);
     }
 
     #[test]

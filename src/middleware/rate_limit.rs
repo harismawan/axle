@@ -374,6 +374,10 @@ impl ClientTable {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.clients.is_empty()
+    }
+
     fn nanos(&self, now: Instant) -> u64 {
         duration_to_ns_and_coarse_ms(now.saturating_duration_since(self.epoch), false).0
     }
