@@ -2862,3 +2862,77 @@ endpoints:
     mirrors(3).await;
     let _ = shutdown.send(());
 }
+
+/// Neither bodies that cannot be mirrored nor clients that send slowly keep others from being mirrored.
+#[tokio::test]
+async fn uploads_do_not_turn_off_mirroring() {
+    let mirrored = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&mirrored);
+    let mirror = spawn_mock_server(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Response::new(Full::new(Bytes::from_static(b"ok"))) }
+    })
+    .await;
+    // Reads all of a request, and only answers those for `/`.
+    let backend = spawn_mock_server(|req| async move {
+        let is_slow = req.uri().path() == "/wait";
+        let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+        if is_slow {
+            std::future::pending::<()>().await;
+        }
+        Response::new(Full::new(Bytes::from_static(b"ok")))
+    })
+    .await;
+    let yaml = format!(
+        r#"
+version: 1
+server: {{ listen: "127.0.0.1:0", timeout: "60s", max_body_bytes: 10485760 }}
+endpoints:
+  - path: "/"
+    path_type: prefix
+    method: ANY
+    output_encoding: "no-op"
+    backends: [{{ hosts: ["{backend}"] }}]
+    mirror: {{ backend: {{ hosts: ["{mirror}"] }} }}
+"#
+    );
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+    let send = async |request: &str| {
+        let mut stream = TcpStream::connect(gw_addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    };
+    let is_mirrored = async || {
+        let before = mirrored.load(Ordering::SeqCst);
+        let post = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\n\r\nbody";
+        let mut answer = [0; 12];
+        send(post).await.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 200");
+        for _ in 0..100 {
+            if mirrored.load(Ordering::SeqCst) > before {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+    assert!(is_mirrored().await);
+
+    // It could be larger than what is mirrored, and nobody knows before all of it is there.
+    let chunked = "POST /wait HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+    let mut open = Vec::new();
+    for _ in 0..40 {
+        open.push(send(chunked).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(is_mirrored().await);
+
+    let slow = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 1000\r\n\r\nb";
+    for _ in 0..270 {
+        open.push(send(slow).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(is_mirrored().await);
+    let _ = shutdown.send(());
+}

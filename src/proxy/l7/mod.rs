@@ -2216,9 +2216,8 @@ async fn dispatch_request<'a>(
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
     // Only inspect Content-Type and mirror permits when the endpoint actually configures a mirror.
-    let mut mirror_targets: SmallVec<
-        [(Arc<crate::config::compiled::CompiledMirror>, usize, _); 2],
-    > = SmallVec::new();
+    let mut mirror_targets: SmallVec<[(Arc<crate::config::compiled::CompiledMirror>, usize); 2]> =
+        SmallVec::new();
     let is_unbounded_grpc_stream = (endpoint.mirror.is_some()
         || !endpoint.extra_mirrors.is_empty()
         || !endpoint.fallback_backends.is_empty())
@@ -2228,6 +2227,7 @@ async fn dispatch_request<'a>(
     if (endpoint.mirror.is_some() || !endpoint.extra_mirrors.is_empty())
         && client_upgrade.is_none()
         && !is_unbounded_grpc_stream
+        && state.mirror_limits.has_free_request()
     {
         for mirror in endpoint.mirror.iter().chain(endpoint.extra_mirrors.iter()) {
             let cap = mirror
@@ -2235,32 +2235,37 @@ async fn dispatch_request<'a>(
                 .map_or(MAX_MIRROR_BODY_BYTES, |s| s.min(MAX_MIRROR_BODY_BYTES));
             let too_large = parsed_content_length.is_some_and(|cl| cl > cap as u64);
             if !too_large && mirror.should_mirror() {
-                if let Some(permit) = state.mirror_limits.request() {
-                    mirror_targets.push((Arc::clone(mirror), cap, permit));
-                }
+                mirror_targets.push((Arc::clone(mirror), cap));
             }
         }
     }
-    let max_selected_mirror_cap = mirror_targets.iter().map(|(_, c, _)| *c).max().unwrap_or(0);
-    // Before the body is read, so that clients that send slowly count as well.
-    let mut mirror_room = None;
-    if has_incoming_body && !mirror_targets.is_empty() {
-        let length = parsed_content_length.map_or(usize::MAX, |cl| cl as usize);
-        let most = length.min(max_body).min(max_selected_mirror_cap);
-        mirror_room = state.mirror_limits.body(most);
-        if mirror_room.is_none() {
-            mirror_targets.clear();
-        }
-    }
-    let mut count = |body: Bytes| match mirror_room.take() {
-        Some(room) => counted_body(body, room),
-        None => body,
-    };
+    let max_selected_mirror_cap = mirror_targets.iter().map(|(_, c)| *c).max().unwrap_or(0);
     let can_buffer_for_failover = !endpoint.fallback_backends.is_empty()
         && client_upgrade.is_none()
         && !is_unbounded_grpc_stream
         && parsed_content_length.is_none_or(|cl| cl <= MAX_MIRROR_BODY_BYTES as u64)
         && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some());
+    // Without a length, a body is only read at once if all that is allowed can be mirrored.
+    let is_read_at_once = endpoint.output_encoding == OutputEncoding::Json
+        || parsed_content_length.is_some()
+        || max_body <= max_selected_mirror_cap
+        || can_buffer_for_failover;
+    let mut mirror_room = None;
+    if has_incoming_body && !mirror_targets.is_empty() {
+        // Before it is read, so that clients that send slowly count as well.
+        if is_read_at_once {
+            let length = parsed_content_length.map_or(usize::MAX, |cl| cl as usize);
+            let most = length.min(max_body).min(max_selected_mirror_cap);
+            mirror_room = state.mirror_limits.body(most);
+        }
+        if mirror_room.is_none() {
+            mirror_targets.clear();
+        }
+    }
+    let mut count = |body: Bytes| match mirror_room.take() {
+        Some(room) if body.len() <= max_selected_mirror_cap => counted_body(body, room),
+        _ => body,
+    };
     // Pre-buffer small retry-eligible `no-op` bodies (<= 64 KiB with explicit Content-Length and
     // no `Expect: 100-continue`) so retries and `fast_http1` keep-alive replay work seamlessly.
     let can_buffer_for_retry = client_upgrade.is_none()
@@ -2289,8 +2294,7 @@ async fn dispatch_request<'a>(
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
             } else {
-                let need_mirror_buffer = !mirror_targets.is_empty()
-                    && (max_body <= max_selected_mirror_cap || parsed_content_length.is_some());
+                let need_mirror_buffer = !mirror_targets.is_empty();
                 if need_mirror_buffer || can_buffer_for_failover || can_buffer_for_retry {
                     let read_cap = if !need_mirror_buffer && !can_buffer_for_failover {
                         max_body.min(MAX_RETRY_BODY_BYTES)
@@ -2361,10 +2365,13 @@ async fn dispatch_request<'a>(
         retry_counter: ctx.retry_counter,
     };
 
-    // 8b. Spawn mirror(s)
+    // 8b. Spawn mirror(s), with a slot for each now that the body is there
     if let Some(m_body) = mirror_body {
-        for (mirror, cap, permit) in mirror_targets {
-            if m_body.len() <= cap {
+        for (mirror, cap) in mirror_targets {
+            if m_body.len() > cap {
+                continue;
+            }
+            if let Some(permit) = state.mirror_limits.request() {
                 spawn_mirror_request(state, mirror, permit, &up_req, m_body.clone());
             }
         }

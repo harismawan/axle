@@ -29,19 +29,27 @@ impl Default for MirrorLimits {
 }
 
 impl MirrorLimits {
+    pub(super) fn has_free_request(&self) -> bool {
+        self.requests.available_permits() > 0
+    }
+
+    /// To be taken when the body is there, so that slow clients do not keep others from being mirrored.
     pub(super) fn request(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.requests).try_acquire_owned().ok()
     }
 
-    /// Room for a body, to be taken before it is read.
+    /// Room for a body of up to this size, to be taken before it is read.
     pub(super) fn body(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         let kib = u32::try_from(bytes.div_ceil(1024)).ok()?;
         Arc::clone(&self.body_kib).try_acquire_many_owned(kib).ok()
     }
 }
 
-/// A body that gives back its room with the last clone. The backend can need it until it answers.
-pub(super) fn counted_body(body: Bytes, room: OwnedSemaphorePermit) -> Bytes {
+/// A body that gives back its room with the last clone, and at once what it does not need. The backend
+/// can need it until it answers.
+pub(super) fn counted_body(body: Bytes, mut room: OwnedSemaphorePermit) -> Bytes {
+    let unused = room.num_permits().saturating_sub(body.len().div_ceil(1024));
+    drop(room.split(unused));
     struct Counted(Bytes, #[allow(dead_code)] OwnedSemaphorePermit);
     impl AsRef<[u8]> for Counted {
         fn as_ref(&self) -> &[u8] {
@@ -179,7 +187,7 @@ mod tests {
         let limits = MirrorLimits::default();
         let mib = 1024 * 1024;
         let bodies: Vec<Bytes> = (0..32)
-            .map(|_| counted_body(Bytes::from_static(b"body"), limits.body(mib).unwrap()))
+            .map(|_| counted_body(vec![b'a'; mib].into(), limits.body(mib).unwrap()))
             .collect();
         assert!(limits.body(1).is_none());
         assert!(
@@ -188,10 +196,15 @@ mod tests {
         );
         let clone = bodies[0].clone();
         drop(bodies);
-        assert_eq!(clone, "body");
+        assert_eq!(clone.len(), mib);
         assert!(limits.body(31 * mib).is_some());
         assert!(limits.body(32 * mib).is_none());
         drop(clone);
         assert!(limits.body(32 * mib).is_some());
+
+        // One without a length can be shorter than expected.
+        let _small = counted_body(Bytes::from_static(b"body"), limits.body(mib).unwrap());
+        assert!(limits.body(32 * mib - 1024).is_some());
+        assert!(limits.body(32 * mib).is_none());
     }
 }
