@@ -928,6 +928,7 @@ impl KubeClient {
                     }
                     has_objects = true;
                     missing_since = None;
+                    sink.set_failing(false);
                     not_found_in_cycle = 0;
                     // Preserve backoff across error-induced relists so repeated in-stream WATCH
                     // failures cannot tight-loop LIST+WATCH against the API server.
@@ -973,13 +974,20 @@ impl KubeClient {
                             (true, _) => false,
                         };
                     if !is_certain && (!is_missing || is_absent == Some(false)) {
+                        sink.set_failing(true);
+                        let consequence = match (has_objects, is_missing) {
+                            (true, _) => "its last known objects stay in use",
+                            (_, true) => "it was installed after the start, and its objects are not used until they can be read, whatever they protect",
+                            _ => "not ready until it can be read",
+                        };
                         warn!(
                             resource = resource_label,
                             path = %resource_path,
                             status = status.as_u16(),
                             exists = ?is_absent.map(|is_absent| !is_absent),
                             backoff_ms = backoff.as_millis() as u64,
-                            "cannot list a Kubernetes resource; keeping what is known of it and retrying"
+                            consequence,
+                            "cannot list a Kubernetes resource; retrying"
                         );
                         tokio::select! {
                             _ = shutdown.changed() => return,
@@ -1007,6 +1015,8 @@ impl KubeClient {
                             );
                         }
                         sink.set_readable(false);
+                        // A resource that does not exist has nothing to read.
+                        sink.set_failing(availability == Availability::MayBeForbidden);
                         // Signal initial sync completion (empty resource set) so readiness gating
                         // does not stall waiting for an uninstalled optional CRD.
                         sink.start_list();
@@ -1031,6 +1041,9 @@ impl KubeClient {
                         path_idx = 0;
                     }
                     not_found_in_cycle = 0;
+                    // Nothing was confirmed meanwhile.
+                    missing_since = None;
+                    sink.set_failing(true);
                     warn!(
                         resource = resource_label,
                         error = %err,
@@ -1319,6 +1332,8 @@ pub trait WatchSink<T>: Send {
     fn event(&mut self, action: WatchAction<T>);
     /// Whether the resource can be read, if that is not the case or was not before.
     fn set_readable(&mut self, _is_readable: bool) {}
+    /// Whether the last attempt to read it failed, so that known objects can be out of date.
+    fn set_failing(&mut self, _is_failing: bool) {}
     /// Asked when a WATCH ends, about every five minutes.
     fn wants_relist(&self) -> bool {
         false
@@ -1702,6 +1717,7 @@ mod tests {
     struct Collected {
         pending: Vec<String>,
         done: Vec<Vec<String>>,
+        is_failing: Option<bool>,
     }
 
     impl WatchSink<ReferenceGrant> for &mut Collected {
@@ -1714,6 +1730,9 @@ mod tests {
         }
         fn finish_list(&mut self) {
             self.done.push(std::mem::take(&mut self.pending));
+        }
+        fn set_failing(&mut self, is_failing: bool) {
+            self.is_failing = Some(is_failing);
         }
         fn event(&mut self, _: WatchAction<ReferenceGrant>) {}
     }
@@ -1806,11 +1825,11 @@ mod tests {
 
     /// Run a watch loop against a server that answers LISTs and questions about resources of the version
     /// `v1` as `answers` tells, one after another and then as the last one. Returns the LISTs that the sink
-    /// got in 2.5 seconds. Each WATCH ends at once, so that a new LIST is needed.
+    /// got in 2.5 seconds, and whether reading fails at the end. Each WATCH ends at once, so that a new LIST is needed.
     async fn lists_of(
         availability: Availability,
         answers: &'static [(u16, Option<bool>)],
-    ) -> Vec<Vec<String>> {
+    ) -> (Vec<Vec<String>>, bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
@@ -1877,7 +1896,7 @@ mod tests {
             stop_rx,
         );
         let _ = tokio::time::timeout(Duration::from_millis(2500), run).await;
-        sink.done
+        (sink.done, sink.is_failing.unwrap())
     }
 
     #[tokio::test]
@@ -1899,7 +1918,15 @@ mod tests {
             (MayBeForbidden, &[(403, None)], Some(true)),
         ];
         let run = cases.map(async |(availability, answers, expected)| {
-            let lists = lists_of(availability, answers).await;
+            let (lists, is_failing) = lists_of(availability, answers).await;
+            // Not for one that does not exist, as there is nothing to read.
+            let is_read = expected == Some(false);
+            let is_absent = availability == MayNotExist && expected == Some(true);
+            assert_eq!(
+                is_failing,
+                !is_read && !is_absent,
+                "{availability:?} {answers:?}"
+            );
             let is_empty = lists.first().map(Vec::is_empty);
             assert_eq!(is_empty, expected, "{availability:?} {answers:?}");
         });
@@ -1909,11 +1936,22 @@ mod tests {
     #[tokio::test]
     async fn what_was_read_is_kept_until_it_is_certainly_gone() {
         use Availability::{MayBeForbidden, MayNotExist};
-        let cases: [(_, &'static [_], _); 6] = [
+        let cases: [(_, &'static [_], _); 7] = [
             // An API server that has just started does not know its CRDs.
             (
                 MayNotExist,
                 &[(200, None), (404, Some(false)), (200, None)],
+                true,
+            ),
+            // Nobody could tell in between.
+            (
+                MayNotExist,
+                &[
+                    (200, None),
+                    (404, Some(false)),
+                    (500, None),
+                    (404, Some(false)),
+                ],
                 true,
             ),
             (MayNotExist, &[(200, None), (404, None)], true),
@@ -1923,7 +1961,13 @@ mod tests {
             (MayBeForbidden, &[(200, None), (403, None)], true),
         ];
         let run = cases.map(async |(availability, answers, is_kept)| {
-            let lists = lists_of(availability, answers).await;
+            let (lists, is_failing) = lists_of(availability, answers).await;
+            let is_read = answers.last().unwrap().0 == 200;
+            assert_eq!(
+                is_failing,
+                is_kept && !is_read,
+                "{availability:?} {answers:?}"
+            );
             assert_eq!(lists[0], ["0"]);
             let is_empty = lists.contains(&vec![]);
             assert_eq!(!is_empty, is_kept, "{availability:?} {answers:?}");

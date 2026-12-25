@@ -479,6 +479,9 @@ pub struct Metrics {
     controller_reconciles_err: AtomicU64,
     controller_last_sync_unix: AtomicU64,
     controller_kind: CachePadded<std::sync::OnceLock<&'static str>>,
+    /// Whether the last attempt to read a resource of the control plane failed.
+    #[cfg(feature = "k8s")]
+    controller_resources: parking_lot::Mutex<std::collections::BTreeMap<&'static str, bool>>,
     #[cfg(feature = "pangolin")]
     traefik: CachePadded<std::sync::OnceLock<Arc<TraefikMetrics>>>,
 }
@@ -531,6 +534,8 @@ impl Metrics {
             controller_reconciles_err: AtomicU64::new(0),
             controller_last_sync_unix: AtomicU64::new(0),
             controller_kind: CachePadded(std::sync::OnceLock::new()),
+            #[cfg(feature = "k8s")]
+            controller_resources: Default::default(),
             #[cfg(feature = "pangolin")]
             traefik: CachePadded(std::sync::OnceLock::new()),
         }
@@ -596,6 +601,13 @@ impl Metrics {
 
     pub fn set_controller_kind(&self, kind: &'static str) {
         let _ = self.controller_kind.0.set(kind);
+    }
+
+    /// Resources are only known by names of the program, so there are few of them.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn set_controller_resource_failing(&self, resource: &'static str, is_failing: bool) {
+        let mut resources = self.controller_resources.lock();
+        resources.insert(resource, is_failing);
     }
 
     pub fn record_controller_reconcile(&self, kind: &'static str, ok: bool) {
@@ -1172,6 +1184,21 @@ impl Metrics {
                 out,
                 "axle_controller_last_sync_timestamp_seconds{{controller=\"{ctrl_kind}\"}} {last_sync}"
             );
+            #[cfg(feature = "k8s")]
+            {
+                let resources = self.controller_resources.lock();
+                if !resources.is_empty() {
+                    out.push_str("# HELP axle_controller_resource_unreadable Whether the last attempt to read a Kubernetes resource failed, so that known objects can be out of date.\n");
+                    out.push_str("# TYPE axle_controller_resource_unreadable gauge\n");
+                }
+                for (resource, is_failing) in resources.iter() {
+                    let value = u8::from(*is_failing);
+                    let _ = writeln!(
+                        out,
+                        "axle_controller_resource_unreadable{{resource=\"{resource}\"}} {value}"
+                    );
+                }
+            }
         }
 
         out.push_str(

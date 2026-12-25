@@ -917,6 +917,7 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_acme_cert_expiry_min_seconds` | gauge | Minimum remaining TTL in seconds across active loaded TLS certificates. |
 | `axle_controller_reconciles_total{controller="k8s\|pangolin",result="ok\|error"}` | counter | Control-plane reconciliation cycles by outcome (`axle kube` / `axle pangolin`). |
 | `axle_controller_last_sync_timestamp_seconds{controller="k8s\|pangolin"}` | gauge | Unix timestamp of the last successful control-plane sync. |
+| `axle_controller_resource_unreadable{resource="services\|secrets\|configmaps\|…"}` | gauge | `1` if the last attempt of `axle kube` to read this kind of Kubernetes object failed, for example without permission. What was read before stays in use meanwhile, also CAs, `ReferenceGrant`s and labels that have changed since. `0` if it can be read or does not exist in the cluster. One series for each kind that is watched, by its plural name. |
 | `axle_request_duration_seconds` | histogram | End-to-end gateway request latency histogram (configurable via `metrics.latency_buckets`; defaults to 1ms through 1000ms + `+Inf`). |
 | `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Per-endpoint request breakdown by status class. |
 | `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Per-endpoint cumulative latency in seconds (kept for dashboard compatibility). |

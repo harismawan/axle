@@ -2781,6 +2781,16 @@ async fn without_permission_for_namespaces_only_selecting_listeners_are_affected
     .await;
     let programmed = last_condition(&api, "gateways/gw", conditions, "Programmed");
     assert_eq!(programmed.unwrap().0, "False");
+    let metrics = handles.state_holder.load().metrics.render_prometheus();
+    for (resource, value) in [
+        ("namespaces", 1),
+        ("gateways", 0),
+        ("backendtlspolicies", 0),
+    ] {
+        let line =
+            format!("axle_controller_resource_unreadable{{resource=\"{resource}\"}} {value}\n");
+        assert!(metrics.contains(&line), "{line}{metrics}");
+    }
     assert!(served_hosts(&handles).is_empty());
 }
 

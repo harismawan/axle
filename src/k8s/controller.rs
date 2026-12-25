@@ -12,6 +12,7 @@ use crate::k8s::types::{
     Ingress, IngressClass, KubeObject, Namespace, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
+use crate::metrics::Metrics;
 use crate::proxy::l7::{GatewayState, HostTlsTable};
 use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
 use crate::tls::{
@@ -173,6 +174,7 @@ pub fn spawn_kube_reconciler(
         snapshot: Arc::clone(&snapshot),
         changes: Arc::clone(&changes),
         controller_name: cfg.controller_name.as_str().into(),
+        metrics: Arc::clone(&state_holder.load().metrics),
         shutdown: shutdown.clone(),
     };
 
@@ -928,6 +930,7 @@ struct WatcherCtx {
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
+    metrics: Arc<Metrics>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -944,6 +947,8 @@ fn spawn_typed_watcher<T, FMap>(
     let client = ctx.client.clone();
     let shutdown = ctx.shutdown.clone();
     let sink = SnapshotSink::new(ctx, label, map_selector);
+    // Until it was read for the first time.
+    ctx.metrics.set_controller_resource_failing(label, true);
     tokio::spawn(async move {
         client
             .watch_loop::<T, _>(label, paths, availability, sink, shutdown)
@@ -957,6 +962,7 @@ struct SnapshotSink<T, F> {
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
+    metrics: Arc<Metrics>,
     /// Taken by the first complete LIST.
     initial_sync_counter: Option<Arc<AtomicUsize>>,
     select: F,
@@ -976,6 +982,7 @@ where
             snapshot: Arc::clone(&ctx.snapshot),
             changes: Arc::clone(&ctx.changes),
             controller_name: Arc::clone(&ctx.controller_name),
+            metrics: Arc::clone(&ctx.metrics),
             initial_sync_counter: ctx.initial_sync_counter.clone(),
             select,
             admission: Admission::new(kind, Arc::clone(&ctx.budget)),
@@ -1161,6 +1168,11 @@ where
         if now == Some(true) || now != is_used(before.as_ref()) || changed_others {
             self.changes.add(&namespace);
         }
+    }
+
+    fn set_failing(&mut self, is_failing: bool) {
+        let metrics = &self.metrics;
+        metrics.set_controller_resource_failing(self.kind, is_failing);
     }
 
     fn wants_relist(&self) -> bool {
@@ -1589,6 +1601,7 @@ endpoints:
             snapshot: Arc::default(),
             changes: Arc::default(),
             controller_name: "axle".into(),
+            metrics: Arc::new(Metrics::new()),
             shutdown,
         }
     }
