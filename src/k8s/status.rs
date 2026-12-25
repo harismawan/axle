@@ -57,7 +57,9 @@ pub(super) async fn run_status_worker(
         }
         let wake_at = match paused_until {
             Some(until) => Some(until),
-            None => queue.next_retry(),
+            // Otherwise it goes on as soon as one of them has ended.
+            None if running.len() < MAX_RUNNING => queue.next_retry(),
+            None => None,
         };
         let wake = async {
             match wake_at {
@@ -89,8 +91,11 @@ pub(super) async fn run_status_worker(
             }
             Some((job, result)) = running.next() => {
                 if let Err(KubeError::Api { status: StatusCode::TOO_MANY_REQUESTS, .. }) = &result {
-                    pause = (pause * 2).clamp(Duration::from_secs(1), LAST_RETRY / 2);
-                    paused_until = Some(Instant::now() + pause);
+                    // Others that ran at the same time get the same answer.
+                    if paused_until.is_none() {
+                        pause = (pause * 2).clamp(Duration::from_secs(1), LAST_RETRY / 2);
+                        paused_until = Some(Instant::now() + pause);
+                    }
                 } else if result.is_ok() {
                     pause = Duration::ZERO;
                 }

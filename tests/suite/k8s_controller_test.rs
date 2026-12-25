@@ -87,7 +87,7 @@ struct MockKubeApi {
     list_limits: Mutex<Vec<(String, usize)>>,
     /// Paths that there is no permission for.
     forbidden: Mutex<Vec<&'static str>>,
-    /// Called before each write of a status with its path, and tells how long it takes.
+    /// Called before each write of a status with its path, and tells how long it takes, or why it fails.
     before_status: Mutex<Option<BeforeStatus>>,
     /// Only allows what these say, if there are any.
     roles: Mutex<Vec<Role>>,
@@ -173,7 +173,7 @@ impl Role {
     }
 }
 
-type BeforeStatus = Arc<dyn Fn(&str) -> Duration + Send + Sync>;
+type BeforeStatus = Arc<dyn Fn(&str) -> Result<Duration, StatusCode> + Send + Sync>;
 
 /// The path of the list that an object is in, for all namespaces, with its namespace and the rest.
 fn split_namespace(path: &str) -> (String, Option<String>) {
@@ -331,7 +331,10 @@ impl MockKubeApi {
             let val: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
             let before = self.before_status.lock().clone();
             if let Some(before) = before {
-                tokio::time::sleep(before(&path)).await;
+                match before(&path) {
+                    Ok(time) => tokio::time::sleep(time).await,
+                    Err(status) => return json_resp(status, json!({ "message": "refused" })),
+                }
             }
             let status = self.write_status(&path, &val);
             if status == StatusCode::OK {
@@ -3605,7 +3608,7 @@ async fn entries_of_other_controllers_are_not_lost() {
                 }
             });
         }
-        Duration::ZERO
+        Ok(Duration::ZERO)
     }));
     let objects = gateway_with_routes(vec![route("team", "r", "1")]);
     let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
@@ -3679,7 +3682,7 @@ async fn many_statuses_of_one_namespace_do_not_delay_others() {
             tokio::time::sleep(EACH).await;
             now.fetch_sub(1, Ordering::SeqCst);
         });
-        EACH
+        Ok(EACH)
     }));
     let busy = (0..1500).map(|i| route("busy", &format!("r{i:04}"), &i.to_string()));
     // Its routes are the last ones by name and age.
@@ -3698,6 +3701,31 @@ async fn many_statuses_of_one_namespace_do_not_delay_others() {
     );
     let most = most.load(Ordering::SeqCst);
     assert!((2..=8).contains(&most), "{most}");
+    drop(handles);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn an_api_server_that_asks_for_less_gets_less() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let api = MockKubeApi::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let started = std::time::Instant::now();
+    *api.before_status.lock() = Some(Arc::new(move |_: &str| {
+        if started.elapsed() < Duration::from_secs(4) {
+            count.fetch_add(1, Ordering::SeqCst);
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        Ok(Duration::ZERO)
+    }));
+    let routes = (0..100).map(|i| route(&format!("n{i}"), &format!("r{i}"), "1"));
+    let objects = gateway_with_routes(routes.collect());
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    // Those of the class, the Gateway and the routes.
+    eventually("all statuses", || api.status_patches().len() == 102).await;
+    let attempts = attempts.load(Ordering::SeqCst);
+    assert!((8..=32).contains(&attempts), "{attempts}");
     drop(handles);
     let _ = stop.send(true);
 }
