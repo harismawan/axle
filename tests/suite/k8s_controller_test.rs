@@ -3266,3 +3266,81 @@ async fn a_gateway_verifies_clients_by_hostname() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_slow_upload_keeps_the_client_for_its_backend_when_the_cas_change() {
+    let ca = Ca::new();
+    let pods = [
+        spawn_tls_pod(&ca, "app.internal").await,
+        spawn_tls_pod(&ca, "app.internal").await,
+    ];
+    let to = |name: &str| json!({ "name": name, "port": 80 });
+    let mirror = json!({ "type": "RequestMirror", "requestMirror": { "backendRef": to("b") } });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "infra" },
+        "spec": {
+            "gatewayClassName": "axle",
+            "listeners": [{ "name": "web", "port": 80, "protocol": "HTTP" }]
+        }
+    });
+    let route = json!({
+        "metadata": { "name": "r", "namespace": "infra" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "hostnames": ["a.org"],
+            // Because of the mirror, the body is read before the backend gets anything.
+            "rules": [{
+                "filters": [mirror],
+                "backendRefs": [to("a"), to("b")],
+                "timeouts": { "request": "30s" }
+            }]
+        }
+    });
+    let policy = |name: &str| {
+        json!({
+            "metadata": { "name": name, "namespace": "infra" },
+            "spec": {
+                "targetRefs": [{ "group": "", "kind": "Service", "name": name }],
+                "validation": {
+                    "hostname": "app.internal",
+                    "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca" }]
+                }
+            }
+        })
+    };
+    let [service_a, slice_a] = service_with_pod("infra", "a", pods[0]);
+    let [service_b, slice_b] = service_with_pod("infra", "b", pods[1]);
+    let objects = [
+        (service_a.0, vec![service_a.1, service_b.1]),
+        (slice_a.0, vec![slice_a.1, slice_b.1]),
+        ("/api/v1/configmaps", vec![ca.config_map("infra", "ca")]),
+        (
+            "/apis/gateway.networking.k8s.io/v1/backendtlspolicies",
+            vec![policy("a"), policy("b")],
+        ),
+        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
+        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
+    ];
+    let api = MockKubeApi::new();
+    let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
+    assert_eq!(get(address, "a.org", "/").await.0, 200);
+
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    let head =
+        "POST / HTTP/1.1\r\nhost: a.org\r\nconnection: close\r\ncontent-length: 10\r\n\r\nfirst";
+    slow.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let state = Arc::downgrade(&handles.state_holder.load_full());
+    let event = json!({ "type": "MODIFIED", "object": Ca::new().config_map("infra", "ca") });
+    api.emit_watch("/api/v1/configmaps", event);
+    // With the state, the configuration gives up its clients.
+    eventually("another state", || state.strong_count() == 0).await;
+    assert_eq!(get(address, "a.org", "/").await.0, 502);
+
+    slow.write_all(b" last").await.unwrap();
+    let mut answer = String::new();
+    slow.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}

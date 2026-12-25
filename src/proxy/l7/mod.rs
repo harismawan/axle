@@ -44,8 +44,8 @@ pub(crate) use self::state::OwnRoute;
 pub(crate) use self::state::RequestState;
 
 use crate::config::compiled::{
-    validate_request_path_with_options, validate_route_param, CompiledEndpoint, HeaderFilter,
-    SplitPart,
+    validate_request_path_with_options, validate_route_param, ClientReplaced, CompiledBackend,
+    CompiledEndpoint, EndpointSplit, HeaderFilter, SplitPart,
 };
 use crate::config::OutputEncoding;
 use crate::metrics::Metrics;
@@ -1518,14 +1518,35 @@ async fn execute_failover_passthrough(
     })
 }
 
-/// Send a request to the upstream of `endpoint.split` whose turn it is. Out of line like the failover, so
-/// that endpoints with a backend of their own do not pay for it.
+/// The upstream of a split for one request, with its client if that belongs to the configuration alone.
+struct ChosenUpstream<'a> {
+    part: &'a SplitPart,
+    client: Option<UpstreamClient>,
+}
+
+impl<'a> ChosenUpstream<'a> {
+    fn choose(
+        split: &'a EndpointSplit,
+        needs_http1: impl FnOnce(&CompiledBackend) -> bool,
+    ) -> Result<Self, ClientReplaced> {
+        let part = split.next();
+        let client = match part {
+            SplitPart::Backend(backend) => backend.client_of_config(needs_http1(backend))?,
+            SplitPart::Status(_) => None,
+        };
+        Ok(Self { part, client })
+    }
+}
+
+/// Send a request to the upstream of `endpoint.split` whose turn it is, or that was `chosen` before. Out of
+/// line like the failover, so that endpoints with a backend of their own do not pay for it.
 #[inline(never)]
 async fn execute_split_passthrough(
     state: &GatewayState,
     up_req: &UpstreamRequestCtx<'_>,
     req_body: PassthroughReqBody,
     opts: PassthroughOpts<'_>,
+    chosen: Option<Box<ChosenUpstream<'_>>>,
 ) -> Result<passthrough::PassthroughResponse, aggregate::BackendCallError> {
     let Some(split) = &up_req.endpoint.split else {
         return Err(aggregate::BackendCallError {
@@ -1533,7 +1554,22 @@ async fn execute_split_passthrough(
             message: "no upstream backends configured".into(),
         });
     };
-    let backend = match split.next() {
+    let needs_http1 = |backend: &CompiledBackend| {
+        opts.client_upgrade.is_some()
+            && !backend.http2_only
+            && (opts.ws_mode == WsUpgradeMode::Http2Connect
+                || opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers))
+    };
+    let chosen = match chosen {
+        Some(chosen) => *chosen,
+        None => {
+            ChosenUpstream::choose(split, needs_http1).map_err(|_| aggregate::BackendCallError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "upstream TLS settings changed".into(),
+            })?
+        }
+    };
+    let backend = match chosen.part {
         SplitPart::Backend(backend) => backend,
         SplitPart::Status(status) => {
             let reason = status.canonical_reason().unwrap_or("backend unavailable");
@@ -1545,18 +1581,9 @@ async fn execute_split_passthrough(
             });
         }
     };
-    let is_h1_ws_upstream = opts.client_upgrade.is_some()
-        && !backend.http2_only
-        && (opts.ws_mode == WsUpgradeMode::Http2Connect
-            || opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers));
-    let own_client = backend.client_of_config(is_h1_ws_upstream);
-    let own_client = own_client.map_err(|_| aggregate::BackendCallError {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        message: "upstream TLS settings changed".into(),
-    })?;
-    let client = match &own_client {
+    let client = match &chosen.client {
         Some(client) => client,
-        None if is_h1_ws_upstream => backend.select_ws_client(&state.h1_client),
+        None if needs_http1(backend) => backend.select_ws_client(&state.h1_client),
         None => backend.select_client(&state.client, &state.h2_client),
     };
     let metrics_enabled = state.config.server.metrics_enabled;
@@ -2354,6 +2381,7 @@ async fn dispatch_request<'a>(
     }
 
     let mut mirror_body: Option<Bytes> = None;
+    let mut chosen_upstream = None;
     let prepared_body = match endpoint.output_encoding {
         OutputEncoding::NoOp => {
             if client_upgrade.is_some() || incoming_body.is_end_stream() {
@@ -2364,6 +2392,14 @@ async fn dispatch_request<'a>(
             } else {
                 let need_mirror_buffer = !mirror_targets.is_empty();
                 if need_mirror_buffer || can_buffer_for_failover || can_buffer_for_retry {
+                    if need_mirror_buffer {
+                        // Before a slow client has sent its body, as the configuration can be replaced
+                        // meanwhile, and the client of the upstream with it.
+                        let split = endpoint.split.as_ref();
+                        let chosen = split
+                            .map(|split| ChosenUpstream::choose(split, |_| false).map(Box::new));
+                        chosen_upstream = chosen.and_then(Result::ok);
+                    }
                     let read_cap = if !need_mirror_buffer && !can_buffer_for_failover {
                         max_body.min(MAX_RETRY_BODY_BYTES)
                     } else {
@@ -2499,8 +2535,14 @@ async fn dispatch_request<'a>(
                         execute_passthrough(upstream_client, &rt, &up_req, req_body, pt_opts)
                             .await?
                     } else {
-                        Box::pin(execute_split_passthrough(state, &up_req, req_body, pt_opts))
-                            .await?
+                        Box::pin(execute_split_passthrough(
+                            state,
+                            &up_req,
+                            req_body,
+                            pt_opts,
+                            chosen_upstream,
+                        ))
+                        .await?
                     }
                 } else {
                     Box::pin(execute_failover_passthrough(

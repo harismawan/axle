@@ -11,7 +11,8 @@ mod tests;
 mod url_template;
 
 pub use backend::{
-    BackendCompileCtx, CompiledBackend, ResolveUriError, ResolvedTarget, UriResolveReq,
+    BackendCompileCtx, ClientReplaced, CompiledBackend, ResolveUriError, ResolvedTarget,
+    UriResolveReq,
 };
 use endpoint::{
     compile_auth_with_carryover, extend_unique_header_names, insert_header_map,
