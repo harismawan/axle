@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use http::header::CONTENT_TYPE;
 use http::{Response, StatusCode};
 use http_body_util::Full;
+use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -514,23 +515,26 @@ async fn multi_slot_pool_recovers_after_disconnect() {
 
 /// Read one RESP array command from `reader` and return its uppercase command name.
 async fn read_resp_command<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<String> {
+    let args = read_resp_args(reader).await?;
+    Some(args.first()?.to_ascii_uppercase())
+}
+
+async fn read_resp_args<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<Vec<String>> {
     let mut header = String::new();
     if reader.read_line(&mut header).await.ok()? == 0 {
         return None;
     }
     let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
-    let mut cmd_name = None;
-    for i in 0..count {
+    let mut args = Vec::new();
+    for _ in 0..count {
         let mut len_line = String::new();
         reader.read_line(&mut len_line).await.ok()?;
         let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
         let mut arg = vec![0u8; len + 2];
         reader.read_exact(&mut arg).await.ok()?;
-        if i == 0 {
-            cmd_name = Some(String::from_utf8_lossy(&arg[..len]).to_ascii_uppercase());
-        }
+        args.push(String::from_utf8_lossy(&arg[..len]).into_owned());
     }
-    cmd_name
+    Some(args)
 }
 
 #[tokio::test]
@@ -1254,6 +1258,162 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
         ops_delta >= 3,
         "expected >= 3 chunked gcra_batch calls for 600 keys (256/chunk), observed {ops_delta}"
     );
+}
+
+/// A Redis that only knows scripts, and does not answer the first `failing` ones properly. Returns its
+/// address and the keys that they were called with.
+async fn spawn_script_only_redis(failing: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&keys);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                while let Some(command) = read_resp_args(&mut reader).await {
+                    let answer = if command[0].eq_ignore_ascii_case("EVALSHA") {
+                        let mut seen = seen.lock();
+                        seen.push(command[3].clone());
+                        match seen.len() <= failing {
+                            true => "-ERR made to fail by a test\r\n",
+                            false => "*2\r\n:1\r\n:0\r\n",
+                        }
+                    } else {
+                        "+OK\r\n"
+                    };
+                    let written = reader.get_mut().write_all(answer.as_bytes());
+                    if written.await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, keys)
+}
+
+#[tokio::test]
+async fn a_failed_settle_does_not_discard_the_other_keys() {
+    let (addr, keys) = spawn_script_only_redis(256).await;
+    let rl_cfg = axle::config::RateLimitConfig {
+        disabled: false,
+        per_second: 10.0,
+        burst: Some(5),
+        strategy: axle::config::RateLimitStrategy::Ip,
+        header: None,
+        claim: None,
+        overflow_multiplier: 10,
+        cluster_mode: None,
+    };
+    let url = format!("redis://{addr}");
+    let interval = Duration::from_millis(40);
+    let (handle, limiter) = make_batched_limiter(&url, "p:", "s", &rl_cfg, 1000, interval);
+    for i in 0..600u32 {
+        let ip = std::net::Ipv4Addr::from(0x0a00_0000 + i);
+        assert!(limiter.check(ip.into()).await);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while keys.lock().len() < 600 {
+        let count = keys.lock().len();
+        assert!(std::time::Instant::now() < deadline, "only {count} keys");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // What failed may have been counted, so it is not sent again.
+    let mut keys = std::mem::take(&mut *keys.lock());
+    assert_eq!(keys.len(), 600);
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 600);
+    assert!(handle.store.is_available());
+}
+
+#[tokio::test]
+async fn very_high_limits_are_not_rounded() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
+    let store = &handle.store;
+    for (i, per_second) in [150_000.0, 400_000.0, 700_000.0, 1_500_000.0]
+        .into_iter()
+        .enumerate()
+    {
+        let interval = Duration::from_nanos((1e9_f64 / per_second).round() as u64);
+        let key = store.key("rl", "fast", &format!(":{i}"));
+        let count = async |count, force| {
+            let tolerance = Duration::from_millis(500);
+            let reply = store.gcra(&key, interval, tolerance, count, force);
+            reply.await.expect("gcra")
+        };
+        // Single requests, so that rounding each of them would add up. The time that passes is taken off.
+        let started = std::time::Instant::now();
+        let requests = (per_second / 2.0) as u32;
+        assert!(count(requests - 1000, true).await.allowed);
+        for _ in 0..1000 {
+            count(1, true).await;
+        }
+        let reply = count(1, false).await;
+        let expected = Duration::from_millis(500);
+        let debt = reply.debt + started.elapsed();
+        assert!(debt >= expected - Duration::from_millis(1), "{debt:?}");
+        assert!(
+            reply.debt <= expected + Duration::from_millis(1),
+            "{reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn limits_are_shared_with_nodes_of_earlier_versions() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    // The script of version 0.2.
+    let old_script = redis::Script::new(
+        r#"
+local t = redis.call('TIME'); local now = t[1]*1000000 + t[2]
+local age = tonumber(ARGV[5] or 0)
+if age < 0 then age = 0 elseif age > now then age = now end
+local anchor = now - age
+local tat = tonumber(redis.call('GET', KEYS[1]))
+if not tat or tat < anchor then tat = anchor end
+local new = tat + tonumber(ARGV[1])*tonumber(ARGV[3])
+local allowed = 1
+if ARGV[4] == '0' and new - now > tonumber(ARGV[2]) then allowed = 0; new = tat end
+local debt = new - now
+if debt < 0 then debt = 0 end
+if allowed == 1 then
+  redis.call('SET', KEYS[1], new, 'PX', math.ceil(debt/1000) + 1000)
+end
+return {allowed, debt}
+"#,
+    );
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
+    let key = handle.store.key("rl", "mixed", "");
+    // Ten requests per minute, with an interval that has decimals.
+    let interval = Duration::from_nanos(6_000_000_123);
+    let mut allowed = Vec::new();
+    for i in 0..24 {
+        let is_new = i % 2 == 0;
+        allowed.push(if is_new {
+            let reply = handle.store.gcra(&key, interval, interval * 10, 1, false);
+            reply.await.unwrap().allowed
+        } else {
+            let mut call = old_script.key(&key);
+            let call = call.arg(interval.as_micros() as u64);
+            let call = call.arg((interval * 10).as_micros() as u64);
+            let reply = call.arg(1).arg("0").arg(0).invoke_async(&mut conn);
+            let (allowed, _): (i64, i64) = reply.await.unwrap();
+            allowed == 1
+        });
+    }
+    let count = allowed.iter().filter(|allowed| **allowed).count();
+    assert_eq!(count, 10, "{allowed:?}");
 }
 
 #[tokio::test]
@@ -2754,6 +2914,47 @@ async fn introspection_negative_cached_in_l2() {
 }
 
 #[tokio::test]
+async fn introspection_l2_result_is_not_older_than_the_reader_allows() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let upstream_url = spawn_introspection_upstream().await;
+    let prefix = unique_prefix();
+    // Whether the token is active at first, and then the opposite.
+    for was_active in [true, false] {
+        let is_active = Arc::new(AtomicBool::new(was_active));
+        let answer = Arc::clone(&is_active);
+        let (idp_url, _) = spawn_mock_idp(move |_| {
+            let active = answer.load(Ordering::SeqCst);
+            (StatusCode::OK, serde_json::json!({ "active": active }))
+        })
+        .await;
+        let gateway = async |ttl: &str| {
+            let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, ttl, ttl);
+            start_gateway_with_holder(&yaml).await
+        };
+        let (lax, _lax_holder, stop_lax) = gateway("10m").await;
+        let (strict, _strict_holder, stop_strict) = gateway("300ms").await;
+        let client = reqwest::Client::new();
+        let status = async |gateway: &str| {
+            let request = client.get(format!("{gateway}/v1/protected"));
+            let request = request.header("Authorization", "Bearer revoked-later");
+            request.send().await.unwrap().status().as_u16()
+        };
+        let expected = |active: bool| if active { 200 } else { 401 };
+        assert_eq!(status(&lax).await, expected(was_active));
+        wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
+        assert_eq!(status(&strict).await, expected(was_active));
+
+        is_active.store(!was_active, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(status(&strict).await, expected(!was_active));
+        let _ = stop_lax.send(());
+        let _ = stop_strict.send(());
+    }
+}
+
+#[tokio::test]
 async fn introspection_l2_never_stores_raw_token() {
     let Some(url) = redis_url() else {
         return;
@@ -2952,47 +3153,6 @@ async fn introspection_l2_respects_exp() {
 
     let _ = sa.send(());
     let _ = sb.send(());
-}
-
-#[tokio::test]
-async fn introspection_l2_result_is_not_older_than_the_reader_allows() {
-    let Some(url) = redis_url() else {
-        return;
-    };
-    let upstream_url = spawn_introspection_upstream().await;
-    let prefix = unique_prefix();
-    // Whether the token is active at first, and then the opposite.
-    for was_active in [true, false] {
-        let is_active = Arc::new(AtomicBool::new(was_active));
-        let answer = Arc::clone(&is_active);
-        let (idp_url, _) = spawn_mock_idp(move |_| {
-            let active = answer.load(Ordering::SeqCst);
-            (StatusCode::OK, serde_json::json!({ "active": active }))
-        })
-        .await;
-        let gateway = async |ttl: &str| {
-            let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, ttl, ttl);
-            start_gateway_with_holder(&yaml).await
-        };
-        let (lax, _lax_holder, stop_lax) = gateway("10m").await;
-        let (strict, _strict_holder, stop_strict) = gateway("300ms").await;
-        let client = reqwest::Client::new();
-        let status = async |gateway: &str| {
-            let request = client.get(format!("{gateway}/v1/protected"));
-            let request = request.header("Authorization", "Bearer revoked-later");
-            request.send().await.unwrap().status().as_u16()
-        };
-        let expected = |active: bool| if active { 200 } else { 401 };
-        assert_eq!(status(&lax).await, expected(was_active));
-        wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
-        assert_eq!(status(&strict).await, expected(was_active));
-
-        is_active.store(!was_active, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(status(&strict).await, expected(!was_active));
-        let _ = stop_lax.send(());
-        let _ = stop_strict.send(());
-    }
 }
 
 #[tokio::test]
@@ -3830,6 +3990,53 @@ async fn breaker_close_propagates() {
 }
 
 #[tokio::test]
+async fn one_node_that_does_not_reach_a_backend_does_not_close_it_for_others() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    // Fails for the requests of the node that has a problem of its own.
+    let upstream_url = spawn_mock_server(|req| async move {
+        let is_cut_off = req.headers().contains_key("x-cut-off");
+        let status = if is_cut_off { 500 } else { 200 };
+        let body = Full::new(Bytes::from_static(b"{}"));
+        let response = Response::builder().status(status);
+        let response = response.header(CONTENT_TYPE, "application/json");
+        response.body(body).unwrap()
+    })
+    .await;
+    let prefix = unique_prefix();
+    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 2, "300ms");
+    let yaml = yaml.replace(
+        "    backends:",
+        "    input_headers: [\"x-cut-off\"]\n    backends:",
+    );
+    let (cut_off, cut_off_holder, stop_cut_off) = start_gateway_with_holder(&yaml).await;
+    let (healthy, _healthy_holder, stop_healthy) = start_gateway_with_holder(&yaml).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client = reqwest::Client::new();
+    let mut opened = 0;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        let request = client.get(format!("{healthy}/v1/flaky"));
+        assert_eq!(request.send().await.unwrap().status(), 200);
+        let request = client.get(format!("{cut_off}/v1/flaky"));
+        let request = request.header("x-cut-off", "1");
+        let status = request.send().await.unwrap().status();
+        opened += usize::from(status == 503);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        opened > 100,
+        "the breaker of the other node is open: {opened}"
+    );
+    let backend = &cut_off_holder.load().config.endpoints[0].backends[0];
+    assert!(backend.circuit_breaker.as_ref().unwrap().state_code() != 0);
+    let _ = stop_cut_off.send(());
+    let _ = stop_healthy.send(());
+}
+
+#[tokio::test]
 async fn new_gateway_inherits_open_breaker() {
     let Some(url) = redis_url() else {
         return;
@@ -3974,53 +4181,6 @@ async fn breaker_ids_differ_across_configs() {
 
     let _ = sa.send(());
     let _ = sb.send(());
-}
-
-#[tokio::test]
-async fn one_node_that_does_not_reach_a_backend_does_not_close_it_for_others() {
-    let Some(url) = redis_url() else {
-        return;
-    };
-    // Fails for the requests of the node that has a problem of its own.
-    let upstream_url = spawn_mock_server(|req| async move {
-        let is_cut_off = req.headers().contains_key("x-cut-off");
-        let status = if is_cut_off { 500 } else { 200 };
-        let body = Full::new(Bytes::from_static(b"{}"));
-        let response = Response::builder().status(status);
-        let response = response.header(CONTENT_TYPE, "application/json");
-        response.body(body).unwrap()
-    })
-    .await;
-    let prefix = unique_prefix();
-    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 2, "300ms");
-    let yaml = yaml.replace(
-        "    backends:",
-        "    input_headers: [\"x-cut-off\"]\n    backends:",
-    );
-    let (cut_off, cut_off_holder, stop_cut_off) = start_gateway_with_holder(&yaml).await;
-    let (healthy, _healthy_holder, stop_healthy) = start_gateway_with_holder(&yaml).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let client = reqwest::Client::new();
-    let mut opened = 0;
-    let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(3) {
-        let request = client.get(format!("{healthy}/v1/flaky"));
-        assert_eq!(request.send().await.unwrap().status(), 200);
-        let request = client.get(format!("{cut_off}/v1/flaky"));
-        let request = request.header("x-cut-off", "1");
-        let status = request.send().await.unwrap().status();
-        opened += usize::from(status == 503);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        opened > 100,
-        "the breaker of the other node is open: {opened}"
-    );
-    let backend = &cut_off_holder.load().config.endpoints[0].backends[0];
-    assert!(backend.circuit_breaker.as_ref().unwrap().state_code() != 0);
-    let _ = stop_cut_off.send(());
-    let _ = stop_healthy.send(());
 }
 
 #[tokio::test]

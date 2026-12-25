@@ -91,21 +91,22 @@ impl ClusterRateLimiter {
         cfg: &RateLimitConfig,
         mode: ClusterRateLimitMode,
     ) -> Arc<Self> {
-        let interval_us = (1_000_000.0 / cfg.per_second)
-            .round()
-            .clamp(1.0, u64::MAX as f64) as u64;
-        let interval = Duration::from_micros(interval_us);
+        // As the local limiter does.
+        let interval_ns = |per_second: f64| {
+            let interval = (1_000_000_000.0 / per_second).round();
+            interval.clamp(1.0, u64::MAX as f64) as u64
+        };
+        let interval = interval_ns(cfg.per_second);
         let burst = effective_burst(cfg);
-        let tolerance = Duration::from_micros(interval_us.saturating_mul(burst));
+        let tolerance = Duration::from_nanos(interval.saturating_mul(burst));
+        let interval = Duration::from_nanos(interval);
 
         let overflow_multiplier = cfg.overflow_multiplier.max(1) as u64;
-        let overflow_interval_us = (1_000_000.0 / (cfg.per_second * overflow_multiplier as f64))
-            .round()
-            .clamp(1.0, u64::MAX as f64) as u64;
-        let overflow_interval = Duration::from_micros(overflow_interval_us);
+        let overflow_interval = interval_ns(cfg.per_second * overflow_multiplier as f64);
         let overflow_burst = burst.saturating_mul(overflow_multiplier);
         let overflow_tolerance =
-            Duration::from_micros(overflow_interval_us.saturating_mul(overflow_burst));
+            Duration::from_nanos(overflow_interval.saturating_mul(overflow_burst));
+        let overflow_interval = Duration::from_nanos(overflow_interval);
 
         let global_key = handle.store.key("rl", &scope_id, "");
         let overflow_key = handle.store.key("rl", &scope_id, ":overflow");
@@ -494,10 +495,8 @@ async fn settle_once(
                     }
                 }
             }
-            Err(_) => {
-                metrics.inc_cluster_fallback("rate_limit");
-                return;
-            }
+            // Not sent again, as Redis may have counted it. The next chunk can still arrive.
+            Err(_) => metrics.inc_cluster_fallback("rate_limit"),
         }
     }
 }

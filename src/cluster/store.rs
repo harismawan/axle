@@ -20,21 +20,30 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub(crate) const MAX_IN_FLIGHT_DETACHED_WRITES: usize = 128;
 
+/// The key holds the theoretical arrival time in microseconds, with nanoseconds as decimals. Versions
+/// up to 0.2.0 write no decimals and round them when they read them, so that all can share a key. As a
+/// number of Lua has no room for the nanoseconds since 1970, they are only added up relative to now.
 const GCRA_LUA: &str = r#"
--- KEYS[1]=key ARGV: interval_us, tolerance_us, count, force(0|1), earliest_age_us(optional)
+-- KEYS[1]=key ARGV: interval_ns, tolerance_ns, count, force(0|1), earliest_age_ns
 local t = redis.call('TIME'); local now = t[1]*1000000 + t[2]
-local age = tonumber(ARGV[5] or 0)
-if age < 0 then age = 0 elseif age > now then age = now end
-local anchor = now - age
-local tat = tonumber(redis.call('GET', KEYS[1]))
-if not tat or tat < anchor then tat = anchor end
+local tat = -math.min(tonumber(ARGV[5]), now*1000)
+local stored = redis.call('GET', KEYS[1])
+if stored then
+  local us, decimals = string.match(stored, '^(%d+)%.?(%d*)$')
+  if us then
+    local ns = 0
+    if decimals ~= '' then ns = math.floor(tonumber('0.' .. decimals)*1000 + 0.5) end
+    tat = math.max(tat, (tonumber(us) - now)*1000 + ns)
+  end
+end
 local new = tat + tonumber(ARGV[1])*tonumber(ARGV[3])
 local allowed = 1
-if ARGV[4] == '0' and new - now > tonumber(ARGV[2]) then allowed = 0; new = tat end
-local debt = new - now
-if debt < 0 then debt = 0 end
+if ARGV[4] == '0' and new > tonumber(ARGV[2]) then allowed = 0; new = tat end
+local debt = math.max(new, 0)
 if allowed == 1 then
-  redis.call('SET', KEYS[1], new, 'PX', math.ceil(debt/1000) + 1000)
+  local us = math.floor(new/1000)
+  local value = string.format('%.0f.%03d', now + us, new - us*1000)
+  redis.call('SET', KEYS[1], value, 'PX', math.ceil(debt/1000000) + 1000)
 end
 return {allowed, debt}
 "#;
@@ -64,10 +73,8 @@ pub struct GcraRequest {
     pub earliest_age: Duration,
 }
 
-#[inline]
-fn duration_to_us_ceil(d: Duration) -> u64 {
-    let micros = d.as_nanos().saturating_add(999) / 1_000;
-    u64::try_from(micros).unwrap_or(u64::MAX)
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Result of an atomic Redis GCRA evaluation.
@@ -729,7 +736,7 @@ impl RedisStore {
         .await
     }
 
-    /// Execute the atomic Lua GCRA script using Redis `TIME` (microsecond resolution).
+    /// Execute the atomic Lua GCRA script using Redis `TIME`.
     pub async fn gcra(
         &self,
         key: &str,
@@ -753,22 +760,19 @@ impl RedisStore {
         force: bool,
         earliest_age: Duration,
     ) -> Result<GcraReply, Unavailable> {
-        let interval_us = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
-        let tolerance_us = u64::try_from(tolerance.as_micros()).unwrap_or(u64::MAX);
         let force_arg = if force { "1" } else { "0" };
-        let age_us = duration_to_us_ceil(earliest_age);
         let key = key.to_string();
         let script = self.gcra_script.clone();
 
-        let (allowed, debt_us): (i64, i64) = self
+        let (allowed, debt_ns): (i64, i64) = self
             .run_op("gcra", |mut conn| async move {
                 script
                     .key(key)
-                    .arg(interval_us)
-                    .arg(tolerance_us)
+                    .arg(nanos(interval))
+                    .arg(nanos(tolerance))
                     .arg(count)
                     .arg(force_arg)
-                    .arg(age_us)
+                    .arg(nanos(earliest_age))
                     .invoke_async(&mut conn)
                     .await
             })
@@ -776,7 +780,7 @@ impl RedisStore {
 
         Ok(GcraReply {
             allowed: allowed != 0,
-            debt: Duration::from_micros(debt_us.max(0) as u64),
+            debt: Duration::from_nanos(debt_ns.max(0) as u64),
         })
     }
 
@@ -819,19 +823,16 @@ impl RedisStore {
                 .unwrap_or(Duration::ZERO);
             let mut pipe = redis::pipe();
             for req in requests {
-                let interval_us = u64::try_from(req.interval.as_micros()).unwrap_or(u64::MAX);
-                let tolerance_us = u64::try_from(req.tolerance.as_micros()).unwrap_or(u64::MAX);
                 let force_arg = if req.force { "1" } else { "0" };
-                let age_us = duration_to_us_ceil(req.earliest_age.saturating_add(extra_age));
                 pipe.cmd("EVALSHA")
                     .arg(&hash)
                     .arg(1)
                     .arg(&req.key)
-                    .arg(interval_us)
-                    .arg(tolerance_us)
+                    .arg(nanos(req.interval))
+                    .arg(nanos(req.tolerance))
                     .arg(req.count)
                     .arg(force_arg)
-                    .arg(age_us);
+                    .arg(nanos(req.earliest_age.saturating_add(extra_age)));
             }
             pipe
         };
@@ -859,9 +860,9 @@ impl RedisStore {
 
         let replies = raw
             .into_iter()
-            .map(|(allowed, debt_us)| GcraReply {
+            .map(|(allowed, debt_ns)| GcraReply {
                 allowed: allowed != 0,
-                debt: Duration::from_micros(debt_us.max(0) as u64),
+                debt: Duration::from_nanos(debt_ns.max(0) as u64),
             })
             .collect();
         Ok((replies, send_time))
