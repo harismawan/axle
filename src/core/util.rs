@@ -40,6 +40,17 @@ impl ZeroizingBytes {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
+
+    /// Decode standard base64. What was decoded of invalid text is cleared as well.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn from_base64(encoded: &str) -> Option<Self> {
+        use base64::Engine as _;
+        let mut bytes = Self(vec![0; base64::decoded_len_estimate(encoded.len())]);
+        let engine = base64::engine::general_purpose::STANDARD;
+        let len = engine.decode_slice(encoded, &mut bytes.0).ok()?;
+        bytes.0.truncate(len);
+        Some(bytes)
+    }
 }
 
 impl std::ops::Deref for ZeroizingBytes {

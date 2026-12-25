@@ -4,6 +4,7 @@ use crate::k8s::decode::{
     WatchEvent,
 };
 use crate::k8s::types::{KubeObject, KubeStatusObj, ResourceKey};
+use crate::util::ZeroizingBytes;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
@@ -18,6 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use parking_lot::RwLock;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fmt;
@@ -42,6 +44,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_TIMEOUT_SECS: u64 = 300;
 const OPTIONAL_CRD_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
 const FAST_WATCH_CLOSE_THRESHOLD: Duration = Duration::from_secs(5);
+const MIN_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum KubeError {
@@ -233,20 +237,20 @@ impl KubeClient {
                 let trimmed = entry.trim();
                 if !trimmed.is_empty() {
                     let p = PathBuf::from(trimmed);
-                    if p.exists() {
+                    if file_exists(&p)? {
                         return Self::from_kubeconfig_file(&p);
                     }
                 }
             }
         }
         if std::env::var("KUBERNETES_SERVICE_HOST").is_ok()
-            && Path::new(IN_CLUSTER_TOKEN_PATH).exists()
+            && file_exists(Path::new(IN_CLUSTER_TOKEN_PATH))?
         {
             return Self::from_in_cluster();
         }
         if let Ok(home) = std::env::var("HOME") {
             let default_kc = PathBuf::from(home).join(".kube").join("config");
-            if default_kc.exists() {
+            if file_exists(&default_kc)? {
                 return Self::from_kubeconfig_file(&default_kc);
             }
         }
@@ -285,18 +289,20 @@ impl KubeClient {
     }
 
     /// Build client from a YAML kubeconfig file (supports current-context, CA, client mTLS, token/tokenFile).
+    /// Fails if it wants to authenticate in another way, instead of going on as somebody else.
     pub fn from_kubeconfig_file(path: &Path) -> Result<Self, KubeError> {
         let raw_bytes =
             crate::util::read_bounded_regular_file(path, "kubeconfig", MAX_KUBECONFIG_BYTES, true)
+                .map(ZeroizingBytes::new)
                 .map_err(|e| KubeError::Config(e.to_string()))?;
-        let raw = String::from_utf8(raw_bytes).map_err(|e| {
+        let raw = std::str::from_utf8(&raw_bytes).map_err(|e| {
             KubeError::Config(format!(
                 "invalid UTF-8 in kubeconfig '{}': {e}",
                 path.display()
             ))
         })?;
         let kc: KubeConfigFile =
-            serde_saphyr::from_str_with_options(&raw, crate::util::safe_yaml_options())
+            serde_saphyr::from_str_with_options(raw, crate::util::safe_yaml_options())
                 .map_err(|e| KubeError::Config(format!("failed to parse kubeconfig YAML: {e}")))?;
 
         let ctx_entry = if !kc.current_context.trim().is_empty() {
@@ -326,11 +332,18 @@ impl KubeClient {
                 ))
             })?;
 
-        let user = kc
-            .users
-            .iter()
-            .find(|u| u.name == ctx_entry.context.user)
-            .map(|u| &u.user);
+        let user_name = &ctx_entry.context.user;
+        let user = kc.users.iter().find(|u| u.name == *user_name);
+        let user = user.map(|u| &u.user);
+        if user.is_none() && !user_name.is_empty() {
+            return Err(KubeError::Config(format!(
+                "kubeconfig user '{user_name}' of context '{}' not found",
+                ctx_entry.name
+            )));
+        }
+        if let Some(user) = user {
+            user.check_supported(user_name)?;
+        }
 
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let resolve_path = |p: &str| {
@@ -368,10 +381,11 @@ impl KubeClient {
                 "client key",
             )?;
 
-            if let Some(tok) = &u.token {
-                bearer_token = Some(tok.clone());
-            } else if let Some(tf) = &u.token_file {
+            // As other clients do it, since only the file can have a newer token.
+            if let Some(tf) = u.token_file.as_deref().filter(|f| !f.is_empty()) {
                 bearer_token_file = Some(resolve_path(tf));
+            } else {
+                bearer_token = u.token.clone();
             }
         }
 
@@ -434,10 +448,11 @@ impl KubeClient {
             );
         }
 
+        let client_key_pem = cfg.client_key_pem.map(ZeroizingBytes::new);
         let tls_cfg = build_client_tls_config(
             cfg.ca_pem.as_deref(),
             cfg.client_cert_pem.as_deref(),
-            cfg.client_key_pem.as_deref(),
+            client_key_pem.as_deref(),
             cfg.insecure_skip_tls_verify,
         )?;
 
@@ -492,7 +507,10 @@ impl KubeClient {
             builder = builder.header(CONTENT_TYPE, ct);
         }
         if let Some(tok) = self.token.current(force_token_reload).await {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+            let mut value = http::HeaderValue::from_str(&format!("Bearer {tok}"))
+                .map_err(|_| KubeError::Config("the bearer token has invalid characters".into()))?;
+            value.set_sensitive(true);
+            builder = builder.header(AUTHORIZATION, value);
         }
         builder.body(Full::new(body)).map_err(|e| {
             KubeError::Http(format!(
@@ -900,8 +918,8 @@ impl KubeClient {
         S: WatchSink<T>,
     {
         let mut skipped = HashSet::new();
-        let mut backoff = Duration::from_millis(250);
-        let max_backoff = Duration::from_secs(30);
+        let mut backoff = MIN_BACKOFF;
+        let max_backoff = MAX_BACKOFF;
         let mut is_missing = false;
         let mut has_objects = false;
         let mut missing_since: Option<Instant> = None;
@@ -933,7 +951,7 @@ impl KubeClient {
                     // Preserve backoff across error-induced relists so repeated in-stream WATCH
                     // failures cannot tight-loop LIST+WATCH against the API server.
                     if !error_relist {
-                        backoff = Duration::from_millis(250);
+                        backoff = MIN_BACKOFF;
                     }
                     error_relist = false;
                     rv
@@ -1273,29 +1291,44 @@ impl KubeClient {
                 }
                 need_relist |= sink.wants_relist();
 
-                let mut backed_off = false;
-                if !stream_err
-                    && (saw_event || watch_started.elapsed() >= FAST_WATCH_CLOSE_THRESHOLD)
-                {
-                    backoff = Duration::from_millis(250);
-                } else {
-                    // Also back off on fast in-stream `410 Gone` / `Expired` loops so a stale
-                    // LIST resourceVersion can never spin tight LIST -> WATCH(410) storms.
+                // Also after a quick `410 Gone` / `Expired`, so a stale LIST resourceVersion can never
+                // spin tight LIST -> WATCH(410) storms.
+                let lasted = watch_started.elapsed();
+                let pause = pause_after_watch(&mut backoff, lasted, saw_event, stream_err);
+                if let Some(pause) = pause {
                     tokio::select! {
                         _ = shutdown.changed() => return,
-                        _ = tokio::time::sleep(backoff) => {}
+                        _ = tokio::time::sleep(pause) => {}
                     }
-                    backoff = (backoff * 2).min(max_backoff);
-                    backed_off = true;
                 }
 
                 if need_relist {
-                    error_relist = stream_err || backed_off;
+                    error_relist = pause.is_some();
                     break;
                 }
             }
         }
     }
+}
+
+/// How long to wait before the next WATCH, if at all. One that ends with an error counts as healthy too if
+/// it lasted, as a proxy may cut all of them.
+fn pause_after_watch(
+    backoff: &mut Duration,
+    lasted: Duration,
+    saw_event: bool,
+    has_failed: bool,
+) -> Option<Duration> {
+    let was_healthy = lasted >= FAST_WATCH_CLOSE_THRESHOLD || saw_event && !has_failed;
+    if was_healthy {
+        *backoff = MIN_BACKOFF;
+        if !has_failed {
+            return None;
+        }
+    }
+    let pause = *backoff;
+    *backoff = (pause * 2).min(MAX_BACKOFF);
+    Some(pause)
 }
 
 /// What to do if a resource cannot be read.
@@ -1380,6 +1413,18 @@ fn extract_api_error_msg(bytes: &[u8]) -> String {
         format!("{prefix}...")
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Fails if that cannot be told, for example because the storage does not answer.
+fn file_exists(path: &Path) -> Result<bool, KubeError> {
+    match crate::core::storage::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            let path = path.display();
+            Err(KubeError::Config(format!("cannot look for '{path}': {e}")))
+        }
     }
 }
 
@@ -1530,6 +1575,55 @@ struct KubeConfigUser {
     client_key: Option<String>,
     #[serde(default, rename = "client-key-data")]
     client_key_data: Option<String>,
+    /// Only noticed, like all of the following, as they are not supported.
+    #[serde(default)]
+    exec: Option<IgnoredAny>,
+    #[serde(default, rename = "auth-provider")]
+    auth_provider: Option<IgnoredAny>,
+    #[serde(default)]
+    username: Option<IgnoredAny>,
+    #[serde(default, rename = "as")]
+    impersonate: Option<IgnoredAny>,
+    #[serde(default, rename = "as-uid")]
+    impersonate_uid: Option<IgnoredAny>,
+    #[serde(default, rename = "as-groups")]
+    impersonate_groups: Option<IgnoredAny>,
+    #[serde(default, rename = "as-user-extra")]
+    impersonate_extra: Option<IgnoredAny>,
+}
+
+impl KubeConfigUser {
+    fn check_supported(&self, name: &str) -> Result<(), KubeError> {
+        let error = |what: &str| {
+            let hint = "use a token, tokenFile or client certificate";
+            let message =
+                format!("kubeconfig user '{name}' {what}, which is not supported; {hint}");
+            Err(KubeError::Config(message))
+        };
+        let impersonation = [
+            &self.impersonate,
+            &self.impersonate_uid,
+            &self.impersonate_groups,
+            &self.impersonate_extra,
+        ];
+        if impersonation.iter().any(|field| field.is_some()) {
+            return error("acts as somebody else (as)");
+        }
+        let certificate = self.client_certificate.as_ref();
+        let known = [&self.token, &self.token_file, &self.client_certificate_data];
+        if certificate.is_some() || known.iter().any(|field| field.is_some()) {
+            return Ok(());
+        }
+        if self.exec.is_some() {
+            error("gets its credentials from a command (exec)")
+        } else if self.auth_provider.is_some() {
+            error("gets its credentials from an auth-provider")
+        } else if self.username.is_some() {
+            error("has a username and password")
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl fmt::Debug for KubeConfigUser {
@@ -1712,6 +1806,112 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = watch_task.await;
         srv_task.abort();
+    }
+
+    #[test]
+    fn a_watch_that_was_healthy_for_long_does_not_delay_the_next_one() {
+        let minutes = Duration::from_secs(120);
+        let short = Duration::from_millis(10);
+        let mut backoff = MIN_BACKOFF;
+        let mut pause = |lasted, saw_event, has_failed| {
+            pause_after_watch(&mut backoff, lasted, saw_event, has_failed)
+        };
+        // Cut by a proxy each time.
+        for _ in 0..20 {
+            assert_eq!(pause(minutes, true, true), Some(MIN_BACKOFF));
+        }
+        // Not if it fails at once, also with an event before.
+        for expected in [500, 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000] {
+            let expected = Duration::from_millis(expected);
+            assert_eq!(pause(short, true, true), Some(expected));
+        }
+        assert_eq!(pause(short, false, false), Some(MAX_BACKOFF));
+        assert_eq!(pause(short, true, false), None);
+        assert_eq!(pause(short, false, false), Some(MIN_BACKOFF));
+        assert_eq!(pause(minutes, false, false), None);
+    }
+
+    struct KubeconfigDir(PathBuf);
+
+    impl KubeconfigDir {
+        fn new(name: &str) -> Self {
+            let id = std::process::id();
+            let dir = std::env::temp_dir().join(format!("axle-kubeconfig-{name}-{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn load(&self, user: &str) -> Result<KubeClient, String> {
+            let path = self.0.join("config");
+            let yaml = format!(
+                "current-context: c\ncontexts: [{{ name: c, context: {{ cluster: k, user: u }} }}]\n\
+                 clusters: [{{ name: k, cluster: {{ server: 'http://127.0.0.1:1' }} }}]\nusers: [{user}]\n"
+            );
+            std::fs::write(&path, yaml).unwrap();
+            KubeClient::from_kubeconfig_file(&path).map_err(|e| e.to_string())
+        }
+    }
+
+    impl Drop for KubeconfigDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kubeconfig_that_cannot_be_followed_is_an_error() {
+        let dir = KubeconfigDir::new("auth");
+        for (user, expected) in [
+            ("", "user 'u' of context 'c' not found"),
+            ("{ name: other, user: { token: t } }", "not found"),
+            ("{ name: u, user: { exec: { command: aws } } }", "(exec)"),
+            (
+                "{ name: u, user: { auth-provider: { name: gcp } } }",
+                "auth-provider",
+            ),
+            (
+                "{ name: u, user: { username: a, password: hunter2 } }",
+                "password",
+            ),
+            ("{ name: u, user: { token: hunter2, as: viewer } }", "(as)"),
+            (
+                "{ name: u, user: { token: hunter2, as-groups: [g] } }",
+                "(as)",
+            ),
+        ] {
+            let error = dir.load(user).unwrap_err();
+            assert!(error.contains(expected), "{user}: {error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+        let token = async |user: &str| dir.load(user).unwrap().token.current(false).await;
+        assert_eq!(token("{ name: u }").await, None);
+        let both = "{ name: u, user: { token: t, exec: { command: aws } } }";
+        assert_eq!(token(both).await.as_deref(), Some("t"));
+        std::fs::write(dir.0.join("token"), "from-file\n").unwrap();
+        let both = "{ name: u, user: { token: t, tokenFile: token } }";
+        assert_eq!(token(both).await.as_deref(), Some("from-file"));
+    }
+
+    #[test]
+    fn looking_for_a_kubeconfig_does_not_wait_for_storage_without_end() {
+        let dir = KubeconfigDir::new("blocked");
+        let path = dir.0.join("config");
+        assert!(!file_exists(&path).unwrap());
+        std::fs::write(&path, "").unwrap();
+        assert!(file_exists(&path).unwrap());
+        let _held = crate::core::storage::hold::hold(&path);
+        let error = file_exists(&path).unwrap_err().to_string();
+        assert!(error.contains("storage does not answer"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_token_is_not_shown_in_requests() {
+        let dir = KubeconfigDir::new("token");
+        let client = dir.load("{ name: u, user: { token: hunter2 } }").unwrap();
+        let request = client.build_request(Method::GET, "/api", None, Bytes::new(), false);
+        let request = request.await.unwrap();
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer hunter2");
+        assert!(!format!("{request:?} {client:?}").contains("hunter2"));
     }
 
     #[derive(Default)]
