@@ -676,7 +676,7 @@ impl ParentCandidate<'_> {
     }
 }
 
-fn condition(
+pub(super) fn condition(
     kind: &str,
     status: bool,
     generation: i64,
@@ -1058,6 +1058,9 @@ fn attach_route<'a>(
                 continue;
             }
             accepted = true;
+            for service in &rules.services {
+                ctx.backend_policies.add_use(service, &parent.gateway);
+            }
             for host in &usable {
                 acc.owners
                     .add_user(listener.protocol, host.as_deref(), identity.ns);

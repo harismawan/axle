@@ -973,6 +973,7 @@ fn build_load_balancer_plan(
         };
         if insecure || server_name.is_some() || has_custom_root_cas || client_cert_file.is_some() {
             Some(BackendTlsConfig {
+                roots: None,
                 ca_file: None,
                 ca_files: ca_files.clone(),
                 ca_pems: ca_pems.clone(),

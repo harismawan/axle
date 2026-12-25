@@ -533,6 +533,16 @@ fn build_client_from_parsed_tls_config(
     builder.build(https)
 }
 
+/// A configuration that trusts public CAs, whose list is shared.
+fn public_roots_builder(
+) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
+    static BUILDER: std::sync::OnceLock<
+        rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+    > = std::sync::OnceLock::new();
+    let new = || rustls::ClientConfig::builder().with_webpki_roots();
+    BUILDER.get_or_init(new).clone()
+}
+
 pub(crate) fn build_custom_tls_config(
     tls: &BackendTlsConfig,
 ) -> Result<rustls::ClientConfig, ConfigError> {
@@ -548,6 +558,8 @@ pub(crate) fn build_custom_tls_config(
         rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(crate::tls::NoCertificateVerification))
+    } else if let Some(roots) = &tls.roots {
+        rustls::ClientConfig::builder().with_root_certificates(Arc::clone(roots.store()))
     } else if has_custom_cas {
         let roots = crate::tls::load_root_cert_store_from_sources(
             tls.ca_file.as_deref(),
@@ -558,7 +570,7 @@ pub(crate) fn build_custom_tls_config(
         .map_err(|e| ConfigError::Compile(e.to_string()))?;
         rustls::ClientConfig::builder().with_root_certificates(roots)
     } else {
-        rustls::ClientConfig::builder().with_webpki_roots()
+        public_roots_builder()
     };
 
     if let Some(identity) = &tls.client_identity {
@@ -650,7 +662,12 @@ pub fn build_custom_sharded_upstream_client_with_mode(
     tls: &BackendTlsConfig,
     mode: UpstreamProtocolMode,
 ) -> Result<ShardedUpstreamClient, ConfigError> {
-    let client_tls_cfg = build_custom_tls_config(tls)?;
+    let mut client_tls_cfg = build_custom_tls_config(tls)?;
+    if tls.server_name.is_some() {
+        /// As many as are kept for each name.
+        const SESSIONS: usize = 8;
+        client_tls_cfg.resumption = rustls::client::Resumption::in_memory_sessions(SESSIONS);
+    }
     let parsed_sn = parse_backend_server_name(tls.server_name.as_deref())?;
     let count = if mode == UpstreamProtocolMode::Http2Only {
         default_h2_shard_count()

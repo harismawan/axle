@@ -1,6 +1,7 @@
 use crate::k8s::limits::*;
 use crate::k8s::retained::Retained;
 use crate::k8s::tls_secret::TlsCert;
+use crate::net::trusted_roots::TrustedRoots;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -135,7 +136,9 @@ impl KeepKey for UsedLabels {
 /// All annotations that Axle reads. Others are not kept, so they have to be listed here.
 pub const USED_ANNOTATIONS: &[&str] = &[
     "axle.io/add-prefix",
+    "axle.io/backend-ca-secret",
     "axle.io/backend-protocol",
+    "axle.io/backend-server-name",
     "axle.io/cors-allow-origins",
     "axle.io/max-body-bytes",
     "axle.io/preserve-host",
@@ -158,10 +161,19 @@ impl KeepKey for UsedAnnotations {
     }
 }
 
+const CA_FILE: &str = "ca.crt";
+
 struct TlsFiles;
 impl KeepKey for TlsFiles {
     fn keep(key: &str) -> bool {
-        key == "tls.crt" || key == "tls.key"
+        key == "tls.crt" || key == "tls.key" || key == CA_FILE
+    }
+}
+
+struct CaFile;
+impl KeepKey for CaFile {
+    fn keep(key: &str) -> bool {
+        key == CA_FILE
     }
 }
 
@@ -393,12 +405,17 @@ pub struct Secret {
     pub metadata: ObjectMeta,
     #[serde(default, rename = "type")]
     pub secret_type: Option<String>,
-    /// `tls.crt` and `tls.key` in base64. [`KubeObject::bound`] parses and clears them.
+    /// `tls.crt`, `tls.key` and `ca.crt` in base64. [`KubeObject::bound`] parses and clears them.
     #[serde(default, deserialize_with = "deserialize_kept::<_, TlsFiles>")]
     pub data: BTreeMap<String, String>,
     #[serde(skip)]
     pub(super) tls: OnceLock<Result<Arc<TlsCert>, &'static str>>,
+    #[serde(skip)]
+    pub(super) ca: OnceLock<CaResult>,
 }
+
+/// The authorities in `ca.crt`, or why there are none.
+pub(super) type CaResult = Result<TrustedRoots, &'static str>;
 
 impl Secret {
     /// The certificate and key, or why they cannot be used.
@@ -409,10 +426,60 @@ impl Secret {
             .map_err(|reason| *reason)
     }
 
+    /// The authorities in `ca.crt`, or why they cannot be used.
+    pub fn ca(&self) -> Result<&TrustedRoots, &'static str> {
+        let ca = self.ca.get_or_init(|| {
+            use base64::Engine as _;
+            let encoded = self.data.get(CA_FILE).ok_or("has no ca.crt")?.trim();
+            if encoded.len() > MAX_CA_PEM_BYTES.div_ceil(3) * 4 {
+                return Err("has a ca.crt of more than 512 KiB");
+            }
+            let pem = base64::engine::general_purpose::STANDARD.decode(encoded);
+            parse_ca(&pem.map_err(|_| "has a ca.crt that is not valid base64")?)
+        });
+        ca.as_ref().map_err(|reason| *reason)
+    }
+
     fn clear_data(&mut self) {
         for value in std::mem::take(&mut self.data).into_values() {
             crate::util::zeroize_bytes(&mut value.into_bytes());
         }
+    }
+}
+
+fn parse_ca(pem: &[u8]) -> CaResult {
+    if pem.len() > MAX_CA_PEM_BYTES {
+        return Err("has a ca.crt of more than 512 KiB");
+    }
+    TrustedRoots::from_pem(pem).map_err(|reason| match reason {
+        "is not valid PEM" => "has a ca.crt that is not valid PEM",
+        "has no certificate" => "has no certificate in ca.crt",
+        "has more than 500 certificates" => "has more than 500 certificates in ca.crt",
+        _ => "has a certificate in ca.crt that cannot be used",
+    })
+}
+
+/// Only what is in `ca.crt`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigMap {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub metadata: ObjectMeta,
+    /// [`KubeObject::bound`] parses and clears it.
+    #[serde(default, deserialize_with = "deserialize_kept::<_, CaFile>")]
+    pub data: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) ca: OnceLock<CaResult>,
+}
+
+impl ConfigMap {
+    /// The authorities in `ca.crt`, or why they cannot be used.
+    pub fn ca(&self) -> Result<&TrustedRoots, &'static str> {
+        let ca = self.ca.get_or_init(|| {
+            let pem = self.data.get(CA_FILE).ok_or("has no ca.crt")?;
+            parse_ca(pem.as_bytes())
+        });
+        ca.as_ref().map_err(|reason| *reason)
     }
 }
 
@@ -796,15 +863,18 @@ impl HttpRouteStatus {
         let Some(status) = this else {
             return false;
         };
-        let before = status.parents.len();
-        let is_own = |p: &serde_json::Value| p["controllerName"].as_str() == Some(controller_name);
-        status.parents.retain(|p| !is_own(p));
-        let has_own = status.parents.len() < before;
+        let has_own = take_own_entries(&mut status.parents, controller_name);
         if status.parents.is_empty() {
             *this = None;
         }
         has_own
     }
+}
+
+fn take_own_entries(entries: &mut Vec<serde_json::Value>, controller_name: &str) -> bool {
+    let before = entries.len();
+    entries.retain(|entry| entry["controllerName"].as_str() != Some(controller_name));
+    entries.len() < before
 }
 
 fn own_parent_mark(controller_name: &str) -> serde_json::Value {
@@ -1140,6 +1210,66 @@ pub struct ReferenceGrantTo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BackendTlsPolicy {
+    /// To write the status to the version that the policy was read from.
+    #[serde(default)]
+    pub api_version: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub metadata: ObjectMeta,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub spec: BackendTlsPolicySpec,
+    #[serde(default)]
+    pub status: Option<PolicyStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendTlsPolicySpec {
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub target_refs: Vec<PolicyTargetReference>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub validation: BackendTlsValidation,
+    #[serde(default)]
+    pub options: Option<UnsupportedFilter>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyTargetReference {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub group: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default)]
+    pub section_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendTlsValidation {
+    /// Always in the namespace of the policy.
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub ca_certificate_refs: Vec<SecretObjectReference>,
+    #[serde(default, rename = "wellKnownCACertificates")]
+    pub well_known_ca_certificates: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub hostname: String,
+    /// Only counted, as they are not supported.
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub subject_alt_names: Vec<UnsupportedFilter>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyStatus {
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub ancestors: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Lease {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
@@ -1177,6 +1307,15 @@ pub trait KubeObject:
     /// out from its content, such as its status.
     fn derived_bytes(&self) -> usize {
         0
+    }
+
+    /// Whether something is less protected without the object, so that it matters if one of a namespace did
+    /// not fit.
+    const PROTECTS: bool = false;
+
+    /// Whether anything can use the object. Others are not kept.
+    fn is_needed(&self) -> bool {
+        true
     }
 
     fn meta(&self) -> &ObjectMeta;
@@ -1249,16 +1388,64 @@ kube_object!(Service {
 kube_object!(Secret {
     fn clear(&mut self) {
         self.clear_data();
-        self.tls = OnceLock::from(Err("does not fit into the limits for objects"));
+        self.tls = OnceLock::from(Err(DOES_NOT_FIT));
+        self.ca = OnceLock::from(Err(DOES_NOT_FIT));
     }
     fn bound(&mut self) {
-        let _ = self.tls();
+        let _ = (self.tls(), self.ca());
         self.clear_data();
     }
     fn derived_bytes(&self) -> usize {
         // A short name takes many times its size in the certificate.
         const NAME_BYTES: usize = 64;
         self.tls().map_or(0, |tls| tls.dns_names.len() * NAME_BYTES)
+    }
+});
+
+const DOES_NOT_FIT: &str = "does not fit into the limits for objects";
+
+kube_object!(ConfigMap {
+    fn is_needed(&self) -> bool {
+        self.data.contains_key(CA_FILE) || !matches!(self.ca.get(), None | Some(Err("has no ca.crt")))
+    }
+    fn clear(&mut self) {
+        self.data = BTreeMap::new();
+        self.ca = OnceLock::from(Err(DOES_NOT_FIT));
+    }
+    fn bound(&mut self) {
+        let _ = self.ca();
+        self.data = BTreeMap::new();
+    }
+});
+
+kube_object!(BackendTlsPolicy {
+    const PROTECTS: bool = true;
+
+    fn exceeded_cap(&self) -> Option<&'static str> {
+        if self.spec.target_refs.len() > MAX_POLICY_TARGETS {
+            Some("has more than 16 targetRefs")
+        } else if self.spec.validation.ca_certificate_refs.len() > MAX_CA_CERTIFICATE_REFS {
+            Some("has more than 16 caCertificateRefs")
+        } else {
+            None
+        }
+    }
+    fn clear(&mut self) {
+        self.spec = BackendTlsPolicySpec::default();
+    }
+    fn take_own_status(&mut self, controller_name: &str) -> bool {
+        let Some(status) = &mut self.status else {
+            return false;
+        };
+        let has_own = take_own_entries(&mut status.ancestors, controller_name);
+        if status.ancestors.is_empty() {
+            self.status = None;
+        }
+        has_own
+    }
+    fn mark_own_status(&mut self, controller_name: &str) {
+        let status = self.status.get_or_insert_default();
+        status.ancestors.push(own_parent_mark(controller_name));
     }
 });
 
@@ -1496,8 +1683,29 @@ mod tests {
         .unwrap();
         assert_eq!(secret.metadata.annotations.len(), 1);
         assert_eq!(secret.metadata.labels.len(), 1);
-        assert_eq!(secret.data.keys().collect::<Vec<_>>(), ["tls.crt"]);
+        assert_eq!(
+            secret.data.keys().collect::<Vec<_>>(),
+            ["ca.crt", "tls.crt"]
+        );
         assert!(!format!("{secret:?}").contains("Y2VydA"));
+
+        let namespace: Namespace = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "n", "annotations": { "axle.io/timeout": "" }, "labels": { "a": "b" } },
+            "spec": { "finalizers": ["kubernetes"] }
+        }))
+        .unwrap();
+        assert_eq!(namespace.metadata.labels.len(), 1);
+        assert!(namespace.metadata.annotations.is_empty());
+
+        // Of all ConfigMaps, only those with certificate authorities are kept at all.
+        let config_map = |data: serde_json::Value| -> ConfigMap {
+            bounded(serde_json::json!({ "metadata": { "name": "c" }, "data": data }))
+        };
+        assert!(!config_map(serde_json::json!({ "other": "x" })).is_needed());
+        assert!(!config_map(serde_json::Value::Null).is_needed());
+        let invalid = config_map(serde_json::json!({ "ca.crt": "x", "other": "y" }));
+        assert!(invalid.is_needed() && invalid.data.is_empty());
+        assert_eq!(invalid.ca().unwrap_err(), "has no certificate in ca.crt");
     }
 
     #[test]

@@ -60,6 +60,8 @@ pub(crate) enum Kind {
     EndpointSlice,
     Secret,
     ReferenceGrant,
+    ConfigMap,
+    BackendTlsPolicy,
 }
 
 impl Kind {
@@ -73,6 +75,8 @@ impl Kind {
             Kind::EndpointSlice => "/apis/discovery.k8s.io/v1/endpointslices".into(),
             Kind::Secret => "/api/v1/secrets".into(),
             Kind::ReferenceGrant => format!("{GATEWAY_API}/referencegrants"),
+            Kind::ConfigMap => "/api/v1/configmaps".into(),
+            Kind::BackendTlsPolicy => format!("{GATEWAY_API}/backendtlspolicies"),
         }
     }
 
@@ -138,6 +142,17 @@ impl Kind {
                 secret["type"] = json!("kubernetes.io/tls");
                 secret
             }
+            Kind::ConfigMap => json!({ "data": { "ca.crt": ca_bundle(1) } }),
+            Kind::BackendTlsPolicy => {
+                let target =
+                    |j| json!({ "group": "", "kind": "Service", "name": format!("s{i}x{j}") });
+                let targets: Vec<Value> = (0..entries.min(16)).map(target).collect();
+                let validation = json!({
+                    "hostname": "a.org",
+                    "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca" }]
+                });
+                json!({ "spec": { "targetRefs": targets, "validation": validation } })
+            }
             Kind::ReferenceGrant => {
                 let entry = json!({ "group": "", "kind": "Service", "namespace": "infra" });
                 let to = json!({ "group": "", "kind": "Service" });
@@ -181,6 +196,19 @@ pub(crate) fn certificate(names: &[String], chain: usize) -> Value {
     } });
     known.lock().insert(key, secret.clone());
     secret
+}
+
+/// This many different certificates.
+fn ca_bundle(count: usize) -> String {
+    static KNOWN: OnceLock<Vec<String>> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| {
+        let make = |i| {
+            let names = vec![format!("ca{i}.org")];
+            rcgen::generate_simple_self_signed(names).unwrap()
+        };
+        (0..300).map(make).map(|ca| ca.cert.pem()).collect()
+    });
+    known[..count].concat()
 }
 
 /// A Secret with a private key of the largest size that is accepted.
@@ -358,6 +386,9 @@ fn cases() -> Cases {
             "ObjectMeta.over_limit",
             "Secret.secret_type",
             "Secret.tls",
+            "Secret.ca",
+            "ConfigMap.ca",
+            "BackendTlsPolicy.api_version",
         ],
     );
     c.fixed(
@@ -406,6 +437,7 @@ fn cases() -> Cases {
             "HttpPathModifier.modifier_type",
             "HttpBackendRef.port",
             "GrpcMethodMatch.match_type",
+            "BackendTlsPolicySpec.options",
             "GrpcRouteFilter.filter_type",
         ],
     );
@@ -427,6 +459,11 @@ fn cases() -> Cases {
             "GrpcRoute.spec",
             "GrpcRoute.status",
             "ReferenceGrant.metadata",
+            "ConfigMap.metadata",
+            "BackendTlsPolicy.metadata",
+            "BackendTlsPolicy.spec",
+            "BackendTlsPolicy.status",
+            "BackendTlsPolicySpec.validation",
             "ReferenceGrant.spec",
             "IngressRule.http",
             "HttpIngressPath.backend",
@@ -462,6 +499,8 @@ fn cases() -> Cases {
         EndpointSlice,
         Secret,
         ReferenceGrant,
+        ConfigMap,
+        BackendTlsPolicy,
     ] {
         c.field("ObjectMeta.name", kind, &[253], |o, size| {
             let name = o["metadata"]["name"].as_str().unwrap()[1..].parse();
@@ -477,6 +516,7 @@ fn cases() -> Cases {
     services(&mut c);
     gateways(&mut c);
     routes(&mut c);
+    policies(&mut c);
     pairs(&mut c);
     c.not_served(
         "of another class, or unsupported as a whole",
@@ -709,6 +749,165 @@ fn services(c: &mut Cases) {
     c.field("Secret.data", Secret, &[8192], |o, _| {
         o["data"] = large_key().clone();
     });
+}
+
+fn policies(c: &mut Cases) {
+    use Kind::{BackendTlsPolicy, ConfigMap, HttpRoute, Ingress, Secret, Service};
+    c.field("ConfigMap.data", ConfigMap, &[1, 100, 300], |o, size| {
+        o["data"]["ca.crt"] = json!(ca_bundle(size));
+    });
+    c.field("Secret.data", Secret, &[300], |o, size| {
+        let ca = base64::engine::general_purpose::STANDARD.encode(ca_bundle(size));
+        o["data"]["ca.crt"] = json!(ca);
+    });
+    c.field(
+        "BackendTlsPolicySpec.target_refs",
+        BackendTlsPolicy,
+        &[1],
+        |o, _| {
+            each(o, "/spec/targetRefs", |_, t| *t = json!({}));
+        },
+    );
+    c.field(
+        "PolicyTargetReference.name",
+        BackendTlsPolicy,
+        &[253],
+        |o, size| {
+            each(o, "/spec/targetRefs", |i, t| {
+                t["name"] = json!(text(i, size))
+            });
+        },
+    );
+    c.field(
+        "PolicyTargetReference.section_name",
+        BackendTlsPolicy,
+        &[253],
+        |o, size| {
+            each(o, "/spec/targetRefs", |i, t| {
+                t["sectionName"] = json!(text(i, size))
+            });
+        },
+    );
+    c.fixed(
+        "like the name",
+        &["PolicyTargetReference.group", "PolicyTargetReference.kind"],
+    );
+    c.field(
+        "BackendTlsValidation.hostname",
+        BackendTlsPolicy,
+        &[250],
+        |o, size| {
+            o["spec"]["validation"]["hostname"] = json!(hostname(1, size));
+        },
+    );
+    c.field(
+        "BackendTlsValidation.well_known_ca_certificates",
+        BackendTlsPolicy,
+        &[250],
+        |o, size| {
+            o["spec"]["validation"]["wellKnownCACertificates"] = json!(text(1, size));
+        },
+    );
+    c.field(
+        "BackendTlsValidation.subject_alt_names",
+        BackendTlsPolicy,
+        &[1000],
+        |o, size| {
+            o["spec"]["validation"]["subjectAltNames"] = json!(vec![json!({}); size]);
+        },
+    );
+    c.field(
+        "PolicyStatus.ancestors",
+        BackendTlsPolicy,
+        &[16],
+        |o, size| {
+            let condition = json!({ "type": "Accepted", "status": "True", "reason": "Accepted",
+            "message": "", "lastTransitionTime": "2026-01-01T00:00:00Z", "observedGeneration": 1 });
+            let ancestor = json!({ "ancestorRef": { "name": "a" }, "controllerName": "other.io/a",
+            "conditions": vec![condition; 8] });
+            o["status"] = json!({ "ancestors": vec![ancestor; size] });
+        },
+    );
+
+    /// A Service for each route, with its own policy.
+    fn verified(limits: Limits, scheme: &'static str, ca: impl Fn(usize) -> Value) -> Objects {
+        let mut config_map = ConfigMap.object(0, 1);
+        config_map["metadata"]["name"] = json!("ca");
+        let mut objects: Objects = vec![(ConfigMap, text_of(&config_map))];
+        for i in 0..limits.routes {
+            let mut service = Service.object(i, 1);
+            service["spec"]["ports"][0]["appProtocol"] = json!(scheme);
+            service["spec"]["clusterIP"] = json!(address(1, i));
+            let mut policy = BackendTlsPolicy.object(i, 1);
+            policy["spec"]["targetRefs"][0]["name"] = json!(format!("o{i}"));
+            policy["spec"]["validation"]["hostname"] = json!(format!("h{i}.org"));
+            policy["spec"]["validation"]
+                .as_object_mut()
+                .unwrap()
+                .extend(ca(i).as_object().unwrap().clone());
+            let mut route = HttpRoute.object(i, 1);
+            let backend = json!({ "name": format!("o{i}"), "port": 1 });
+            route["spec"]["rules"][0]["backendRefs"] = json!([backend]);
+            objects.extend([
+                (Service, text_of(&service)),
+                (BackendTlsPolicy, text_of(&policy)),
+                (HttpRoute, text_of(&route)),
+            ]);
+        }
+        objects
+    }
+    let public = json!({ "caCertificateRefs": [], "wellKnownCACertificates": "System" });
+    c.together(
+        &[
+            "BackendTlsValidation.ca_certificate_refs",
+            "BackendTlsValidation.hostname",
+        ],
+        |limits| verified(limits, "http", |_| json!({})),
+    );
+    c.together(
+        &["ServicePort.app_protocol", "BackendTlsValidation.hostname"],
+        |limits| verified(limits, "h2c", |_| json!({})),
+    );
+    c.together(
+        &[
+            "BackendTlsValidation.well_known_ca_certificates",
+            "BackendTlsValidation.hostname",
+        ],
+        move |limits| verified(limits, "http", |_| public.clone()),
+    );
+    // Lists of several bundles are copied for each policy.
+    c.together(
+        &["ConfigMap.data", "BackendTlsValidation.ca_certificate_refs"],
+        |limits| {
+            let bundle = |i: usize| {
+                let mut bundle = ConfigMap.object(i, 1);
+                bundle["data"]["ca.crt"] = json!(ca_bundle(20 + i));
+                (ConfigMap, text_of(&bundle))
+            };
+            let mut objects: Objects = (0..32).map(bundle).collect();
+            // A different combination for each policy.
+            let references = |i: usize| {
+                let bundles = (0..16).map(|j| (i + j * (1 + 2 * (i / 32))) % 32);
+                let reference =
+                    |b| json!({ "group": "", "kind": "ConfigMap", "name": format!("o{b}") });
+                json!({ "caCertificateRefs": bundles.map(reference).collect::<Vec<_>>() })
+            };
+            objects.extend(verified(limits, "http", references));
+            objects
+        },
+    );
+    for (field, count) in [
+        ("axle.io/backend-ca-secret", 1),
+        ("axle.io/backend-server-name", 1),
+    ] {
+        c.field(field, Ingress, &[count], move |o, _| {
+            let i = o["metadata"]["name"].as_str().unwrap()[1..].to_string();
+            annotate(o, "axle.io/backend-server-name", format!("h{i}.org"));
+            if field == "axle.io/backend-ca-secret" {
+                annotate(o, field, "ca".into());
+            }
+        });
+    }
 }
 
 fn gateways(c: &mut Cases) {
@@ -1706,6 +1905,8 @@ impl Axle {
             Kind::GrpcRoute,
             Kind::Secret,
             Kind::ReferenceGrant,
+            Kind::ConfigMap,
+            Kind::BackendTlsPolicy,
         ] {
             lists.insert(kind.path(), Vec::new());
         }

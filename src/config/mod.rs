@@ -1826,7 +1826,13 @@ impl SplitConfig {
     #[cfg(feature = "k8s")]
     pub(crate) fn digest(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
-        let json = serde_json::json!([self.base, self.base.replace_prefix, self.parts]);
+        // Digests of CA certificates are not part of the JSON of the parts.
+        let roots = self.parts.iter().map(|(_, target)| match target {
+            SplitTarget::Hosts { tls: Some(tls), .. } => tls.roots.as_ref().map(|r| r.digest()),
+            _ => None,
+        });
+        let roots: Vec<_> = roots.collect();
+        let json = serde_json::json!([self.base, self.base.replace_prefix, self.parts, roots]);
         Sha256::digest(json.to_string().as_bytes()).into()
     }
 
@@ -2103,6 +2109,9 @@ pub struct BackendTlsConfig {
     /// Inline PEM-encoded CA certificate bundles trusted when verifying upstream TLS certificates
     #[serde(default)]
     pub ca_pems: PemBundles,
+    /// Used instead of all other CA certificates by a control plane that read them already.
+    #[serde(skip)]
+    pub roots: Option<crate::net::trusted_roots::TrustedRoots>,
     /// Path to a PEM client certificate chain for upstream mTLS
     #[serde(default)]
     pub client_cert_file: Option<String>,

@@ -1,9 +1,11 @@
+use super::backend_tls::backend_server_name;
 use super::endpoints::{
     known_scheme, resolve_ingress_backend, tls_secret, BackendResolveErr, Scheme,
 };
 use super::hosts::Server;
 use super::routes::StagedMatch;
 use super::*;
+use crate::config::BackendTlsConfig;
 use crate::k8s::types::{IngressSpec, IngressTls};
 
 /// An Ingress that fits into the limits, before it is known which of its hosts it may serve.
@@ -306,7 +308,7 @@ impl<'a> IngressSettings<'a> {
             ctx.issue(&ing.object, reason);
             None
         });
-        let backend = parse_backend_settings(ctx, &ing.object, annotations);
+        let backend = parse_backend_settings(ctx, &ing.object, ing.ns, annotations);
         let rate_limit = parse_ingress_rate_limit(annotations);
         let refused = [backend.as_ref().err(), rate_limit.as_ref().err()];
         for reason in refused.into_iter().flatten() {
@@ -536,6 +538,61 @@ pub(super) struct IngressBackendSettings {
     pub(super) retries: u32,
     pub(super) strip_prefix: Option<String>,
     pub(super) add_prefix: Option<String>,
+    /// How to verify the backends, if the annotations tell it.
+    tls: Option<IngressBackendTls>,
+}
+
+struct IngressBackendTls {
+    /// `None` for public authorities.
+    roots: Option<TrustedRoots>,
+    /// `None` for the name of the Service in the cluster.
+    server_name: Option<String>,
+}
+
+impl IngressBackendSettings {
+    /// How to verify a Service in the namespace of the Ingress.
+    pub(super) fn tls(&self, service: &str, ns: &str) -> Option<BackendTlsConfig> {
+        let IngressBackendTls { roots, server_name } = self.tls.as_ref()?;
+        let of_service = || format!("{service}.{ns}.svc");
+        Some(BackendTlsConfig {
+            roots: roots.clone(),
+            server_name: Some(server_name.clone().unwrap_or_else(of_service)),
+            ..Default::default()
+        })
+    }
+}
+
+/// `None` without annotations for it.
+fn parse_backend_tls(
+    ctx: &TranslatorCtx<'_>,
+    ns: &str,
+    annotations: &BTreeMap<String, String>,
+    scheme: Option<Scheme>,
+) -> Result<Option<IngressBackendTls>, String> {
+    const CA_SECRET: &str = "axle.io/backend-ca-secret";
+    const SERVER_NAME: &str = "axle.io/backend-server-name";
+    let value = |key: &str| annotations.get(key).map(|value| value.trim());
+    if value(CA_SECRET).or(value(SERVER_NAME)).is_none() {
+        return Ok(None);
+    }
+    if scheme.is_some_and(|scheme| !scheme.is_tls) {
+        let reason = "axle.io/backend-protocol is one without TLS";
+        return Err(format!("{CA_SECRET} or {SERVER_NAME} is set, but {reason}"));
+    }
+    let server_name = value(SERVER_NAME)
+        .map(|name| backend_server_name(name).map_err(|reason| format!("{SERVER_NAME} {reason}")));
+    let roots = value(CA_SECRET).map(|name| {
+        let secret = ctx.snapshot.secrets.get(&ResourceKey::new(ns, name));
+        let ca = match secret {
+            Some(secret) => secret.ca(),
+            None => Err("does not exist or is not of type kubernetes.io/tls"),
+        };
+        ca.map_err(|reason| format!("{CA_SECRET}: Secret {ns}/{name} {reason}"))
+    });
+    Ok(Some(IngressBackendTls {
+        roots: roots.transpose()?.cloned(),
+        server_name: server_name.transpose()?,
+    }))
 }
 
 /// An error keeps the Ingress from being served, for settings whose absence could expose something.
@@ -543,6 +600,7 @@ pub(super) struct IngressBackendSettings {
 fn parse_backend_settings(
     ctx: &TranslatorCtx<'_>,
     object: &str,
+    ns: &str,
     annotations: &BTreeMap<String, String>,
 ) -> Result<IngressBackendSettings, String> {
     let value = |key: &str| annotations.get(key).map(|value| value.trim());
@@ -588,6 +646,7 @@ fn parse_backend_settings(
         retries: retries.unwrap_or(0).min(MAX_INGRESS_RETRIES),
         strip_prefix: prefix("axle.io/strip-prefix"),
         add_prefix: prefix("axle.io/add-prefix"),
+        tls: parse_backend_tls(ctx, ns, annotations, scheme)?,
     })
 }
 

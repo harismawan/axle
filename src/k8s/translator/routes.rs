@@ -1,5 +1,7 @@
+use super::backend_tls::UsedService;
 use super::endpoints::{
-    resolve_service_endpoints, BackendResolveErr, ResolvedServiceEndpoints, ServiceEndpointQuery,
+    resolve_service_endpoints, tls_client_bytes, BackendResolveErr, ResolvedServiceEndpoints,
+    ServiceEndpointQuery,
 };
 use super::filters::{
     parse_grpc_route_filters, parse_header_matches, parse_http_route_filters,
@@ -54,6 +56,8 @@ pub(super) struct RouteRuleAccumulator {
     pub(super) exceeded: Option<&'static str>,
     /// Rules that cannot be used, by their number from 1, whose requests get a `500`.
     pub(super) failed_rules: BTreeMap<usize, &'static str>,
+    /// Services that the route refers to, if there are policies for any.
+    pub(super) services: BTreeSet<UsedService>,
 }
 
 const ROUTE_MATCHING: RouteMatching = RouteMatching {
@@ -75,6 +79,7 @@ impl RouteRuleAccumulator {
             charged: Cost::default(),
             exceeded: None,
             failed_rules: BTreeMap::new(),
+            services: BTreeSet::new(),
         }
     }
 
@@ -722,9 +727,9 @@ fn resolve_rule(
     };
     // Even if they are not used, for the status.
     for (filter, percentage) in &spec.parsed_filters.mirrors {
-        match resolve_mirror_filter(ctx, spec, filter, *percentage) {
+        match resolve_mirror_filter(ctx, rule_acc, spec, filter, *percentage) {
             Ok(mirror) => target.mirrors.push(mirror),
-            Err(BackendResolveErr::NoReadyEndpoints) => {}
+            Err(BackendResolveErr::NoReadyEndpoints | BackendResolveErr::InvalidTls) => {}
             Err(BackendResolveErr::OverLimit(limit)) => {
                 rule_acc.exceed(limit);
                 return None;
@@ -848,6 +853,7 @@ struct ServiceBackendRef<'a> {
 
 fn resolve_gateway_service_ref(
     ctx: &TranslatorCtx<'_>,
+    rule_acc: &mut RouteRuleAccumulator,
     route_kind: &str,
     route_ns: &str,
     bref: ServiceBackendRef<'_>,
@@ -874,6 +880,9 @@ fn resolve_gateway_service_ref(
     ) {
         return Err(BackendResolveErr::StatusReason("RefNotPermitted"));
     }
+    let policies = &ctx.backend_policies;
+    let used = policies.used_service(ctx, target_ns, bref.name, bref.port);
+    rule_acc.services.extend(used);
     resolve_service_endpoints(
         ctx,
         route_ns,
@@ -883,12 +892,14 @@ fn resolve_gateway_service_ref(
             port_num: bref.port.map(i32::from),
             port_name: None,
             protocol_override: None,
+            tls: None,
         },
     )
 }
 
 fn resolve_mirror_filter(
     ctx: &TranslatorCtx<'_>,
+    rule_acc: &mut RouteRuleAccumulator,
     spec: &RuleBackendSpec<'_>,
     mirror_filter: &HttpRequestMirrorFilter,
     percentage: f64,
@@ -896,6 +907,7 @@ fn resolve_mirror_filter(
     let bref = &mirror_filter.backend_ref;
     let resolved = resolve_gateway_service_ref(
         ctx,
+        rule_acc,
         spec.route_kind,
         spec.route_ns,
         ServiceBackendRef {
@@ -910,6 +922,7 @@ fn resolve_mirror_filter(
         backend: BackendConfig {
             hosts: resolved.hosts,
             http2_only: spec.force_grpc || resolved.http2_only,
+            tls: resolved.tls,
             ..spec.backend(1)
         },
         percentage,
@@ -955,13 +968,19 @@ fn resolve_route_backends(
             name: &bref.name,
             port: bref.port,
         };
-        let target = match resolve_gateway_service_ref(ctx, spec.route_kind, spec.route_ns, service)
-        {
+        let target = match resolve_gateway_service_ref(
+            ctx,
+            rule_acc,
+            spec.route_kind,
+            spec.route_ns,
+            service,
+        ) {
             Ok(service) => SplitTarget::Hosts {
                 hosts: service.hosts,
                 http2_only: spec.force_grpc || service.http2_only,
-                tls: None,
+                tls: service.tls.map(Box::new),
             },
+            Err(BackendResolveErr::InvalidTls) => SplitTarget::Status(500),
             Err(BackendResolveErr::NoReadyEndpoints) => SplitTarget::Status(503),
             Err(BackendResolveErr::OverLimit(limit)) => {
                 rule_acc.exceed(limit);
@@ -972,6 +991,17 @@ fn resolve_route_backends(
                 SplitTarget::Status(500)
             }
         };
+        if let SplitTarget::Hosts { tls: Some(_), .. } = &target {
+            // Whatever its protocol is otherwise, a GRPCRoute needs one more for HTTP/2.
+            let bytes = if spec.force_grpc {
+                tls_client_bytes(true)
+            } else {
+                0
+            };
+            if !rule_acc.charge(ctx, spec.route_ns, Ok(Cost::bytes(bytes))) {
+                return None;
+            }
+        }
         let weight = bref.weight.unwrap_or(1).min(MAX_WEIGHT);
         if weight == 0 {
             continue;

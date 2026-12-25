@@ -1,3 +1,4 @@
+mod backend_tls;
 mod certs;
 mod endpoints;
 mod filters;
@@ -22,12 +23,14 @@ use crate::config::{
 use crate::k8s::client::percent_encode_component;
 use crate::k8s::tls_secret::{normalize_sni_host, TlsCert};
 use crate::k8s::types::{
-    EndpointSlice, Gateway, GatewayClass, GatewayListener, GrpcRoute, GrpcRouteFilter,
-    HttpHeaderFilter, HttpHeaderMatch, HttpIngressPath, HttpPathModifier, HttpQueryParamMatch,
-    HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress, IngressBackend, IngressClass,
-    IntOrString, Namespace, ParentReference, ReferenceGrant, ResourceKey, Secret, Service,
+    BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GatewayListener, GrpcRoute,
+    GrpcRouteFilter, HttpHeaderFilter, HttpHeaderMatch, HttpIngressPath, HttpPathModifier,
+    HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress,
+    IngressBackend, IngressClass, IntOrString, Namespace, ParentReference, ReferenceGrant,
+    ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
+use crate::net::trusted_roots::TrustedRoots;
 use certs::CertTable;
 use hosts::{HostOwners, IngressHosts, Protocols};
 use http::header::{HeaderName, HeaderValue};
@@ -53,8 +56,12 @@ pub struct KubeSnapshot {
     pub grpc_routes: BTreeMap<ResourceKey, Arc<GrpcRoute>>,
     pub reference_grants: BTreeMap<ResourceKey, Arc<ReferenceGrant>>,
     pub namespaces: BTreeMap<ResourceKey, Arc<Namespace>>,
+    pub config_maps: BTreeMap<ResourceKey, Arc<ConfigMap>>,
+    pub backend_tls_policies: BTreeMap<ResourceKey, Arc<BackendTlsPolicy>>,
     /// Resources that the cluster does not have, or that may not be read.
     pub unreadable: BTreeSet<&'static str>,
+    /// Namespaces with objects that did not fit, for resources that protect something.
+    pub incomplete: HashMap<&'static str, BTreeSet<String>>,
 }
 
 /// Status merge-patch queued for the leader replica to push back to the Kubernetes API server.
@@ -128,6 +135,9 @@ pub(super) struct TranslatorCtx<'a> {
     refused_hosts: RefCell<HashMap<String, usize>>,
     /// What listeners select by labels, by the address of the listener.
     selected: RefCell<HashMap<*const GatewayListener, Rc<gateway::SelectedNamespaces>>>,
+    /// Lists of several CA bundles, by the digests of these.
+    merged_roots: RefCell<HashMap<Vec<[u8; 32]>, TrustedRoots>>,
+    backend_policies: backend_tls::BackendTlsPolicies<'a>,
     issues: RefCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
@@ -357,6 +367,8 @@ fn backend_bytes(backend: &BackendConfig) -> usize {
         add_prefix,
         replace_prefix,
         host_header,
+        // Its CA is counted with the object that has it.
+        tls,
         hosts: _,
         // Without memory of their own.
         lb_strategy: _,
@@ -389,14 +401,16 @@ fn backend_bytes(backend: &BackendConfig) -> usize {
         retry_on_status: _,
         retry_budget: _,
         circuit_breaker: _,
-        tls: _,
         health_check: _,
         outlier_detection: _,
     } = backend;
     let replaced = replace_prefix
         .iter()
         .map(|(from, to)| pair_bytes((from, to)));
-    optional_bytes([url_pattern, strip_prefix, add_prefix, host_header]) + replaced.sum::<usize>()
+    let server_name = tls.iter().map(|tls| &tls.server_name);
+    optional_bytes([url_pattern, strip_prefix, add_prefix, host_header])
+        + optional_bytes(server_name)
+        + replaced.sum::<usize>()
 }
 
 /// What settings take that several endpoints share.
@@ -464,7 +478,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         }
     }
 
-    let ctx = TranslatorCtx {
+    let mut ctx = TranslatorCtx {
         snapshot,
         ctrl,
         slices_by_svc,
@@ -473,8 +487,13 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         used: RefCell::default(),
         refused_hosts: RefCell::default(),
         selected: RefCell::default(),
+        merged_roots: RefCell::default(),
+        backend_policies: Default::default(),
         issues: RefCell::default(),
     };
+    let mut backend_policies = backend_tls::BackendTlsPolicies::default();
+    backend_policies.load(&ctx);
+    ctx.backend_policies = backend_policies;
     let mut acc = TranslatorAcc::default();
 
     let select_ingresses = |ctx: &TranslatorCtx<'_>| match ctrl.mode {
@@ -487,6 +506,8 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         }
         KubeMode::Ingress => select_ingresses(&ctx),
     };
+    ctx.backend_policies
+        .emit_status(&ctx, &mut acc.status_patches);
     ingress::translate_ingresses(&ctx, &mut acc, ingresses);
     let host_scopes = acc.owners.scopes(&acc.ingress_hosts);
     let hosts = acc.ingress_hosts.https_hosts();

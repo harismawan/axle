@@ -1,5 +1,6 @@
 use super::ingress::IngressBackendSettings;
 use super::*;
+use crate::config::BackendTlsConfig;
 
 pub(super) fn tls_secret<'a>(
     snapshot: &'a KubeSnapshot,
@@ -13,8 +14,15 @@ pub(super) fn tls_secret<'a>(
         .tls()
 }
 
-/// Namespace, Service and what selects one of its ports and the protocol.
-pub(super) type ServiceKey = (String, String, Option<i32>, Option<String>, Option<Scheme>);
+/// What [`ServiceEndpointQuery`] asks for.
+pub(super) type ServiceKey = (
+    String,
+    String,
+    Option<i32>,
+    Option<String>,
+    Option<Scheme>,
+    Option<BackendTlsConfig>,
+);
 pub(super) type ServiceResult = Result<ResolvedServiceEndpoints, BackendResolveErr>;
 
 #[derive(Clone)]
@@ -23,22 +31,37 @@ pub(super) struct ResolvedServiceEndpoints {
     /// What the list takes.
     pub(super) bytes: usize,
     pub(super) http2_only: bool,
+    pub(super) tls: Option<BackendTlsConfig>,
 }
 
 impl ResolvedServiceEndpoints {
-    fn new(urls: Vec<String>, http2_only: bool) -> Self {
+    fn new(urls: Vec<String>, http2_only: bool, tls: Option<&BackendTlsConfig>) -> Self {
         let hosts: HostList = urls.into_iter().map(HostEntry::Url).collect();
         Self {
-            bytes: address_bytes(&hosts),
+            bytes: address_bytes(&hosts) + tls.map_or(0, |_| tls_client_bytes(http2_only)),
             hosts,
             http2_only,
+            tls: tls.cloned(),
         }
+    }
+}
+
+/// What the clients for a backend take that is verified by settings of its own. For HTTP/2, there is one
+/// for each worker thread.
+pub(super) fn tls_client_bytes(http2_only: bool) -> usize {
+    const CLIENTS: usize = 16 * 1024;
+    const PER_WORKER: usize = 2 * 1024;
+    match http2_only {
+        true => CLIENTS + PER_WORKER * crate::proxy::l7::client::default_h2_shard_count(),
+        false => CLIENTS,
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum BackendResolveErr {
     NoReadyEndpoints,
+    /// A policy says how to verify it, but cannot be used.
+    InvalidTls,
     /// The namespace of the route has no room for another list of addresses, by this limit.
     OverLimit(&'static str),
     StatusReason(&'static str),
@@ -118,6 +141,8 @@ pub(super) struct ServiceEndpointQuery<'a> {
     pub(super) port_num: Option<i32>,
     pub(super) port_name: Option<&'a str>,
     pub(super) protocol_override: Option<Scheme>,
+    /// Instead of what a BackendTLSPolicy says.
+    pub(super) tls: Option<&'a BackendTlsConfig>,
 }
 
 /// How to connect to a backend.
@@ -168,17 +193,25 @@ pub(super) fn resolve_service_endpoints(
         q.port_num,
         q.port_name.map(str::to_string),
         q.protocol_override,
+        q.tls.cloned(),
     );
     if let Some(known) = ctx.services.borrow().get(&key) {
         return known.clone();
     }
     // Before the list is built, as a Service can have many addresses for each of a thousand ports.
-    let expected = expected_address_bytes(ctx, q);
+    let may_have_clients = q.tls.is_some() || ctx.backend_policies.concern(q.ns, q.svc_name);
+    let clients = if may_have_clients {
+        tls_client_bytes(true)
+    } else {
+        0
+    };
+    let expected = expected_address_bytes(ctx, q) + clients;
     ctx.charge(route_ns, Cost::bytes(expected))
         .map_err(BackendResolveErr::OverLimit)?;
     let resolved = lookup_service_endpoints(ctx, q);
     let bytes = resolved.as_ref().map_or(0, |service| service.bytes);
     ctx.refund(route_ns, Cost::bytes(expected.saturating_sub(bytes)));
+
     ctx.services.borrow_mut().insert(key, resolved.clone());
     resolved
 }
@@ -220,6 +253,7 @@ fn lookup_service_endpoints(
         port_num,
         port_name,
         protocol_override,
+        tls,
     } = *q;
     let svc = snapshot
         .services
@@ -256,6 +290,29 @@ fn lookup_service_endpoints(
     };
 
     let scheme = protocol_override.unwrap_or_else(|| scheme_of(svc_port));
+    let object = || format!("Service {ns}/{svc_name}");
+    let port_name = svc_port.name.as_deref().unwrap_or("");
+    let tls = match tls {
+        Some(tls) => Some(tls),
+        None => match ctx.backend_policies.find(ns, svc_name, port_name) {
+            Ok(tls) => tls,
+            Err(reason) => {
+                let reason = format!("port {} is not used, as {reason}", svc_port.port);
+                ctx.issue(&object(), reason);
+                return Err(BackendResolveErr::InvalidTls);
+            }
+        },
+    };
+    let is_tls = scheme.is_tls || tls.is_some();
+    let scheme = Scheme { is_tls, ..scheme };
+    if is_tls && tls.is_none() {
+        let reason = format!(
+            "the certificate for port {} has to be from a public CA and valid for the addresses, as \
+             there is neither a BackendTLSPolicy for it nor annotations of an Ingress",
+            svc_port.port
+        );
+        ctx.issue(&object(), reason);
+    }
     let (scheme, http2_only) = (scheme.name(), scheme.http2_only);
 
     let svc_port_name = svc_port.name.as_deref().unwrap_or("");
@@ -328,7 +385,7 @@ fn lookup_service_endpoints(
     urls.dedup();
 
     if !urls.is_empty() {
-        return Ok(ResolvedServiceEndpoints::new(urls, http2_only));
+        return Ok(ResolvedServiceEndpoints::new(urls, http2_only, tls));
     }
 
     // If EndpointSlices exist for this Service and have 0 ready pods, return 503 (never route to dead VIP)
@@ -352,7 +409,7 @@ fn lookup_service_endpoints(
                     IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{}", svc_port.port),
                 };
                 urls.push(url);
-                return Ok(ResolvedServiceEndpoints::new(urls, http2_only));
+                return Ok(ResolvedServiceEndpoints::new(urls, http2_only, tls));
             }
         }
     }
@@ -373,6 +430,7 @@ pub(super) fn resolve_ingress_backend(
     let port_num = svc_ref.port.as_ref().and_then(|p| p.number);
     let port_name = svc_ref.port.as_ref().and_then(|p| p.name.as_deref());
 
+    let tls = settings.tls(&svc_ref.name, ns);
     let resolved = resolve_service_endpoints(
         ctx,
         ns,
@@ -382,6 +440,7 @@ pub(super) fn resolve_ingress_backend(
             port_num,
             port_name,
             protocol_override: settings.scheme,
+            tls: tls.as_ref(),
         },
     )?;
 
@@ -391,6 +450,7 @@ pub(super) fn resolve_ingress_backend(
         add_prefix: settings.add_prefix.clone(),
         retries: settings.retries,
         http2_only: resolved.http2_only,
+        tls: resolved.tls,
         preserve_host: settings.preserve_host,
         max_kept_hosts: Some(MAX_KEPT_HOSTS),
         ..Default::default()

@@ -2777,3 +2777,243 @@ async fn without_permission_for_namespaces_only_selecting_listeners_are_affected
     assert_eq!(programmed.unwrap().0, "False");
     assert!(served_hosts(&handles).is_empty());
 }
+
+/// A CA, and certificates that it issued.
+struct Ca {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pem: String,
+}
+
+impl Ca {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+        let issuer = rcgen::Issuer::new(params, key);
+        Self { issuer, pem }
+    }
+
+    fn issue(
+        &self,
+        name: &str,
+    ) -> (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        let params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        (vec![cert.der().clone()], key.into())
+    }
+
+    /// The data of a Secret or ConfigMap with it.
+    fn config_map(&self, ns: &str, name: &str) -> Value {
+        json!({ "metadata": { "name": name, "namespace": ns }, "data": { "ca.crt": self.pem } })
+    }
+}
+
+/// An HTTPS server that answers with the server name that the client asked for.
+async fn spawn_tls_pod(ca: &Ca, name: &str) -> SocketAddr {
+    let (chain, key) = ca.issue(name);
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let name = stream.get_ref().1.server_name().unwrap_or("").to_string();
+                let service = service_fn(move |_| {
+                    let body = Full::new(Bytes::from(name.clone()));
+                    async move { Ok::<_, Infallible>(Response::new(body)) }
+                });
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+    address
+}
+
+fn service_with_pod(ns: &str, name: &str, pod: SocketAddr) -> [(&'static str, Value); 2] {
+    let service = json!({
+        "metadata": { "name": name, "namespace": ns },
+        "spec": { "clusterIP": "10.96.0.10", "ports": [{ "port": 80 }] }
+    });
+    let slice = json!({
+        "metadata": { "name": name, "namespace": ns,
+            "labels": { "kubernetes.io/service-name": name } },
+        "addressType": "IPv4",
+        "endpoints": [{ "addresses": [pod.ip().to_string()], "conditions": { "ready": true } }],
+        "ports": [{ "port": pod.port() }]
+    });
+    [
+        ("/api/v1/services", service),
+        ("/apis/discovery.k8s.io/v1/endpointslices", slice),
+    ]
+}
+
+/// Status and body of a plain-HTTP request.
+async fn get(address: SocketAddr, host: &str, path: &str) -> (u16, String) {
+    let stream = TcpStream::connect(address).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(connection);
+    let request = Request::get(path).header("host", host);
+    let request = request.body(Full::new(Bytes::new())).unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn a_backend_is_verified_by_the_ca_and_name_of_its_policy() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (ca, other) = (Ca::new(), Ca::new());
+    let pod = spawn_tls_pod(&ca, "app.internal").await;
+    let services = ["good", "name", "plain"].map(|name| service_with_pod("infra", name, pod));
+    let list = |at: usize| services.iter().map(|s| s[at].1.clone()).collect::<Vec<_>>();
+    let policy = |service: &str, hostname: &str| {
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "metadata": { "name": service, "namespace": "infra" },
+            "spec": {
+                "targetRefs": [{ "group": "", "kind": "Service", "name": service }],
+                "validation": {
+                    "hostname": hostname,
+                    "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca" }]
+                }
+            }
+        })
+    };
+    let rule = |service: &str| {
+        let path = json!({ "type": "PathPrefix", "value": format!("/{service}") });
+        json!({
+            "matches": [{ "path": path }],
+            "backendRefs": [{ "name": service, "port": 80 }]
+        })
+    };
+    let route = json!({
+        "metadata": { "name": "r", "namespace": "infra" },
+        "spec": {
+            "parentRefs": [{ "name": "gw" }],
+            "rules": [rule("good"), rule("name"), rule("plain")]
+        }
+    });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "infra" },
+        "spec": { "gatewayClassName": "axle", "listeners": [
+            { "name": "web", "port": 80, "protocol": "HTTP" }
+        ] }
+    });
+    let policies = vec![policy("good", "app.internal"), policy("name", "x.internal")];
+    let objects = [
+        ("/api/v1/services", list(0)),
+        ("/apis/discovery.k8s.io/v1/endpointslices", list(1)),
+        ("/api/v1/configmaps", vec![ca.config_map("infra", "ca")]),
+        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
+        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
+        (
+            "/apis/gateway.networking.k8s.io/v1/backendtlspolicies",
+            policies,
+        ),
+    ];
+    let api = MockKubeApi::new();
+    let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
+
+    let good = get(address, "a.org", "/good").await;
+    assert_eq!(
+        good,
+        (200, "app.internal".to_string()),
+        "the name is sent as SNI"
+    );
+    assert_eq!(get(address, "a.org", "/name").await.0, 502);
+    // The pod only speaks TLS.
+    assert_ne!(get(address, "a.org", "/plain").await.0, 200);
+    let condition = |policy: &str, kind: &str| {
+        let object = format!("backendtlspolicies/{policy}");
+        last_condition(&api, &object, "/status/ancestors/0/conditions", kind)
+    };
+    eventually("a status", || condition("good", "Accepted").is_some()).await;
+    assert_eq!(condition("good", "Accepted").unwrap().0, "True");
+
+    // Another CA is used at once, and one that is gone makes all requests fail.
+    let change = |kind: &str, object: Value| {
+        let event = json!({ "type": kind, "object": object });
+        api.emit_watch("/api/v1/configmaps", event);
+    };
+    let changed = |status: u16| async move {
+        for _ in 0..500 {
+            if get(address, "a.org", "/good").await.0 == status {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no {status}");
+    };
+    change("MODIFIED", other.config_map("infra", "ca"));
+    changed(502).await;
+    change("MODIFIED", ca.config_map("infra", "ca"));
+    changed(200).await;
+    change("DELETED", ca.config_map("infra", "ca"));
+    changed(500).await;
+    eventually("the status tells it", || {
+        let accepted = condition("good", "Accepted");
+        accepted.is_some_and(|(_, reason, _)| reason == "NoValidCACertificate")
+    })
+    .await;
+    let resolved = condition("good", "ResolvedRefs").unwrap();
+    assert_eq!(resolved.1, "InvalidCACertificateRef");
+}
+
+#[tokio::test]
+async fn an_ingress_verifies_its_backend_by_the_ca_of_a_secret() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (ca, other) = (Ca::new(), Ca::new());
+    let pod = spawn_tls_pod(&ca, "app.good.svc").await;
+    let secret = |name: &str, ca: &Ca| {
+        json!({
+            "metadata": { "name": name, "namespace": "good" },
+            "type": "kubernetes.io/tls",
+            "data": { "ca.crt": B64.encode(&ca.pem) }
+        })
+    };
+    let with_ca = |name: &str| {
+        let mut ingress = ingress("good", name, &format!("{name}.org"));
+        ingress["metadata"]["annotations"] = json!({ "axle.io/backend-ca-secret": name });
+        ingress
+    };
+    let api = MockKubeApi::new();
+    let cfg = KubeControllerConfig {
+        allow_loopback_endpoints: true,
+        ..Default::default()
+    };
+    let secrets = vec![secret("right", &ca), secret("wrong", &other)];
+    let ingresses = vec![with_ca("right"), with_ca("wrong")];
+    let (handles, _stop) = start_ingress_controller(&api, secrets, ingresses, cfg).await;
+    let [_, (path, slice)] = service_with_pod("good", "app", pod);
+    let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
+    let mut answer = (0, String::new());
+    for _ in 0..500 {
+        api.emit_watch(path, json!({ "type": "ADDED", "object": slice }));
+        answer = get(address, "right.org", "/").await;
+        if answer.0 == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(answer, (200, "app.good.svc".to_string()));
+    assert_eq!(get(address, "wrong.org", "/").await.0, 502);
+}

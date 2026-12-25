@@ -3,6 +3,7 @@
 
 use super::tls_secret::TlsCert;
 use super::types::*;
+use crate::net::trusted_roots::TrustedRoots;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
@@ -102,6 +103,15 @@ impl Retained for OnceLock<Result<Arc<TlsCert>, &'static str>> {
     }
 }
 
+impl Retained for OnceLock<Result<TrustedRoots, &'static str>> {
+    fn heap_bytes(&self) -> usize {
+        match self.get() {
+            Some(Ok(ca)) => ca.heap_bytes(),
+            _ => 0,
+        }
+    }
+}
+
 /// Implements [`Retained`] for objects. A new field does not compile until it is listed here, and then
 /// the test of memory limits fails until it has a case for it.
 macro_rules! object_fields {
@@ -125,7 +135,8 @@ object_fields! {
     Service { metadata, spec }
     ServiceSpec { cluster_ip, ports, service_type }
     ServicePort { name, port, target_port, protocol, app_protocol }
-    Secret { metadata, secret_type, data, tls }
+    Secret { metadata, secret_type, data, tls, ca }
+    ConfigMap { metadata, data, ca }
     EndpointSlice { metadata, address_type, endpoints, ports }
     EndpointSliceEndpoint { addresses, conditions }
     EndpointConditions { ready, serving, terminating }
@@ -180,6 +191,11 @@ object_fields! {
     GrpcRouteMatch { method, headers }
     GrpcMethodMatch { match_type, service, method }
     GrpcRouteFilter { filter_type, request_header_modifier, response_header_modifier, request_mirror }
+    BackendTlsPolicy { api_version, metadata, spec, status }
+    BackendTlsPolicySpec { target_refs, validation, options }
+    PolicyTargetReference { group, kind, name, section_name }
+    BackendTlsValidation { ca_certificate_refs, well_known_ca_certificates, hostname, subject_alt_names }
+    PolicyStatus { ancestors }
     ReferenceGrant { metadata, spec }
     ReferenceGrantSpec { from, to }
     ReferenceGrantFrom { group, kind, namespace }

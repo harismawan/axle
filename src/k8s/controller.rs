@@ -8,8 +8,8 @@ use crate::k8s::translator::{
     translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch, TRANSITION_TIME_PLACEHOLDER,
 };
 use crate::k8s::types::{
-    EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute, Ingress, IngressClass, KubeObject,
-    Namespace, ReferenceGrant, ResourceKey, Secret, Service,
+    BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute,
+    Ingress, IngressClass, KubeObject, Namespace, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use crate::proxy::l7::GatewayState;
@@ -228,7 +228,7 @@ pub fn spawn_kube_reconciler(
         // Wait for initial LIST (or confirmed 404 for optional CRDs) across all Gateway API
         // resources including GRPCRoute and ReferenceGrant so cross-namespace refs are never
         // temporarily denied before ReferenceGrant finishes syncing.
-        required_syncs.fetch_add(6, Ordering::AcqRel);
+        required_syncs.fetch_add(8, Ordering::AcqRel);
         spawn_typed_watcher::<GatewayClass, _>(
             &watcher_ctx,
             "gatewayclasses",
@@ -278,6 +278,25 @@ pub fn spawn_kube_reconciler(
             vec![namespaces],
             Availability::MayBeForbidden,
             |s| &mut s.namespaces,
+        );
+        // Certificate authorities, for clients of Gateways and for backends.
+        spawn_typed_watcher::<ConfigMap, _>(
+            &watcher_ctx,
+            "configmaps",
+            vec![format!("/api/v1{ns_prefix}/configmaps")],
+            Availability::MayBeForbidden,
+            |s| &mut s.config_maps,
+        );
+        // Without permission it cannot be told which backends need TLS, so this is not optional then.
+        spawn_typed_watcher::<BackendTlsPolicy, _>(
+            &watcher_ctx,
+            "backendtlspolicies",
+            vec![
+                format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/backendtlspolicies"),
+                format!("/apis/gateway.networking.k8s.io/v1alpha3{ns_prefix}/backendtlspolicies"),
+            ],
+            Availability::MayNotExist,
+            |s| &mut s.backend_tls_policies,
         );
         // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(
@@ -723,7 +742,8 @@ fn stamp_transition_times_inner(
                         if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
                             return Some(format!("name={name}"));
                         }
-                        if let Some(pref) = obj.get("parentRef").and_then(|v| v.as_object()) {
+                        let parent = obj.get("parentRef").or_else(|| obj.get("ancestorRef"));
+                        if let Some(pref) = parent.and_then(|v| v.as_object()) {
                             let ns = pref.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
                             let name = pref.get("name").and_then(|v| v.as_str()).unwrap_or("");
                             let sec = pref
@@ -980,6 +1000,9 @@ where
             return;
         };
         for mut decoded in items {
+            if !decoded.item.is_needed() {
+                continue;
+            }
             ignore_own_status(&mut decoded, &self.controller_name);
             let key = ResourceKey::from_meta(decoded.item.meta());
             let item = match admission.admit_listed(&key, decoded.footprint) {
@@ -1003,13 +1026,19 @@ where
             }
         }
         self.admission = admission;
-        let previous = std::mem::replace((self.select)(&mut self.snapshot.write()), objects);
-        tokio::task::spawn_blocking(move || drop(previous));
         let refused: BTreeSet<String> = self
             .admission
             .refused_namespaces()
             .map(str::to_string)
             .collect();
+        let previous = {
+            let mut snapshot = self.snapshot.write();
+            if T::PROTECTS {
+                snapshot.incomplete.insert(self.kind, refused.clone());
+            }
+            std::mem::replace((self.select)(&mut snapshot), objects)
+        };
+        tokio::task::spawn_blocking(move || drop(previous));
         self.warned_namespaces
             .retain(|namespace| refused.contains(namespace));
         for namespace in &refused {
@@ -1022,6 +1051,12 @@ where
     }
 
     fn event(&mut self, action: WatchAction<T>) {
+        let action = match action {
+            WatchAction::Apply(decoded) if !decoded.item.is_needed() => {
+                WatchAction::Remove(ResourceKey::from_meta(decoded.item.meta()))
+            }
+            action => action,
+        };
         let (key, item) = match action {
             WatchAction::Apply(mut decoded) => {
                 let has_own_status = ignore_own_status(&mut decoded, &self.controller_name);
@@ -1053,8 +1088,17 @@ where
         }
         let now = is_used(item.as_ref());
         let namespace = key.namespace.clone();
+        let mut was_incomplete = None;
+        let is_incomplete = T::PROTECTS && self.admission.has_refused_in(&namespace);
         let before = {
             let mut snapshot = self.snapshot.write();
+            if T::PROTECTS {
+                let incomplete = snapshot.incomplete.entry(self.kind).or_default();
+                was_incomplete = Some(match is_incomplete {
+                    true => !incomplete.insert(namespace.clone()),
+                    false => incomplete.remove(&namespace),
+                });
+            }
             let objects = (self.select)(&mut snapshot);
             match item {
                 Some(item) => objects.insert(key, item),
@@ -1062,7 +1106,8 @@ where
             }
         };
         self.warn_refused(&namespace);
-        if now == Some(true) || now != is_used(before.as_ref()) {
+        let changed_others = was_incomplete.is_some_and(|was| was != is_incomplete);
+        if now == Some(true) || now != is_used(before.as_ref()) || changed_others {
             self.changes.add(&namespace);
         }
     }
@@ -1169,8 +1214,8 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         hasher.update(&bytes);
     }
     // Explicitly hash `#[serde(skip)]` fields populated by `k8s/translator.rs` so Gateway API
-    // `RequestHeaderModifier.add`, `ResponseHeaderModifier.add`, and `URLRewrite.ReplacePrefixMatch`
-    // changes always trigger live hot-reload.
+    // `RequestHeaderModifier.add`, `ResponseHeaderModifier.add`, `URLRewrite.ReplacePrefixMatch`, and
+    // the CA certificates of backends always trigger live hot-reload.
     let update_str = |h: &mut Sha256, s: &str| {
         h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());
@@ -1179,18 +1224,27 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(bytes);
     };
-    let update_replace_prefix = |h: &mut Sha256, rp: &Option<(String, String)>| match rp {
-        Some((from, to)) => {
-            h.update([1u8]);
-            update_str(h, from);
-            update_str(h, to);
+    let update_skipped = |h: &mut Sha256, backend: &crate::config::BackendConfig| {
+        match &backend.replace_prefix {
+            Some((from, to)) => {
+                h.update([1u8]);
+                update_str(h, from);
+                update_str(h, to);
+            }
+            None => h.update([0u8]),
         }
-        None => h.update([0u8]),
+        match backend.tls.as_ref().and_then(|tls| tls.roots.as_ref()) {
+            Some(roots) => {
+                h.update([1u8]);
+                h.update(roots.digest());
+            }
+            None => h.update([0u8]),
+        }
     };
     let update_backends = |h: &mut Sha256, backends: &[crate::config::BackendConfig]| {
         h.update((backends.len() as u64).to_be_bytes());
         for b in backends {
-            update_replace_prefix(h, &b.replace_prefix);
+            update_skipped(h, b);
         }
     };
     hasher.update((endpoints().count() as u64).to_be_bytes());
@@ -1215,7 +1269,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         match &ep.mirror {
             Some(m) => {
                 hasher.update([1u8]);
-                update_replace_prefix(&mut hasher, &m.backend.replace_prefix);
+                update_skipped(&mut hasher, &m.backend);
             }
             None => hasher.update([0u8]),
         }
@@ -1224,7 +1278,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         update_json(&mut hasher, &em_bytes);
         hasher.update((ep.extra_mirrors.len() as u64).to_be_bytes());
         for m in &ep.extra_mirrors {
-            update_replace_prefix(&mut hasher, &m.backend.replace_prefix);
+            update_skipped(&mut hasher, &m.backend);
         }
     }
     if let Some(def) = &cfg.default_backend {
@@ -1365,6 +1419,44 @@ endpoints:
             config_fingerprint(&with_replace).expect("replace_prefix fp"),
             base_fp,
             "backend replace_prefix must affect config_fingerprint"
+        );
+
+        let roots = |name: &str| {
+            crate::tls::ensure_crypto_provider();
+            let ca = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+            crate::net::trusted_roots::TrustedRoots::from_pem(ca.cert.pem().as_bytes()).unwrap()
+        };
+        let with_ca = |name: &str| {
+            let mut config = base.clone();
+            config.endpoints[0].backends[0].tls = Some(crate::config::BackendTlsConfig {
+                roots: Some(roots(name)),
+                ..Default::default()
+            });
+            config
+        };
+        let [first, second] = ["a", "b"].map(|name| config_fingerprint(&with_ca(name)).unwrap());
+        assert_ne!(
+            first, second,
+            "the CA of a backend must affect config_fingerprint"
+        );
+        let split = |name: &str| {
+            let mut config = with_ca(name);
+            let backend = config.endpoints[0].backends.remove(0);
+            let target = crate::config::SplitTarget::Hosts {
+                hosts: backend.hosts.clone(),
+                http2_only: false,
+                tls: backend.tls.clone().map(Box::new),
+            };
+            config.endpoints[0].split = Some(Arc::new(crate::config::SplitConfig {
+                base: Default::default(),
+                parts: vec![(1, target), (1, crate::config::SplitTarget::Status(500))],
+            }));
+            config
+        };
+        let [first, second] = ["a", "b"].map(|name| config_fingerprint(&split(name)).unwrap());
+        assert_ne!(
+            first, second,
+            "the CA in a split must affect config_fingerprint"
         );
 
         let mut with_mirror_rp = base.clone();

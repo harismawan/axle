@@ -1333,3 +1333,422 @@ fn routes_match_no_other_methods_than_they_name() {
     let allowed = router.allowed_methods_for_path(Some("r.org"), "/get");
     assert!(allowed.is_empty(), "{allowed:?}");
 }
+
+/// A certificate in PEM.
+fn ca_pem(name: &str) -> String {
+    crate::tls::ensure_crypto_provider();
+    let ca = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+    ca.cert.pem()
+}
+
+impl Cluster {
+    /// An object of any kind in the namespace `infra`.
+    fn with<T: KubeObject>(
+        mut self,
+        select: impl Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>>,
+        name: &str,
+        mut value: Value,
+    ) -> Self {
+        value["metadata"]["name"] = json!(name);
+        value["metadata"]["namespace"] = json!("infra");
+        let (key, object) = object(value);
+        select(&mut self.snap).insert(key, object);
+        self
+    }
+
+    fn config_map(self, name: &str, ca: &str) -> Self {
+        let value = json!({ "data": { "ca.crt": ca } });
+        self.with(|s| &mut s.config_maps, name, value)
+    }
+
+    /// A policy for `targetRefs` with a port each, or none, created at this second.
+    fn policy(self, name: &str, age: u32, targets: &[(&str, &str)], validation: Value) -> Self {
+        let target = |(service, port): &(&str, &str)| {
+            let mut target = json!({ "group": "", "kind": "Service", "name": service });
+            if !port.is_empty() {
+                target["sectionName"] = json!(port);
+            }
+            target
+        };
+        let targets: Vec<Value> = targets.iter().map(target).collect();
+        let value = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "metadata": { "creationTimestamp": super::isolation_tests::time(age), "generation": 3 },
+            "spec": { "targetRefs": targets, "validation": validation }
+        });
+        self.with(|s| &mut s.backend_tls_policies, name, value)
+    }
+}
+
+/// Validation by the ConfigMap `ca`, for this hostname.
+fn by_ca(hostname: &str) -> Value {
+    let reference = json!({ "group": "", "kind": "ConfigMap", "name": "ca" });
+    json!({ "hostname": hostname, "caCertificateRefs": [reference] })
+}
+
+impl Outcome<'_> {
+    /// The scheme, and the server name of the only backend for a path of `r.org`, or its status.
+    fn backend_tls(&self, path: &str) -> String {
+        let configs = &self.out.config.endpoints;
+        let endpoint = configs.iter().find(|ep| ep.path == path).unwrap();
+        if let Some(status) = endpoint.static_status {
+            return status.to_string();
+        }
+        let backend = &endpoint.backends[0];
+        let scheme = backend.hosts[0].url().split_once(':').unwrap().0;
+        match &backend.tls {
+            Some(tls) => {
+                assert!(!tls.insecure_skip_verify);
+                let ca = if tls.roots.is_some() { "own" } else { "public" };
+                format!(
+                    "{scheme} {} by {ca} CA",
+                    tls.server_name.as_deref().unwrap()
+                )
+            }
+            None => scheme.to_string(),
+        }
+    }
+
+    /// Status and reason of `Accepted` and `ResolvedRefs` in the only entry of a policy for `infra/gw`.
+    fn policy(&self, name: &str) -> [(String, String); 2] {
+        let status = self.status(&format!("infra/backendtlspolicies/{name}"));
+        let ancestors = status["ancestors"].as_array().unwrap();
+        assert_eq!(ancestors.len(), 1, "{ancestors:?}");
+        assert_eq!(ancestors[0]["ancestorRef"]["name"], "gw");
+        assert_eq!(ancestors[0]["ancestorRef"]["namespace"], "infra");
+        assert_eq!(ancestors[0]["controllerName"], "axle.io/gateway-controller");
+        let conditions = &ancestors[0]["conditions"];
+        assert_eq!(conditions[0]["observedGeneration"], 3);
+        ["Accepted", "ResolvedRefs"]
+            .map(|kind| super::isolation_tests::find_condition(conditions, kind))
+    }
+}
+
+fn condition_of(status: &str, reason: &str) -> (String, String) {
+    (status.into(), reason.into())
+}
+
+/// A rule for each Service, at a path with its name.
+fn rule_for_each(services: &[&str]) -> Value {
+    let rule = |name: &&str| {
+        let path = json!({ "type": "PathPrefix", "value": format!("/{name}") });
+        json!({ "matches": [{ "path": path }], "backendRefs": [to(name, 1)] })
+    };
+    services.iter().map(rule).collect()
+}
+
+#[test]
+fn a_policy_decides_how_its_service_is_verified() {
+    let cluster = Cluster::new()
+        .pods("a", 1, json!({ "name": "web" }))
+        .pods(
+            "b",
+            1,
+            json!({ "name": "web", "appProtocol": "kubernetes.io/h2c" }),
+        )
+        .pods("c", 1, json!({ "appProtocol": "https" }))
+        .pods("d", 1, json!({}))
+        .config_map("ca", &ca_pem("ca"))
+        .policy("a", 1, &[("a", "web"), ("b", "")], by_ca("a.internal"))
+        .policy(
+            "c",
+            1,
+            &[("c", "")],
+            json!({ "hostname": "c.org", "wellKnownCACertificates": "System" }),
+        )
+        .policy("unused", 1, &[("other", "")], by_ca("x.org"))
+        .rules(rule_for_each(&["a", "b", "c", "d"]));
+    let out = cluster.translate();
+    assert_eq!(out.backend_tls("/a"), "https a.internal by own CA");
+    assert_eq!(out.backend_tls("/b"), "https a.internal by own CA");
+    let configs = &out.out.config.endpoints;
+    let b = configs.iter().find(|ep| ep.path == "/b").unwrap();
+    assert!(
+        b.backends[0].http2_only,
+        "the protocol is still that of the Service"
+    );
+    assert_eq!(out.backend_tls("/c"), "https c.org by public CA");
+    assert_eq!(out.backend_tls("/d"), "http");
+    for name in ["a", "c"] {
+        let expected = ["Accepted", "ResolvedRefs"].map(|reason| condition_of("True", reason));
+        assert_eq!(out.policy(name), expected);
+    }
+    // It has no Gateway to report a status for.
+    let mut patches = out.out.status_patches.iter();
+    assert!(!patches.any(|patch| patch.status_path.contains("/unused/")));
+    assert!(out.has_issue(
+        "BackendTLSPolicy infra/unused",
+        "Service other does not exist"
+    ));
+}
+
+#[test]
+fn https_without_a_policy_is_reported_and_stays_verified() {
+    let cluster = Cluster::new()
+        .pods("a", 1, json!({ "appProtocol": "https" }))
+        .rules(rule_for_each(&["a"]));
+    let out = cluster.translate();
+    // The client for all other backends, which verifies the address with public CAs.
+    assert_eq!(out.backend_tls("/a"), "https");
+    assert!(out.has_issue("Service infra/a", "neither a BackendTLSPolicy"));
+}
+
+#[test]
+fn of_policies_for_the_same_target_the_oldest_counts() {
+    let both = |first: u32, second: u32| {
+        Cluster::new()
+            .pods("a", 1, json!({ "name": "web" }))
+            .pods("b", 1, json!({ "name": "web" }))
+            .config_map("ca", &ca_pem("ca"))
+            .policy("p1", first, &[("a", "")], by_ca("one.org"))
+            .policy("p2", second, &[("a", "")], by_ca("two.org"))
+            .policy("wide", 1, &[("b", "")], by_ca("wide.org"))
+            .policy("port", 2, &[("b", "web")], by_ca("port.org"))
+            .rules(rule_for_each(&["a", "b"]))
+    };
+    let accepted = || condition_of("True", "Accepted");
+    let conflicted = || condition_of("False", "Conflicted");
+    for (first, second, winner, loser, name) in [
+        (1, 2, "p1", "p2", "one.org"),
+        (2, 1, "p2", "p1", "two.org"),
+        (1, 1, "p1", "p2", "one.org"),
+    ] {
+        let cluster = both(first, second);
+        let out = cluster.translate();
+        assert_eq!(out.backend_tls("/a"), format!("https {name} by own CA"));
+        assert_eq!(out.policy(winner)[0], accepted());
+        assert_eq!(out.policy(loser)[0], conflicted());
+        // One for a port comes before one for the whole Service, which is no conflict.
+        assert_eq!(out.backend_tls("/b"), "https port.org by own CA");
+        assert_eq!(out.policy("wide")[0], accepted());
+        assert_eq!(out.policy("port")[0], accepted());
+    }
+}
+
+#[test]
+fn a_service_with_a_policy_that_cannot_be_used_is_not_reached_at_all() {
+    let reference = |kind: &str, name: &str| json!({ "group": "", "kind": kind, "name": name });
+    let refs = |refs: Value| json!({ "hostname": "a.org", "caCertificateRefs": refs });
+    let no_ca = || condition_of("False", "NoValidCACertificate");
+    let invalid = || condition_of("False", "Invalid");
+    let bad_ref = || condition_of("False", "InvalidCACertificateRef");
+    let resolved = || condition_of("True", "ResolvedRefs");
+    let mut san = by_ca("a.org");
+    san["subjectAltNames"] = json!([{ "type": "Hostname", "hostname": "b.org" }]);
+    let mut both = by_ca("a.org");
+    both["wellKnownCACertificates"] = json!("System");
+    for (validation, accepted, refs_resolved) in [
+        (
+            refs(json!([reference("ConfigMap", "gone")])),
+            no_ca(),
+            bad_ref(),
+        ),
+        (
+            refs(json!([reference("ConfigMap", "empty")])),
+            no_ca(),
+            bad_ref(),
+        ),
+        (
+            refs(json!([reference("ConfigMap", "text")])),
+            no_ca(),
+            bad_ref(),
+        ),
+        (
+            refs(json!([reference("Secret", "gone")])),
+            no_ca(),
+            bad_ref(),
+        ),
+        (
+            refs(json!([reference("Service", "a")])),
+            no_ca(),
+            condition_of("False", "InvalidKind"),
+        ),
+        (refs(json!([])), invalid(), resolved()),
+        (
+            json!({ "hostname": "a.org", "wellKnownCACertificates": "x/y" }),
+            invalid(),
+            resolved(),
+        ),
+        (both, invalid(), resolved()),
+        (san, invalid(), resolved()),
+        (by_ca("*.org"), invalid(), resolved()),
+        (by_ca("10.0.0.1"), invalid(), resolved()),
+        (by_ca(""), invalid(), resolved()),
+    ] {
+        let cluster = Cluster::new()
+            .pods("a", 1, json!({}))
+            .config_map("ca", &ca_pem("ca"))
+            .config_map("empty", "")
+            .config_map(
+                "text",
+                "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            )
+            .policy("p", 1, &[("a", "")], validation.clone())
+            // Which would be fine, but is not the one that counts.
+            .policy("q", 2, &[("a", "")], by_ca("a.org"))
+            .rules(rule_for_each(&["a"]));
+        let out = cluster.translate();
+        assert_eq!(out.backend_tls("/a"), "500", "{validation}");
+        assert_eq!(out.policy("p"), [accepted, refs_resolved], "{validation}");
+        assert_eq!(out.policy("q")[0], condition_of("False", "Conflicted"));
+        assert_eq!(out.route_accepted("infra", "r").0, "True");
+    }
+
+    // One of several CAs is enough, but it is told that another one is not used.
+    let validation = refs(json!([
+        reference("ConfigMap", "gone"),
+        reference("ConfigMap", "ca")
+    ]));
+    let cluster = Cluster::new()
+        .pods("a", 1, json!({}))
+        .config_map("ca", &ca_pem("ca"))
+        .policy("p", 1, &[("a", "")], validation)
+        .rules(rule_for_each(&["a"]));
+    let out = cluster.translate();
+    assert_eq!(out.backend_tls("/a"), "https a.org by own CA");
+    assert_eq!(
+        out.policy("p"),
+        [condition_of("True", "Accepted"), bad_ref()]
+    );
+}
+
+#[test]
+fn a_policy_for_a_port_that_does_not_exist_is_reported() {
+    let cluster = Cluster::new()
+        .pods("a", 1, json!({ "name": "web" }))
+        .config_map("ca", &ca_pem("ca"))
+        .policy("p", 1, &[("a", "tls")], by_ca("a.org"))
+        .rules(rule_for_each(&["a"]));
+    let out = cluster.translate();
+    assert_eq!(out.backend_tls("/a"), "http");
+    assert_eq!(out.policy("p")[0], condition_of("False", "TargetNotFound"));
+}
+
+#[test]
+fn policies_that_are_not_known_keep_the_services_of_their_namespace_from_plaintext() {
+    let cluster = || {
+        Cluster::new()
+            .pods("a", 1, json!({}))
+            .pods("b", 1, json!({}))
+            .config_map("ca", &ca_pem("ca"))
+            .policy("p", 1, &[("a", "")], by_ca("a.org"))
+            .rules(rule_for_each(&["a", "b"]))
+    };
+    // One did not fit into the memory of the namespace.
+    let mut refused = cluster();
+    let namespaces = BTreeSet::from(["infra".to_string()]);
+    refused
+        .snap
+        .incomplete
+        .insert("backendtlspolicies", namespaces);
+    // One has too many targets, so none of them is kept.
+    let many: Vec<(&str, &str)> = vec![("b", ""); 17];
+    let too_large = cluster().policy("q", 2, &many, by_ca("b.org"));
+    for cluster in [refused, too_large] {
+        let out = cluster.translate();
+        assert_eq!(out.backend_tls("/a"), "https a.org by own CA");
+        assert_eq!(out.backend_tls("/b"), "500");
+        assert!(out.has_issue("Service infra/b", "beyond a limit"));
+    }
+}
+
+#[test]
+fn status_of_other_controllers_is_kept_and_an_old_one_removed() {
+    let other = json!({ "ancestorRef": { "name": "x" }, "controllerName": "other.io/c" });
+    let own =
+        json!({ "ancestorRef": { "name": "gw" }, "controllerName": "axle.io/gateway-controller" });
+    let cluster = |targets: &[(&str, &str)], ancestors: Value| {
+        let mut cluster = Cluster::new()
+            .pods("a", 1, json!({}))
+            .config_map("ca", &ca_pem("ca"))
+            .policy("p", 1, targets, by_ca("a.org"))
+            .rules(rule_for_each(&["a"]));
+        let policy = cluster
+            .snap
+            .backend_tls_policies
+            .values_mut()
+            .next()
+            .unwrap();
+        let policy = Arc::make_mut(policy);
+        policy.status = serde_json::from_value(json!({ "ancestors": ancestors })).unwrap();
+        policy.api_version = Some("gateway.networking.k8s.io/v1alpha3".into());
+        cluster
+    };
+    let used = cluster(&[("a", "")], json!([other, own]));
+    let out = used.translate();
+    let status = out.status("infra/backendtlspolicies/p");
+    let ancestors = status["ancestors"].as_array().unwrap();
+    assert_eq!((ancestors.len(), &ancestors[0]), (2, &other));
+    assert_eq!(ancestors[1]["conditions"][0]["status"], "True");
+    let patches = &out.out.status_patches;
+    let patch = patches
+        .iter()
+        .find(|p| p.status_path.contains("backendtls"))
+        .unwrap();
+    assert!(patch
+        .status_path
+        .starts_with("/apis/gateway.networking.k8s.io/v1alpha3/"));
+
+    let unused = cluster(&[("b", "")], json!([other, own]));
+    let out = unused.translate();
+    assert_eq!(
+        out.status("infra/backendtlspolicies/p")["ancestors"],
+        json!([other])
+    );
+
+    let many = cluster(&[("a", "")], json!(vec![other; 16]));
+    let out = many.translate();
+    let status = out.status("infra/backendtlspolicies/p");
+    assert_eq!(status["ancestors"].as_array().unwrap().len(), 16);
+    assert!(out.has_issue("BackendTLSPolicy infra/p", "no room for its status"));
+}
+
+#[test]
+fn an_ingress_can_tell_how_its_backends_are_verified() {
+    use base64::Engine as _;
+    let ca = base64::engine::general_purpose::STANDARD.encode(ca_pem("ca"));
+    let backend = |annotations: Value| {
+        let mut cluster = annotated(annotations);
+        for (name, data) in [("ca", json!({ "ca.crt": ca })), ("none", json!({}))] {
+            let (key, secret) = object(json!({
+                "metadata": { "name": name, "namespace": "team" }, "data": data
+            }));
+            cluster.snap.secrets.insert(key, secret);
+        }
+        let out = cluster.translate();
+        let text = out.backend_tls("/");
+        let is_refused = out.has_issue("Ingress team/x", "so its paths answer with a 503");
+        assert_eq!(is_refused, text == "503");
+        text
+    };
+    let (secret, name) = ("axle.io/backend-ca-secret", "axle.io/backend-server-name");
+    assert_eq!(
+        backend(json!({ secret: "ca", name: "a.org" })),
+        "https a.org by own CA"
+    );
+    assert_eq!(
+        backend(json!({ secret: "ca" })),
+        "https app.team.svc by own CA"
+    );
+    assert_eq!(
+        backend(json!({ name: "a.org" })),
+        "https a.org by public CA"
+    );
+    let protocol = "axle.io/backend-protocol";
+    assert_eq!(
+        backend(json!({ protocol: "grpcs", name: "a.org" })),
+        "https a.org by public CA"
+    );
+    for refused in [
+        json!({ secret: "gone" }),
+        json!({ secret: "none" }),
+        // Never one of another namespace.
+        json!({ secret: "infra/ca" }),
+        json!({ secret: "" }),
+        json!({ secret: "ca", name: "*.org" }),
+        json!({ secret: "ca", name: "10.0.0.1" }),
+        json!({ secret: "ca", protocol: "http" }),
+    ] {
+        assert_eq!(backend(refused.clone()), "503", "{refused}");
+    }
+}
