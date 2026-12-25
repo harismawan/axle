@@ -97,6 +97,8 @@ struct SingleRoutes {
     shared: Arc<GatewayState>,
     /// A router for each endpoint alone, by the address of the endpoint, built by its first request.
     routers: std::collections::HashMap<usize, std::sync::OnceLock<Option<Arc<Router>>>>,
+    /// Rate limiters from this one on belong to a later state.
+    newer_limiters: crate::middleware::rate_limit::LimiterId,
 }
 
 /// What a request keeps in memory until it is answered. Chosen for each connection, so that
@@ -197,11 +199,15 @@ impl GatewayState {
                 .map(|ep| (Arc::as_ptr(ep) as usize, Default::default()))
                 .collect(),
             shared: Arc::new(self.without_routes()),
+            newer_limiters: crate::middleware::rate_limit::LimiterId::next(),
         }));
     }
 
-    /// Forget clients whose rate limit has recovered, or was replaced.
+    /// Forget clients whose rate limit has recovered, or was replaced. A later state can be in use already.
     pub(crate) fn clean_rate_limiters(&self) {
+        let Some(newer) = self.single_routes.as_ref().map(|s| s.newer_limiters) else {
+            return;
+        };
         use std::collections::{HashMap, HashSet};
         let limiters = self.config.all_endpoints().map(|ep| &ep.rate_limit);
         let mut groups: HashMap<_, (_, HashSet<u64>)> = HashMap::new();
@@ -211,7 +217,7 @@ impl GatewayState {
             group.1.insert(limiter);
         }
         for (table, limiters) in groups.values() {
-            table.remove_recovered(limiters);
+            table.remove_recovered(limiters, newer);
         }
     }
 
@@ -829,7 +835,8 @@ mod tests {
             endpoints: vec![route("/a", "x"), route("/slow", "x"), route("/c", "y")],
             ..GatewayConfig::from_yaml_str("endpoints: [{ path: /x, static_status: 404 }]").unwrap()
         };
-        let state = GatewayState::from_config(&cfg).unwrap();
+        let mut state = GatewayState::from_config(&cfg).unwrap();
+        state.separate_routes();
         let check = |state: &GatewayState, route: usize, client: u32| {
             let ip = IpAddr::V4(Ipv4Addr::from_bits(client));
             let limiter = state.config.endpoints[route].rate_limit.as_ref().unwrap();
@@ -855,7 +862,8 @@ mod tests {
         assert_eq!(overflows(&state), 1);
 
         // It stays full after a reload, until the clients have recovered.
-        let state = GatewayState::from_config_reloading(&cfg, &state).unwrap();
+        let mut state = GatewayState::from_config_reloading(&cfg, &state).unwrap();
+        state.separate_routes();
         check(&state, 1, 3);
         assert_eq!(overflows(&state), 2);
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -863,6 +871,22 @@ mod tests {
         assert!(check(&state, 1, 4));
         assert_eq!(overflows(&state), 2);
         assert!(!check(&state, 1, 1), "this one has not recovered");
+
+        // A cleanup that started with the state before a reload leaves the clients of new limiters.
+        let mut changed = cfg.clone();
+        let limit = changed.endpoints[1].rate_limit.as_mut().unwrap();
+        limit.per_second = 0.002;
+        let mut later = GatewayState::from_config_reloading(&changed, &state).unwrap();
+        later.separate_routes();
+        assert!(check(&later, 1, 1), "it starts again with another limit");
+        state.clean_rate_limiters();
+        assert!(!check(&later, 1, 1));
+        later.clean_rate_limiters();
+        assert!(!check(&later, 1, 1));
+        assert!(
+            check(&state, 1, 1),
+            "those of the replaced limiter are gone"
+        );
     }
 
     #[test]
@@ -901,6 +925,28 @@ mod tests {
             let resolved = backend.resolve_uri_with_slot(start, 0, "/a", &[], None, None);
             resolved.unwrap().0.port_u16().unwrap()
         };
+        // Retries go on from the first choice, which has a large weight here.
+        let mut weighted = config("http://w", 1500);
+        let hosts = weighted.endpoints[0].backends[0].hosts.iter();
+        let hosts = hosts.enumerate().map(|(i, host)| HostEntry::Weighted {
+            url: host.url().into(),
+            weight: if i == 0 { 10_000 } else { 1 },
+        });
+        let hosts = hosts.collect();
+        weighted.endpoints[0].backends[0].hosts = hosts;
+        let state = GatewayState::from_config(&weighted).unwrap();
+        let endpoint = Arc::clone(&state.config.endpoints[0]);
+        let attempts = || {
+            let backend = &endpoint.backends[0];
+            let start = backend.next_host_index();
+            let of = |attempt| backend.resolve_uri_with_slot(start, attempt, "/a", &[], None, None);
+            let hosts = (0..4).map(|attempt| of(attempt).unwrap().0.port_u16().unwrap());
+            hosts.collect::<std::collections::HashSet<_>>().len()
+        };
+        assert!((0..100).all(|_| attempts() == 4));
+        drop(state);
+        assert!((0..100).all(|_| attempts() == 4));
+
         let state = GatewayState::from_config(&config("http://a", 1500)).unwrap();
         let first = Arc::clone(&state.config.endpoints[0]);
         let seen: std::collections::HashSet<u16> = (0..1500).map(|_| next(&first)).collect();

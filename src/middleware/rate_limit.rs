@@ -379,13 +379,18 @@ impl ClientTable {
     }
 
     /// Remove clients that are the same as new ones, because their limit has recovered completely, and
-    /// those of limiters that are not in use any more. One that was only idle for a while could start
-    /// again otherwise.
+    /// those of limiters that were replaced: all before `newer` that are not among `limiters`. A client
+    /// that was only idle for a while could start again otherwise.
     #[cfg(feature = "k8s")]
-    pub(crate) fn remove_recovered(&self, limiters: &std::collections::HashSet<u64>) {
+    pub(crate) fn remove_recovered(
+        &self,
+        limiters: &std::collections::HashSet<u64>,
+        newer: LimiterId,
+    ) {
         let now = self.nanos(Instant::now());
         let is_kept = |(limiter, _): &(u64, IpBucketKey), arrival: &mut AtomicU64| {
-            *arrival.get_mut() > now && limiters.contains(limiter)
+            let is_replaced = *limiter < newer.0 && !limiters.contains(limiter);
+            *arrival.get_mut() > now && !is_replaced
         };
         self.clients.retain(is_kept);
     }
@@ -402,6 +407,21 @@ impl ClientTable {
             exchanged.is_ok()
         };
         is_due && next()
+    }
+}
+
+static NEXT_LIMITER: AtomicU64 = AtomicU64::new(0);
+
+/// Limiters of groups in the order in which they were created.
+#[cfg(feature = "k8s")]
+#[derive(Clone, Copy)]
+pub(crate) struct LimiterId(u64);
+
+#[cfg(feature = "k8s")]
+impl LimiterId {
+    /// Of the next one.
+    pub(crate) fn next() -> Self {
+        Self(NEXT_LIMITER.load(Ordering::Relaxed))
     }
 }
 
@@ -1040,7 +1060,6 @@ impl RateLimiter {
         table: Arc<ClientTable>,
         overflow_events: Arc<AtomicU64>,
     ) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let burst = effective_burst(cfg);
         let shared = u64::from(cfg.overflow_multiplier.max(1));
         let limit = |times: u64| {
@@ -1049,7 +1068,7 @@ impl RateLimiter {
         };
         let own = limit(1);
         let limiter = GroupLimiter {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id: NEXT_LIMITER.fetch_add(1, Ordering::Relaxed),
             table,
             interval_ns: own.interval_ns,
             burst_window_ns: own.burst_window_ns,

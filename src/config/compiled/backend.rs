@@ -675,10 +675,11 @@ impl CompiledBackend {
         if let Some(pool) = &self.health_pool {
             return pool.next_cursor();
         }
-        if self.hosts.len() <= 1 {
-            return 0;
+        match self.hosts.len() {
+            1 => 0,
+            0 if self.many_hosts.is_none() => 0,
+            _ => self.rr_counter.fetch_add(1, Ordering::Relaxed),
         }
-        self.rr_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Pick host index for `(start_cursor, attempt)`:
@@ -717,7 +718,13 @@ impl CompiledBackend {
     ) -> Result<ResolvedTarget, ResolveUriError> {
         let Some(pool) = self.health_pool.as_ref() else {
             if self.hosts.is_empty() {
-                return self.resolve_uri_from_many(incoming_path, params, extra_query);
+                return self.resolve_uri_from_many(
+                    start_idx,
+                    attempt,
+                    incoming_path,
+                    params,
+                    extra_query,
+                );
             }
             let idx = self.host_index_for_attempt(start_idx, attempt);
             let non_empty_query = extra_query.filter(|q| !q.is_empty());
@@ -855,22 +862,27 @@ impl CompiledBackend {
         buf.into_uri().map_err(ResolveUriError::InvalidUri)
     }
 
-    /// Use the next one of a long list, also for retries.
+    /// The same for a long list. A retry gets one of its addresses for later if the list was replaced.
     #[inline(never)]
     fn resolve_uri_from_many(
         &self,
+        start_idx: usize,
+        attempt: u32,
         incoming_path: &str,
         params: &[(&str, &str)],
         extra_query: Option<&str>,
     ) -> Result<ResolvedTarget, ResolveUriError> {
         let many = self.many_hosts.as_deref();
         let many = many.ok_or(ResolveUriError::NoAvailableHosts)?;
-        let cursor = self.rr_counter.fetch_add(1, Ordering::Relaxed);
         let all = many.all.upgrade();
-        let host = match &all {
-            Some(all) => &all.hosts[all.schedule.pick(cursor, all.hosts.len())],
-            None => &many.some[cursor % many.some.len()],
+        let (hosts, primary) = match &all {
+            Some(all) => (
+                &all.hosts[..],
+                all.schedule.pick(start_idx, all.hosts.len()),
+            ),
+            None => (&many.some[..], start_idx),
         };
+        let host = &hosts[primary.wrapping_add(attempt as usize) % hosts.len()];
         let query = extra_query.filter(|q| !q.is_empty());
         let uri = self.build_uri_for_host(host, incoming_path, params, query)?;
         Ok((uri, None, None))
