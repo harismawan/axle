@@ -1645,15 +1645,33 @@ fn a_service_with_a_policy_that_cannot_be_used_is_not_reached_at_all() {
 }
 
 #[test]
-fn a_policy_for_a_port_that_does_not_exist_is_reported() {
-    let cluster = Cluster::new()
-        .pods("a", 1, json!({ "name": "web" }))
-        .config_map("ca", &ca_pem("ca"))
-        .policy("p", 1, &[("a", "tls")], by_ca("a.org"))
-        .rules(rule_for_each(&["a"]));
-    let out = cluster.translate();
-    assert_eq!(out.backend_tls("/a"), "http");
+fn a_policy_for_a_port_that_does_not_exist_keeps_the_others_from_plaintext() {
+    let cluster = |policies: &[(&str, &str)]| {
+        let mut cluster = Cluster::new()
+            .pods("a", 1, json!({ "name": "web" }))
+            .pods("b", 1, json!({ "name": "web" }))
+            .config_map("ca", &ca_pem("ca"))
+            .rules(rule_for_each(&["a", "b"]));
+        for (name, port) in policies {
+            cluster = cluster.policy(name, 1, &[("a", port)], by_ca("a.org"));
+        }
+        cluster
+    };
+    // The port could have been renamed.
+    let renamed = cluster(&[("p", "tls")]);
+    let out = renamed.translate();
+    assert_eq!(out.backend_tls("/a"), "500");
+    assert_eq!(out.backend_tls("/b"), "http");
     assert_eq!(out.policy("p")[0], condition_of("False", "TargetNotFound"));
+    assert!(out.has_issue(
+        "Service infra/a",
+        "names its port tls, which does not exist"
+    ));
+
+    // A port with a policy of its own is known.
+    let own = cluster(&[("p", "tls"), ("q", "web")]);
+    let out = own.translate();
+    assert_eq!(out.backend_tls("/a"), "https a.org by own CA");
 }
 
 #[test]

@@ -231,6 +231,9 @@ pub(super) struct BackendTlsPolicies<'a> {
     by_target: HashMap<Target, Vec<usize>>,
     /// Namespaces and names of the Services in `by_target`.
     services: HashSet<(String, String)>,
+    /// Those of them with a policy for a port that they do not have, by its name. It could have been renamed,
+    /// so it is not known which one the policy is for.
+    unmatched: HashMap<(String, String), String>,
     /// Namespaces with policies of which it is not known what they are for.
     incomplete: HashSet<String>,
     /// Which Gateways lead to a port of a Service, by its name.
@@ -273,7 +276,12 @@ impl<'a> BackendTlsPolicies<'a> {
             }
             let index = self.policies.len();
             for target in targets(key, policy) {
-                self.services.insert((target.0.clone(), target.1.clone()));
+                let service = (target.0.clone(), target.1.clone());
+                let port = target.2.as_ref();
+                if let Some(port) = port.filter(|port| !has_port(ctx, &target.0, &target.1, port)) {
+                    self.unmatched.insert(service.clone(), port.clone());
+                }
+                self.services.insert(service);
                 self.by_target.entry(target).or_default().push(index);
             }
             self.policies.push(checked);
@@ -302,6 +310,10 @@ impl<'a> BackendTlsPolicies<'a> {
                 Some(tls) => Ok(Some(tls)),
                 None => Err(format!("BackendTLSPolicy {} cannot be used", key.name)),
             };
+        }
+        if let Some(port) = self.unmatched.get(&(ns.into(), service.into())) {
+            let reason = format!("a BackendTLSPolicy names its port {port}, which does not exist");
+            return Err(reason);
         }
         if self.incomplete.contains(ns) {
             let reason =
@@ -349,17 +361,14 @@ impl<'a> BackendTlsPolicies<'a> {
             let reason = format!("The older BackendTLSPolicy {older} is for Service {service} too");
             return Some(("Conflicted", reason));
         }
-        let object = ctx.snapshot.services.get(&ResourceKey::new(ns, service));
-        let Some(object) = object else {
+        if !(ctx.snapshot.services).contains_key(&ResourceKey::new(ns, service)) {
             return Some((
                 "TargetNotFound",
                 format!("Service {service} does not exist"),
             ));
-        };
+        }
         let port = port.as_deref()?;
-        let mut ports = object.spec.iter().flat_map(|spec| &spec.ports);
-        let has_port = ports.any(|p| p.name.as_deref() == Some(port));
-        (!has_port).then(|| {
+        (!has_port(ctx, ns, service, port)).then(|| {
             let reason = format!("Service {service} has no port {port}");
             ("TargetNotFound", reason)
         })
@@ -460,6 +469,13 @@ impl<'a> BackendTlsPolicies<'a> {
             &serde_json::json!({ "status": { "ancestors": entries } }),
         ));
     }
+}
+
+fn has_port(ctx: &TranslatorCtx<'_>, ns: &str, service: &str, port: &str) -> bool {
+    let service = ctx.snapshot.services.get(&ResourceKey::new(ns, service));
+    let ports = service.and_then(|service| service.spec.as_ref());
+    let mut ports = ports.into_iter().flat_map(|spec| &spec.ports);
+    ports.any(|p| p.name.as_deref() == Some(port))
 }
 
 fn is_service(target: &PolicyTargetReference) -> bool {
