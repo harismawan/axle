@@ -159,7 +159,7 @@ pub(crate) struct OwnRoute {
 #[cfg(feature = "k8s")]
 impl RequestState for OwnRoute {
     const KEEP_WHILE_READING: bool = false;
-    const MAX_HTTP1_BUFFER: Option<usize> = Some(64 * 1024);
+    const MAX_HTTP1_BUFFER: Option<usize> = Some(128 * 1024);
 
     /// Match the request, and drop all routes that it does not need. The router that is left gives the
     /// same answers for this request. One that matches no route is answered at once, and keeps them.
