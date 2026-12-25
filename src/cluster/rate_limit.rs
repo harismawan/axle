@@ -293,14 +293,11 @@ impl ClusterRateLimiter {
         deadline: Option<tokio::time::Instant>,
         fallback: impl FnOnce() -> RateLimitDecision,
     ) -> RateLimitDecision {
-        let call = self.store.gcra(key, interval, tolerance, 1, false);
-        let reply = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, call).await.ok(),
-            None => Some(call.await),
-        };
-        match reply {
-            Some(Ok(reply)) => self.decision_from_reply(reply, interval, tolerance),
-            _ => {
+        let store = &self.store;
+        let reply = store.gcra_until(key, interval, tolerance, 1, false, deadline);
+        match reply.await {
+            Ok(reply) => self.decision_from_reply(reply, interval, tolerance),
+            Err(_) => {
                 self.metrics.inc_cluster_fallback("rate_limit");
                 fallback()
             }

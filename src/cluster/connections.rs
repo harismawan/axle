@@ -32,9 +32,18 @@ const SPARE_SLOT_RETRY: Duration = Duration::from_secs(5);
 pub(super) enum Patience {
     /// A request, which goes on without Redis after one timeout, whatever takes that long. It is never
     /// the first to find out whether Redis is back.
-    Request,
+    Request {
+        /// When it has to end at the latest, if that is earlier. This says nothing about Redis.
+        until: Option<tokio::time::Instant>,
+    },
     /// A background task, which also waits for a connection.
     Background,
+}
+
+impl Patience {
+    fn is_request(self) -> bool {
+        matches!(self, Self::Request { .. })
+    }
 }
 
 pub(super) struct SlotConn {
@@ -253,6 +262,23 @@ impl Pool {
     }
 }
 
+struct Found {
+    slot: usize,
+    entry: Arc<SlotConn>,
+    /// Whether nobody had to wait for it.
+    was_ready: bool,
+}
+
+impl Found {
+    fn ready(slot: usize, entry: Arc<SlotConn>) -> Self {
+        Self {
+            slot,
+            entry,
+            was_ready: true,
+        }
+    }
+}
+
 /// Why there is no connection to send a command on.
 enum NotConnected {
     /// Told by the attempt to connect.
@@ -315,28 +341,29 @@ impl Lane {
         }
     }
 
-    /// A connection, and the slot it is from. Prefers any that is there to waiting for another one.
+    /// A connection, and the slot it is from. Prefers any that is there to waiting for another one, which
+    /// ends at `deadline` for a request.
     async fn connection(
         &self,
         patience: Patience,
         deadline: tokio::time::Instant,
-    ) -> Result<(usize, Arc<SlotConn>), NotConnected> {
+    ) -> Result<Found, NotConnected> {
         let slots = &self.pool.slots;
         let first = self.pool.next.fetch_add(1, Ordering::Relaxed) % slots.len();
         if let Some(conn) = slots[first].conn.load_full() {
-            return Ok((first, conn));
+            return Ok(Found::ready(first, conn));
         }
         for idx in (first + 1..slots.len()).chain(0..first) {
             if let Some(conn) = slots[idx].conn.load_full() {
                 self.pool.dial(first, true);
-                return Ok((idx, conn));
+                return Ok(Found::ready(idx, conn));
             }
         }
         let Some(mut dial) = self.pool.dial(first, false) else {
             return Err(NotConnected::Pending);
         };
         // Others have waited for it long enough to know that it takes longer.
-        if patience == Patience::Request && dial.since.elapsed() >= self.timeout {
+        if patience.is_request() && dial.since.elapsed() >= self.timeout {
             return Err(NotConnected::Pending);
         }
         let done = async {
@@ -344,11 +371,15 @@ impl Lane {
             result.ok().and_then(|result| result.clone())
         };
         let done = match patience {
-            Patience::Request => tokio::time::timeout_at(deadline, done).await.ok(),
+            Patience::Request { .. } => tokio::time::timeout_at(deadline, done).await.ok(),
             Patience::Background => Some(done.await),
         };
         match done.flatten() {
-            Some(Ok(conn)) => Ok((first, conn)),
+            Some(Ok(entry)) => Ok(Found {
+                slot: first,
+                entry,
+                was_ready: false,
+            }),
             Some(Err(err)) => Err(NotConnected::Failed(err)),
             None => Err(NotConnected::Pending),
         }
@@ -388,13 +419,17 @@ impl Lane {
         Fut: Future<Output = redis::RedisResult<T>>,
     {
         let guard = match patience {
-            Patience::Request if !self.tracker.is_available() => None,
+            Patience::Request { .. } if !self.tracker.is_available() => None,
             _ => self.tracker.begin_call(),
         };
         let guard = guard.ok_or(Unavailable)?;
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let had_connection = self.pool.is_connected();
-        let (idx, entry) = match self.connection(patience, deadline).await {
+        let started = tokio::time::Instant::now();
+        let own_deadline = started + self.timeout;
+        let deadline = match patience {
+            Patience::Request { until: Some(until) } => until.min(own_deadline),
+            _ => own_deadline,
+        };
+        let found = match self.connection(patience, deadline).await {
             Ok(found) => found,
             Err(not_connected) => {
                 self.metrics.inc_cluster_redis_error(op);
@@ -410,17 +445,29 @@ impl Lane {
                 return Err(Unavailable);
             }
         };
-        let deadline = match patience {
-            Patience::Request => deadline,
-            Patience::Background => tokio::time::Instant::now() + self.timeout,
+        let Found {
+            slot: idx,
+            entry,
+            was_ready,
+        } = found;
+        let (started, deadline) = match (was_ready, patience) {
+            (true, _) => (started, deadline),
+            (false, Patience::Request { .. }) => (tokio::time::Instant::now(), deadline),
+            (false, Patience::Background) => {
+                let now = tokio::time::Instant::now();
+                (now, now + self.timeout)
+            }
         };
-        let start = Instant::now();
         let result = tokio::time::timeout_at(deadline, f(entry.conn.clone())).await;
-        self.metrics.observe_cluster_redis_latency(start.elapsed());
+        self.metrics
+            .observe_cluster_redis_latency(started.elapsed());
+        if result.is_err() && patience.is_request() && deadline < own_deadline {
+            return Err(Unavailable);
+        }
 
         let outcome = Outcome::of(&entry, &result);
         // The time was up because of the connection otherwise.
-        let is_late = had_connection || patience == Patience::Background;
+        let is_late = was_ready || patience == Patience::Background;
         let is_failure = match outcome {
             Outcome::Answered => {
                 guard.record_success();

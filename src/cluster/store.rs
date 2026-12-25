@@ -25,32 +25,56 @@ const MAX_READS_IN_FLIGHT: usize = 128 * 1024 * 1024;
 /// Each operation counts with this on top, for the command and the memory of its task.
 const OPERATION_BYTES: usize = 4 * 1024;
 
-/// The key holds the theoretical arrival time in microseconds, with nanoseconds as decimals. Versions
-/// up to 0.2.0 write no decimals and round them when they read them, so that all can share a key. As a
-/// number of Lua has no room for the nanoseconds since 1970, they are only added up relative to now.
+/// The key holds the theoretical arrival time in microseconds, with nanoseconds as decimals if there are
+/// any. Versions up to 0.2.0 write no decimals and round them when they read them, so that all can share a
+/// key.
+///
+/// Every request with an exact limit runs this in the one thread of Redis, so what is slow is only done
+/// where it makes a difference: as numbers of Lua, times since 1970 are exact to a quarter of a
+/// microsecond (until 2041, then to half of one). That is enough for intervals of whole halves, such as
+/// those of all limits that divide 2,000,000 per second. For others, the nanoseconds are added up apart, or
+/// each request would round the limit.
 const GCRA_LUA: &str = r#"
 -- KEYS[1]=key ARGV: interval_ns, tolerance_ns, count, force(0|1), earliest_age_ns
-local t = redis.call('TIME'); local now = t[1]*1000000 + t[2]
-local tat = -math.min(tonumber(ARGV[5]), now*1000)
+local t = redis.call('TIME')
+local now = t[1]*1000000 + t[2]
 local stored = redis.call('GET', KEYS[1])
-if stored then
-  local us, decimals = string.match(stored, '^(%d+)%.?(%d*)$')
-  if us then
-    local ns = 0
-    if decimals ~= '' then ns = math.floor(tonumber('0.' .. decimals)*1000 + 0.5) end
-    tat = math.max(tat, (tonumber(us) - now)*1000 + ns)
+local known = tonumber(stored)
+if ARGV[1] % 500 == 0 then
+  local tat = now - ARGV[5]/1000
+  if known and known > tat then tat = known end
+  local new = tat + ARGV[1]*ARGV[3]/1000
+  if ARGV[4] == '0' and new - now > ARGV[2]/1000 then
+    if tat < now then tat = now end
+    return {0, (tat - now)*1000}
   end
+  local debt = new - now
+  if debt < 0 then debt = 0 end
+  redis.call('SET', KEYS[1], new, 'PX', math.ceil(debt/1000) + 1000)
+  return {1, debt*1000}
 end
-local new = tat + tonumber(ARGV[1])*tonumber(ARGV[3])
-local allowed = 1
-if ARGV[4] == '0' and new > tonumber(ARGV[2]) then allowed = 0; new = tat end
-local debt = math.max(new, 0)
-if allowed == 1 then
-  local us = math.floor(new/1000)
-  local value = string.format('%.0f.%03d', now + us, new - us*1000)
-  redis.call('SET', KEYS[1], value, 'PX', math.ceil(debt/1000000) + 1000)
+-- From here on in nanoseconds since now.
+local tat = -ARGV[5]
+if known then
+  local ns = 0
+  if #stored > 17 then ns = string.sub(stored, 17)*1000 end
+  local us = known - ns/1000 + 0.5
+  known = (us - us%1 - now)*1000 + ns
+  if known > tat then tat = known end
 end
-return {allowed, debt}
+local new = tat + ARGV[1]*ARGV[3]
+if ARGV[4] == '0' and new > tonumber(ARGV[2]) then
+  if tat < 0 then tat = 0 end
+  return {0, tat}
+end
+new = new + 0.5
+new = new - new%1
+local debt = new
+if debt < 0 then debt = 0 end
+local ns = new % 1000
+local value = string.format('%.0f.%03d', now + (new - ns)/1000, ns)
+redis.call('SET', KEYS[1], value, 'PX', math.ceil(debt/1000000) + 1000)
+return {1, debt}
 "#;
 
 /// Returned when the cluster Redis store is unavailable (error, timeout, or circuit-tripped).
@@ -555,35 +579,34 @@ impl RedisStore {
         count: u32,
         force: bool,
     ) -> Result<GcraReply, Unavailable> {
-        self.gcra_with_age(key, interval, tolerance, count, force, Duration::ZERO)
+        self.gcra_until(key, interval, tolerance, count, force, None)
             .await
     }
 
-    /// Execute the atomic Lua GCRA script, anchoring an idle Redis key at `now - earliest_age`
-    /// (never earlier than its existing TAT).
-    pub async fn gcra_with_age(
+    /// The same, but it ends at `until` if that is earlier.
+    pub(crate) async fn gcra_until(
         &self,
         key: &str,
         interval: Duration,
         tolerance: Duration,
         count: u32,
         force: bool,
-        earliest_age: Duration,
+        until: Option<tokio::time::Instant>,
     ) -> Result<GcraReply, Unavailable> {
         let force_arg = if force { "1" } else { "0" };
-        let key = key.to_string();
-        let script = self.gcra_script.clone();
+        let script = &self.gcra_script;
+        let patience = Patience::Request { until };
 
         let (allowed, debt_ns): (i64, i64) = self
             .main
-            .run(Patience::Request, "gcra", |mut conn| async move {
+            .run(patience, "gcra", |mut conn| async move {
                 script
                     .key(key)
                     .arg(nanos(interval))
                     .arg(nanos(tolerance))
                     .arg(count)
                     .arg(force_arg)
-                    .arg(nanos(earliest_age))
+                    .arg(0)
                     .invoke_async(&mut conn)
                     .await
             })
@@ -593,6 +616,28 @@ impl RedisStore {
             allowed: allowed != 0,
             debt: Duration::from_nanos(debt_ns.max(0) as u64),
         })
+    }
+
+    /// The same, anchoring an idle Redis key at `now - earliest_age` (never earlier than its existing TAT).
+    pub async fn gcra_with_age(
+        &self,
+        key: &str,
+        interval: Duration,
+        tolerance: Duration,
+        count: u32,
+        force: bool,
+        earliest_age: Duration,
+    ) -> Result<GcraReply, Unavailable> {
+        let request = GcraRequest {
+            key: key.to_string(),
+            interval,
+            tolerance,
+            count,
+            force,
+            earliest_age,
+        };
+        let mut replies = self.gcra_batch(&[request]).await?;
+        replies.pop().ok_or(Unavailable)
     }
 
     /// Execute multiple Lua GCRA evaluations in a single Redis pipeline round-trip.
@@ -705,9 +750,11 @@ impl RedisStore {
         pipe.add_command(get_up_to(key, max_bytes));
         pipe.cmd("PTTL").arg(key);
         let (raw, pttl_ms): (Vec<u8>, i64) = lane
-            .run(Patience::Request, "get", |mut conn| async move {
-                pipe.query_async(&mut conn).await
-            })
+            .run(
+                Patience::Request { until: None },
+                "get",
+                |mut conn| async move { pipe.query_async(&mut conn).await },
+            )
             .await?;
         let ttl = u64::try_from(pttl_ms).ok().filter(|ms| *ms > 0);
         let ttl = ttl.map(Duration::from_millis);

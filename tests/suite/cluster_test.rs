@@ -1170,6 +1170,7 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
         .expect("raw redis conn");
     let pattern = format!("{prefix}rl:*");
     let mut settled_keys = 0usize;
+    let mut ops_delta = 0;
     for _ in 0..40 {
         let keys: Vec<String> = redis::cmd("KEYS")
             .arg(&pattern)
@@ -1177,7 +1178,9 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
             .await
             .expect("KEYS");
         settled_keys = keys.len();
-        if settled_keys == 600 {
+        // The last answer can still be on its way when all keys are there.
+        ops_delta = cluster_redis_op_count(&handle.metrics).saturating_sub(ops_before);
+        if settled_keys == 600 && ops_delta >= 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1187,7 +1190,6 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
         "all 600 dirty per-IP keys must settle across bounded 256-key chunks"
     );
 
-    let ops_delta = cluster_redis_op_count(&handle.metrics).saturating_sub(ops_before);
     assert!(
         ops_delta >= 3,
         "expected >= 3 chunked gcra_batch calls for 600 keys (256/chunk), observed {ops_delta}"
@@ -1344,13 +1346,19 @@ endpoints:
         url_pattern: "/ping"
 "#
     );
-    let (gateway, _holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let (gateway, holder, shutdown) = start_gateway_with_holder(&yaml).await;
     let started = std::time::Instant::now();
     let request = reqwest::Client::new().get(format!("{gateway}/v1/ping"));
     let status = request.send().await.unwrap().status();
     assert!(status == 200 || status == 504, "{status}");
     let waited = started.elapsed();
     assert!(waited < Duration::from_millis(1500), "{waited:?}");
+    // That was the time of the endpoint, which says nothing about Redis.
+    for _ in 0..4 {
+        let request = reqwest::Client::new().get(format!("{gateway}/v1/ping"));
+        request.send().await.unwrap();
+    }
+    assert!(holder.load().cluster.as_ref().unwrap().store.is_available());
     let _ = shutdown.send(());
 }
 
@@ -1540,7 +1548,7 @@ async fn very_high_limits_are_not_rounded() {
     };
     let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
     let store = &handle.store;
-    for (i, per_second) in [150_000.0, 400_000.0, 700_000.0, 1_500_000.0]
+    for (i, per_second) in [150_000.0, 400_000.0, 700_000.0, 1_000_000.0, 1_500_000.0]
         .into_iter()
         .enumerate()
     {
@@ -1561,7 +1569,10 @@ async fn very_high_limits_are_not_rounded() {
         let reply = count(1, false).await;
         let expected = Duration::from_millis(500);
         let debt = reply.debt + started.elapsed();
-        assert!(debt >= expected - Duration::from_millis(1), "{debt:?}");
+        assert!(
+            debt >= expected - Duration::from_millis(1),
+            "{per_second}: {debt:?}"
+        );
         assert!(
             reply.debt <= expected + Duration::from_millis(1),
             "{reply:?}"
@@ -1597,26 +1608,28 @@ return {allowed, debt}
     let client = redis::Client::open(url.as_str()).unwrap();
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
     let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
-    let key = handle.store.key("rl", "mixed", "");
-    // Ten requests per minute, with an interval that has decimals.
-    let interval = Duration::from_nanos(6_000_000_123);
-    let mut allowed = Vec::new();
-    for i in 0..24 {
-        let is_new = i % 2 == 0;
-        allowed.push(if is_new {
-            let reply = handle.store.gcra(&key, interval, interval * 10, 1, false);
-            reply.await.unwrap().allowed
-        } else {
-            let mut call = old_script.key(&key);
-            let call = call.arg(interval.as_micros() as u64);
-            let call = call.arg((interval * 10).as_micros() as u64);
-            let reply = call.arg(1).arg("0").arg(0).invoke_async(&mut conn);
-            let (allowed, _): (i64, i64) = reply.await.unwrap();
-            allowed == 1
-        });
+    // Ten requests per minute, with an interval that has decimals and some without.
+    let intervals = [6_000_000_123, 6_000_000_000, 6_000_000_500].map(Duration::from_nanos);
+    for (round, interval) in intervals.into_iter().enumerate() {
+        let key = handle.store.key("rl", "mixed", &format!(":{round}"));
+        let mut allowed = Vec::new();
+        for i in 0..24 {
+            let is_new = i % 2 == 0;
+            allowed.push(if is_new {
+                let reply = handle.store.gcra(&key, interval, interval * 10, 1, false);
+                reply.await.unwrap().allowed
+            } else {
+                let mut call = old_script.key(&key);
+                let call = call.arg(interval.as_micros() as u64);
+                let call = call.arg((interval * 10).as_micros() as u64);
+                let reply = call.arg(1).arg("0").arg(0).invoke_async(&mut conn);
+                let (allowed, _): (i64, i64) = reply.await.unwrap();
+                allowed == 1
+            });
+        }
+        let count = allowed.iter().filter(|allowed| **allowed).count();
+        assert_eq!(count, 10, "{allowed:?}");
     }
-    let count = allowed.iter().filter(|allowed| **allowed).count();
-    assert_eq!(count, 10, "{allowed:?}");
 }
 
 #[tokio::test]
