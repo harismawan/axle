@@ -12,9 +12,9 @@ rules:
   # SECURITY NOTE: Kubernetes RBAC cannot enforce `fieldSelector=type=kubernetes.io/tls`, so
   # cluster-wide `secrets` list/watch grants read access to all Secrets across all namespaces.
   # For least-privilege production deployments, either:
-  #   1. Run `axle kube --namespace=<ns>` and replace this ClusterRole with a namespace-scoped Role, OR
-  #   2. Remove `"secrets"` from this ClusterRole and bind a Role granting `secrets` list/watch ONLY
-  #      in a dedicated TLS secrets namespace (referenced by Gateways via ReferenceGrant).
+  #   1. Run `axle kube --namespace=<ns>` with rbac-single-namespace.yaml instead of this file, OR
+  #   2. Remove `"secrets"` from the first rule, apply rbac-secrets-in-namespace.yaml for each namespace
+  #      with certificates, and name these in `--tls-secret-namespaces=<ns>,<ns>`.
   - apiGroups: [""]
     resources: ["services", "secrets"]
     verbs: ["list", "watch"]

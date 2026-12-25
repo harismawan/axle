@@ -30,6 +30,7 @@ Options:
   --controller-name <NAME>              GatewayClass controllerName [default: axle.io/gateway-controller]
   --ingress-class <NAME>                IngressClass name [default: axle]
   --namespace <NS>                      Watch only a single Kubernetes namespace (default: all)
+  --tls-secret-namespaces <NS,...>      Namespaces whose Secrets are read [default: all watched ones]
   --kubeconfig <PATH>                   Path to kubeconfig (default: $KUBECONFIG, in-cluster, or ~/.kube/config)
   --gateway-namespaces <NS,...>         Namespaces whose Gateways are used, which are trusted with all hostnames [default: all]
   --gateway-http-ports <PORT,...>       Ports that reach the plain-HTTP listener, for Gateway listeners [default: 80 and its own port]
@@ -76,6 +77,7 @@ pub(crate) struct KubeCliArgs {
     pub controller_name: String,
     pub ingress_class: String,
     pub namespace: Option<String>,
+    pub tls_secret_namespaces: Option<Vec<String>>,
     pub kubeconfig: Option<PathBuf>,
     pub publish_address: Option<String>,
     pub gateway_namespaces: Option<Vec<String>>,
@@ -117,6 +119,7 @@ pub(super) fn parse_kube_flags(
     let mut controller_name = "axle.io/gateway-controller".to_string();
     let mut ingress_class = "axle".to_string();
     let mut namespace = None;
+    let mut tls_secret_namespaces = None;
     let mut kubeconfig = None;
     let mut publish_address = None;
     let mut gateway_namespaces = None;
@@ -222,17 +225,22 @@ pub(super) fn parse_kube_flags(
                     _ => gateway_https_ports = ports,
                 }
             }
-            "--gateway-namespaces" => {
-                let v = next_val("--gateway-namespaces")?;
-                let namespaces: Vec<String> =
+            "--gateway-namespaces" | "--tls-secret-namespaces" => {
+                let v = next_val(flag)?;
+                let mut namespaces: Vec<String> =
                     v.split(',').map(|ns| ns.trim().to_string()).collect();
                 if let Some(bad) = namespaces.iter().find(|ns| !is_dns1123(ns)) {
-                    eprintln!(
-                        "error: invalid Kubernetes namespace '{bad}' in --gateway-namespaces"
-                    );
+                    eprintln!("error: invalid Kubernetes namespace '{bad}' in {flag}");
                     return Err(2);
                 }
-                gateway_namespaces = Some(namespaces);
+                if flag == "--gateway-namespaces" {
+                    gateway_namespaces = Some(namespaces);
+                } else {
+                    // Each of them is watched on its own.
+                    namespaces.sort_unstable();
+                    namespaces.dedup();
+                    tls_secret_namespaces = Some(namespaces);
+                }
             }
             "--default-backend-ingress" => {
                 let v = next_val("--default-backend-ingress")?;
@@ -295,6 +303,20 @@ pub(super) fn parse_kube_flags(
             return Err(2);
         }
     }
+    if let Some(namespaces) = &tls_secret_namespaces {
+        // Each of them is one request that stays open, on the same connection as all others.
+        const MAX_SECRET_NAMESPACES: usize = 100;
+        if namespace.is_some() {
+            eprintln!("error: --tls-secret-namespaces cannot be used with --namespace, which already limits the Secrets to that namespace");
+            return Err(2);
+        }
+        if namespaces.len() > MAX_SECRET_NAMESPACES {
+            eprintln!(
+                "error: --tls-secret-namespaces takes at most {MAX_SECRET_NAMESPACES} namespaces"
+            );
+            return Err(2);
+        }
+    }
     if let Some(ns) = &lease_namespace {
         if !is_dns1123(ns) {
             eprintln!("error: invalid Kubernetes --lease-namespace '{ns}'");
@@ -329,6 +351,7 @@ pub(super) fn parse_kube_flags(
         controller_name,
         ingress_class,
         namespace,
+        tls_secret_namespaces,
         kubeconfig,
         publish_address,
         gateway_namespaces,

@@ -242,8 +242,8 @@ pub(super) struct ListenerState {
     reason: &'static str,
     message: String,
     conflicted: bool,
-    refs_ok: bool,
-    /// For an HTTPS listener with `refs_ok`.
+    /// Why an HTTPS listener has no certificate.
+    cert_error: Option<String>,
     certs: Vec<Arc<TlsCert>>,
     /// Who may connect to an HTTPS listener.
     clients: ListenerClients,
@@ -253,7 +253,7 @@ pub(super) struct ListenerState {
 impl ListenerState {
     /// Whether it can serve anything.
     fn is_usable(&self) -> bool {
-        self.accepted && self.refs_ok && self.clients.refused.is_none()
+        self.accepted && self.cert_error.is_none() && self.clients.refused.is_none()
     }
 
     fn reject(&mut self, reason: &'static str, message: impl Into<String>) {
@@ -554,7 +554,7 @@ fn check_listener(
         reason: "Accepted",
         message: "Listener accepted".into(),
         conflicted: false,
-        refs_ok: true,
+        cert_error: None,
         certs: Vec::new(),
         clients: ListenerClients::default(),
         attached: 0,
@@ -604,15 +604,11 @@ fn check_listener(
         return state;
     }
     if is_https {
+        let is_name = |host: &str| normalize_sni_host(host).is_some();
         match resolve_listener_certs(ctx, gw_key, listener, &object) {
-            Some(certs)
-                if host
-                    .as_deref()
-                    .is_none_or(|h| normalize_sni_host(h).is_some()) =>
-            {
-                state.certs = certs;
-            }
-            _ => state.refs_ok = false,
+            Ok(certs) if host.as_deref().is_none_or(is_name) => state.certs = certs,
+            Ok(_) => state.cert_error = Some("There are no certificates for an IP address".into()),
+            Err(reason) => state.cert_error = Some(reason),
         }
         state.clients = listener_clients(ctx, gw_key, gw, listener);
         let ListenerClients {
@@ -656,20 +652,22 @@ const NAMESPACE_NOT_ALLOWED_MESSAGE: &str =
     "Gateways in this namespace are not used, as it is not \
                                              one of --gateway-namespaces";
 
-/// The certificates of a listener, or `None` if any of them cannot be used, so that the listener
-/// never presents some of them only.
+/// The certificates of a listener, or why the first one that cannot be used is not, as the listener never
+/// presents some of them only.
 fn resolve_listener_certs(
     ctx: &TranslatorCtx<'_>,
     gw_key: &ResourceKey,
     listener: &GatewayListener,
     object: &str,
-) -> Option<Vec<Arc<TlsCert>>> {
+) -> Result<Vec<Arc<TlsCert>>, String> {
     let refs = listener
         .tls
         .as_ref()
         .map_or(&[][..], |tls| &tls.certificate_refs);
     let mut certs = Vec::new();
-    let mut all_ok = !refs.is_empty();
+    let mut error = refs
+        .is_empty()
+        .then(|| "The listener has no certificateRefs".to_string());
     for cert_ref in refs {
         let ref_group = cert_ref.group.as_deref().unwrap_or("");
         let ref_kind = cert_ref
@@ -678,7 +676,7 @@ fn resolve_listener_certs(
             .filter(|s| !s.is_empty())
             .unwrap_or("Secret");
         if !is_core_group(ref_group) || ref_kind != "Secret" {
-            all_ok = false;
+            error.get_or_insert_with(|| "Only a Secret can hold a certificate".into());
             continue;
         }
         let target_ns = cert_ref
@@ -701,21 +699,19 @@ fn resolve_listener_certs(
             },
         );
         let cert = match permitted {
-            true => tls_secret(ctx.snapshot, target_ns, &cert_ref.name),
+            true => tls_secret(ctx, target_ns, &cert_ref.name),
             false => Err("is in another namespace without a ReferenceGrant"),
         };
         match cert {
             Ok(cert) => certs.push(Arc::clone(cert)),
             Err(reason) => {
-                ctx.issue(
-                    object,
-                    format!("Secret {target_ns}/{} {reason}", cert_ref.name),
-                );
-                all_ok = false;
+                let reason = format!("Secret {target_ns}/{} {reason}", cert_ref.name);
+                ctx.issue(object, reason.clone());
+                error.get_or_insert(reason);
             }
         }
     }
-    all_ok.then_some(certs)
+    error.map_or(Ok(certs), Err)
 }
 
 /// Decide which Gateway owns which hostname, in the order that [`HostOwners`] wants. Returns whether a
@@ -891,7 +887,7 @@ fn emit_gateway_status(
         } else {
             (Vec::new(), false)
         };
-        let refs_ok = state.refs_ok && !invalid_kinds && ref_error.is_none();
+        let refs_ok = state.cert_error.is_none() && !invalid_kinds && ref_error.is_none();
         let (refs_reason, refs_message) = if let Some((reason, message)) = ref_error {
             (*reason, message.as_str())
         } else if invalid_kinds {
@@ -899,13 +895,10 @@ fn emit_gateway_status(
                 "InvalidRouteKinds",
                 "One or more allowedRoutes.kinds are unsupported",
             )
-        } else if refs_ok {
-            ("ResolvedRefs", "All listener refs resolved")
+        } else if let Some(reason) = &state.cert_error {
+            ("InvalidCertificateRef", reason.as_str())
         } else {
-            (
-                "InvalidCertificateRef",
-                "Certificate reference invalid or not permitted",
-            )
+            ("ResolvedRefs", "All listener refs resolved")
         };
         // Valid kinds are served even if others next to them are not supported.
         let programmed = state.is_usable()

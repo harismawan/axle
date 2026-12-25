@@ -49,10 +49,7 @@ pub(super) fn resolve_ca_ref<'a>(
     }
     let key = ResourceKey::new(ns, name);
     let ca = match kind {
-        "Secret" => match ctx.snapshot.secrets.get(&key) {
-            Some(secret) => secret.ca(),
-            None => Err("does not exist or is not of type kubernetes.io/tls"),
-        },
+        "Secret" => super::endpoints::secret(ctx, ns, name).and_then(Secret::ca),
         _ => match ctx.snapshot.config_maps.get(&key).map(Arc::as_ref) {
             Some(config_map) => ConfigMap::ca(config_map),
             None if ctx.snapshot.unreadable.contains("configmaps") => {

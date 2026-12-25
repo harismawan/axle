@@ -50,8 +50,13 @@ spec:
           port: 5353
         - protocol: TCP
           port: 5353
+    # Backend pods. The next rule includes them for most CNI plugins, but not for Cilium, which does not
+    # apply `ipBlock` to pods.
+    - to:
+        - namespaceSelector: {}
     # Block link-local & cloud metadata (IPv4 169.254.0.0/16, IPv6 fe80::/10 & AWS IMDS fd00:ec2::254/128)
-    # while allowing Kubernetes API & IPv4/IPv6 dual-stack backend pods
+    # while allowing the Kubernetes API and backends outside of the cluster (IPv4 and IPv6). With Cilium,
+    # the API server also needs networkpolicy-cilium.yaml.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

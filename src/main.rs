@@ -250,6 +250,7 @@ async fn main() -> ExitCode {
                 leader_election: cli.leader_election,
                 allow_loopback_endpoints: cli.allow_loopback_endpoints,
                 gateway_namespaces: cli.gateway_namespaces,
+                tls_secret_namespaces: cli.tls_secret_namespaces,
                 gateway_http_ports: cli.gateway_http_ports,
                 gateway_https_ports: cli.gateway_https_ports,
                 allow_ingress_on_gateway_hosts: cli.allow_ingress_on_gateway_hosts,
@@ -718,9 +719,21 @@ mod tests {
             "--max-namespace-routes=0",
             "--max-connections=0",
             "--max-connections=many",
+            "--tls-secret-namespaces=",
+            "--tls-secret-namespaces=a,B",
         ] {
             assert_eq!(parse(&[bad]).err(), Some(2), "{bad}");
         }
+
+        assert_eq!(k.tls_secret_namespaces, None);
+        let k = parse(&["--tls-secret-namespaces=b, a,b"]).unwrap();
+        let namespaces = k.tls_secret_namespaces.as_deref();
+        assert_eq!(namespaces, Some(&["a".into(), "b".into()][..]));
+        let both = ["--tls-secret-namespaces=a", "--namespace=a"];
+        assert_eq!(parse(&both).err(), Some(2));
+        let many: Vec<String> = (0..101).map(|i| format!("n{i}")).collect();
+        let many = format!("--tls-secret-namespaces={}", many.join(","));
+        assert_eq!(parse(&[&many]).err(), Some(2));
     }
 
     #[cfg(feature = "pangolin")]

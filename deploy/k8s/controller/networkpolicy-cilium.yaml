@@ -1,0 +1,24 @@
+# Only for clusters with Cilium, in addition to networkpolicy.yaml. Not part of the kustomization, as other
+# clusters do not have this resource.
+#
+# With default settings, Cilium does not apply the `ipBlock` of a NetworkPolicy to the API server, to nodes,
+# or to pods. networkpolicy.yaml allows pods by a selector. This allows the rest: without the API server,
+# Axle never becomes ready.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: axle-controller
+  namespace: axle-system
+  labels:
+    app.kubernetes.io/name: axle-controller
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: axle-controller
+  egress:
+    - toEntities:
+        - kube-apiserver
+    # Pods with `hostNetwork: true` have the addresses of their nodes. Remove this if no backend is one.
+    - toEntities:
+        - host
+        - remote-node

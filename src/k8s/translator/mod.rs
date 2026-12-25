@@ -62,6 +62,8 @@ pub struct KubeSnapshot {
     pub backend_tls_policies: BTreeMap<ResourceKey, Arc<BackendTlsPolicy>>,
     /// Resources that the cluster does not have, or that may not be read.
     pub unreadable: BTreeSet<&'static str>,
+    /// Namespaces of `--tls-secret-namespaces` whose Secrets may not be read.
+    pub unreadable_secrets: BTreeSet<String>,
     /// Namespaces with objects that did not fit, for resources that protect something.
     pub incomplete: HashMap<&'static str, BTreeSet<String>>,
 }

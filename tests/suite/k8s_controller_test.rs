@@ -89,6 +89,88 @@ struct MockKubeApi {
     forbidden: Mutex<Vec<&'static str>>,
     /// Called before each write of a status with its path, and tells how long it takes.
     before_status: Mutex<Option<BeforeStatus>>,
+    /// Only allows what these say, if there are any.
+    roles: Mutex<Vec<Role>>,
+}
+
+/// The rules of a Role or ClusterRole that are bound to Axle.
+struct Role {
+    namespace: Option<String>,
+    rules: Vec<Value>,
+}
+
+impl Role {
+    /// Those of the manifests, as far as they are bound to the account of the controller.
+    fn read(files: &[&str], change: impl Fn(String) -> String) -> Vec<Self> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/k8s/controller");
+        let texts = files
+            .iter()
+            .map(|file| std::fs::read_to_string(dir.join(file)).unwrap());
+        let documents: Vec<Value> = texts
+            .flat_map(|text| serde_saphyr::from_multiple::<Value>(&change(text)).unwrap())
+            .collect();
+        let account = json!({ "kind": "ServiceAccount", "name": "axle-controller", "namespace": "axle-system" });
+        let is_bound = |role: &Value| {
+            documents.iter().any(|binding| {
+                binding["kind"] == format!("{}Binding", role["kind"].as_str().unwrap())
+                    && binding["roleRef"]["kind"] == role["kind"]
+                    && binding["roleRef"]["name"] == role["metadata"]["name"]
+                    && binding["metadata"]["namespace"] == role["metadata"]["namespace"]
+                    && binding["subjects"].as_array().unwrap().contains(&account)
+            })
+        };
+        let roles = documents.iter().filter(|d| !d["rules"].is_null());
+        roles
+            .map(|role| {
+                assert!(is_bound(role), "{role}");
+                Self {
+                    namespace: role["metadata"]["namespace"].as_str().map(str::to_string),
+                    rules: role["rules"].as_array().unwrap().clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn allows(&self, method: &Method, path: &str, query: &str) -> bool {
+        let (path, namespace) = split_namespace(path);
+        if self.namespace.is_some() && self.namespace != namespace {
+            return false;
+        }
+        let path = path.trim_start_matches('/');
+        let (group, rest) = match path.strip_prefix("api/v1/") {
+            Some(rest) => ("", rest),
+            None => {
+                let mut parts = path.strip_prefix("apis/").unwrap().splitn(3, '/');
+                let group = parts.next().unwrap();
+                (group, parts.nth(1).unwrap())
+            }
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        let resource = match parts[..] {
+            [resource, _, sub] => format!("{resource}/{sub}"),
+            _ => parts[0].to_string(),
+        };
+        let selected = query
+            .split('&')
+            .find_map(|q| q.strip_prefix("fieldSelector=metadata.name%3D"));
+        let name = parts.get(1).copied().or(selected);
+        let verb = match (method.as_str(), parts.len()) {
+            ("GET", 1) if query.contains("watch=true") => "watch",
+            ("GET", 1) => "list",
+            ("GET", _) => "get",
+            ("POST", _) => "create",
+            ("PUT", _) => "update",
+            _ => "patch",
+        };
+        let has = |list: &Value, value: &str| list.as_array().unwrap().contains(&json!(value));
+        self.rules.iter().any(|rule| {
+            let names = &rule["resourceNames"];
+            has(&rule["apiGroups"], group)
+                && has(&rule["resources"], &resource)
+                && has(&rule["verbs"], verb)
+                && (names.is_null() || name.is_some_and(|name| has(names, name)))
+        })
+    }
 }
 
 type BeforeStatus = Arc<dyn Fn(&str) -> Duration + Send + Sync>;
@@ -122,6 +204,7 @@ impl MockKubeApi {
             list_limits: Mutex::new(Vec::new()),
             forbidden: Mutex::new(Vec::new()),
             before_status: Mutex::new(None),
+            roles: Mutex::new(Vec::new()),
         })
     }
 
@@ -228,6 +311,19 @@ impl MockKubeApi {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
+
+        let is_discovery = path.starts_with("/apis/") && path.split('/').count() <= 4;
+        let is_allowed = {
+            let roles = self.roles.lock();
+            roles.is_empty() || roles.iter().any(|r| r.allows(&method, &path, &query))
+        };
+        if !is_discovery && !is_allowed {
+            let message = format!("{method} {path}?{query} is forbidden");
+            return json_resp(
+                StatusCode::FORBIDDEN,
+                json!({ "code": 403, "message": message }),
+            );
+        }
 
         // Status PATCH
         if method == Method::PATCH && path.ends_with("/status") {
@@ -3604,4 +3700,238 @@ async fn many_statuses_of_one_namespace_do_not_delay_others() {
     assert!((2..=8).contains(&most), "{most}");
     drop(handles);
     let _ = stop.send(true);
+}
+
+/// All kinds of objects for a route in `team-a`, which refers to a Secret.
+fn application(certificate_namespace: &str) -> Vec<(&'static str, Vec<Value>)> {
+    let certificate = rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
+    let secret = json!({
+        "metadata": { "name": "cert", "namespace": certificate_namespace },
+        "type": "kubernetes.io/tls",
+        "data": {
+            "tls.crt": B64.encode(certificate.cert.pem()),
+            "tls.key": B64.encode(certificate.signing_key.serialize_pem())
+        }
+    });
+    let reference = json!({ "name": "cert", "namespace": certificate_namespace });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "team-a" },
+        "spec": { "gatewayClassName": "axle", "listeners": [{
+            "name": "https", "port": 443, "protocol": "HTTPS",
+            "tls": { "certificateRefs": [reference] }
+        }] }
+    });
+    let grant = json!({
+        "metadata": { "name": "grant", "namespace": certificate_namespace },
+        "spec": {
+            "from": [{ "group": "gateway.networking.k8s.io", "kind": "Gateway", "namespace": "team-a" }],
+            "to": [{ "group": "", "kind": "Secret" }]
+        }
+    });
+    let mut route = route("team-a", "r", "1");
+    route["spec"]["parentRefs"] = json!([{ "name": "gw" }]);
+    let policy = json!({
+        "metadata": { "name": "p", "namespace": "team-a" },
+        "spec": { "targetRefs": [], "validation": {} }
+    });
+    vec![
+        ("/api/v1/services", vec![]),
+        ("/api/v1/secrets", vec![secret]),
+        ("/api/v1/configmaps", vec![]),
+        (
+            "/api/v1/namespaces",
+            vec![json!({ "metadata": { "name": "team-a" } })],
+        ),
+        ("/apis/discovery.k8s.io/v1/endpointslices", vec![]),
+        (
+            "/apis/networking.k8s.io/v1/ingressclasses",
+            vec![json!({
+                "metadata": { "name": "axle" },
+                "spec": { "controller": "axle.io/ingress-controller" }
+            })],
+        ),
+        (
+            "/apis/networking.k8s.io/v1/ingresses",
+            vec![ingress("team-a", "i", "b.example.com")],
+        ),
+        (
+            "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+            vec![json!({
+                "metadata": { "name": "axle" },
+                "spec": { "controllerName": "axle.io/gateway-controller" }
+            })],
+        ),
+        (GATEWAYS, vec![gateway]),
+        (HTTP_ROUTES, vec![route]),
+        ("/apis/gateway.networking.k8s.io/v1/grpcroutes", vec![]),
+        (
+            "/apis/gateway.networking.k8s.io/v1/backendtlspolicies",
+            vec![policy],
+        ),
+        (
+            "/apis/gateway.networking.k8s.io/v1/referencegrants",
+            vec![grant],
+        ),
+    ]
+}
+
+/// Run a controller that may only do what `roles` say. Returns the API and the metrics once it has written
+/// all statuses, or `None` if it does not become ready.
+async fn run_with_roles(
+    roles: Vec<Role>,
+    objects: Vec<(&'static str, Vec<Value>)>,
+    cfg: KubeControllerConfig,
+) -> Option<(Arc<MockKubeApi>, String)> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let api = MockKubeApi::new();
+    *api.roles.lock() = roles;
+    for (path, items) in objects {
+        if let Some(ns) = &cfg.namespace {
+            // Lists of one namespace have their own path.
+            let is_in = |o: &Value| o["metadata"]["namespace"] == **ns;
+            let items = items.iter().filter(|o| is_in(o)).cloned().collect();
+            let (group, kind) = path.rsplit_once('/').unwrap();
+            api.set_list(&format!("{group}/namespaces/{ns}/{kind}"), items, "1");
+        }
+        for ns in cfg.tls_secret_namespaces.iter().flatten() {
+            let of_namespace = items.iter().filter(|o| o["metadata"]["namespace"] == **ns);
+            let (group, kind) = path.rsplit_once('/').unwrap();
+            if kind == "secrets" {
+                let list = format!("{group}/namespaces/{ns}/{kind}");
+                api.set_list(&list, of_namespace.cloned().collect(), "1");
+            }
+        }
+        api.set_list(path, items, "1");
+    }
+    let client = test_kube_client(Arc::clone(&api).start().await);
+    let cfg = KubeControllerConfig {
+        tls_enabled: true,
+        lease_namespace: "axle-system".into(),
+        publish_address: Some("192.0.2.1".into()),
+        reconcile_debounce: Duration::from_millis(5),
+        ..cfg
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
+    let metrics = || Arc::clone(&handles.state_holder.load().metrics);
+    let mut left = 100;
+    while !metrics().is_ready() {
+        left -= 1;
+        if left == 0 {
+            let _ = stop.send(true);
+            assert!(api.status_patches().is_empty());
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let is_written = |end: &str| {
+        api.status_patches()
+            .iter()
+            .any(|(path, _)| path.ends_with(end))
+    };
+    for status in [
+        "gatewayclasses/axle",
+        "gateways/gw",
+        "httproutes/r",
+        "ingresses/i",
+    ] {
+        let status = format!("/{status}/status");
+        eventually(&format!("{status}, which needs all permissions"), || {
+            is_written(&status)
+        })
+        .await;
+    }
+    let metrics = metrics().render_prometheus();
+    let _ = stop.send(true);
+    Some((api, metrics))
+}
+
+fn unreadable(metrics: &str) -> Vec<&str> {
+    let lines = metrics.lines();
+    let lines = lines.filter_map(|l| l.strip_prefix("axle_controller_resource_unreadable"));
+    lines.filter_map(|l| l.strip_suffix(" 1")).collect()
+}
+
+fn is_programmed(api: &MockKubeApi, gateway: &str) -> (String, String) {
+    let conditions = "/status/listeners/0/conditions";
+    let (status, _, _) = last_condition(api, gateway, conditions, "Programmed").unwrap();
+    let (_, _, reason) = last_condition(api, gateway, conditions, "ResolvedRefs").unwrap();
+    (status, reason)
+}
+
+#[tokio::test]
+async fn the_permissions_of_the_manifests_are_enough() {
+    let same = |text: String| text;
+    let all = Role::read(&["rbac.yaml"], same);
+    let (api, metrics) = run_with_roles(all, application("team-a"), Default::default())
+        .await
+        .expect("ready");
+    assert_eq!(is_programmed(&api, "gateways/gw").0, "True");
+    assert_eq!(unreadable(&metrics), [""; 0]);
+
+    let one = Role::read(&["rbac-single-namespace.yaml"], same);
+    let cfg = KubeControllerConfig {
+        namespace: Some("team-a".into()),
+        ..Default::default()
+    };
+    let (api, metrics) = run_with_roles(one, application("team-a"), cfg)
+        .await
+        .expect("ready");
+    assert_eq!(is_programmed(&api, "gateways/gw").0, "True");
+    assert_eq!(unreadable(&metrics), [""; 0]);
+}
+
+#[tokio::test]
+async fn secrets_can_be_read_in_single_namespaces_only() {
+    let without_secrets =
+        |text: String| text.replace(r#"["services", "secrets"]"#, r#"["services"]"#);
+    let files = ["rbac.yaml", "rbac-secrets-in-namespace.yaml"];
+    let read = |secrets_in: &str| {
+        let roles = Role::read(&files, |text| {
+            without_secrets(text).replace("namespace: team-a", &format!("namespace: {secrets_in}"))
+        });
+        assert_eq!(roles.len(), 3);
+        roles
+    };
+    let cfg = |namespaces: &[&str]| KubeControllerConfig {
+        tls_secret_namespaces: Some(namespaces.iter().map(|ns| ns.to_string()).collect()),
+        ..Default::default()
+    };
+    // That of the team, or one for all certificates.
+    for namespace in ["team-a", "certs"] {
+        let objects = application(namespace);
+        let (api, metrics) = run_with_roles(read(namespace), objects, cfg(&[namespace]))
+            .await
+            .expect("ready");
+        assert_eq!(is_programmed(&api, "gateways/gw").0, "True", "{namespace}");
+        assert_eq!(unreadable(&metrics), [""; 0]);
+    }
+
+    // The others go on without one that is not allowed, and it is told why.
+    let (api, metrics) = run_with_roles(
+        read("team-b"),
+        application("team-a"),
+        cfg(&["team-a", "team-b"]),
+    )
+    .await
+    .expect("ready");
+    let (programmed, reason) = is_programmed(&api, "gateways/gw");
+    assert_eq!(programmed, "False");
+    assert!(reason.contains("no permission"), "{reason}");
+    assert_eq!(
+        unreadable(&metrics),
+        [r#"{resource="secrets",namespace="team-a"}"#]
+    );
+
+    let (api, _) = run_with_roles(read("team-b"), application("team-a"), cfg(&["team-b"]))
+        .await
+        .expect("ready");
+    let (_, reason) = is_programmed(&api, "gateways/gw");
+    assert!(reason.contains("--tls-secret-namespaces"), "{reason}");
+
+    // But not if there is no certificate at all, as when the manifest was forgotten.
+    for cfg in [cfg(&["team-a", "certs"]), Default::default()] {
+        let run = run_with_roles(read("team-b"), application("team-a"), cfg).await;
+        assert!(run.is_none());
+    }
 }

@@ -437,6 +437,10 @@ impl HotMetricsShard {
     }
 }
 
+/// A resource that a controller watches, and the namespace if it is only one.
+#[cfg(feature = "k8s")]
+type WatchedResource = (&'static str, Option<String>);
+
 /// Lock-free, cache-line sharded Prometheus metrics collector (global, per-endpoint, and per-backend).
 pub struct Metrics {
     started_at: Instant,
@@ -481,7 +485,7 @@ pub struct Metrics {
     controller_kind: CachePadded<std::sync::OnceLock<&'static str>>,
     /// Whether the last attempt to read a resource of the control plane failed.
     #[cfg(feature = "k8s")]
-    controller_resources: parking_lot::Mutex<std::collections::BTreeMap<&'static str, bool>>,
+    controller_resources: parking_lot::Mutex<std::collections::BTreeMap<WatchedResource, bool>>,
     #[cfg(feature = "pangolin")]
     traefik: CachePadded<std::sync::OnceLock<Arc<TraefikMetrics>>>,
 }
@@ -605,9 +609,14 @@ impl Metrics {
 
     /// Resources are only known by names of the program, so there are few of them.
     #[cfg(feature = "k8s")]
-    pub(crate) fn set_controller_resource_failing(&self, resource: &'static str, is_failing: bool) {
+    pub(crate) fn set_controller_resource_failing(
+        &self,
+        resource: &'static str,
+        namespace: Option<&str>,
+        is_failing: bool,
+    ) {
         let mut resources = self.controller_resources.lock();
-        resources.insert(resource, is_failing);
+        resources.insert((resource, namespace.map(str::to_string)), is_failing);
     }
 
     pub fn record_controller_reconcile(&self, kind: &'static str, ok: bool) {
@@ -1191,12 +1200,16 @@ impl Metrics {
                     out.push_str("# HELP axle_controller_resource_unreadable Whether the last attempt to read a Kubernetes resource failed, so that known objects can be out of date.\n");
                     out.push_str("# TYPE axle_controller_resource_unreadable gauge\n");
                 }
-                for (resource, is_failing) in resources.iter() {
+                for ((resource, namespace), is_failing) in resources.iter() {
                     let value = u8::from(*is_failing);
-                    let _ = writeln!(
+                    let _ = write!(
                         out,
-                        "axle_controller_resource_unreadable{{resource=\"{resource}\"}} {value}"
+                        "axle_controller_resource_unreadable{{resource=\"{resource}\""
                     );
+                    if let Some(namespace) = namespace {
+                        let _ = write!(out, ",namespace=\"{namespace}\"");
+                    }
+                    let _ = writeln!(out, "}} {value}");
                 }
             }
         }

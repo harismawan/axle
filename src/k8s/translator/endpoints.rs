@@ -3,15 +3,30 @@ use super::*;
 use crate::config::BackendTlsConfig;
 
 pub(super) fn tls_secret<'a>(
-    snapshot: &'a KubeSnapshot,
+    ctx: &TranslatorCtx<'a>,
     ns: &str,
     name: &str,
 ) -> Result<&'a Arc<TlsCert>, &'static str> {
-    snapshot
-        .secrets
-        .get(&ResourceKey::new(ns, name))
-        .ok_or("does not exist or is not of type kubernetes.io/tls")?
-        .tls()
+    secret(ctx, ns, name)?.tls()
+}
+
+/// A Secret, or why it cannot be used.
+pub(super) fn secret<'a>(
+    ctx: &TranslatorCtx<'a>,
+    ns: &str,
+    name: &str,
+) -> Result<&'a Secret, &'static str> {
+    if let Some(secret) = ctx.snapshot.secrets.get(&ResourceKey::new(ns, name)) {
+        return Ok(secret);
+    }
+    let read = ctx.ctrl.tls_secret_namespaces.as_ref();
+    if read.is_some_and(|read| !read.iter().any(|read| read == ns)) {
+        return Err("is in a namespace that is not in --tls-secret-namespaces");
+    }
+    if ctx.snapshot.unreadable_secrets.contains(ns) {
+        return Err("cannot be read, as Axle has no permission to list and watch Secrets there");
+    }
+    Err("does not exist or is not of type kubernetes.io/tls")
 }
 
 /// What [`ServiceEndpointQuery`] asks for.

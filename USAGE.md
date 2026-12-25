@@ -918,7 +918,7 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_acme_cert_expiry_min_seconds` | gauge | Minimum remaining TTL in seconds across active loaded TLS certificates. |
 | `axle_controller_reconciles_total{controller="k8s\|pangolin",result="ok\|error"}` | counter | Control-plane reconciliation cycles by outcome (`axle kube` / `axle pangolin`). |
 | `axle_controller_last_sync_timestamp_seconds{controller="k8s\|pangolin"}` | gauge | Unix timestamp of the last successful control-plane sync. |
-| `axle_controller_resource_unreadable{resource="services\|secrets\|configmaps\|…"}` | gauge | `1` if the last attempt of `axle kube` to read this kind of Kubernetes object failed, for example without permission. What was read before stays in use meanwhile, also CAs, `ReferenceGrant`s and labels that have changed since. `0` if it can be read or does not exist in the cluster. One series for each kind that is watched, by its plural name. |
+| `axle_controller_resource_unreadable{resource="services\|secrets\|configmaps\|…"}` | gauge | `1` if the last attempt of `axle kube` to read this kind of Kubernetes object failed, for example without permission. What was read before stays in use meanwhile, also CAs, `ReferenceGrant`s and labels that have changed since. `0` if it can be read or does not exist in the cluster. One series for each kind that is watched, by its plural name. With `--tls-secret-namespaces`, there is one of `secrets` for each of the namespaces, with the label `namespace`. |
 | `axle_request_duration_seconds` | histogram | End-to-end gateway request latency histogram (configurable via `metrics.latency_buckets`; defaults to 1ms through 1000ms + `+Inf`). |
 | `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Per-endpoint request breakdown by status class. |
 | `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Per-endpoint cumulative latency in seconds (kept for dashboard compatibility). |
@@ -1168,13 +1168,14 @@ The [deploy/k8s/](./deploy/k8s/) directory provides plain Kubernetes manifests t
 | `service.yaml` | `ClusterIP` Service exposing only public HTTP (`80 -> 8080`); keeps admin port `9090` off the public Service. |
 | `hpa.yaml` | `HorizontalPodAutoscaler` (`autoscaling/v2`), `minReplicas: 2`, `maxReplicas: 10`, target CPU `70%`. |
 | `pdb.yaml` | `PodDisruptionBudget` (`policy/v1`), `minAvailable: 1`. |
-| `networkpolicy.yaml` | Allows ingress on `8080` from in-cluster pods and on `9090` only from namespaces labeled `kubernetes.io/metadata.name: monitoring`. |
+| `networkpolicy.yaml` | Allows ingress on `8080` only from pods labelled `app.kubernetes.io/name: ingress-nginx` in the namespace `ingress-nginx`, and on `9090` only from Prometheus pods in the namespace `monitoring`. Egress is only allowed to DNS and to pods labelled `axle.io/upstream: "true"`. |
 | `kustomization.yaml` | Bundles all manifests except `secret.example.yaml` and pins the `ghcr.io/harismawan/axle` image tag. |
 
 ### Cluster Prerequisites
 
 - **Kubernetes >= 1.30**: Required because `deployment.yaml` uses the native `lifecycle.preStop.sleep` action (`seconds: 5`) for graceful endpoint deregistration without a shell in the distroless image. On older clusters, remove `preStop.sleep` or switch to a sidecar/mesh drain delay.
 - **Ingress / CNI**: Update `server.trusted_proxies` in `configmap.yaml` to match your ingress controller CIDR, and ensure your CNI enforces `NetworkPolicy` (adjust the monitoring namespace label in `networkpolicy.yaml` if needed).
+- **Labels of backends**: Pods that Axle has to reach (backends, Redis, an OpenTelemetry collector) need the label `axle.io/upstream: "true"`, or `networkpolicy.yaml` blocks the connections. Destinations outside of the cluster need a rule of their own there.
 - **Metrics Server**: Required for `hpa.yaml` CPU utilization scaling.
 
 ### Secrets & Initial Deploy
@@ -1242,7 +1243,7 @@ Supported Kubernetes resources:
 - **Isolation between namespaces**: Hostnames of a Gateway belong to it, so Ingresses of other namespaces cannot add paths or certificates to them (`--allow-ingress-on-gateway-hosts` allows it). Whoever can create or edit a Gateway is trusted with all hostnames; `--gateway-namespaces <NS,...>` limits where Gateways are used. `Gateway` listeners are only programmed on ports that reach Axle (`--gateway-http-ports`, `--gateway-https-ports`). An Ingress `defaultBackend` for all hosts must be selected with `--default-backend-ingress <NS/NAME>`. Objects are limited in size, and namespaces by `--max-namespace-bytes` and `--max-namespace-routes`. See [Who owns a hostname](./deploy/k8s/README.md#who-owns-a-hostname), [Gateway listener ports](./deploy/k8s/README.md#gateway-listener-ports), [Client certificates](./deploy/k8s/README.md#client-certificates), [TLS to backends](./deploy/k8s/README.md#tls-to-backends) and [Limits](./deploy/k8s/README.md#limits).
 - **High Availability**: `coordination.k8s.io/v1` `Lease` leader election ensures active-active traffic serving across replicas while only the leader patches `.status` (`Ingress`, `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`, `BackendTLSPolicy`).
 
-Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8s/controller/) (`namespace.yaml`, `rbac.yaml`, `classes.yaml`, `deployment.yaml`, `pdb.yaml`, `networkpolicy.yaml`, `kustomization.yaml`) — see [deploy/k8s/README.md](./deploy/k8s/README.md) for all `axle kube` flags and deployment details.
+Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8s/controller/) (`namespace.yaml`, `rbac.yaml`, `ingressclass.yaml`, `gatewayclass.yaml`, `deployment.yaml`, `pdb.yaml`, `networkpolicy.yaml`, `kustomization.yaml`; also `networkpolicy-cilium.yaml` for Cilium, and `rbac-single-namespace.yaml` and `rbac-secrets-in-namespace.yaml` for [fewer permissions](./deploy/k8s/README.md#fewer-permissions) with `--namespace` or `--tls-secret-namespaces`) — see [deploy/k8s/README.md](./deploy/k8s/README.md) for all `axle kube` flags and deployment details.
 
 > **Standalone Opt-Out:** If you only deploy Axle as a standalone YAML/static/L4 gateway without Kubernetes or Pangolin, install the opt-out flavor via `install.sh --standalone` (alias `--no-k8s` or `AXLE_NO_K8S=1`), pull `ghcr.io/harismawan/axle:<version>-standalone`, or compile with `cargo build --release --no-default-features`.
 

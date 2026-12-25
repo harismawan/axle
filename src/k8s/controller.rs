@@ -194,15 +194,35 @@ pub fn spawn_kube_reconciler(
         Availability::Required,
         |s| &mut s.endpoint_slices,
     );
-    spawn_typed_watcher::<Secret, _>(
-        &watcher_ctx,
-        "secrets",
-        vec![format!(
-            "/api/v1{ns_prefix}/secrets?fieldSelector=type%3Dkubernetes.io%2Ftls"
-        )],
-        Availability::Required,
-        |s| &mut s.secrets,
-    );
+    let secrets = |ns_prefix: &str| {
+        let path = format!("/api/v1{ns_prefix}/secrets");
+        vec![format!("{path}?fieldSelector=type%3Dkubernetes.io%2Ftls")]
+    };
+    match &cfg.tls_secret_namespaces {
+        None => spawn_typed_watcher::<Secret, _>(
+            &watcher_ctx,
+            "secrets",
+            secrets(&ns_prefix),
+            Availability::Required,
+            |s| &mut s.secrets,
+        ),
+        Some(namespaces) => {
+            // Whoever owns a namespace may be able to take the permission away, which must not keep Axle
+            // from starting for the others. But if there is none at all, it has no certificates.
+            required_syncs.fetch_add(namespaces.len(), Ordering::AcqRel);
+            let is_first = Arc::new(AtomicBool::new(true));
+            for ns in namespaces {
+                spawn_watcher_in::<Secret, _>(
+                    &watcher_ctx,
+                    "secrets",
+                    Some((ns.clone(), Arc::clone(&is_first))),
+                    secrets(&format!("/namespaces/{}", percent_encode_component(ns))),
+                    Availability::MayBeForbidden,
+                    |s| &mut s.secrets,
+                );
+            }
+        }
+    }
 
     // Ingress resources (`networking.k8s.io/v1`)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Ingress) {
@@ -687,11 +707,31 @@ fn spawn_typed_watcher<T, FMap>(
     T: KubeObject,
     FMap: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>> + Send + 'static,
 {
+    spawn_watcher_in(ctx, label, None, paths, availability, map_selector);
+}
+
+/// Watch the objects in one namespace next to those that other watchers read, or all of them.
+fn spawn_watcher_in<T, FMap>(
+    ctx: &WatcherCtx,
+    label: &'static str,
+    namespace: Option<(String, Arc<AtomicBool>)>,
+    paths: Vec<String>,
+    availability: Availability,
+    map_selector: FMap,
+) where
+    T: KubeObject,
+    FMap: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>> + Send + 'static,
+{
     let client = ctx.client.clone();
     let shutdown = ctx.shutdown.clone();
-    let sink = SnapshotSink::new(ctx, label, map_selector);
+    let mut sink = SnapshotSink::new(ctx, label, map_selector);
+    if let Some((namespace, is_first)) = namespace {
+        sink.namespace = Some(namespace);
+        let counter = ctx.initial_sync_counter.clone();
+        sink.first_of_namespaces = counter.map(|counter| (is_first, counter));
+    }
     // Until it was read for the first time.
-    ctx.metrics.set_controller_resource_failing(label, true);
+    sink.set_failing(true);
     tokio::spawn(async move {
         client
             .watch_loop::<T, _>(label, paths, availability, sink, shutdown)
@@ -702,6 +742,10 @@ fn spawn_typed_watcher<T, FMap>(
 /// Writes one kind of object into the snapshot, as far as the budget of each namespace allows.
 struct SnapshotSink<T, F> {
     kind: &'static str,
+    /// If only the objects of this one are read.
+    namespace: Option<String>,
+    /// Counts down once one of several namespaces can be read.
+    first_of_namespaces: Option<(Arc<AtomicBool>, Arc<AtomicUsize>)>,
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
@@ -722,6 +766,8 @@ where
     fn new(ctx: &WatcherCtx, kind: &'static str, select: F) -> Self {
         Self {
             kind,
+            namespace: None,
+            first_of_namespaces: None,
             snapshot: Arc::clone(&ctx.snapshot),
             changes: Arc::clone(&ctx.changes),
             controller_name: Arc::clone(&ctx.controller_name),
@@ -763,6 +809,22 @@ where
             self.warned_namespaces.insert(namespace.to_string());
         }
     }
+}
+
+/// Replace the objects of one namespace, and return those that were there before.
+fn replace_namespace<T>(
+    known: &mut BTreeMap<ResourceKey, Arc<T>>,
+    namespace: &str,
+    objects: BTreeMap<ResourceKey, Arc<T>>,
+) -> BTreeMap<ResourceKey, Arc<T>> {
+    let first = ResourceKey::new(namespace, "");
+    let keys = known.range(first..).map(|(key, _)| key);
+    let keys = keys.take_while(|key| key.namespace == namespace);
+    let keys: Vec<ResourceKey> = keys.cloned().collect();
+    let previous = keys.iter().filter_map(|key| known.remove_entry(key));
+    let previous = previous.collect();
+    known.extend(objects);
+    previous
 }
 
 /// Leave the writes of this controller to the status out of the hash that recognizes changes. Returns
@@ -837,7 +899,11 @@ where
                 let namespaces = namespaces.cloned().collect();
                 snapshot.incomplete.insert(self.kind, namespaces);
             }
-            std::mem::replace((self.select)(&mut snapshot), objects)
+            let known = (self.select)(&mut snapshot);
+            match &self.namespace {
+                None => std::mem::replace(known, objects),
+                Some(namespace) => replace_namespace(known, namespace, objects),
+            }
         };
         tokio::task::spawn_blocking(move || drop(previous));
         self.warned_namespaces
@@ -914,8 +980,18 @@ where
     }
 
     fn set_failing(&mut self, is_failing: bool) {
-        let metrics = &self.metrics;
-        metrics.set_controller_resource_failing(self.kind, is_failing);
+        let namespace = self.namespace.as_deref();
+        self.metrics
+            .set_controller_resource_failing(self.kind, namespace, is_failing);
+        if is_failing {
+            return;
+        }
+        if let Some((is_first, counter)) = self.first_of_namespaces.take() {
+            if is_first.swap(false, Ordering::AcqRel) {
+                counter.fetch_sub(1, Ordering::AcqRel);
+                self.changes.add("");
+            }
+        }
     }
 
     fn wants_relist(&self) -> bool {
@@ -924,9 +1000,11 @@ where
 
     fn set_readable(&mut self, is_readable: bool) {
         let mut snapshot = self.snapshot.write();
-        match is_readable {
-            true => snapshot.unreadable.remove(self.kind),
-            false => snapshot.unreadable.insert(self.kind),
+        match (&self.namespace, is_readable) {
+            (None, true) => snapshot.unreadable.remove(self.kind),
+            (None, false) => snapshot.unreadable.insert(self.kind),
+            (Some(ns), true) => snapshot.unreadable_secrets.remove(ns),
+            (Some(ns), false) => snapshot.unreadable_secrets.insert(ns.clone()),
         };
         drop(snapshot);
         self.changes.add("");
@@ -1390,6 +1468,39 @@ endpoints:
     /// The namespaces to reconcile.
     fn take_changes(ctx: &WatcherCtx) -> HashSet<String> {
         std::mem::take(&mut *ctx.changes.pending.lock()).namespaces
+    }
+
+    #[test]
+    fn a_list_of_one_namespace_replaces_nothing_of_others() {
+        let (_stop, shutdown) = watch::channel(false);
+        let ctx = watcher_ctx(5 * 1024, shutdown);
+        let mut sinks = ["a", "b"].map(|namespace| {
+            let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+            sink.namespace = Some(namespace.into());
+            sink
+        });
+        let mut list = |index: usize, names: &[&str]| {
+            let sink = &mut sinks[index];
+            let namespace = sink.namespace.clone().unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _runtime = runtime.enter();
+            sink.start_list();
+            sink.page(
+                names
+                    .iter()
+                    .map(|name| ingress(&namespace, name, 1000))
+                    .collect(),
+            );
+            sink.finish_list();
+            let snapshot = ctx.snapshot.read();
+            let keys = snapshot.ingresses.keys();
+            keys.map(|key| format!("{}/{}", key.namespace, key.name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(list(0, &["1", "2"]), ["a/1", "a/2"]);
+        assert_eq!(list(1, &["1"]), ["a/1", "a/2", "b/1"]);
+        assert_eq!(list(0, &["2"]), ["a/2", "b/1"]);
+        assert_eq!(list(1, &[]), ["a/2"]);
     }
 
     #[test]
