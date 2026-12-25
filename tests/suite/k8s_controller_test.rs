@@ -2767,6 +2767,9 @@ async fn the_labels_of_a_namespace_decide_about_its_routes_as_they_change() {
 async fn without_permission_for_namespaces_only_selecting_listeners_are_affected() {
     let api = MockKubeApi::new();
     api.forbidden.lock().push("/api/v1/namespaces");
+    // The API server does not tell with this that the cluster does not have the resource.
+    let policies = "/apis/gateway.networking.k8s.io/v1/backendtlspolicies";
+    api.forbidden.lock().push(policies);
     let objects = selecting_gateway();
     let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
     eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;

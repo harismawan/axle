@@ -193,6 +193,8 @@ pub struct KubeClient {
     client: K8sHttpClient,
     /// For one page of a LIST.
     page_timeout: Duration,
+    /// How long a resource has to be gone until its objects are.
+    gone_after: Duration,
 }
 
 impl fmt::Debug for KubeClient {
@@ -465,6 +467,7 @@ impl KubeClient {
             token: Arc::new(token),
             client,
             page_timeout: REQUEST_TIMEOUT,
+            gone_after: Duration::from_secs(60),
         })
     }
 
@@ -854,6 +857,34 @@ impl KubeClient {
         Ok(())
     }
 
+    /// Whether the cluster has none of these paths, which are for versions of one custom resource, or
+    /// `None` if that cannot be told. Everybody may ask for this, also without permission for the resource,
+    /// for which the API server answers alike whether it exists or not.
+    async fn is_absent(&self, resource_paths: &[String]) -> Option<bool> {
+        #[derive(Deserialize)]
+        struct Resources {
+            resources: Vec<Resource>,
+        }
+        #[derive(Deserialize)]
+        struct Resource {
+            name: String,
+        }
+        for path in resource_paths {
+            let (version_end, _) = path.match_indices('/').nth(3)?;
+            let name = path.rsplit('/').next()?;
+            match self.get_json::<Resources>(&path[..version_end]).await {
+                Ok(found) if found.resources.iter().any(|r| r.name == name) => return Some(false),
+                Ok(_) => {}
+                Err(KubeError::Api {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => {}
+                Err(_) => return None,
+            }
+        }
+        Some(true)
+    }
+
     /// Long-running Kubernetes Reflector (`LIST` + `WATCH` with bookmarks, `410 Gone` relist,
     /// periodic `404 Not Found` optional-CRD re-probing, fallback path support for version transitions
     /// like `ReferenceGrant` v1/v1beta1, idle stream timeout, and clean shutdown cancellation).
@@ -872,6 +903,8 @@ impl KubeClient {
         let mut backoff = Duration::from_millis(250);
         let max_backoff = Duration::from_secs(30);
         let mut is_missing = false;
+        let mut has_objects = false;
+        let mut missing_since: Option<Instant> = None;
         let mut path_idx = 0usize;
         let mut not_found_in_cycle = 0usize;
         let mut error_relist = false;
@@ -893,6 +926,8 @@ impl KubeClient {
                     if std::mem::take(&mut is_missing) {
                         sink.set_readable(true);
                     }
+                    has_objects = true;
+                    missing_since = None;
                     not_found_in_cycle = 0;
                     // Preserve backoff across error-induced relists so repeated in-stream WATCH
                     // failures cannot tight-loop LIST+WATCH against the API server.
@@ -915,9 +950,48 @@ impl KubeClient {
                 Err(KubeError::Api { status, .. }) if availability.is_optional(status) => {
                     path_idx = 0;
                     not_found_in_cycle = 0;
+                    let is_absent = match availability {
+                        Availability::MayNotExist => tokio::select! {
+                            _ = shutdown.changed() => return,
+                            is_absent = self.is_absent(&resource_paths) => is_absent,
+                        },
+                        _ => Some(true),
+                    };
+                    if is_absent != Some(true) {
+                        missing_since = None;
+                    }
+                    // What was read once is kept until it is certain that there is nothing any more: an
+                    // API server that starts does not know its CRDs at first, and nothing may lose its
+                    // protection for that. Without permission it can only be the operator who tells.
+                    let is_certain = is_absent == Some(true)
+                        && match (has_objects, availability) {
+                            (false, _) => true,
+                            (true, Availability::MayNotExist) => {
+                                let since = missing_since.get_or_insert_with(Instant::now);
+                                since.elapsed() >= self.gone_after
+                            }
+                            (true, _) => false,
+                        };
+                    if !is_certain && (!is_missing || is_absent == Some(false)) {
+                        warn!(
+                            resource = resource_label,
+                            path = %resource_path,
+                            status = status.as_u16(),
+                            exists = ?is_absent.map(|is_absent| !is_absent),
+                            backoff_ms = backoff.as_millis() as u64,
+                            "cannot list a Kubernetes resource; keeping what is known of it and retrying"
+                        );
+                        tokio::select! {
+                            _ = shutdown.changed() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(max_backoff);
+                        continue;
+                    }
                     if !is_missing {
                         is_missing = true;
-                        if status == StatusCode::FORBIDDEN {
+                        has_objects = false;
+                        if availability == Availability::MayBeForbidden {
                             warn!(
                                 resource = resource_label,
                                 path = %resource_path,
@@ -927,7 +1001,7 @@ impl KubeClient {
                             info!(
                                 resource = resource_label,
                                 path = %resource_path,
-                                "optional Kubernetes CRD not installed in cluster (404); will re-probe periodically"
+                                "optional Kubernetes CRD not installed in cluster; will re-probe periodically"
                             );
                         }
                         sink.set_readable(false);
@@ -1213,17 +1287,17 @@ impl KubeClient {
 pub enum Availability {
     /// Try again until it can.
     Required,
-    /// Go on without its objects if the cluster does not have it.
+    /// Go on without its objects if the cluster does not have it. If it does, but there is no permission,
+    /// try again.
     MayNotExist,
-    /// The same if there is no permission.
+    /// Go on without its objects if there is no permission.
     MayBeForbidden,
 }
 
 impl Availability {
     fn is_optional(self, status: StatusCode) -> bool {
         match status {
-            StatusCode::NOT_FOUND => self != Self::Required,
-            StatusCode::FORBIDDEN => self == Self::MayBeForbidden,
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => self != Self::Required,
             _ => false,
         }
     }
@@ -1726,6 +1800,133 @@ mod tests {
             assert_eq!(rv.unwrap(), "7");
             assert_eq!(sink.done[0].len(), 300);
         }
+    }
+
+    /// Run a watch loop against a server that answers LISTs and questions about resources of the version
+    /// `v1` as `answers` tells, one after another and then as the last one. Returns the LISTs that the sink
+    /// got in 2.5 seconds. Each WATCH ends at once, so that a new LIST is needed.
+    async fn lists_of(
+        availability: Availability,
+        answers: &'static [(u16, Option<bool>)],
+    ) -> Vec<Vec<String>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let count = Arc::clone(&count);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let answer = |i: usize| answers[i.min(answers.len() - 1)];
+                    let query = req.uri().query().unwrap_or("");
+                    let (status, body) = match req.uri().path() {
+                        "/apis/g/v1" => {
+                            let last = count.load(Ordering::Acquire).saturating_sub(1);
+                            let names = |name: &str| {
+                                let resources = [serde_json::json!({ "name": name })];
+                                serde_json::json!({ "resources": resources }).to_string()
+                            };
+                            match answer(last).1 {
+                                None => (503, String::new()),
+                                Some(true) => (200, names("grants")),
+                                Some(false) => (200, names("grants/status")),
+                            }
+                        }
+                        "/apis/g/v1beta1" => (404, String::new()),
+                        _ if query.contains("watch=true") => (410, String::new()),
+                        "/apis/g/v1/grants" => {
+                            let status = answer(count.fetch_add(1, Ordering::AcqRel)).0;
+                            (status, page_of(0..1, None).unwrap())
+                        }
+                        _ => (404, String::new()),
+                    };
+                    let body = Full::new(Bytes::from(body));
+                    async move { http::Response::builder().status(status).body(body) }
+                });
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        let mut client = KubeClient::from_config(KubeClientConfig {
+            base_url: format!("http://{addr}"),
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            insecure_skip_tls_verify: false,
+            bearer_token: None,
+            bearer_token_file: None,
+        })
+        .unwrap();
+        client.gone_after = Duration::from_millis(600);
+        let paths = match availability {
+            Availability::MayNotExist => &["/apis/g/v1/grants", "/apis/g/v1beta1/grants"][..],
+            _ => &["/apis/g/v1/grants"][..],
+        };
+        let paths = paths.iter().map(|path| path.to_string()).collect();
+        let mut sink = Collected::default();
+        let (_stop, stop_rx) = watch::channel(false);
+        let run = client.watch_loop::<ReferenceGrant, _>(
+            "grants",
+            paths,
+            availability,
+            &mut sink,
+            stop_rx,
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(2500), run).await;
+        sink.done
+    }
+
+    #[tokio::test]
+    async fn a_resource_without_permission_only_counts_as_missing_if_it_does_not_exist() {
+        use Availability::{MayBeForbidden, MayNotExist};
+        // Whether the first LIST that counts is empty.
+        let cases: [(_, &'static [_], _); 7] = [
+            (MayNotExist, &[(403, Some(false))], Some(true)),
+            (MayNotExist, &[(404, Some(false))], Some(true)),
+            (MayNotExist, &[(403, Some(true))], None),
+            (MayNotExist, &[(403, None)], None),
+            (MayNotExist, &[(404, None)], None),
+            (
+                MayNotExist,
+                &[(403, Some(true)), (200, Some(true))],
+                Some(false),
+            ),
+            // The other resources have to do without it.
+            (MayBeForbidden, &[(403, None)], Some(true)),
+        ];
+        let run = cases.map(async |(availability, answers, expected)| {
+            let lists = lists_of(availability, answers).await;
+            let is_empty = lists.first().map(Vec::is_empty);
+            assert_eq!(is_empty, expected, "{availability:?} {answers:?}");
+        });
+        futures_util::future::join_all(run).await;
+    }
+
+    #[tokio::test]
+    async fn what_was_read_is_kept_until_it_is_certainly_gone() {
+        use Availability::{MayBeForbidden, MayNotExist};
+        let cases: [(_, &'static [_], _); 6] = [
+            // An API server that has just started does not know its CRDs.
+            (
+                MayNotExist,
+                &[(200, None), (404, Some(false)), (200, None)],
+                true,
+            ),
+            (MayNotExist, &[(200, None), (404, None)], true),
+            (MayNotExist, &[(200, None), (404, Some(true))], true),
+            (MayNotExist, &[(200, None), (403, Some(true))], true),
+            (MayNotExist, &[(200, None), (404, Some(false))], false),
+            (MayBeForbidden, &[(200, None), (403, None)], true),
+        ];
+        let run = cases.map(async |(availability, answers, is_kept)| {
+            let lists = lists_of(availability, answers).await;
+            assert_eq!(lists[0], ["0"]);
+            let is_empty = lists.contains(&vec![]);
+            assert_eq!(!is_empty, is_kept, "{availability:?} {answers:?}");
+        });
+        futures_util::future::join_all(run).await;
     }
 
     #[tokio::test]
