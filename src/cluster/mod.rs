@@ -90,6 +90,10 @@ impl ClusterHandle {
                     self.instance_id,
                 ));
             }
+            if self.cfg.circuit_breaker.enabled {
+                let events = Arc::downgrade(&self.events);
+                guard.push(events::spawn_breaker_observer_task(events));
+            }
             if self.cfg.circuit_breaker.enabled || self.cfg.health.enabled {
                 guard.push(events::spawn_subscriber_task(
                     Arc::clone(&self.store),

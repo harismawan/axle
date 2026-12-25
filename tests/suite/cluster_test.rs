@@ -3791,17 +3791,12 @@ async fn breaker_close_propagates() {
     }
     assert!(cb_b.is_open(), "B must open after A trips");
 
-    // Push B's local open expiry forward to a full 1s at t ~ 700ms so B's own timeout
-    // will not elapse until ~1700ms (well after A's half-open probe at ~1050ms).
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let b_refreshed_at = std::time::Instant::now();
-    cb_b.force_open_for(Duration::from_secs(1));
-
     // Upstream recovers before A's half-open probe runs.
     failing.store(false, Ordering::SeqCst);
 
-    // Wait for A's 1s open timeout to elapse, then send A's half-open probe.
-    tokio::time::sleep(Duration::from_millis(380)).await;
+    // Wait for A's 1s open timeout to elapse, then send A's half-open probe. B gets no request, so only
+    // A can close it.
+    tokio::time::sleep(Duration::from_millis(1080)).await;
     let probe_resp = client
         .get(format!("{gw_a}/v1/flaky"))
         .send()
@@ -3813,7 +3808,7 @@ async fn breaker_close_propagates() {
         "A's half-open probe must succeed against recovered upstream"
     );
 
-    // B must receive CbClose and serve 200 well before its own 1s timeout elapses.
+    // B must receive CbClose and serve 200.
     let close_deadline = std::time::Instant::now() + Duration::from_millis(400);
     while cb_b.is_open() && std::time::Instant::now() < close_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3821,11 +3816,6 @@ async fn breaker_close_propagates() {
     assert!(
         !cb_b.is_open(),
         "gateway B breaker must close within 400ms after gateway A publishes CbClose"
-    );
-    assert!(
-        b_refreshed_at.elapsed() < Duration::from_millis(900),
-        "B must close from A's CbClose before its own 1s timeout elapsed (elapsed: {:?})",
-        b_refreshed_at.elapsed()
     );
 
     let resp_b = client
@@ -3984,6 +3974,53 @@ async fn breaker_ids_differ_across_configs() {
 
     let _ = sa.send(());
     let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn one_node_that_does_not_reach_a_backend_does_not_close_it_for_others() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    // Fails for the requests of the node that has a problem of its own.
+    let upstream_url = spawn_mock_server(|req| async move {
+        let is_cut_off = req.headers().contains_key("x-cut-off");
+        let status = if is_cut_off { 500 } else { 200 };
+        let body = Full::new(Bytes::from_static(b"{}"));
+        let response = Response::builder().status(status);
+        let response = response.header(CONTENT_TYPE, "application/json");
+        response.body(body).unwrap()
+    })
+    .await;
+    let prefix = unique_prefix();
+    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 2, "300ms");
+    let yaml = yaml.replace(
+        "    backends:",
+        "    input_headers: [\"x-cut-off\"]\n    backends:",
+    );
+    let (cut_off, cut_off_holder, stop_cut_off) = start_gateway_with_holder(&yaml).await;
+    let (healthy, _healthy_holder, stop_healthy) = start_gateway_with_holder(&yaml).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client = reqwest::Client::new();
+    let mut opened = 0;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        let request = client.get(format!("{healthy}/v1/flaky"));
+        assert_eq!(request.send().await.unwrap().status(), 200);
+        let request = client.get(format!("{cut_off}/v1/flaky"));
+        let request = request.header("x-cut-off", "1");
+        let status = request.send().await.unwrap().status();
+        opened += usize::from(status == 503);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        opened > 100,
+        "the breaker of the other node is open: {opened}"
+    );
+    let backend = &cut_off_holder.load().config.endpoints[0].backends[0];
+    assert!(backend.circuit_breaker.as_ref().unwrap().state_code() != 0);
+    let _ = stop_cut_off.send(());
+    let _ = stop_healthy.send(());
 }
 
 #[tokio::test]

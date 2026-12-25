@@ -2,6 +2,7 @@ use crate::cluster::RedisStore;
 use crate::metrics::Metrics;
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::health::HostHealthPool;
+use crate::util::LogThrottle;
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -12,7 +13,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, info};
 
 enum ClusterSinkTarget {
     Bus(Weak<EventBus>),
@@ -190,6 +191,7 @@ pub struct EventBus {
     metrics: Arc<Metrics>,
     breakers: WeakRegistry<CircuitBreaker>,
     pools: WeakRegistry<HostHealthPool>,
+    ignored_open_throttle: LogThrottle,
 }
 
 impl EventBus {
@@ -204,6 +206,7 @@ impl EventBus {
             metrics,
             breakers: WeakRegistry::new(),
             pools: WeakRegistry::new(),
+            ignored_open_throttle: LogThrottle::new(60),
         });
         (bus, rx)
     }
@@ -225,6 +228,9 @@ impl EventBus {
     pub fn register_breaker(&self, id: String, cb: &Arc<CircuitBreaker>) {
         let weak = Arc::downgrade(cb);
         let already_registered = self.breakers.insert(id.clone(), weak.clone());
+        if !already_registered {
+            cb.start_observing();
+        }
 
         if !already_registered && tokio::runtime::Handle::try_current().is_ok() {
             let store = Arc::clone(&self.store);
@@ -233,11 +239,20 @@ impl EventBus {
                 if let Ok(Some(remaining)) = store.pttl(&key).await {
                     if !remaining.is_zero() {
                         if let Some(breaker) = weak.upgrade() {
-                            breaker.force_open_for(remaining);
+                            breaker.open_as_told(remaining);
                         }
                     }
                 }
             });
+        }
+    }
+
+    /// Note which backends the requests of this node reach.
+    pub(crate) fn observe_breakers(&self) {
+        for (_, weak) in self.breakers.snapshot_live() {
+            if let Some(breaker) = weak.upgrade() {
+                breaker.observe();
+            }
         }
     }
 
@@ -258,7 +273,7 @@ impl EventBus {
             let key = self.store.key("cb", &id, "");
             if let Ok(Some(remaining)) = self.store.pttl(&key).await {
                 if !remaining.is_zero() {
-                    breaker.force_open_for(remaining);
+                    breaker.open_as_told(remaining);
                 }
             }
         }
@@ -278,12 +293,20 @@ impl EventBus {
         match ev {
             ClusterEvent::CbOpen { id, timeout_ms } => {
                 if let Some(cb) = self.breakers.lookup(&id) {
-                    cb.force_open_for(Duration::from_millis(timeout_ms));
+                    if cb.open_as_told(Duration::from_millis(timeout_ms)) {
+                        if let Some(suppressed) = self.ignored_open_throttle.should_log() {
+                            info!(
+                                breaker = %id,
+                                suppressed,
+                                "another node opened its circuit breaker, but requests of this node succeed, so it is not followed; the other node may have a problem of its own"
+                            );
+                        }
+                    }
                 }
             }
             ClusterEvent::CbClose { id } => {
                 if let Some(cb) = self.breakers.lookup(&id) {
-                    cb.force_close_if_open();
+                    cb.close_as_told();
                 }
             }
             ClusterEvent::HostEject { id, host, for_ms } => {
@@ -335,6 +358,20 @@ pub(crate) fn spawn_publisher_task(
     })
 }
 
+pub(crate) fn spawn_breaker_observer_task(events: Weak<EventBus>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let Some(bus) = events.upgrade() else {
+                return;
+            };
+            bus.observe_breakers();
+        }
+    })
+}
+
 const SUBSCRIBER_PING_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) fn spawn_subscriber_task(
@@ -343,7 +380,7 @@ pub(crate) fn spawn_subscriber_task(
     instance_id: u64,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let decode_log_throttle = crate::util::LogThrottle::new(DECODE_LOG_INTERVAL.as_secs());
+        let decode_log_throttle = LogThrottle::new(DECODE_LOG_INTERVAL.as_secs());
 
         const SUBSCRIBER_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
         const HEALTHY_STREAM_THRESHOLD: Duration = Duration::from_secs(5);

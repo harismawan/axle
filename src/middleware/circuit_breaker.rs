@@ -10,15 +10,26 @@ const STATE_HALF_OPEN: u8 = 2;
 
 // Single-word layout of `state_and_data: AtomicU64`:
 // - bits 62..64 (2 bits):  state (`STATE_CLOSED`, `STATE_OPEN`, `STATE_HALF_OPEN`)
-// - bits 40..62 (22 bits): generation counter (incremented on every state transition)
+// - bits 60..62 (2 bits):  flags of the state, which only the cluster sets
+// - bits 40..60 (20 bits): generation counter (incremented on every state transition)
 // - bits  0..40 (40 bits): payload:
 //     * `STATE_CLOSED`:    consecutive error count
 //     * `STATE_OPEN`:      `opened_at_ms` since `epoch` (40 bits covers >34.8 years)
 //     * `STATE_HALF_OPEN`: `probe_started_at_ms` since `epoch`
 const STATE_SHIFT: u32 = 62;
+const FLAG_SHIFT: u32 = 60;
 const GEN_SHIFT: u32 = 40;
-const GEN_MASK: u32 = (1u32 << (STATE_SHIFT - GEN_SHIFT)) - 1;
+const GEN_MASK: u32 = (1u32 << (FLAG_SHIFT - GEN_SHIFT)) - 1;
 const PAYLOAD_MASK: u64 = (1u64 << GEN_SHIFT) - 1;
+
+/// `CLOSED`: no request of this node succeeded since the last [`CircuitBreaker::observe`]. The next success
+/// clears it together with the errors, so that the path of requests has nothing more to do for it.
+const FLAG_NO_SUCCESS: u64 = 1 << FLAG_SHIFT;
+/// `CLOSED`: another node has opened its breaker, so that the next failure here opens this one as well.
+const FLAG_SUSPECT: u64 = 1 << (FLAG_SHIFT + 1);
+/// `OPEN`: only because another node said so.
+const FLAG_REMOTE: u64 = 1 << FLAG_SHIFT;
+const FLAGS_MASK: u64 = 0b11 << FLAG_SHIFT;
 
 #[inline]
 const fn pack_state(state: u8, gen: u32, payload: u64) -> u64 {
@@ -62,6 +73,11 @@ pub struct CircuitBreaker {
     epoch: Instant,
     state_and_data: AtomicU64,
     cluster_sink: ClusterEventSink,
+    /// When [`Self::observe`] last noticed that a request of this node had succeeded, in the time of
+    /// `now_ms`. Zero for never.
+    last_success_ms: AtomicU64,
+    /// Until when `FLAG_SUSPECT` counts.
+    suspect_until_ms: AtomicU64,
 }
 
 /// RAII guard for an acquired circuit breaker slot.
@@ -136,6 +152,8 @@ impl CircuitBreaker {
             epoch: Instant::now(),
             state_and_data: AtomicU64::new(pack_state(STATE_CLOSED, 0, 0)),
             cluster_sink: ClusterEventSink::empty(),
+            last_success_ms: AtomicU64::new(0),
+            suspect_until_ms: AtomicU64::new(0),
         }
     }
 
@@ -181,7 +199,7 @@ impl CircuitBreaker {
             .emit_with(|id| ClusterEvent::CbClose { id });
     }
 
-    /// Offset by `timeout_ms` so `now - (timeout_ms - remaining)` in `force_open_for`
+    /// Offset by `timeout_ms` so `now - (timeout_ms - remaining)` in `open_as_told`
     /// never underflows even immediately after construction.
     #[inline]
     fn now_ms(&self) -> u64 {
@@ -190,60 +208,98 @@ impl CircuitBreaker {
             & PAYLOAD_MASK
     }
 
-    /// Force the breaker into `OPEN` so it expires after `remaining` (capped at `timeout_ms`),
-    /// advancing the generation. No-op if already `OPEN` with an equal or later expiry, or if
-    /// `remaining` is zero. Never emits a cluster event.
-    pub fn force_open_for(&self, remaining: Duration) {
-        if remaining.is_zero() {
-            return;
-        }
-        let rem_ms = u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1)
-            .min(self.timeout_ms);
-        let now = self.now_ms();
-        let new_opened_at = now.saturating_sub(self.timeout_ms - rem_ms);
+    /// Start to note whether requests of this node succeed. Has to come before [`Self::observe`].
+    pub(crate) fn start_observing(&self) {
+        self.update(|cur| (unpack_state(cur) == STATE_CLOSED).then_some(cur | FLAG_NO_SUCCESS));
+    }
 
-        let mut cur = self.state_and_data.load(Ordering::Acquire);
-        loop {
-            let state = unpack_state(cur);
-            if state == STATE_OPEN && unpack_payload(cur) >= new_opened_at {
-                return;
-            }
-            let gen = unpack_gen(cur);
-            let target = pack_state(STATE_OPEN, next_gen(gen), new_opened_at);
-            match self.state_and_data.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
+    /// Note whether requests of this node succeeded since the last call. To be called now and then while the
+    /// breaker is part of a cluster.
+    pub(crate) fn observe(&self) {
+        let now = self.now_ms();
+        let is_suspicion_over = now >= self.suspect_until_ms.load(Ordering::Acquire);
+        let before = self.update(|cur| {
+            let kept = match is_suspicion_over {
+                true => cur & !FLAG_SUSPECT,
+                false => cur,
+            };
+            (unpack_state(cur) == STATE_CLOSED).then_some(kept | FLAG_NO_SUCCESS)
+        });
+        if before.is_some_and(|cur| cur & (FLAG_NO_SUCCESS | PAYLOAD_MASK) == 0) {
+            self.last_success_ms.store(now, Ordering::Release);
         }
     }
 
-    /// Transition `OPEN` or `HALF_OPEN` to `CLOSED` with a new generation.
-    /// No-op if already `CLOSED`. Never emits a cluster event.
-    pub fn force_close_if_open(&self) {
-        let mut cur = self.state_and_data.load(Ordering::Acquire);
-        loop {
-            if unpack_state(cur) == STATE_CLOSED {
-                return;
-            }
-            let gen = unpack_gen(cur);
-            let target = pack_state(STATE_CLOSED, next_gen(gen), 0);
-            match self.state_and_data.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
+    /// Replace the state as long as `change` tells what by. Returns the one before.
+    fn update(&self, mut change: impl FnMut(u64) -> Option<u64>) -> Option<u64> {
+        self.state_and_data
+            .try_update(Ordering::AcqRel, Ordering::Acquire, &mut change)
+            .ok()
+    }
+
+    /// Whether requests of this node reach the backend: the last one did, and that is not long ago.
+    fn succeeds_here(&self, cur: u64) -> bool {
+        const MIN_WINDOW_MS: u64 = 2000;
+        let window = self.timeout_ms.saturating_mul(2).max(MIN_WINDOW_MS);
+        let last = self.last_success_ms.load(Ordering::Acquire);
+        let is_recent = || last > 0 && self.now_ms().saturating_sub(last) <= window;
+        unpack_state(cur) == STATE_CLOSED
+            && unpack_payload(cur) == 0
+            && (cur & FLAG_NO_SUCCESS == 0 || is_recent())
+    }
+
+    /// Another node has opened its breaker for this backend, and it stays open for `remaining` (capped at
+    /// `timeout_ms`). Never emits a cluster event.
+    ///
+    /// Follow it, unless requests of this node succeed: then it is more likely that the other node has a
+    /// problem of its own, and it takes one failure here to open this breaker as well. One that is not
+    /// closed goes on by its own timer, so that others cannot keep it open. Returns whether the news was
+    /// ignored because of successes.
+    pub fn open_as_told(&self, remaining: Duration) -> bool {
+        if remaining.is_zero() {
+            return false;
         }
+        let rem_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, self.timeout_ms);
+        let now = self.now_ms();
+        self.suspect_until_ms
+            .fetch_max(now + rem_ms, Ordering::AcqRel);
+        let opened_at = now.saturating_sub(self.timeout_ms - rem_ms);
+        let mut is_ignored = false;
+        self.update(|cur| {
+            is_ignored = self.succeeds_here(cur);
+            if unpack_state(cur) != STATE_CLOSED {
+                None
+            } else if is_ignored {
+                Some(cur | FLAG_SUSPECT)
+            } else {
+                let gen = next_gen(unpack_gen(cur));
+                Some(pack_state(STATE_OPEN, gen, opened_at) | FLAG_REMOTE)
+            }
+        });
+        is_ignored
+    }
+
+    /// Another node has closed its breaker for this backend, as a request succeeded. Never emits a cluster
+    /// event.
+    ///
+    /// Closes this one if it was only open because of others. If requests of this node have failed, it lets
+    /// one of them try again at once.
+    pub fn close_as_told(&self) {
+        let retry_at = self.now_ms().saturating_sub(self.timeout_ms);
+        self.update(|cur| {
+            let gen = next_gen(unpack_gen(cur));
+            if unpack_state(cur) != STATE_OPEN {
+                None
+            } else if cur & FLAG_REMOTE != 0 {
+                Some(pack_state(STATE_CLOSED, gen, 0) | FLAG_NO_SUCCESS)
+            } else if unpack_payload(cur) > retry_at {
+                Some(pack_state(STATE_OPEN, gen, retry_at))
+            } else {
+                None
+            }
+        });
     }
 
     /// Acquire a permit to send a request to the upstream backend.
@@ -324,7 +380,7 @@ impl CircuitBreaker {
                 // Stale outcome from an older generation (breaker opened or moved on): ignore.
                 return;
             }
-            if unpack_payload(cur) == 0 {
+            if cur & (FLAGS_MASK | PAYLOAD_MASK) == 0 {
                 // Hot path: healthy CLOSED breaker with 0 errors needs zero atomic writes.
                 return;
             }
@@ -363,11 +419,11 @@ impl CircuitBreaker {
                 return;
             }
             let errs = unpack_payload(cur).saturating_add(1);
-            let tripped = errs >= self.max_errors as u64;
+            let tripped = errs >= self.max_errors as u64 || cur & FLAG_SUSPECT != 0;
             let target = if tripped {
                 pack_state(STATE_OPEN, next_gen(permit_gen), self.now_ms())
             } else {
-                pack_state(STATE_CLOSED, permit_gen, errs)
+                pack_state(STATE_CLOSED, permit_gen, errs) | cur & FLAGS_MASK
             };
             match self.state_and_data.compare_exchange_weak(
                 cur,
@@ -394,7 +450,7 @@ impl CircuitBreaker {
             let gen = unpack_gen(cur);
             let (target, closed_from_half_open) = match state {
                 STATE_CLOSED => {
-                    if unpack_payload(cur) == 0 {
+                    if cur & (FLAGS_MASK | PAYLOAD_MASK) == 0 {
                         return;
                     }
                     (pack_state(STATE_CLOSED, gen, 0), false)
@@ -429,10 +485,11 @@ impl CircuitBreaker {
             let (target, opened) = match state {
                 STATE_CLOSED => {
                     let errs = unpack_payload(cur).saturating_add(1);
-                    if errs >= self.max_errors as u64 {
+                    if errs >= self.max_errors as u64 || cur & FLAG_SUSPECT != 0 {
                         (pack_state(STATE_OPEN, next_gen(gen), self.now_ms()), true)
                     } else {
-                        (pack_state(STATE_CLOSED, gen, errs), false)
+                        let flags = cur & FLAGS_MASK;
+                        (pack_state(STATE_CLOSED, gen, errs) | flags, false)
                     }
                 }
                 STATE_HALF_OPEN => (pack_state(STATE_OPEN, next_gen(gen), self.now_ms()), true),
@@ -737,23 +794,23 @@ mod tests {
     }
 
     #[test]
-    fn force_open_for_rejects_until_remaining_elapses() {
+    fn open_as_told_rejects_until_remaining_elapses() {
         let cb = breaker(3, 1000);
+        cb.start_observing();
         assert!(!cb.is_open());
 
-        cb.force_open_for(Duration::from_millis(200));
+        assert!(!cb.open_as_told(Duration::from_millis(200)));
         assert!(cb.is_open());
         assert!(
             cb.acquire().is_none(),
-            "breaker must reject immediately after force_open_for(200ms)"
+            "breaker must reject immediately after open_as_told(200ms)"
         );
 
-        // Calling force_open_for with a shorter remaining duration must be a no-op
-        cb.force_open_for(Duration::from_millis(20));
-        assert!(
-            cb.acquire().is_none(),
-            "shorter force_open_for must not shorten existing open expiry"
-        );
+        // Others change nothing about it from then on.
+        for remaining in [20, 1000] {
+            assert!(!cb.open_as_told(Duration::from_millis(remaining)));
+        }
+        assert!(cb.acquire().is_none());
 
         std::thread::sleep(Duration::from_millis(250));
         let probe = cb
@@ -775,18 +832,19 @@ mod tests {
             captured.lock().push(ev);
         });
 
-        cb.force_open_for(Duration::from_millis(300));
+        cb.start_observing();
+        cb.open_as_told(Duration::from_millis(300));
         assert!(cb.is_open());
         assert!(
             events.lock().is_empty(),
-            "force_open_for must not emit any cluster event"
+            "open_as_told must not emit any cluster event"
         );
 
-        cb.force_close_if_open();
+        cb.close_as_told();
         assert!(!cb.is_open());
         assert!(
             events.lock().is_empty(),
-            "force_close_if_open must not emit any cluster event"
+            "close_as_told must not emit any cluster event"
         );
 
         // Aborted half-open probe must also not emit
@@ -806,6 +864,92 @@ mod tests {
             events2.lock().len(),
             1,
             "reopen_from_aborted_probe must not emit any cluster event"
+        );
+    }
+
+    #[test]
+    fn a_node_whose_requests_succeed_does_not_follow_others() {
+        let told = |cb: &CircuitBreaker| cb.open_as_told(Duration::from_millis(300));
+        let healthy = || {
+            let cb = breaker(5, 300);
+            cb.start_observing();
+            cb.acquire().unwrap().record_success();
+            cb
+        };
+        // Whether the success was noticed before or not.
+        for observed in [0, 1, 3] {
+            let cb = healthy();
+            (0..observed).for_each(|_| cb.observe());
+            assert!(told(&cb), "{observed}");
+            assert!(cb.acquire().is_some());
+
+            // Another success shows that the backend works, so that it takes as many failures as usual.
+            cb.acquire().unwrap().record_success();
+            cb.acquire().unwrap().record_failure();
+            assert!(!cb.is_open());
+            // But as the last request failed, the others are likely to be right now.
+            assert!(!told(&cb));
+            assert!(cb.is_open());
+        }
+
+        // The first failure after the news confirms them.
+        let cb = healthy();
+        assert!(told(&cb));
+        cb.acquire().unwrap().record_failure();
+        assert!(cb.is_open());
+
+        // Unless they are old.
+        let cb = healthy();
+        assert!(told(&cb));
+        std::thread::sleep(Duration::from_millis(320));
+        cb.observe();
+        cb.acquire().unwrap().record_failure();
+        assert!(!cb.is_open());
+
+        // Without a success it does not matter how often anybody looked, nor what a success of others did.
+        let cb = breaker(5, 300);
+        cb.start_observing();
+        cb.observe();
+        assert!(!told(&cb));
+        cb.close_as_told();
+        cb.observe();
+        assert!(!told(&cb));
+        assert!(cb.is_open());
+
+        // One that is long ago does not count either.
+        let cb = breaker(5, 300);
+        cb.start_observing();
+        cb.acquire().unwrap().record_success();
+        cb.observe();
+        cb.last_success_ms.fetch_sub(200, Ordering::Relaxed);
+        assert!(cb.succeeds_here(cb.state_and_data.load(Ordering::Relaxed)));
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(!told(&cb));
+        assert!(cb.is_open());
+    }
+
+    #[test]
+    fn a_node_whose_requests_fail_finds_out_itself_when_the_backend_is_back() {
+        let cb = breaker(2, 60_000);
+        cb.start_observing();
+        cb.acquire().unwrap().record_failure();
+        cb.acquire().unwrap().record_failure();
+        assert!(cb.acquire().is_none());
+        // One request may try, and not `max_errors` of them.
+        cb.close_as_told();
+        let probe = cb.acquire().expect("a request may try again");
+        assert!(cb.acquire().is_none());
+        // Its result counts, whatever others say meanwhile.
+        cb.close_as_told();
+        cb.open_as_told(Duration::from_secs(60));
+        probe.record_failure();
+        assert!(cb.is_open_blocking());
+        cb.close_as_told();
+        cb.acquire().unwrap().record_success();
+        assert_eq!(cb.state_code(), 0);
+        assert!(
+            cb.open_as_told(Duration::from_secs(60)),
+            "it succeeded here"
         );
     }
 
@@ -890,7 +1034,7 @@ mod tests {
         let (bus1, mut rx1) = EventBus::new(store1, Arc::clone(&metrics));
         let (bus2, mut rx2) = EventBus::new(store2, metrics);
 
-        let cb = breaker(1, 500);
+        let cb = breaker(1, 1);
 
         // Attach to bus1: emits to bus1 only.
         cb.attach_cluster(&bus1, "cb-bus1".to_string());
@@ -899,21 +1043,24 @@ mod tests {
             rx1.try_recv().expect("bus1 must receive CbOpen"),
             ClusterEvent::CbOpen {
                 id: "cb-bus1".to_string(),
-                timeout_ms: 500,
+                timeout_ms: 1,
             }
         );
         assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
 
-        // Reset without emitting, then re-attach to bus2: emits to bus2 and NOT bus1.
-        cb.force_close_if_open();
+        let fail_probe = || {
+            std::thread::sleep(Duration::from_millis(5));
+            cb.acquire().expect("half-open probe").record_failure();
+        };
+        // Re-attach to bus2: emits to bus2 and NOT bus1.
         cb.attach_cluster(&bus2, "cb-bus2".to_string());
-        cb.record_failure();
+        fail_probe();
         assert_eq!(
             rx2.try_recv()
                 .expect("bus2 must receive CbOpen after re-attach"),
             ClusterEvent::CbOpen {
                 id: "cb-bus2".to_string(),
-                timeout_ms: 500,
+                timeout_ms: 1,
             }
         );
         assert_eq!(
@@ -922,10 +1069,9 @@ mod tests {
             "old bus1 must not receive events after re-attach"
         );
 
-        // Reset without emitting, then detach: stops emitting to either bus.
-        cb.force_close_if_open();
+        // Detach: stops emitting to either bus.
         cb.detach_cluster();
-        cb.record_failure();
+        fail_probe();
         assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
     }
