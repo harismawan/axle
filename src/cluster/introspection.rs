@@ -60,7 +60,8 @@ fn decode_value(raw: &[u8]) -> Option<(bool, Arc<serde_json::Map<String, Value>>
     Some((decoded.active, claims))
 }
 
-/// Shared Redis-backed L2 OAuth2 token introspection cache scoped by `(url, client_id)`.
+/// Shared Redis-backed L2 OAuth2 token introspection cache, scoped by how the server is asked and for how
+/// long its answers count.
 ///
 /// Keys are derived exclusively from SHA-256 token hashes; raw bearer tokens are never stored.
 pub struct ClusterIntrospectionCache {
@@ -91,6 +92,10 @@ impl ClusterIntrospectionCache {
             &secret_hash,
             auth_mode,
             hint_bytes,
+            // An entry lives as long as whoever wrote it allows. Others may want to ask again earlier, so
+            // that a revoked token is not accepted for longer.
+            &cfg.cache_ttl.as_nanos().to_be_bytes(),
+            &cfg.negative_cache_ttl.as_nanos().to_be_bytes(),
         ]);
         Arc::new(Self {
             store: Arc::clone(&handle.store),
@@ -182,6 +187,8 @@ mod tests {
             &secret_hash,
             b"basic",
             b"access_token",
+            &60_000_000_000u128.to_be_bytes(),
+            &5_000_000_000u128.to_be_bytes(),
         ]);
         assert_eq!(key, format!("p:ic:{{{expected_id}}}:{}", hex_encode(&hash)));
         assert!(!key.contains(raw_token));
@@ -202,6 +209,14 @@ mod tests {
             ClusterIntrospectionCache::new(&handle, &other_hint).redis_key(&hash),
             key
         );
+
+        for (cache_ttl, negative_cache_ttl) in [(600, 5), (60, 50)] {
+            let mut other_ttl = intro_cfg.clone();
+            other_ttl.cache_ttl = Duration::from_secs(cache_ttl);
+            other_ttl.negative_cache_ttl = Duration::from_secs(negative_cache_ttl);
+            let other = ClusterIntrospectionCache::new(&handle, &other_ttl);
+            assert_ne!(other.redis_key(&hash), key);
+        }
 
         let mut post_auth = intro_cfg;
         post_auth.client_auth = crate::config::IntrospectionClientAuth::Post;

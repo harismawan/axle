@@ -2955,6 +2955,47 @@ async fn introspection_l2_respects_exp() {
 }
 
 #[tokio::test]
+async fn introspection_l2_result_is_not_older_than_the_reader_allows() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let upstream_url = spawn_introspection_upstream().await;
+    let prefix = unique_prefix();
+    // Whether the token is active at first, and then the opposite.
+    for was_active in [true, false] {
+        let is_active = Arc::new(AtomicBool::new(was_active));
+        let answer = Arc::clone(&is_active);
+        let (idp_url, _) = spawn_mock_idp(move |_| {
+            let active = answer.load(Ordering::SeqCst);
+            (StatusCode::OK, serde_json::json!({ "active": active }))
+        })
+        .await;
+        let gateway = async |ttl: &str| {
+            let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, ttl, ttl);
+            start_gateway_with_holder(&yaml).await
+        };
+        let (lax, _lax_holder, stop_lax) = gateway("10m").await;
+        let (strict, _strict_holder, stop_strict) = gateway("300ms").await;
+        let client = reqwest::Client::new();
+        let status = async |gateway: &str| {
+            let request = client.get(format!("{gateway}/v1/protected"));
+            let request = request.header("Authorization", "Bearer revoked-later");
+            request.send().await.unwrap().status().as_u16()
+        };
+        let expected = |active: bool| if active { 200 } else { 401 };
+        assert_eq!(status(&lax).await, expected(was_active));
+        wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
+        assert_eq!(status(&strict).await, expected(was_active));
+
+        is_active.store(!was_active, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(status(&strict).await, expected(!was_active));
+        let _ = stop_lax.send(());
+        let _ = stop_strict.send(());
+    }
+}
+
+#[tokio::test]
 async fn introspection_l2_rejects_locally_expired_claims() {
     use sha2::{Digest, Sha256};
 
@@ -2997,7 +3038,8 @@ async fn introspection_l2_rejects_locally_expired_claims() {
     .expect("store");
 
     // Same namespace as `ClusterIntrospectionCache::new`: URL, client id, SHA-256 of the client
-    // secret, client auth mode, and token type hint (the YAML above uses the defaults: `basic`, none).
+    // secret, client auth mode, token type hint (the YAML above uses the defaults: `basic`, none), and
+    // both cache TTLs.
     let introspect_url = format!("{idp_url}/introspect");
     let secret_hash: [u8; 32] = Sha256::digest(b"s3cr3t").into();
     let id = axle::cluster::id_hash(&[
@@ -3006,6 +3048,8 @@ async fn introspection_l2_rejects_locally_expired_claims() {
         &secret_hash,
         b"basic",
         b"",
+        &Duration::from_secs(60).as_nanos().to_be_bytes(),
+        &Duration::from_secs(5).as_nanos().to_be_bytes(),
     ]);
     let raw_token = "clock-skew-expired-token";
     let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
