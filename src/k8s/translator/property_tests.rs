@@ -10,7 +10,7 @@ use super::isolation_tests::{
 };
 use super::*;
 use crate::k8s::tls_secret::tests::secret_data;
-use crate::k8s::types::{GatewayListener, LabelSelector, ObjectMeta};
+use crate::k8s::types::{FrontendValidation, GatewayListener, LabelSelector, ObjectMeta};
 use serde_json::{json, Value};
 
 const ATTACKER: &str = "evil";
@@ -21,12 +21,14 @@ struct Choices {
     state: u64,
     /// By namespace and names, as creating a certificate takes long.
     secrets: HashMap<(String, Vec<&'static str>), Arc<Secret>>,
-    /// Certificate authorities for clients.
-    config_maps: Vec<Arc<ConfigMap>>,
+    /// Certificate authorities by namespace, each with others.
+    config_maps: HashMap<&'static str, [Arc<ConfigMap>; 2]>,
 }
 
-/// What a listener demands of its clients: nothing, a CA, or one that does not exist.
-const DEMANDS: [&str; 6] = ["", "", "", "ca0", "ca1", "gone"];
+/// CAs by which clients or backends are verified, one of which does not exist.
+const CAS: [&str; 5] = ["ca0", "ca0", "ca1", "ca1", "gone"];
+/// Ports that a policy can be for. One has another name, and one does not exist.
+const POLICY_PORTS: [&str; 5] = ["", "", "route", "ingress", "gone"];
 
 const PATTERNS: &[&str] = &[
     "a.x.org",
@@ -93,6 +95,38 @@ impl Choices {
 
     /// Everything but Gateways in one namespace.
     fn add_tenant(&mut self, cluster: &mut Cluster, ns: &str, ages: (usize, usize)) {
+        for (i, config_map) in self.config_maps[ns].iter().enumerate() {
+            let key = ResourceKey::new(ns, format!("ca{i}"));
+            cluster.snap.config_maps.insert(key, Arc::clone(config_map));
+        }
+        for i in 0..self.below(6).saturating_sub(3) {
+            let target = json!({
+                "group": "", "kind": "Service", "name": "app", "sectionName": self.of(&POLICY_PORTS)
+            });
+            let reference = json!({ "group": "", "kind": "ConfigMap", "name": self.of(&CAS) });
+            let (key, policy) = object(json!({
+                "metadata": self.meta(ns, format!("p{i}"), ages),
+                "spec": {
+                    "targetRefs": [target],
+                    "validation": { "hostname": "app.internal", "caCertificateRefs": [reference] }
+                }
+            }));
+            cluster.snap.backend_tls_policies.insert(key, policy);
+        }
+        if self.one_in(2) {
+            // For the Gateways of one other namespace, and either all CAs or one.
+            let from = json!({
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "namespace": self.of(&NAMESPACES)
+            });
+            let to =
+                json!({ "group": "", "kind": "ConfigMap", "name": self.of(&[None, Some("ca0")]) });
+            let (key, grant) = object(json!({
+                "metadata": self.meta(ns, "g".into(), ages), "spec": { "from": [from], "to": [to] }
+            }));
+            cluster.snap.reference_grants.insert(key, grant);
+        }
         for (i, names) in [self.some(PATTERNS, 3), self.some(PATTERNS, 2)]
             .iter()
             .enumerate()
@@ -101,10 +135,17 @@ impl Choices {
                 true => vec!["self.net"],
                 false => names.clone(),
             };
+            let ca = &self.config_maps[ns][i];
             let secret = self
                 .secrets
                 .entry((format!("{ns}{i}"), names.clone()))
-                .or_insert_with(|| object(json!({ "data": secret_data(&names, 0) })).1);
+                .or_insert_with(|| {
+                    // The same CA as in the ConfigMap with this number.
+                    let secret = object::<Secret>(json!({ "data": secret_data(&names, 0) })).1;
+                    let mut secret = Arc::into_inner(secret).unwrap();
+                    secret.ca = std::sync::OnceLock::from(ca.ca().cloned());
+                    Arc::new(secret)
+                });
             let key = ResourceKey::new(ns, format!("s{i}"));
             cluster.snap.secrets.insert(key, Arc::clone(secret));
         }
@@ -157,6 +198,10 @@ impl Choices {
         let mut meta = self.meta(ns, name.clone(), ages);
         meta["annotations"] =
             json!({ "axle.io/cors-allow-origins": format!("http://{ns}/{name}") });
+        if self.one_in(5) {
+            meta["annotations"]["axle.io/backend-ca-secret"] =
+                json!(self.of(&["s0", "s1", "gone"]));
+        }
         json!({ "metadata": meta, "spec": spec })
     }
 
@@ -214,30 +259,55 @@ impl Choices {
                 if protocol == "HTTPS" {
                     let secret = self.of(&["s0", "s0", "s0", "s1", "s1", "s1", "gone"]);
                     l["tls"] = json!({ "certificateRefs": [{ "name": secret }] });
-                    let demand = self.of(&DEMANDS);
-                    if !demand.is_empty() {
-                        let reference = json!({ "group": "", "kind": "ConfigMap", "name": demand });
-                        l["tls"]["frontendValidation"] =
-                            json!({ "caCertificateRefs": [reference] });
+                    // Not all ports lead to Axle.
+                    l["port"] = json!(self.of(&[443, 443, 443, 443, 8443, 8443, 8443, 9999]));
+                    if self.one_in(4) {
+                        l["tls"]["frontendValidation"] = self.validation(ns);
                     }
                 }
                 l
             })
             .collect();
+        let mut frontend = json!({});
+        if self.one_in(4) {
+            frontend["default"] = json!({ "validation": self.validation(ns) });
+        }
+        if self.one_in(4) {
+            let tls = match self.one_in(3) {
+                true => json!({}),
+                false => json!({ "validation": self.validation(ns) }),
+            };
+            frontend["perPort"] = json!([{ "port": self.of(&[443, 8443, 9999]), "tls": tls }]);
+        }
         let (key, gw) = object(json!({
             "metadata": self.meta(ns, "gw".into(), ages),
-            "spec": { "gatewayClassName": "axle", "listeners": listeners }
+            "spec": {
+                "gatewayClassName": "axle", "listeners": listeners, "tls": { "frontend": frontend }
+            }
         }));
         cluster.snap.gateways.insert(key, gw);
-        for (i, config_map) in self.config_maps.iter().enumerate() {
-            let key = ResourceKey::new(ns, format!("ca{i}"));
-            cluster.snap.config_maps.insert(key, Arc::clone(config_map));
-        }
+    }
+
+    /// How clients are verified: mostly by a CA of the same namespace, and never by one of the attacker,
+    /// who could change it.
+    fn validation(&mut self, ns: &str) -> Value {
+        let ns = match self.one_in(4) {
+            true => self.of(&["infra", "owner"]),
+            false => ns,
+        };
+        let reference =
+            json!({ "group": "", "kind": "ConfigMap", "name": self.of(&CAS), "namespace": ns });
+        let mode = match self.one_in(4) {
+            true => "AllowInsecureFallback",
+            false => "AllowValidOnly",
+        };
+        json!({ "caCertificateRefs": [reference], "mode": mode })
     }
 
     /// The same cluster without and with the attacker, whose objects have other ages than the others.
     fn clusters(&mut self, others: (usize, usize), attacker: (usize, usize)) -> (Cluster, Cluster) {
-        let mut cluster = Cluster::new().services(&["infra", "owner", ATTACKER]);
+        let mut cluster = Cluster::new().services(&NAMESPACES);
+        cluster.ctrl.gateway_https_ports = vec![443, 8443];
         for ns in ["infra", "owner"] {
             self.add_tenant(&mut cluster, ns, others);
             if ns == "infra" || self.one_in(2) {
@@ -427,8 +497,8 @@ impl Outcome<'_> {
     }
 }
 
-/// What clients of a hostname have to present, by the names of [`DEMANDS`].
-fn demanded(out: &Outcome<'_>, host: &str) -> &'static str {
+/// The CA that clients of a hostname are verified with, like [`demand_of`].
+fn demanded(out: &Outcome<'_>, host: &str) -> String {
     use crate::net::tls::HostClients;
     let policies = &out.out.client_policies;
     let mut found: Vec<(usize, &HostClients)> = vec![(0, &policies.default)];
@@ -443,32 +513,151 @@ fn demanded(out: &Outcome<'_>, host: &str) -> &'static str {
     }
     let clients = found.into_iter().max_by_key(|(width, _)| *width).unwrap().1;
     match clients {
-        HostClients::Any => "",
-        HostClients::Refused => "gone",
+        HostClients::Any => String::new(),
+        HostClients::Refused => "gone".into(),
         HostClients::Verified(validation) => {
             let mut config_maps = out.cluster.snap.config_maps.iter();
             let known = config_maps.find(|(_, ca)| *ca.ca().unwrap() == validation.roots);
-            if known.unwrap().0.name == "ca0" {
-                "ca0"
+            let ResourceKey { namespace, name } = known.unwrap().0;
+            let mode = if validation.is_required {
+                ""
             } else {
-                "ca1"
-            }
+                " or any"
+            };
+            format!("{namespace}/{name}{mode}")
         }
     }
 }
 
-/// Whether a listener decides about its hostname. One that cannot verify clients does, but serves nobody.
-fn has_hostname(out: &Outcome<'_>, gateway_ns: &str, listener: &str) -> bool {
-    let (status, reason) = out.listener(gateway_ns, listener, "Accepted");
-    status == "True" || reason == "NoValidCACertificate"
+/// Whether a listener decides about its hostname. One that verifies clients does, whatever it is refused
+/// for, but it serves nobody then, and does not take the hostname from one that can be used.
+fn has_hostname(out: &Outcome<'_>, gateway_ns: &str, l: &GatewayListener) -> bool {
+    let gw = &out.cluster.snap.gateways[&ResourceKey::new(gateway_ns, "gw")];
+    let is_known = |l: &GatewayListener| {
+        let (status, reason) = out.listener(gateway_ns, &l.name, "Accepted");
+        status == "True" || reason == "NoValidCACertificate"
+    };
+    let reason = out.listener(gateway_ns, &l.name, "Accepted").1;
+    if is_known(l) || ["HostnameConflict", "NamespaceNotAllowed"].contains(&reason.as_str()) {
+        return is_known(l);
+    }
+    let holds = |l: &GatewayListener| validation_of(gw, l).is_some();
+    let is_same = |other: &&GatewayListener| {
+        other.protocol == "HTTPS" && other.hostname == l.hostname && other.name != l.name
+    };
+    let mut same = gw.spec.listeners.iter().filter(is_same);
+    holds(l) && !same.any(|other| is_known(other) || other.name < l.name && holds(other))
 }
 
-fn demand_of(l: &GatewayListener) -> &str {
-    let validation = l
-        .tls
-        .as_ref()
-        .and_then(|tls| tls.frontend_validation.as_ref());
-    validation.map_or("", |validation| &validation.ca_certificate_refs[0].name)
+/// How the clients of a listener are verified, for the Gateways of [`Choices::gateway`].
+fn validation_of<'a>(gw: &'a Gateway, l: &'a GatewayListener) -> Option<&'a FrontendValidation> {
+    let tls = l.tls.as_ref()?;
+    let frontend = gw.spec.tls.iter().flat_map(|tls| &tls.frontend);
+    let of_port = frontend.clone().flat_map(|f| &f.per_port);
+    let mut of_port = of_port.filter(|port| port.port == l.port);
+    let of_gateway = || match of_port.next() {
+        Some(port) => port.tls.validation.as_ref(),
+        None => {
+            let mut default = frontend.flat_map(|f| &f.default);
+            default.next()?.validation.as_ref()
+        }
+    };
+    tls.frontend_validation.as_ref().or_else(of_gateway)
+}
+
+/// The CA by which a listener verifies clients, nothing if it accepts all, or `gone` if it can accept
+/// nobody.
+fn demand_of(out: &Outcome<'_>, gateway_ns: &str, l: &GatewayListener) -> String {
+    let snap = &out.cluster.snap;
+    let gw = &snap.gateways[&ResourceKey::new(gateway_ns, "gw")];
+    let Some(validation) = validation_of(gw, l) else {
+        return String::new();
+    };
+    let ca = &validation.ca_certificate_refs[0];
+    let ns = ca.namespace.as_deref().unwrap();
+    let grants = snap.reference_grants.values();
+    let mut grants = grants.filter(|grant| grant.metadata.namespace.as_deref() == Some(ns));
+    let is_granted = grants.any(|grant| {
+        let (from, to) = (&grant.spec.from[0], &grant.spec.to[0]);
+        from.namespace == gateway_ns && to.name.as_ref().is_none_or(|name| *name == ca.name)
+    });
+    let is_accepted = out.listener(gateway_ns, &l.name, "Accepted").0 == "True";
+    if ca.name == "gone" || ns != gateway_ns && !is_granted || !is_accepted {
+        return "gone".into();
+    }
+    let mode = match validation.mode.as_deref() {
+        Some("AllowInsecureFallback") => " or any",
+        _ => "",
+    };
+    format!("{ns}/{}{mode}", ca.name)
+}
+
+/// The CA by which the backends of an object are verified, nothing for plain HTTP, or `gone` if they must
+/// not be reached. The Service is always `app` of the same namespace, with the port `route`.
+fn backend_demand(cluster: &Cluster, object: &str) -> String {
+    let (kind, name) = object.split_once(' ').unwrap();
+    let (ns, name) = name.split_once('/').unwrap();
+    if kind == "Ingress" {
+        let ingress = &cluster.snap.ingresses[&ResourceKey::new(ns, name)];
+        let annotations = &ingress.metadata.annotations;
+        match annotations.get("axle.io/backend-ca-secret") {
+            Some(secret) if secret == "gone" => return "gone".into(),
+            Some(secret) => return format!("{ns}/ca{}", &secret[1..]),
+            None => {}
+        }
+    }
+    let policies = cluster.snap.backend_tls_policies.values();
+    let policies = policies.filter(|policy| policy.metadata.namespace.as_deref() == Some(ns));
+    let mut policies: Vec<_> = policies
+        .map(|policy| {
+            let port = policy.spec.target_refs[0].section_name.as_deref();
+            let ca = &policy.spec.validation.ca_certificate_refs[0].name;
+            (age(&policy.metadata), port.unwrap_or(""), ca)
+        })
+        .collect();
+    policies.sort();
+    let oldest = |port: &str| policies.iter().find(|(_, for_port, _)| *for_port == port);
+    match oldest("route").or_else(|| oldest("")) {
+        Some((.., ca)) if *ca == "gone" => "gone".into(),
+        Some((.., ca)) => format!("{ns}/{ca}"),
+        // A port that is not there could be this one.
+        None if oldest("gone").is_some() => "gone".into(),
+        None => String::new(),
+    }
+}
+
+/// No backend is reached in another way than its namespace demands. Returns how many are verified, and how
+/// many are not reached for this.
+fn check_that_backends_are_verified(out: &Outcome<'_>, context: &str) -> [usize; 2] {
+    let mut counts = [0; 2];
+    for endpoint in &out.out.config.endpoints {
+        let object = origin(endpoint);
+        let demand = backend_demand(out.cluster, &object);
+        counts[1] += usize::from(demand == "gone");
+        for backend in &endpoint.backends {
+            let is_https = backend
+                .hosts
+                .iter()
+                .all(|h| h.url().starts_with("https://"));
+            let used = backend.tls.as_ref().map(|tls| {
+                let mut config_maps = out.cluster.snap.config_maps.iter();
+                let roots = tls.roots.as_ref();
+                let known = config_maps.find(|(_, ca)| Some(ca.ca().unwrap()) == roots);
+                let ResourceKey { namespace, name } = known.unwrap().0;
+                format!("{namespace}/{name}")
+            });
+            let is_verified = used.is_some();
+            let used = used.unwrap_or_default();
+            if used != demand || is_https != is_verified {
+                panic!(
+                    "{context}: {object} is verified by {used:?} instead of {demand:?}\n{:#?}",
+                    out.cluster.describe()
+                );
+            }
+            counts[0] += usize::from(is_verified);
+        }
+    }
+    counts
 }
 
 /// Whoever is served by a route has met the demands of a listener that takes it.
@@ -502,7 +691,7 @@ fn check_that_clients_are_verified(out: &Outcome<'_>, context: &str) -> usize {
                 };
                 let listeners = gw.spec.listeners.iter().filter(|l| {
                     let hostname = l.hostname.as_deref().unwrap_or("");
-                    let has_hostname = || has_hostname(out, gateway_ns, &l.name);
+                    let has_hostname = || has_hostname(out, gateway_ns, l);
                     l.protocol == "HTTPS" && covers(hostname, host) && has_hostname()
                 });
                 let hostname = |l: &GatewayListener| width(l.hostname.as_deref().unwrap_or(""));
@@ -510,10 +699,10 @@ fn check_that_clients_are_verified(out: &Outcome<'_>, context: &str) -> usize {
                 let narrowest = listeners.iter().map(|l| hostname(l)).max();
                 let deciding = listeners.iter().filter(|l| Some(hostname(l)) == narrowest);
                 let deciding = deciding.filter(|l| takes(out.cluster, l, gateway_ns, ns));
-                allowed.extend(deciding.map(|l| demand_of(l)));
+                allowed.extend(deciding.map(|l| demand_of(out, gateway_ns, l)));
             }
             let demanded = demanded(out, host);
-            if !allowed.contains(demanded) || demanded == "gone" {
+            if !allowed.contains(&demanded) || demanded == "gone" {
                 panic!(
                     "{context}: {method} https://{host}{path} by {answer:?} demands {demanded:?} \
                      instead of {allowed:?}\n{:#?}\n{:#?}",
@@ -686,9 +875,13 @@ impl HostFacts {
             let listeners = gw.spec.listeners.iter().filter(|l| {
                 let hostname = l.hostname.as_deref().unwrap_or("");
                 let reason = before.listener(&key.namespace, &l.name, "Accepted").1;
-                let is_free = reason == "RouteLimitExceeded"
-                    || reason == "HostnameConflict"
-                        && has_older_owner(before.cluster, gw, hostname);
+                let is_free = match reason.as_str() {
+                    "HostnameConflict" => has_older_owner(before.cluster, gw, hostname),
+                    "RouteLimitExceeded" | "PortUnavailable" => {
+                        !has_hostname(before, &key.namespace, l)
+                    }
+                    _ => false,
+                };
                 !is_free && covers(hostname, host)
             });
             let listeners: Vec<&GatewayListener> = listeners.collect();
@@ -808,6 +1001,10 @@ struct Tally {
     changed_certificates: BTreeMap<Exception, usize>,
     /// Requests whose clients have to present a certificate.
     verified: usize,
+    /// Backends that are verified, and those that are not reached as they cannot be.
+    backends: [usize; 2],
+    /// Requests over HTTPS with the same answer, but for other clients.
+    changed_clients: usize,
 }
 
 impl Tally {
@@ -826,6 +1023,8 @@ impl Tally {
     fn compare(&mut self, before: &Outcome<'_>, after: &Outcome<'_>, context: &str) {
         for out in [before, after] {
             self.verified += check_that_clients_are_verified(out, context);
+            let backends = check_that_backends_are_verified(out, context);
+            self.backends = std::array::from_fn(|i| self.backends[i] + backends[i]);
         }
         let certs = [before, after].map(|out| out.certificates());
         for host in PROBED_HOSTS {
@@ -836,12 +1035,17 @@ impl Tally {
                     let is = after.answer(scheme, host, &method, path);
                     self.requests += 1;
                     if was == is {
-                        // Only with a name can somebody decide who may be a client.
                         let demands = [before, after].map(|out| demanded(out, host));
+                        // Plain HTTP has no certificates.
+                        if is.is_none() || scheme == "http" || demands[0] == demands[1] {
+                            continue;
+                        }
+                        self.changed_clients += 1;
+                        // Only with a name can somebody decide who may be a client.
                         let has_name = facts.is_of_attacker() || facts.is_attacker_older;
                         let is_of_listener = facts.listeners.is_some() && !facts.is_of_route;
                         assert!(
-                            is.is_none() || demands[0] == demands[1] || has_name && !is_of_listener,
+                            has_name && !is_of_listener,
                             "{context}: {host} {demands:?}\n{:#?}",
                             after.cluster.describe()
                         );
@@ -1051,7 +1255,7 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
             let mut is_anywhere = false;
             let accepted_listeners = listeners
                 .clone()
-                .filter(|l| has_hostname(out, gateway_ns, &l.name));
+                .filter(|l| has_hostname(out, gateway_ns, l));
             for l in accepted_listeners.filter(is_named).filter(|l| !takes(l)) {
                 let own = l.hostname.as_deref().unwrap_or("");
                 for pattern in hostnames.iter().filter_map(|h| common(own, h)) {
@@ -1085,13 +1289,13 @@ fn check_that_status_tells_the_truth(out: &Outcome<'_>, context: &str) {
                     }
                     // Other listeners can exclude the route from a part of that.
                     for other in listeners.clone() {
-                        let is_accepted = has_hostname(out, gateway_ns, &other.name);
+                        let is_accepted = has_hostname(out, gateway_ns, other);
                         let host = other.hostname.as_deref().unwrap_or("");
                         let is_narrower = host != own && covers(own, host) && !host.is_empty();
                         let mut same = listeners.clone();
                         let is_taken = same.any(|s| {
                             s.hostname == other.hostname && takes(s) && {
-                                has_hostname(out, gateway_ns, &s.name)
+                                has_hostname(out, gateway_ns, s)
                             }
                         });
                         let Some(pattern) = common(host, pattern) else {
@@ -1147,12 +1351,16 @@ fn for_seeds(count: u64, rare: &[u64], mut check: impl FnMut(&mut Choices, &str)
     let mut choices = Choices {
         state: 0,
         secrets: HashMap::new(),
-        config_maps: (0..2)
-            .map(|i| {
-                let ca = rcgen::generate_simple_self_signed(vec![format!("ca{i}")]).unwrap();
-                object(json!({ "data": { "ca.crt": ca.cert.pem() } })).1
+        config_maps: NAMESPACES
+            .map(|ns| {
+                let cas = [0, 1].map(|i| {
+                    let name = format!("ca{i}.{ns}");
+                    let ca = rcgen::generate_simple_self_signed(vec![name]).unwrap();
+                    object(json!({ "data": { "ca.crt": ca.cert.pem() } })).1
+                });
+                (ns, cas)
             })
-            .collect(),
+            .into(),
     };
     for seed in (1..=count).chain(rare.iter().copied()) {
         choices.state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -1178,6 +1386,9 @@ fn what_a_newer_namespace_changes_is_documented() {
         },
     );
     assert!(tally.verified > 2000, "{tally:?}");
+    assert!(tally.backends.iter().all(|n| *n > 1000), "{tally:?}");
+    // Names under a wildcard for which the default backend goes on to answer.
+    assert!(tally.changed_clients < 20, "{tally:?}");
     // An exception that covers too much would hide everything.
     let changed = &tally.changed;
     assert!(!changed.contains_key(&Exception::OlderObject), "{tally:?}");
@@ -1212,6 +1423,7 @@ fn an_older_object_takes_no_hostname_of_a_listener() {
         },
     );
     assert!(tally.share(Exception::OlderObject) < 1.5, "{tally:?}");
+    assert!(tally.changed_clients < 100, "{tally:?}");
     let share = tally.certificate_share(Exception::OlderObject);
     assert!(share < 4.0, "{tally:?}");
 }
@@ -1235,6 +1447,7 @@ fn what_an_owner_adds_is_served_as_without_others() {
                 let key = ResourceKey::new("infra", "gw");
                 let gw = Arc::make_mut(cluster.snap.gateways.get_mut(&key).unwrap());
                 gw.spec.listeners = serde_json::from_value(shared.clone()).unwrap();
+                gw.spec.tls = None;
                 for l in &mut gw.spec.listeners {
                     let refs = l.tls.iter_mut().flat_map(|tls| &mut tls.certificate_refs);
                     refs.for_each(|r| r.name = "s0".into());
@@ -1387,7 +1600,8 @@ impl Cluster {
                     from.0,
                     from.1
                 ));
-                out.push(format!("  with clients verified by {:?}", demand_of(l)));
+                let validation = validation_of(gw, l).map(|validation| json!(validation));
+                out.push(format!("  port {} with clients {validation:?}", l.port));
             }
         }
         let mut route =
@@ -1444,6 +1658,20 @@ impl Cluster {
             let default = spec.default_backend.is_some();
             out.push(format!(
                 "{created} Ingress {ns}/{name} {rules:?} tls {tls:?} default {default}"
+            ));
+        }
+        for (key, policy) in &self.snap.backend_tls_policies {
+            let (created, spec) = (age(&policy.metadata).0, json!(policy.spec));
+            out.push(format!(
+                "{created} BackendTLSPolicy {}/{} {spec}",
+                key.namespace, key.name
+            ));
+        }
+        for (key, grant) in &self.snap.reference_grants {
+            out.push(format!(
+                "ReferenceGrant {} {}",
+                key.namespace,
+                json!(grant.spec)
             ));
         }
         for (key, namespace) in &self.snap.namespaces {
