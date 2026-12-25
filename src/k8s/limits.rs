@@ -335,6 +335,12 @@ impl Admission {
         self.refused.contains_key(namespace)
     }
 
+    /// Whether some of them are not even kept without content.
+    pub fn has_unkept_in(&self, namespace: &str) -> bool {
+        let refused = self.refused.get(namespace);
+        refused.is_some_and(|r| r.has_more || r.known.len() > r.stubs.len())
+    }
+
     pub fn refused_namespaces(&self) -> impl Iterator<Item = &str> {
         self.refused.keys().map(String::as_str)
     }

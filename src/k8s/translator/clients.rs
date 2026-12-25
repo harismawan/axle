@@ -7,7 +7,6 @@ use super::backend_tls::{resolve_ca_refs, CaRefError};
 use super::hosts::{find_covering, tls_wildcard, HostOwners};
 use super::*;
 use crate::config::HostScopes;
-use crate::k8s::types::FrontendValidation;
 use crate::net::tls::{ClientPolicies, ClientValidation, HostClients};
 
 /// What a listener demands of its clients, and what is wrong with it.
@@ -21,21 +20,11 @@ pub(super) struct ListenerClients {
     pub(super) refused: Option<(&'static str, String)>,
 }
 
-/// The settings for a listener: its own, else those for its port, else those of the Gateway.
-fn validation_of<'a>(
-    gw: &'a Gateway,
-    listener: &'a GatewayListener,
-) -> Option<&'a FrontendValidation> {
-    let own = listener.tls.as_ref();
-    let own = own.and_then(|tls| tls.frontend_validation.as_ref());
-    let of_gateway = || {
-        let frontend = gw.spec.tls.as_ref()?.frontend.as_ref()?;
-        let mut ports = frontend.per_port.iter();
-        let of_port = ports.find(|port| port.port == listener.port);
-        let config = of_port.map(|port| &port.tls).or(frontend.default.as_ref());
-        config?.validation.as_ref()
-    };
-    own.or_else(of_gateway)
+impl ListenerClients {
+    pub(super) fn refuse(&mut self, reason: &'static str, message: String) {
+        self.clients = HostClients::Refused;
+        self.refused = Some((reason, message));
+    }
 }
 
 pub(super) fn listener_clients(
@@ -44,7 +33,7 @@ pub(super) fn listener_clients(
     gw: &Gateway,
     listener: &GatewayListener,
 ) -> ListenerClients {
-    let Some(validation) = validation_of(gw, listener) else {
+    let Some(validation) = gw.client_validation(listener) else {
         return ListenerClients::default();
     };
     let refused = |reason, message: String, ref_error| ListenerClients {
@@ -97,6 +86,10 @@ pub(super) fn listener_clients(
 pub(super) struct ClientsByListener(HashMap<(String, Option<String>), HostClients>);
 
 impl ClientsByListener {
+    pub(super) fn has(&self, ns: &str, host: &Option<String>) -> bool {
+        self.0.contains_key(&(ns.to_string(), host.clone()))
+    }
+
     /// Returns false for another demand than that of an earlier listener with the same hostname.
     pub(super) fn add(&mut self, ns: &str, host: Option<String>, clients: &HostClients) -> bool {
         let known = self.0.entry((ns.to_string(), host));

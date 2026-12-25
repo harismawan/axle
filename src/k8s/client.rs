@@ -1,6 +1,7 @@
 pub use crate::k8s::decode::Decoded;
 use crate::k8s::decode::{
-    decode_event, decode_page, object_name, peek_page, ClearedBuf, LineSplitter, WatchEvent,
+    decode_event, decode_page, object_name, peek_page, unreadable, ClearedBuf, LineSplitter,
+    WatchEvent,
 };
 use crate::k8s::types::{KubeObject, KubeStatusObj, ResourceKey};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -768,6 +769,7 @@ impl KubeClient {
                     if skipped.insert(name.clone()) {
                         warn!(path = resource_path, object = %name, reason, "ignoring a Kubernetes object that cannot be read");
                     }
+                    sink.page(object.and_then(unreadable).into_iter().collect());
                     meta
                 }
             };
@@ -1121,13 +1123,16 @@ impl KubeClient {
                             WatchEvent::Remove(meta, reason) => {
                                 advance(&mut rv, meta.resource_version.as_deref());
                                 saw_event = true;
+                                let key = ResourceKey::from_meta(&meta);
+                                let mut left = None;
                                 if let Some(reason) = reason {
                                     let name = object_name(&meta);
                                     if skipped.insert(name.clone()) {
                                         warn!(resource = resource_label, object = %name, reason, "ignoring a Kubernetes object that cannot be read");
                                     }
+                                    left = unreadable(meta).map(WatchAction::Apply);
                                 }
-                                sink.event(WatchAction::Remove(ResourceKey::from_meta(&meta)));
+                                sink.event(left.unwrap_or(WatchAction::Remove(key)));
                             }
                             WatchEvent::Bookmark(new_rv) => {
                                 advance(&mut rv, new_rv.as_deref());

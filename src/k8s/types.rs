@@ -1362,8 +1362,11 @@ pub trait KubeObject:
     }
 
     /// Whether something is less protected without the object, so that it matters if one of a namespace did
-    /// not fit.
+    /// not fit or cannot be read.
     const PROTECTS: bool = false;
+
+    /// Whether [`Self::clear`] keeps what tells what the object protects.
+    const PROTECTS_WHEN_CLEARED: bool = false;
 
     /// Whether anything can use the object. Others are not kept.
     fn is_needed(&self) -> bool {
@@ -1543,8 +1546,14 @@ kube_object!(Ingress {
 });
 
 kube_object!(Gateway {
+    const PROTECTS: bool = true;
+    const PROTECTS_WHEN_CLEARED: bool = true;
+
     fn derived_bytes(&self) -> usize {
-        self.spec.listeners.len() * STATUS_ENTRY_BYTES
+        match self.metadata.over_limit {
+            Some(_) => 0,
+            None => self.spec.listeners.len() * STATUS_ENTRY_BYTES,
+        }
     }
 
     fn exceeded_cap(&self) -> Option<&'static str> {
@@ -1562,11 +1571,62 @@ kube_object!(Gateway {
             None
         }
     }
+    /// Keeps the hostnames of listeners that verify clients, as others could serve them to everybody.
     fn clear(&mut self) {
-        self.spec.listeners = Vec::new();
+        let listeners = self.spec.listeners.iter();
+        let verifying = listeners.filter(|l| l.is_https() && self.client_validation(l).is_some());
+        let verifying = verifying.map(|listener| GatewayListener {
+            name: listener.name.clone(),
+            hostname: listener.hostname.clone(),
+            port: listener.port,
+            protocol: listener.protocol.clone(),
+            tls: Some(GatewayTlsConfig {
+                frontend_validation: Some(FrontendValidation::default()),
+                ..Default::default()
+            }),
+            allowed_routes: None,
+        });
+        self.spec.listeners = verifying.collect();
         self.spec.tls = None;
     }
 });
+
+impl Gateway {
+    /// How a listener verifies clients: its own settings, else those for its port, else those of the Gateway.
+    pub fn client_validation<'a>(
+        &'a self,
+        listener: &'a GatewayListener,
+    ) -> Option<&'a FrontendValidation> {
+        let own = listener.tls.as_ref();
+        let own = own.and_then(|tls| tls.frontend_validation.as_ref());
+        let of_gateway = || {
+            let frontend = self.spec.tls.as_ref()?.frontend.as_ref()?;
+            let mut ports = frontend.per_port.iter();
+            let of_port = ports.find(|port| port.port == listener.port);
+            let config = of_port.map(|port| &port.tls).or(frontend.default.as_ref());
+            config?.validation.as_ref()
+        };
+        own.or_else(of_gateway)
+    }
+
+    /// Whether it is not known which listeners it has.
+    pub fn is_unknown(&self) -> bool {
+        matches!(
+            self.metadata.over_limit,
+            Some(UNREADABLE | TOO_MANY_ENTRIES)
+        )
+    }
+}
+
+impl GatewayListener {
+    pub fn is_https(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case("HTTPS")
+    }
+}
+
+/// Reasons for an object without its content.
+pub const UNREADABLE: &str = "cannot be read";
+pub const TOO_MANY_ENTRIES: &str = "has more than 20000 list entries";
 
 fn client_validations(spec: &GatewaySpec) -> impl Iterator<Item = &FrontendValidation> {
     let frontend = spec.tls.iter().flat_map(|tls| &tls.frontend);

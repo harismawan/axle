@@ -987,6 +987,15 @@ where
         }
     }
 
+    /// Whether it is not known what all objects of a namespace protect.
+    fn is_incomplete(&self, namespace: &str) -> bool {
+        T::PROTECTS
+            && match T::PROTECTS_WHEN_CLEARED {
+                true => self.admission.has_unkept_in(namespace),
+                false => self.admission.has_refused_in(namespace),
+            }
+    }
+
     /// Tell once that a namespace has objects that do not fit, as long as this lasts.
     fn warn_refused(&mut self, namespace: &str) {
         const MAX_NAMED: usize = 10;
@@ -1077,7 +1086,9 @@ where
         let previous = {
             let mut snapshot = self.snapshot.write();
             if T::PROTECTS {
-                snapshot.incomplete.insert(self.kind, refused.clone());
+                let namespaces = refused.iter().filter(|ns| self.is_incomplete(ns));
+                let namespaces = namespaces.cloned().collect();
+                snapshot.incomplete.insert(self.kind, namespaces);
             }
             std::mem::replace((self.select)(&mut snapshot), objects)
         };
@@ -1132,7 +1143,7 @@ where
         let now = is_used(item.as_ref());
         let namespace = key.namespace.clone();
         let mut was_incomplete = None;
-        let is_incomplete = T::PROTECTS && self.admission.has_refused_in(&namespace);
+        let is_incomplete = self.is_incomplete(&namespace);
         let before = {
             let mut snapshot = self.snapshot.write();
             if T::PROTECTS {
@@ -1680,6 +1691,45 @@ endpoints:
         let snapshot = ctx.snapshot.read();
         let big = &snapshot.ingresses[&ResourceKey::new("a", "big")];
         assert_eq!(big.metadata.over_limit, Some(REFUSED));
+    }
+
+    #[test]
+    fn gateways_that_are_not_kept_at_all_are_noticed() {
+        let (_stop, shutdown) = watch::channel(false);
+        let ctx = watcher_ctx(4 * 1024, shutdown);
+        let mut sink = SnapshotSink::new(&ctx, "gateways", |s| &mut s.gateways);
+        let gateway = |name: String, padding: usize| {
+            let listener = |i| {
+                serde_json::json!({
+                    "name": format!("l{i}"), "port": 443, "protocol": "HTTPS",
+                    "hostname": format!("{}.org", "a".repeat(padding)),
+                    "tls": { "frontendValidation": { "caCertificateRefs": [{ "name": "ca" }] } }
+                })
+            };
+            WatchAction::Apply(serde_json::from_value(serde_json::json!({
+                "metadata": { "name": name, "namespace": "a" },
+                "spec": { "gatewayClassName": "axle", "listeners": (0..10).map(listener).collect::<Vec<_>>() }
+            })).unwrap())
+        };
+        let is_incomplete = || ctx.snapshot.read().incomplete["gateways"].contains("a");
+        sink.event(gateway("big".into(), 200));
+        assert!(!is_incomplete());
+        {
+            let snapshot = ctx.snapshot.read();
+            let kept = &snapshot.gateways[&ResourceKey::new("a", "big")];
+            assert_eq!(kept.metadata.over_limit, Some(REFUSED));
+            // The hostnames that nobody else may serve.
+            assert_eq!(kept.spec.listeners.len(), 10);
+        }
+        for i in 0..crate::k8s::limits::MAX_STUBS {
+            sink.event(gateway(format!("g{i}"), 200));
+        }
+        assert!(is_incomplete());
+        for i in 0..crate::k8s::limits::MAX_STUBS {
+            let key = ResourceKey::new("a", format!("g{i}"));
+            sink.event(WatchAction::Remove(key));
+        }
+        assert!(!is_incomplete());
     }
 
     #[test]

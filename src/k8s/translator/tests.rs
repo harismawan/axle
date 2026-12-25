@@ -1,6 +1,8 @@
 use super::filters::{parse_header_matches, parse_http_route_filters, parse_query_param_matches};
 use super::gateway::{intersect_hostnames, intersect_single_host, HostIntersection};
-use super::isolation_tests::{listener, object, parent, rules, Cluster, Outcome};
+use super::isolation_tests::{
+    find_condition, listener, object, parent, rules, time, Cluster, Outcome,
+};
 use super::*;
 use crate::config::compiled::{CompiledEndpoint, SplitPart};
 use crate::k8s::types::*;
@@ -1968,6 +1970,131 @@ fn a_listener_that_cannot_verify_clients_serves_nobody_and_keeps_its_hostname() 
         assert_eq!(out.target("http", "x.a.org", "/"), "infra");
         assert_eq!(out.listener("infra", "web", "Programmed").0, "True");
     }
+}
+
+#[test]
+fn hostnames_that_need_verified_clients_are_never_left_to_a_wider_listener() {
+    /// How the listener is lost, and the status reason, unless its Gateway has no listeners in its status.
+    type Loss = (&'static str, Option<&'static str>, fn(&mut Cluster));
+    fn strict(cluster: &mut Cluster) -> &mut Gateway {
+        let key = ResourceKey::new("infra", "strict");
+        Arc::make_mut(cluster.snap.gateways.get_mut(&key).unwrap())
+    }
+    let losses: [Loss; 9] = [
+        ("routes", Some("RouteLimitExceeded"), |c| {
+            c.ctrl.max_namespace_routes = 4;
+        }),
+        ("bytes", Some("RouteLimitExceeded"), |c| {
+            c.ctrl.max_namespace_bytes = 12 * 1024;
+        }),
+        ("port", Some("PortUnavailable"), |c| {
+            strict(c).spec.listeners[0].port = 9999;
+        }),
+        ("certificate", Some("Accepted"), |c| {
+            let tls = strict(c).spec.listeners[0].tls.as_mut().unwrap();
+            tls.certificate_refs[0].name = "gone".into();
+        }),
+        ("mode", Some("UnsupportedValue"), |c| {
+            let tls = strict(c).spec.listeners[0].tls.as_mut().unwrap();
+            tls.mode = Some("Passthrough".into());
+        }),
+        ("many listeners", None, |c| {
+            let gateway = strict(c);
+            let other = |i| GatewayListener {
+                name: format!("l{i}"),
+                protocol: "HTTP".into(),
+                port: 80,
+                hostname: Some(format!("l{i}.net")),
+                ..Default::default()
+            };
+            gateway.spec.listeners.extend((0..64).map(other));
+            gateway.bound();
+            assert_eq!(gateway.spec.listeners.len(), 1);
+        }),
+        ("no room", None, |c| {
+            strict(c).empty("does not fit into --max-namespace-bytes of its namespace");
+        }),
+        // Then nothing is known about the hostnames that need it.
+        ("unreadable", None, |c| {
+            strict(c).spec = GatewaySpec::default();
+            strict(c).empty(UNREADABLE);
+        }),
+        ("unknown", None, |c| {
+            let key = ResourceKey::new("infra", "strict");
+            c.snap.gateways.remove(&key);
+            let namespaces = BTreeSet::from(["infra".to_string()]);
+            c.snap.incomplete.insert("gateways", namespaces);
+        }),
+    ];
+    for (name, reason, lose) in losses {
+        let frontend = json!({ "default": {} });
+        let mut cluster = verifying(
+            json!([
+                listener("wild", "HTTPS", "*.a.org", "All"),
+                listener("web", "HTTP", "*.a.org", "All"),
+                listener("b", "HTTP", "b.net", "All"),
+                listener("c", "HTTP", "c.net", "All")
+            ]),
+            frontend,
+        );
+        let (key, gateway) = object(json!({
+            "metadata": { "name": "strict", "namespace": "infra", "creationTimestamp": time(2) },
+            "spec": {
+                "gatewayClassName": "axle",
+                "listeners": [listener("admin", "HTTPS", "admin.a.org", "All")],
+                "tls": { "frontend": { "default": { "validation": clients_by(&["ca"]) } } }
+            }
+        }));
+        cluster.snap.gateways.insert(key, gateway);
+        let hosts = ["admin.a.org", "y.a.org"];
+        let mut cluster = cluster.route("team", "r", parent("infra"), &hosts, "/");
+        let route = cluster.snap.http_routes.values_mut().next().unwrap();
+        let mut other = route.spec.parent_refs[0].clone();
+        other.name = "strict".into();
+        Arc::make_mut(route).spec.parent_refs.push(other);
+
+        let out = cluster.translate();
+        assert_eq!(out.clients("admin.a.org"), "ca", "{name}");
+        assert_eq!(out.target("https", "admin.a.org", "/"), "team");
+
+        lose(&mut cluster);
+        let out = cluster.translate();
+        let clients = if name == "certificate" { "ca" } else { "none" };
+        assert_eq!(out.clients("admin.a.org"), clients, "{name}");
+        assert_eq!(out.target("https", "admin.a.org", "/"), "404", "{name}");
+        let is_known = !matches!(name, "unreadable" | "unknown");
+        let expected = if is_known {
+            ("any", "team")
+        } else {
+            ("none", "404")
+        };
+        let y = "y.a.org";
+        let found = (out.clients(y), out.target("https", y, "/"));
+        assert_eq!((found.0.as_str(), found.1.as_str()), expected, "{name}");
+        assert!(!out.out.issues.is_empty(), "{name}");
+        let Some(reason) = reason else {
+            continue;
+        };
+        let status = out.status("infra/gateways/strict");
+        let conditions = &status["listeners"][0]["conditions"];
+        assert_eq!(find_condition(conditions, "Accepted").1, reason, "{name}");
+        assert_eq!(find_condition(conditions, "Programmed").0, "False");
+    }
+}
+
+#[test]
+fn a_listener_that_cannot_be_used_does_not_take_its_hostname_from_one_that_can() {
+    let mut closed = listener("closed", "HTTPS", "x.a.org", "All");
+    closed["port"] = json!(9999);
+    let listeners = json!([closed, listener("open", "HTTPS", "x.a.org", "All")]);
+    let tls = json!({ "validation": clients_by(&["ca"]) });
+    let frontend = json!({ "perPort": [{ "port": 9999, "tls": tls }] });
+    let cluster = verifying(listeners, frontend).route("team", "r", parent("infra"), &[], "/");
+    let out = cluster.translate();
+    assert_eq!(out.clients("x.a.org"), "any");
+    assert_eq!(out.target("https", "x.a.org", "/"), "team");
+    let expected = ("False".to_string(), "PortUnavailable".to_string());
+    assert_eq!(out.listener("infra", "closed", "Accepted"), expected);
 }
 
 #[test]

@@ -32,8 +32,9 @@ pub(super) struct ListenerCandidate {
     own_host: Option<String>,
     /// Hostnames in common with the route, of which [`ListenerNames::hosts_for`] tells the used ones.
     pub(super) hosts: Vec<Option<String>>,
-    /// Without a usable certificate a listener serves nothing, but keeps its hostnames from others.
-    has_certs: bool,
+    /// Without a usable certificate, or a way to verify clients, a listener serves nothing, but keeps its
+    /// hostnames from others.
+    is_usable: bool,
 }
 
 /// Listeners with the same hostname, and the names of their Gateways.
@@ -250,6 +251,11 @@ pub(super) struct ListenerState {
 }
 
 impl ListenerState {
+    /// Whether it can serve anything.
+    fn is_usable(&self) -> bool {
+        self.accepted && self.refs_ok && self.clients.refused.is_none()
+    }
+
     fn reject(&mut self, reason: &'static str, message: impl Into<String>) {
         self.accepted = false;
         self.reason = reason;
@@ -368,15 +374,29 @@ pub(super) fn translate_gateway_api<'a>(
     gateways.sort_by(|(_, a), (_, b)| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
 
     let gateways: Rc<[(ResourceKey, &Gateway)]> = gateways.into();
+    let unknown = namespaces_with_unknown_gateways(ctx);
     let mut listeners = HashMap::new();
+    // Listeners that cannot be used, but verify clients.
+    let mut held = Vec::new();
     for (key, gw) in gateways.iter() {
         for listener in &gw.spec.listeners {
-            let state = check_listener(ctx, key, gw, listener);
-            listeners.insert((key.clone(), listener.name.clone()), state);
+            let mut state = check_listener(ctx, key, gw, listener);
+            let listener_key = (key.clone(), listener.name.clone());
+            if state.accepted && listener.is_https() && unknown.contains(key.namespace.as_str()) {
+                let reason =
+                    "Another Gateway of this namespace is beyond a limit or cannot be read, \
+                              and could verify the clients of this hostname";
+                ctx.issue(&listener_object(key, listener), reason);
+                state.clients.refuse("Invalid", reason.into());
+            }
+            if !state.accepted && keeps_hostname(ctx, key, gw, listener) {
+                held.push((listener_key.clone(), listener));
+            }
+            listeners.insert(listener_key, state);
         }
     }
 
-    reject_other_clients(ctx, &gateways, &mut listeners);
+    reject_other_clients(ctx, &gateways, &mut listeners, held);
 
     let mut gw_state = GatewayTranslateState {
         by_key: gateways.iter().cloned().collect(),
@@ -403,7 +423,7 @@ pub(super) fn translate_gateway_api<'a>(
                 let clients = &state.clients.clients;
                 acc.clients.add(&key.namespace, host.clone(), clients);
             }
-            if !state.accepted || !state.refs_ok {
+            if !state.is_usable() {
                 continue;
             }
             for cert in &state.certs {
@@ -423,10 +443,14 @@ pub(super) fn translate_gateway_api<'a>(
 
 /// Refuse listeners that demand something else of their clients than an earlier one with the same hostname.
 /// On another port they would be told apart, but Axle serves all of them together.
+///
+/// Those in `held` cannot be used, but verify clients. If no other listener has their hostname, they keep
+/// it and serve nobody, as a wider listener could serve it to everybody.
 fn reject_other_clients(
     ctx: &TranslatorCtx<'_>,
     gateways: &[(ResourceKey, &Gateway)],
     listeners: &mut HashMap<ListenerKey, ListenerState>,
+    held: Vec<(ListenerKey, &GatewayListener)>,
 ) {
     let mut known = ClientsByListener::default();
     for (key, gw) in gateways {
@@ -443,16 +467,56 @@ fn reject_other_clients(
                 let message =
                     "An earlier listener with the same hostname verifies clients in another \
                                way, and Axle cannot tell their ports apart";
-                let object = format!(
-                    "Gateway {}/{} listener {}",
-                    key.namespace, key.name, listener.name
-                );
-                ctx.issue(&object, message);
+                ctx.issue(&listener_object(key, listener), message);
                 state.reject("HostnameConflict", message);
                 state.conflicted = true;
             }
         }
     }
+    for (key, listener) in held {
+        let (Some(state), Ok(host)) = (listeners.get_mut(&key), listener_host(listener)) else {
+            continue;
+        };
+        let namespace = &key.0.namespace;
+        if known.has(namespace, &host) {
+            continue;
+        }
+        known.add(namespace, host, &HostClients::Refused);
+        let message = format!(
+            "{}. Nobody is served its hostname, as the clients could not be verified",
+            state.message
+        );
+        state.clients.refuse(state.reason, message);
+        state.accepted = true;
+    }
+}
+
+/// Whether nobody else may serve the hostname of a listener that cannot be used.
+fn keeps_hostname(
+    ctx: &TranslatorCtx<'_>,
+    gw_key: &ResourceKey,
+    gw: &Gateway,
+    listener: &GatewayListener,
+) -> bool {
+    listener.is_https()
+        && gw.client_validation(listener).is_some()
+        && ctx.ctrl.allows_gateways_in(&gw_key.namespace)
+}
+
+/// Namespaces with Gateways of which it is not known what they protect.
+fn namespaces_with_unknown_gateways<'a>(ctx: &TranslatorCtx<'a>) -> HashSet<&'a str> {
+    let unkept = ctx.snapshot.incomplete.get("gateways");
+    let unkept = unkept.into_iter().flatten().map(String::as_str);
+    let gateways = ctx.snapshot.gateways.iter();
+    let unknown = gateways.filter(|(_, gw)| gw.is_unknown());
+    unkept
+        .chain(unknown.map(|(key, _)| key.namespace.as_str()))
+        .collect()
+}
+
+fn listener_object(gateway: &ResourceKey, listener: &GatewayListener) -> String {
+    let ResourceKey { namespace, name } = gateway;
+    format!("Gateway {namespace}/{name} listener {}", listener.name)
 }
 
 /// Validate a listener and load its certificates.
@@ -472,11 +536,12 @@ fn check_listener(
         clients: ListenerClients::default(),
         attached: 0,
     };
-    let object = format!(
-        "Gateway {}/{} listener {}",
-        gw_key.namespace, gw_key.name, listener.name
-    );
+    let object = listener_object(gw_key, listener);
 
+    if let Some(reason) = gw.metadata.over_limit {
+        state.reject("Invalid", format!("Gateway {reason}"));
+        return state;
+    }
     if !ctx.ctrl.allows_gateways_in(&gw_key.namespace) {
         state.reject(NAMESPACE_NOT_ALLOWED, NAMESPACE_NOT_ALLOWED_MESSAGE);
         return state;
@@ -533,8 +598,6 @@ fn check_listener(
         for (_, message) in ref_error.iter().chain(refused) {
             ctx.issue(&object, message.clone());
         }
-        // It would serve everybody otherwise, or somebody else would.
-        state.refs_ok &= refused.is_none();
         if gw
             .spec
             .tls
@@ -689,11 +752,7 @@ fn claim_hosts<'a>(
                             "hostname {host} belongs to the older Gateway {}/{}",
                             owner.namespace, owner.name
                         );
-                        let object = format!(
-                            "Gateway {}/{} listener {}",
-                            key.namespace, key.name, listener.name
-                        );
-                        ctx.issue(&object, message.clone());
+                        ctx.issue(&listener_object(key, listener), message.clone());
                         state.reject("HostnameConflict", message);
                         state.conflicted = true;
                         names.remove(&key.namespace, &host, listener);
@@ -782,8 +841,13 @@ fn emit_gateway_status(
 
     let (mut accepted_count, mut programmed_count) = (0, 0);
     let mut accepts_unverified = false;
-    let mut listeners = Vec::with_capacity(gw.spec.listeners.len());
-    for listener in &gw.spec.listeners {
+    let mut listeners = Vec::new();
+    // Those of a Gateway beyond a limit are not complete.
+    let known = match gw.metadata.over_limit {
+        Some(_) => &[][..],
+        None => &gw.spec.listeners[..],
+    };
+    for listener in known {
         let Some(state) = gw_state
             .listeners
             .get(&(gw_key.clone(), listener.name.clone()))
@@ -821,8 +885,7 @@ fn emit_gateway_status(
             )
         };
         // Valid kinds are served even if others next to them are not supported.
-        let programmed = state.accepted
-            && state.refs_ok
+        let programmed = state.is_usable()
             && !supported_kinds.is_empty()
             && namespaces_error(ctx, listener).is_none();
         accepted_count += usize::from(is_accepted);
@@ -1035,8 +1098,8 @@ impl<'a> GatewayTranslateState<'a> {
         candidate.reason = "NoMatchingParent";
         for (listener, state) in self.selected_listeners(candidate.parent_ref, &gw_key, gw) {
             // Fail closed on listeners without a usable certificate, so that routes are never served
-            // under an unrelated one.
-            let has_certs = state.refs_ok;
+            // under an unrelated one, and on those that cannot verify clients.
+            let is_usable = state.is_usable();
             let (Some(protocol), Ok(own_host)) =
                 (listener_protocol(listener), listener_host(listener))
             else {
@@ -1049,7 +1112,7 @@ impl<'a> GatewayTranslateState<'a> {
                 continue;
             }
             let hosts = intersect_hostnames(own_host.as_deref(), route.hostnames).into_hosts();
-            if has_certs && candidate.reason == "NoMatchingParent" {
+            if is_usable && candidate.reason == "NoMatchingParent" {
                 candidate.reason = "NoMatchingListenerHostname";
             }
             if !hosts.is_empty() {
@@ -1058,7 +1121,7 @@ impl<'a> GatewayTranslateState<'a> {
                     protocol,
                     own_host,
                     hosts,
-                    has_certs,
+                    is_usable,
                 });
             }
         }
@@ -1110,7 +1173,7 @@ fn attach_route<'a>(
                 lost.insert((is_https, host), cause.clone());
             }
         }
-        for listener in parent.listeners.iter().filter(|l| l.has_certs) {
+        for listener in parent.listeners.iter().filter(|l| l.is_usable) {
             let is_https = listener.protocol == ListenerProtocol::Https;
             if !is_valid {
                 accepted = true;
