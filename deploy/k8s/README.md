@@ -108,7 +108,9 @@ If you run both files next to each other during a change, remove the old `Cluste
 
 Only one replica, the leader, writes the status of objects. It reads each object again before, with the permission for `list` that it has anyway, to keep the entries of other controllers and the `lastTransitionTime` of conditions that did not change, and writes nothing if the status is right already. So a change of the leader leaves no trace in the objects. It writes to up to 8 objects at the same time, and to 4 of one namespace. Namespaces take turns, so that thousands of changes in one of them do not delay the status in others.
 
-Example `Gateway` + `HTTPRoute`:
+#### Example
+
+A `Gateway` with an `HTTPRoute`:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
