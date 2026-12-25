@@ -2455,6 +2455,16 @@ async fn spawn_slow_or_websocket_pod(
     addr
 }
 
+async fn free_tcp_and_udp_port() -> SocketAddr {
+    loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        if TcpListener::bind(addr).await.is_ok() {
+            break addr;
+        }
+    }
+}
+
 #[tokio::test]
 async fn http3_and_websocket_requests_keep_only_their_own_route() {
     let host = "slow.example.com";
@@ -2477,14 +2487,7 @@ async fn http3_and_websocket_requests_keep_only_their_own_route() {
         });
         ing
     };
-    // A port that is free for both TCP and UDP.
-    let listen = loop {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = udp.local_addr().unwrap();
-        if TcpListener::bind(addr).await.is_ok() {
-            break addr;
-        }
-    };
+    let listen = free_tcp_and_udp_port().await;
     let api = MockKubeApi::new();
     let mut cfg = KubeControllerConfig {
         allow_loopback_endpoints: true,
@@ -3109,8 +3112,8 @@ async fn a_gateway_verifies_clients_by_hostname() {
             "rules": [{ "backendRefs": [{ "name": "app", "port": 80 }] }]
         }
     });
-    let cert =
-        rcgen::generate_simple_self_signed(vec!["*.org".into(), "a.b.strict.org".into()]).unwrap();
+    let names = ["a.strict.org", "a.b.strict.org", "open.org", "loose.org"];
+    let cert = rcgen::generate_simple_self_signed(names.map(String::from)).unwrap();
     let secret = json!({
         "metadata": { "name": "cert", "namespace": "infra" },
         "type": "kubernetes.io/tls",
@@ -3131,16 +3134,34 @@ async fn a_gateway_verifies_clients_by_hostname() {
         ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
         ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
     ];
-    let cfg = KubeControllerConfig {
+    let address = free_tcp_and_udp_port().await;
+    let mut cfg = KubeControllerConfig {
         tls_enabled: true,
         gateway_https_ports: vec![443, 8443, 9443],
         ..Default::default()
     };
+    cfg.server.listen = address.to_string();
+    cfg.server.http3 = true;
     let api = MockKubeApi::new();
-    let (handles, _stop) = start_gateway_controller(&api, &objects, cfg).await;
+    let (handles, stop) = start_gateway_controller(&api, &objects, cfg).await;
     eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
-    let (address, _server) =
-        spawn_tls_gw_listener(&handles.state_holder, &handles.tls_holder).await;
+    let mut server_stop = stop.subscribe();
+    tokio::spawn(axle::server::run_server_with_tls_holder(
+        Arc::clone(&handles.state_holder),
+        Arc::clone(&handles.tls_holder),
+        async move {
+            let _ = server_stop.changed().await;
+        },
+    ));
+    let mut is_listening = false;
+    for _ in 0..500 {
+        is_listening = TcpStream::connect(address).await.is_ok();
+        if is_listening {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(is_listening);
 
     let (valid, foreign) = (ca.issue("alice"), other.issue("mallory"));
     let answer = async |name: &str, host: &str, cert: Option<&ClientCert>| {
@@ -3164,6 +3185,16 @@ async fn a_gateway_verifies_clients_by_hostname() {
     assert_eq!(loose(None).await, ok("nobody"));
     // Served, but without a name that nobody has confirmed.
     assert_eq!(loose(Some(&foreign)).await, ok("nobody"));
+
+    // Over HTTP/3, nobody is asked for a certificate.
+    let endpoint = super::http3_test::build_h3_client_endpoint(cert.cert.der().clone());
+    let mut statuses = Vec::new();
+    for host in ["open.org", "a.strict.org", "loose.org"] {
+        let answer =
+            super::http3_test::send_h3_request(&endpoint, address, host, "GET", "/", None).await;
+        statuses.push(answer.0.as_u16());
+    }
+    assert_eq!(statuses, [200, 421, 421]);
 
     // Another CA also counts for open connections.
     let mut open = connect_tls(address, "a.strict.org", Some(&valid))
