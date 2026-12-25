@@ -1250,3 +1250,85 @@ fn the_default_backend_for_all_hosts_has_the_settings_of_its_ingress() {
     let client = IpAddr::from([192, 0, 2, 1]);
     assert!(limiter.check(client) && !limiter.check(client));
 }
+
+#[test]
+fn a_wildcard_of_an_ingress_stands_for_one_label() {
+    let cluster = Cluster::new()
+        .services(&["team", "other", "infra"])
+        .gateway("infra", 1, json!([listener("web", "HTTP", "", "All")]))
+        .secret("team", "cert", &["*.foo.org", "a.b.foo.org"])
+        .ingress(
+            "team",
+            "x",
+            json!({
+                "tls": [{ "hosts": ["*.foo.org"], "secretName": "cert" }],
+                "rules": rules(&[("*.foo.org", "/"), ("*.bar.org", "/x"), ("*.empty.org", "/")])
+            }),
+        )
+        // For the names that are left, and those of all other domains.
+        .ingress(
+            "other",
+            "y",
+            json!({ "rules": rules(&[("*.org", "/"), ("", "/")]) }),
+        )
+        // Next to an Ingress in the same namespace, whose path is older.
+        .route("team", "r", parent("infra"), &["*.bar.org"], "/x");
+    let mut cluster = cluster;
+    let key = ResourceKey::new("team", "x");
+    let ingress = Arc::make_mut(cluster.snap.ingresses.get_mut(&key).unwrap());
+    ingress.metadata.creation_timestamp = Some(super::isolation_tests::time(10));
+    ingress.spec.as_mut().unwrap().rules[2].http = None;
+    let out = cluster.translate();
+    for (host, path, expected) in [
+        ("a.foo.org", "/", "team"),
+        ("a.b.foo.org", "/", "other"),
+        ("foo.org", "/", "other"),
+        ("a.empty.org", "/", "404"),
+        ("a.b.empty.org", "/", "other"),
+        ("a.bar.org", "/x", "team"),
+        ("a.bar.org", "/", "404"),
+        // The route has more labels, and the names under its wildcard.
+        ("a.b.bar.org", "/x", "team"),
+        ("a.b.bar.org", "/", "404"),
+    ] {
+        assert_eq!(out.target("http", host, path), expected, "{host}{path}");
+    }
+    let endpoint = out.endpoint("GET", "a.bar.org", "/x").unwrap();
+    assert!(endpoint.matching.one_label_wildcards, "the older one");
+    let endpoint = out.endpoint("GET", "a.b.bar.org", "/x").unwrap();
+    assert!(!endpoint.matching.one_label_wildcards);
+}
+
+#[test]
+fn routes_match_no_other_methods_than_they_name() {
+    let of = |method: &str, path: &str| {
+        json!({
+            "method": method, "path": { "type": "PathPrefix", "value": path }
+        })
+    };
+    let any = json!({ "path": { "type": "PathPrefix", "value": "/any" } });
+    let cluster = Cluster::new()
+        .pods("get", 1, json!({}))
+        .pods("any", 1, json!({}))
+        .rules(json!([
+            { "matches": [of("GET", "/any/get"), of("GET", "/get")], "backendRefs": [to("get", 1)] },
+            { "matches": [any], "backendRefs": [to("any", 1)] }
+        ]));
+    let out = cluster.translate();
+    let service = |method: &str, path: &str| {
+        let endpoint = out.endpoint(method, "r.org", path)?;
+        let address = &endpoint.backends[0].hosts[0];
+        Some(if address.contains("10.1.") {
+            "get"
+        } else {
+            "any"
+        })
+    };
+    assert_eq!(service("GET", "/any/get"), Some("get"));
+    assert_eq!(service("HEAD", "/any/get"), Some("any"));
+    assert_eq!(service("HEAD", "/get"), None);
+    // A request that nothing matches gets a 404 instead of a 405.
+    let router = &out.state.router;
+    let allowed = router.allowed_methods_for_path(Some("r.org"), "/get");
+    assert!(allowed.is_empty(), "{allowed:?}");
+}

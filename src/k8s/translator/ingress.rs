@@ -433,6 +433,10 @@ impl IngressSettings<'_> {
             path: path.to_string(),
             path_type,
             method: "ANY".to_string(),
+            matching: RouteMatching {
+                one_label_wildcards: true,
+                exact_methods: false,
+            },
             timeout: self.timeout,
             max_body_bytes: self.max_body_bytes,
             shared: self.shared.clone(),

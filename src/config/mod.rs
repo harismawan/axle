@@ -135,6 +135,8 @@ pub struct HostScopes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostScope {
     pub id: u32,
+    /// For a wildcard, whether it only stands for one label, as in an Ingress.
+    pub is_one_label: bool,
     /// Whether `default_backend` answers what no route matches.
     pub default_backend: bool,
 }
@@ -144,6 +146,7 @@ impl Default for HostScope {
     fn default() -> Self {
         Self {
             id: 0,
+            is_one_label: false,
             default_backend: true,
         }
     }
@@ -1772,6 +1775,9 @@ pub struct EndpointConfig {
     /// Optional ordered failover fallback backends (used by Traefik `failover` services when primary has no healthy targets or fails)
     #[serde(skip)]
     pub fallback_backends: Vec<BackendConfig>,
+    /// How a control plane matches requests in other ways than a configuration file.
+    #[serde(skip)]
+    pub matching: RouteMatching,
     /// Used instead of `backends` by a control plane that spreads requests over different upstreams.
     #[serde(skip)]
     pub split: Option<Arc<SplitConfig>>,
@@ -1782,6 +1788,16 @@ pub struct EndpointConfig {
     /// The same, but compiled with the gateway, once for all endpoints that share them.
     #[serde(skip)]
     pub shared: Option<Arc<SharedSettings>>,
+}
+
+/// Rules for matching that differ between Ingresses, Gateway API routes and configuration files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteMatching {
+    /// `*.example.com` stands for `a.example.com`, but not for `b.a.example.com`.
+    pub one_label_wildcards: bool,
+    /// A route for `GET` does not get `HEAD` requests, and one for other methods does not turn a `404` into
+    /// a `405`.
+    pub exact_methods: bool,
 }
 
 /// Upstreams that share the requests of an endpoint by weight, whatever number of hosts each has.
@@ -1895,6 +1911,7 @@ impl Default for EndpointConfig {
             extra_mirrors: Vec::new(),
             backends: Vec::new(),
             fallback_backends: Vec::new(),
+            matching: RouteMatching::default(),
             split: None,
             precompiled: Default::default(),
             shared: None,

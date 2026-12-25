@@ -17,7 +17,7 @@ use crate::config::validate::{canonical_route_protocols, is_valid_path_prefix, R
 use crate::config::{
     normalize_route_host, BackendConfig, CorsConfig, EndpointConfig, GatewayConfig, HeaderMatch,
     HostEntry, HostList, ListenerProtocol, MirrorConfig, OutputEncoding, PathType, QueryParamMatch,
-    RateLimitConfig, RateLimitStrategy, RedirectConfig, SharedSettings,
+    RateLimitConfig, RateLimitStrategy, RedirectConfig, RouteMatching, SharedSettings,
 };
 use crate::k8s::client::percent_encode_component;
 use crate::k8s::tls_secret::{normalize_sni_host, TlsCert};
@@ -278,6 +278,7 @@ pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
         path_type: _,
         listener_protocol: _,
         method: _,
+        matching: _,
         timeout: _,
         max_body_bytes: _,
         access_log: _,

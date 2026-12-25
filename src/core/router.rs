@@ -766,6 +766,8 @@ struct MethodRouter {
     prefix_by_method: MethodMap<PrefixMap>,
     prefix_any_method: PrefixMap,
     scope: HostScope,
+    /// See [`RouteMatching`](crate::config::RouteMatching).
+    exact_methods: bool,
 }
 
 fn insert_matchit_slot(
@@ -802,6 +804,7 @@ impl MethodRouter {
         ep: &Arc<CompiledEndpoint>,
         host_scope: Option<&str>,
     ) -> Result<(), ConfigError> {
+        self.exact_methods |= ep.matching.exact_methods;
         let format_scope = || match host_scope {
             Some(h) => format!("{h}{}", ep.path),
             None => ep.path.clone(),
@@ -912,7 +915,7 @@ impl MethodRouter {
                     head_fallback_to_get: false,
                 });
             }
-            if *method == Method::HEAD {
+            if *method == Method::HEAD && !self.exact_methods {
                 if let Some(ep) = self
                     .exact_by_method
                     .get(&Method::GET)
@@ -952,7 +955,7 @@ impl MethodRouter {
                     });
                 }
             }
-            if *method == Method::HEAD {
+            if *method == Method::HEAD && !self.exact_methods {
                 if let Some(router) = self.by_method.get(&Method::GET) {
                     if let Some((ep, params)) = router.find(path, headers, query) {
                         return Some(RouteMatch {
@@ -983,7 +986,7 @@ impl MethodRouter {
                     best_prefix = Some((ep, false, plen));
                 }
             }
-            if *method == Method::HEAD {
+            if *method == Method::HEAD && !self.exact_methods {
                 if let Some(map) = self.prefix_by_method.get(&Method::GET) {
                     let min_len = best_prefix.map_or(0, |(_, _, bl)| bl);
                     if let Some((plen, ep)) = map.find(path, headers, query, min_len) {
@@ -1016,6 +1019,9 @@ impl MethodRouter {
         query: Option<&str>,
         out: &mut Vec<Method>,
     ) {
+        if self.exact_methods {
+            return;
+        }
         self.exact_by_method.for_each(|m, map| {
             if map
                 .get(path)
@@ -1049,7 +1055,7 @@ impl MethodRouter {
         {
             return Some(ep);
         }
-        if *method == Method::HEAD {
+        if *method == Method::HEAD && !self.exact_methods {
             if let Some(ep) = self
                 .exact_by_method
                 .get(&Method::GET)
@@ -1071,7 +1077,7 @@ impl MethodRouter {
         if let Some(ep) = self.by_method.get(method).and_then(|r| r.find_any(path)) {
             return Some(ep);
         }
-        if *method == Method::HEAD {
+        if *method == Method::HEAD && !self.exact_methods {
             if let Some(ep) = self
                 .by_method
                 .get(&Method::GET)
@@ -1091,7 +1097,7 @@ impl MethodRouter {
                 best = Some(hit);
             }
         }
-        if *method == Method::HEAD {
+        if *method == Method::HEAD && !self.exact_methods {
             if let Some(map) = self.prefix_by_method.get(&Method::GET) {
                 let min_len = best.map_or(0, |(l, _)| l);
                 if let Some(hit) = map.find_any(path, min_len) {
@@ -1198,6 +1204,12 @@ struct RouterTable {
     empty_hosts: FastMap<String, HostScope>,
     /// Keyed like `wildcard_hosts`.
     empty_wildcards: FastMap<String, HostScope>,
+    /// Wildcards of Ingresses, which only stand for one label, with all routes for that.
+    one_label_wildcards: FastMap<String, MethodRouter>,
+    /// Like `empty_wildcards`.
+    empty_one_label_wildcards: FastMap<String, HostScope>,
+    /// One of these two is not empty.
+    has_one_label_wildcards: bool,
     /// Some hosts are not served by the default backend.
     limits_default_backend: bool,
 }
@@ -1209,14 +1221,34 @@ impl RouterTable {
     ) -> Result<Self, ConfigError> {
         let mut exact_hosts: FastMap<String, MethodRouter> = FastMap::default();
         let mut wildcard_hosts: FastMap<String, MethodRouter> = FastMap::default();
+        let mut one_label_wildcards: FastMap<String, MethodRouter> = FastMap::default();
         let mut default_routes = MethodRouter::default();
 
+        let endpoints: Vec<_> = endpoints.collect();
+        for ep in endpoints
+            .iter()
+            .filter(|ep| ep.matching.one_label_wildcards)
+        {
+            for suffix in ep.hosts.iter().filter_map(|host| host.strip_prefix("*.")) {
+                one_label_wildcards.entry(suffix.to_string()).or_default();
+            }
+        }
         for ep in endpoints {
             if ep.hosts.is_empty() {
                 default_routes.insert(ep, None)?;
             } else {
                 for host in &ep.hosts {
                     if let Some(suffix) = host.strip_prefix("*.") {
+                        let is_one_label = ep.matching.one_label_wildcards;
+                        if let Some(routes) = one_label_wildcards.get_mut(suffix) {
+                            let inserted = routes.insert(ep, Some(host.as_str()));
+                            // Of the same match, an older one for one label keeps those names, and a
+                            // newer one for more labels gets the others.
+                            if is_one_label {
+                                inserted?;
+                                continue;
+                            }
+                        }
                         wildcard_hosts
                             .entry(suffix.to_string())
                             .or_default()
@@ -1233,11 +1265,25 @@ impl RouterTable {
 
         let mut empty_hosts: FastMap<String, HostScope> = FastMap::default();
         let mut empty_wildcards: FastMap<String, HostScope> = FastMap::default();
+        let mut empty_one_label_wildcards: FastMap<String, HostScope> = FastMap::default();
         for (host, scope) in scopes.into_iter().flatten() {
             let Some(host) = host.as_deref() else {
                 default_routes.scope = *scope;
                 continue;
             };
+            if let Some(suffix) = host.strip_prefix("*.") {
+                let one_label = one_label_wildcards.get_mut(suffix);
+                let has_one_label = one_label.is_some();
+                if let Some(routes) = one_label {
+                    routes.scope = *scope;
+                }
+                if scope.is_one_label {
+                    if !has_one_label {
+                        empty_one_label_wildcards.insert(suffix.to_string(), *scope);
+                    }
+                    continue;
+                }
+            }
             let (name, routes, empty) = match host.strip_prefix("*.") {
                 Some(suffix) => (suffix, &mut wildcard_hosts, &mut empty_wildcards),
                 None => (host, &mut exact_hosts, &mut empty_hosts),
@@ -1258,9 +1304,15 @@ impl RouterTable {
             || !wildcard_hosts.is_empty()
             || !empty_hosts.is_empty()
             || !empty_wildcards.is_empty();
+        let has_one_label_wildcards =
+            !one_label_wildcards.is_empty() || !empty_one_label_wildcards.is_empty();
+        let has_host_routes = has_host_routes || has_one_label_wildcards;
         let mut min_wildcard_suffix_len = usize::MAX;
         let mut max_wildcard_suffix_len = 0usize;
-        for k in wildcard_hosts.keys().chain(empty_wildcards.keys()) {
+        let wildcards = wildcard_hosts.keys().chain(empty_wildcards.keys());
+        let one_label = one_label_wildcards.keys();
+        let one_label = one_label.chain(empty_one_label_wildcards.keys());
+        for k in wildcards.chain(one_label) {
             min_wildcard_suffix_len = min_wildcard_suffix_len.min(k.len());
             max_wildcard_suffix_len = max_wildcard_suffix_len.max(k.len());
         }
@@ -1274,6 +1326,9 @@ impl RouterTable {
             has_host_routes,
             empty_hosts,
             empty_wildcards,
+            one_label_wildcards,
+            empty_one_label_wildcards,
+            has_one_label_wildcards,
             limits_default_backend,
         })
     }
@@ -1298,6 +1353,7 @@ impl RouterTable {
             }
             if self.max_wildcard_suffix_len > 0 && !h.starts_with('[') {
                 let mut rest = h;
+                let mut is_one_label = self.has_one_label_wildcards;
                 while let Some(dot_idx) = rest.find('.') {
                     if dot_idx == 0 {
                         break;
@@ -1307,17 +1363,25 @@ impl RouterTable {
                         break;
                     }
                     if suffix.len() <= self.max_wildcard_suffix_len {
-                        if let Some(mr) = self.wildcard_hosts.get(suffix) {
+                        let one_label = match is_one_label {
+                            true => self.one_label_wildcards.get(suffix),
+                            false => None,
+                        };
+                        if let Some(mr) = one_label.or_else(|| self.wildcard_hosts.get(suffix)) {
                             if scope.is_none_or(|s| s.id == mr.scope.id) {
                                 if let Some(res) = f(mr) {
                                     return Some(res);
                                 }
                                 *scope = Some(mr.scope);
                             }
+                        } else if scope.is_none() && is_one_label {
+                            let one_label = self.empty_one_label_wildcards.get(suffix);
+                            *scope = one_label.or(self.empty_wildcards.get(suffix)).copied();
                         } else if scope.is_none() && !self.empty_wildcards.is_empty() {
                             *scope = self.empty_wildcards.get(suffix).copied();
                         }
                     }
+                    is_one_label = false;
                     rest = suffix;
                 }
             }
@@ -2481,6 +2545,7 @@ endpoints:
                 .iter()
                 .map(|(host, id, default_backend)| {
                     let scope = HostScope {
+                        is_one_label: false,
                         id: *id,
                         default_backend: *default_backend,
                     };

@@ -347,7 +347,11 @@ impl HostOwners {
         for pattern in self.gateway_hosts().chain(ingress_hosts.https_hosts()) {
             if let Some(server) = self.https_server(ingress_hosts, Some(pattern)) {
                 servers.lengths.add(pattern);
-                servers.patterns.insert(pattern, server);
+                let key = Some(pattern.to_string());
+                let has_routes =
+                    self.http_users.contains_key(&key) || self.https_users.contains_key(&key);
+                let is_one_label = self.owner(Some(pattern)).is_none() && !has_routes;
+                servers.patterns.insert(pattern, (server, is_one_label));
             }
         }
         servers
@@ -404,6 +408,10 @@ impl HostOwners {
         let others = others.chain(ingress_hosts_here.keys());
         let mut scopes = BTreeMap::new();
         for host in listeners.chain(others.map(Option::as_deref)) {
+            let key = host.map(str::to_string);
+            // Of routes next to the Ingress, a wildcard stands for any number of labels.
+            let has_routes =
+                self.http_users.contains_key(&key) || self.https_users.contains_key(&key);
             let scope = match (self.owner(host), ingress_hosts.first(protocol, host)) {
                 (Some(owner), _) => {
                     let namespace = &owner.namespace;
@@ -414,6 +422,7 @@ impl HostOwners {
                             Some((listener, _)) => ScopeKey::Listener(listener.clone()),
                             None => ScopeKey::Hostless(namespace.clone()),
                         }),
+                        is_one_label: false,
                         default_backend: host.is_none(),
                     }
                 }
@@ -422,11 +431,12 @@ impl HostOwners {
                         Some(_) => ScopeKey::Ingress(namespace.to_string()),
                         None => ScopeKey::IngressWithoutHost,
                     }),
+                    is_one_label: host.is_some() && !has_routes,
                     default_backend: host.is_none_or(|h| !ingress_hosts.refused.contains(h)),
                 },
                 (None, None) => continue,
             };
-            scopes.insert(host.map(str::to_string), scope);
+            scopes.insert(key, scope);
         }
         scopes
     }
@@ -454,7 +464,8 @@ impl<'a> Server<'a> {
 
 /// Who answers for which patterns over HTTPS, and so brings the certificates.
 pub(super) struct HttpsServers<'a> {
-    patterns: HashMap<&'a str, Server<'a>>,
+    /// With whether a wildcard only stands for one label.
+    patterns: HashMap<&'a str, (Server<'a>, bool)>,
     lengths: Lengths,
     /// For all other names.
     any: Option<Server<'a>>,
@@ -467,7 +478,9 @@ impl<'a> HttpsServers<'a> {
                 .lengths
                 .has(pattern)
                 .then(|| self.patterns.get(pattern));
-            found.flatten().copied()
+            let (server, is_one_label) = *found.flatten()?;
+            let is_covered = || pattern == name || tls_wildcard(name).as_deref() == Some(pattern);
+            (!is_one_label || is_covered()).then_some(server)
         });
         server.or(self.any)
     }

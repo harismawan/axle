@@ -56,6 +56,11 @@ pub(super) struct RouteRuleAccumulator {
     pub(super) failed_rules: BTreeMap<usize, &'static str>,
 }
 
+const ROUTE_MATCHING: RouteMatching = RouteMatching {
+    one_label_wildcards: false,
+    exact_methods: true,
+};
+
 /// Status reason of a route that the limits of its namespace leave no room for.
 pub(super) const ROUTE_LIMIT_EXCEEDED: &str = "RouteLimitExceeded";
 
@@ -390,6 +395,7 @@ pub(super) fn stage_http_routes<'a>(
                             match_headers,
                             match_query_params,
                             timeout,
+                            matching: ROUTE_MATCHING,
                             output_encoding: OutputEncoding::NoOp,
                             input_headers: Some(vec!["*".to_string()]),
                             input_query_strings: Some(vec!["*".to_string()]),
@@ -534,6 +540,7 @@ pub(super) fn stage_grpc_routes<'a>(
                             path_type,
                             method: "POST".to_string(),
                             match_headers,
+                            matching: ROUTE_MATCHING,
                             output_encoding: OutputEncoding::NoOp,
                             input_headers: Some(vec!["*".to_string()]),
                             input_query_strings: Some(vec!["*".to_string()]),
@@ -748,6 +755,8 @@ pub(super) fn select_matches(
 ) -> Vec<EndpointConfig> {
     matches.sort_by_key(|m| m.age);
     let mut seen: HashSet<RouteConflictKey> = HashSet::new();
+    // Wildcards of routes also stand for more labels, for which those of Ingresses are no conflict.
+    let mut seen_wildcards: HashSet<RouteConflictKey> = HashSet::new();
     let mut selected = Vec::with_capacity(matches.len());
     for staged in matches {
         let ep = staged.endpoint;
@@ -774,9 +783,10 @@ pub(super) fn select_matches(
             hosts.push(None);
         }
         let mut free = Vec::new();
+        let mut has_conflict = false;
         for protocol in canonical_route_protocols(ep.listener_protocol) {
             let is_free = |host: &Option<&String>| {
-                seen.insert(RouteConflictKey {
+                let key = || RouteConflictKey {
                     host: host.cloned(),
                     protocol: *protocol,
                     method: ep.method.clone(),
@@ -784,12 +794,19 @@ pub(super) fn select_matches(
                     path: path.clone(),
                     match_headers: match_headers.clone(),
                     match_query_params: match_query_params.clone(),
-                })
+                };
+                let is_free = seen.insert(key());
+                has_conflict |= !is_free;
+                let is_wildcard = host.is_some_and(|host| host.starts_with("*."));
+                match is_wildcard && !ep.matching.one_label_wildcards {
+                    true => seen_wildcards.insert(key()),
+                    false => is_free,
+                }
             };
             let used: Vec<Option<&String>> = hosts.iter().copied().filter(is_free).collect();
             free.push((Some(*protocol), used));
         }
-        if !staged.is_default && free.iter().any(|(_, used)| used.len() < hosts.len()) {
+        if !staged.is_default && has_conflict {
             let reason = format!(
                 "path {} is already served by another match or an older object",
                 ep.path

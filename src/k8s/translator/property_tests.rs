@@ -292,6 +292,22 @@ fn covers(by: &str, pattern: &str) -> bool {
     by.is_empty() || by == pattern || by.strip_prefix('*').is_some_and(names)
 }
 
+/// The same for the host of an Ingress, whose wildcards only stand for one label.
+fn covers_one_label(by: &str, pattern: &str) -> bool {
+    let is_one_label = |suffix: &str| {
+        let labels = pattern.strip_suffix(suffix);
+        labels.is_some_and(|label| !label.contains('.'))
+    };
+    covers(by, pattern) && (by == pattern || by.strip_prefix('*').is_none_or(is_one_label))
+}
+
+fn scope_covers(pattern: &str, scope: &crate::config::HostScope, host: &str) -> bool {
+    match scope.is_one_label {
+        true => covers_one_label(pattern, host),
+        false => covers(pattern, host),
+    }
+}
+
 /// What both patterns match.
 fn common<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
     match (covers(a, b), covers(b, a)) {
@@ -333,10 +349,10 @@ impl Outcome<'_> {
         // Only patterns of the same scope answer together, so that of the narrowest one decides.
         let scopes = self.out.config.host_scopes.as_ref().unwrap();
         let scopes = if is_tls { &scopes.https } else { &scopes.http };
-        let used = scopes
-            .iter()
-            .filter_map(|(p, scope)| Some((p.as_deref()?, scope.id)));
-        let used = used.filter(|(p, _)| covers(p, host));
+        let used = scopes.iter().filter_map(|(p, scope)| {
+            let p = p.as_deref()?;
+            scope_covers(p, scope, host).then_some((p, scope.id))
+        });
         let used: BTreeMap<&str, u32> = used.collect();
         let scope = used.iter().max_by_key(|(p, _)| width(p)).map(|(_, id)| id);
         let patterns = endpoint.hosts.iter().filter(|p| covers(p, host));
@@ -382,6 +398,15 @@ struct Named {
     ns: String,
     age: Age,
     pattern: String,
+}
+
+impl Named {
+    fn covers(&self, host: &str) -> bool {
+        match self.kind {
+            "Ingress" => covers_one_label(&self.pattern, host),
+            _ => covers(&self.pattern, host),
+        }
+    }
 }
 
 /// All patterns that Ingresses, routes, and Gateways name.
@@ -472,7 +497,7 @@ struct HostFacts {
 impl HostFacts {
     fn new(before: &Outcome<'_>, after: &Outcome<'_>, host: &str) -> Self {
         let named: Vec<Named> = named(after.cluster).into_iter().collect();
-        let here = || named.iter().filter(|n| covers(&n.pattern, host));
+        let here = || named.iter().filter(|n| n.covers(host));
         let own = |n: &&Named| n.ns == ATTACKER && n.kind != "Gateway";
         let is_other = |n: &&Named| n.ns != ATTACKER;
         let mut widths: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -503,8 +528,10 @@ impl HostFacts {
             is_shared |= deciding.any(|l| allows_all(l));
         }
         let scopes = before.out.config.host_scopes.as_ref().unwrap();
-        let used = scopes.http.keys().chain(scopes.https.keys());
-        let used = used.map(|host| host.as_deref().unwrap_or(""));
+        let used = scopes.http.iter().chain(&scopes.https);
+        let used = used.map(|(p, scope)| (p.as_deref().unwrap_or(""), scope));
+        let used = used.filter(|(p, scope)| scope_covers(p, scope, host));
+        let used = used.map(|(p, _)| width(p));
         let names = |kind: &str| kind == "Ingress" || kind == "route";
         let mut of_gateways = here().filter(is_other).filter(|n| n.kind != "tls");
         let is_of_gateway = of_gateways.any(|n| n.kind != "Ingress");
@@ -516,13 +543,15 @@ impl HostFacts {
             let mut routes = here().filter(is_other).filter(|n| n.kind == "route");
             routes.any(|n| width(&n.pattern) > listener && n.ns != owner && has_hostless(&n.ns))
         });
-        let oldest = here().filter(own).map(|n| &n.age).min();
+        // The owner of a pattern has it as a whole, even if an Ingress does not serve all of its names.
+        let named_here = named.iter().filter(|n| covers(&n.pattern, host));
+        let oldest = named_here.filter(own).map(|n| &n.age).min();
         Self {
             is_allowed: after.cluster.ctrl.allow_ingress_on_gateway_hosts && is_of_gateway,
             listeners: widths.pop_last(),
             is_shared,
             is_of_route,
-            used: used.filter(|p| covers(p, host)).map(width).max(),
+            used: used.max(),
             attacker: here()
                 .filter(own)
                 .filter(|n| names(n.kind))
@@ -536,7 +565,7 @@ impl HostFacts {
             // Gateways count for all hosts, as they can make a route or listener appear.
             is_attacker_older: oldest.is_some_and(|oldest| {
                 let mut others = named.iter().filter(is_other);
-                others.any(|n| (covers(&n.pattern, host) || n.kind == "Gateway") && *oldest < n.age)
+                others.any(|n| (n.covers(host) || n.kind == "Gateway") && *oldest < n.age)
             }),
         }
     }

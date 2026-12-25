@@ -199,7 +199,7 @@ pub(super) struct Outcome<'a> {
 
 impl Outcome<'_> {
     /// The namespace whose Service gets a request, or the status Axle answers with.
-    fn target(&self, scheme: &str, host: &str, path: &str) -> String {
+    pub(super) fn target(&self, scheme: &str, host: &str, path: &str) -> String {
         let is_tls = scheme == "https";
         let method = Method::GET;
         let router = &self.state.router;

@@ -76,6 +76,7 @@ pub struct CompiledEndpoint {
     pub needs_path_validation: bool,
     pub listener_protocol: Option<ListenerProtocol>,
     pub method: String,
+    pub matching: crate::config::RouteMatching,
     /// Exact HTTP header matchers (sorted by header name for deterministic equality checks).
     pub match_headers: Vec<CompiledHeaderMatch>,
     /// Exact URL query parameter matchers (sorted by parameter name for deterministic equality checks).
@@ -1019,6 +1020,7 @@ impl CompiledEndpoint {
             needs_path_validation,
             listener_protocol: cfg.listener_protocol,
             method,
+            matching: cfg.matching,
             match_headers,
             match_query_params,
             metrics_key,

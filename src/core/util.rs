@@ -522,7 +522,7 @@ where
     }
 }
 
-#[cfg(any(feature = "k8s", feature = "pangolin"))]
+#[cfg(feature = "pangolin")]
 #[inline]
 pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
