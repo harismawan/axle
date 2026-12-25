@@ -1226,7 +1226,7 @@ fn a_route_tells_why_its_only_listener_does_not_take_it() {
         ("Same", "does not allow namespace team"),
         (
             "Selector",
-            "takes no routes: allowedRoutes.namespaces has no selector",
+            "takes no routes: allowedRoutes.namespaces has no selector, or one beyond a limit",
         ),
     ] {
         let cluster = Cluster::new()

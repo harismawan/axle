@@ -376,8 +376,6 @@ pub(super) fn translate_gateway_api<'a>(
     let gateways: Rc<[(ResourceKey, &Gateway)]> = gateways.into();
     let unknown = namespaces_with_unknown_gateways(ctx);
     let mut listeners = HashMap::new();
-    // Listeners that cannot be used, but verify clients.
-    let mut held = Vec::new();
     for (key, gw) in gateways.iter() {
         for listener in &gw.spec.listeners {
             let mut state = check_listener(ctx, key, gw, listener);
@@ -389,14 +387,11 @@ pub(super) fn translate_gateway_api<'a>(
                 ctx.issue(&listener_object(key, listener), reason);
                 state.clients.refuse("Invalid", reason.into());
             }
-            if !state.accepted && keeps_hostname(ctx, key, gw, listener) {
-                held.push((listener_key.clone(), listener));
-            }
             listeners.insert(listener_key, state);
         }
     }
 
-    reject_other_clients(ctx, &gateways, &mut listeners, held);
+    reject_other_clients(ctx, &gateways, &mut listeners);
 
     let mut gw_state = GatewayTranslateState {
         by_key: gateways.iter().cloned().collect(),
@@ -444,15 +439,17 @@ pub(super) fn translate_gateway_api<'a>(
 /// Refuse listeners that demand something else of their clients than an earlier one with the same hostname.
 /// On another port they would be told apart, but Axle serves all of them together.
 ///
-/// Those in `held` cannot be used, but verify clients. If no other listener has their hostname, they keep
-/// it and serve nobody, as a wider listener could serve it to everybody.
+/// Those that verify clients but cannot be used keep their hostname and serve nobody, as another listener
+/// could serve it to everybody. One that a limit leaves no room for also keeps its place before later ones
+/// with the same hostname. One that is refused for what it says itself, such as its port, never had it.
 fn reject_other_clients(
     ctx: &TranslatorCtx<'_>,
     gateways: &[(ResourceKey, &Gateway)],
     listeners: &mut HashMap<ListenerKey, ListenerState>,
-    held: Vec<(ListenerKey, &GatewayListener)>,
 ) {
     let mut known = ClientsByListener::default();
+    // Listeners that are only considered after all others.
+    let mut last = Vec::new();
     for (key, gw) in gateways {
         for listener in &gw.spec.listeners {
             let state = listeners.get_mut(&(key.clone(), listener.name.clone()));
@@ -460,35 +457,52 @@ fn reject_other_clients(
             let (Some(state), Ok(host)) = (state, listener_host(listener)) else {
                 continue;
             };
+            if !state.accepted && keeps_hostname(ctx, key, gw, listener) {
+                let is_lost_to_limit =
+                    gw.metadata.over_limit.is_some() || state.reason == ROUTE_LIMIT_EXCEEDED;
+                match is_lost_to_limit {
+                    true => hold_hostname(&mut known, &key.namespace, host, state),
+                    false => last.push(((key.clone(), listener.name.clone()), host)),
+                }
+                continue;
+            }
             if !state.accepted || !is_https {
                 continue;
             }
             if !known.add(&key.namespace, host, &state.clients.clients) {
                 let message =
                     "An earlier listener with the same hostname verifies clients in another \
-                               way, and Axle cannot tell their ports apart";
+                               way or cannot be used, and Axle cannot tell their ports apart";
                 ctx.issue(&listener_object(key, listener), message);
                 state.reject("HostnameConflict", message);
                 state.conflicted = true;
             }
         }
     }
-    for (key, listener) in held {
-        let (Some(state), Ok(host)) = (listeners.get_mut(&key), listener_host(listener)) else {
-            continue;
-        };
-        let namespace = &key.0.namespace;
-        if known.has(namespace, &host) {
-            continue;
+    for (key, host) in last {
+        if let Some(state) = listeners.get_mut(&key) {
+            hold_hostname(&mut known, &key.0.namespace, host, state);
         }
-        known.add(namespace, host, &HostClients::Refused);
-        let message = format!(
-            "{}. Nobody is served its hostname, as the clients could not be verified",
-            state.message
-        );
-        state.clients.refuse(state.reason, message);
-        state.accepted = true;
     }
+}
+
+/// Let a listener that cannot be used keep its hostname, unless another one has it already.
+fn hold_hostname(
+    known: &mut ClientsByListener,
+    namespace: &str,
+    host: Option<String>,
+    state: &mut ListenerState,
+) {
+    if known.has(namespace, &host) {
+        return;
+    }
+    known.add(namespace, host, &HostClients::Refused);
+    let message = format!(
+        "{}. Nobody is served its hostname, as the clients could not be verified",
+        state.message
+    );
+    state.clients.refuse(state.reason, message);
+    state.accepted = true;
 }
 
 /// Whether nobody else may serve the hostname of a listener that cannot be used.
@@ -1519,7 +1533,7 @@ impl SelectedNamespaces {
 
     fn error(ctx: &TranslatorCtx<'_>, listener: &GatewayListener) -> Option<String> {
         let Some(selector) = allowed_namespaces(listener).1 else {
-            return Some("allowedRoutes.namespaces has no selector".into());
+            return Some("allowedRoutes.namespaces has no selector, or one beyond a limit".into());
         };
         if ctx.snapshot.unreadable.contains("namespaces") {
             let reason = "allowedRoutes.namespaces.selector needs the labels of namespaces, which \

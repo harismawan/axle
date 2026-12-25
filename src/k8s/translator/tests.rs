@@ -2145,6 +2145,86 @@ fn hostnames_that_need_verified_clients_are_never_left_to_a_wider_listener() {
 }
 
 #[test]
+fn a_listener_that_a_limit_refuses_keeps_its_hostname_from_later_ones() {
+    let mut strict = listener("strict", "HTTPS", "x.a.org", "All");
+    strict["tls"]["frontendValidation"] = clients_by(&["ca"]);
+    let mut open = listener("open", "HTTPS", "x.a.org", "All");
+    open["port"] = json!(8443);
+    let route = |cluster: Cluster| cluster.route("team", "r", parent("infra"), &[], "/");
+    let clients = |cluster: &Cluster| {
+        let out = cluster.translate();
+        (out.clients("x.a.org"), out.target("https", "x.a.org", "/"))
+    };
+    let of = |clients: &str, target: &str| (clients.to_string(), target.to_string());
+    // The settings do not fit, which are only needed to verify clients.
+    let limited = |listeners: Value| {
+        let mut cluster = route(verifying(listeners, json!({})));
+        cluster.ctrl.max_namespace_bytes = 12 * 1024;
+        cluster
+    };
+    let first = limited(json!([strict, open]));
+    assert_eq!(clients(&first), of("none", "404"));
+    let out = first.translate();
+    let accepted = |name| out.listener("infra", name, "Accepted").1;
+    assert_eq!(accepted("strict"), "RouteLimitExceeded");
+    assert_eq!(accepted("open"), "HostnameConflict");
+    // As without the limit, where the first one decides.
+    let second = limited(json!([open, strict]));
+    assert_eq!(clients(&second), of("any", "team"));
+
+    // The same with Gateways, of which the older one does not fit.
+    for (age, expected) in [(1, of("none", "404")), (3, of("any", "team"))] {
+        let mut cluster = route(verifying(json!([open]), json!({})));
+        let gateway = cluster.snap.gateways.values_mut().next().unwrap();
+        Arc::make_mut(gateway).metadata.creation_timestamp = Some(time(2));
+        let (key, mut gateway) = object::<Gateway>(json!({
+            "metadata": { "name": "strict", "namespace": "infra", "creationTimestamp": time(age) },
+            "spec": { "gatewayClassName": "axle", "listeners": [strict] }
+        }));
+        Arc::make_mut(&mut gateway).empty("does not fit");
+        cluster.snap.gateways.insert(key, gateway);
+        assert_eq!(clients(&cluster), expected);
+    }
+}
+
+#[test]
+fn a_gateway_beyond_a_limit_still_tells_who_may_use_its_hostnames() {
+    let mut wide = clients_by(&["ca"]);
+    wide["caCertificateRefs"] = json!(vec![wide["caCertificateRefs"][0].clone(); 17]);
+    let frontend = json!({ "default": { "validation": wide } });
+    let result = |from: &str, selector: Value| {
+        let mut strict = listener("strict", "HTTPS", "x.a.org", from);
+        strict["allowedRoutes"]["namespaces"]["selector"] = selector;
+        let mut cluster = verifying(json!([]), frontend.clone())
+            .namespace("team", json!({ "team": "blue" }))
+            .route("team", "r", parent("infra"), &["x.a.org"], "/");
+        let gateway = cluster.snap.gateways.values_mut().next().unwrap();
+        let gateway = Arc::make_mut(gateway);
+        gateway.metadata.name = Some("strict".into());
+        gateway.spec.listeners = vec![serde_json::from_value(strict).unwrap()];
+        gateway.bound();
+        assert!(gateway.metadata.over_limit.is_some());
+        let gateway = cluster.snap.gateways.pop_first().unwrap().1;
+        let key = ResourceKey::from_meta(&gateway.metadata);
+        cluster.snap.gateways.insert(key, gateway);
+        let web = json!([listener("web", "HTTP", "*.a.org", "All")]);
+        let cluster = cluster.gateway("infra", 5, web);
+        let out = cluster.translate();
+        let is_told = out.has_issue("HTTPRoute team/r", "takes no routes");
+        assert_eq!(out.target("https", "x.a.org", "/"), "404");
+        (out.target("http", "x.a.org", "/"), is_told)
+    };
+    let blue = json!({ "matchLabels": { "team": "blue" } });
+    assert_eq!(result("All", Value::Null), ("team".into(), false));
+    assert_eq!(result("Selector", blue), ("team".into(), false));
+    assert_eq!(result("Same", Value::Null), ("404".into(), false));
+    let values: Vec<String> = (0..1001).map(|i| format!("v{i}")).collect();
+    let large =
+        json!({ "matchExpressions": [{ "key": "team", "operator": "NotIn", "values": values }] });
+    assert_eq!(result("Selector", large), ("404".into(), true));
+}
+
+#[test]
 fn a_listener_that_cannot_be_used_does_not_take_its_hostname_from_one_that_can() {
     let mut closed = listener("closed", "HTTPS", "x.a.org", "All");
     closed["port"] = json!(9999);

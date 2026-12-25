@@ -542,11 +542,22 @@ fn has_hostname(out: &Outcome<'_>, gateway_ns: &str, l: &GatewayListener) -> boo
         return is_known(l);
     }
     let holds = |l: &GatewayListener| validation_of(gw, l).is_some();
+    let is_limited = |l: &GatewayListener| {
+        out.listener(gateway_ns, &l.name, "Accepted").1 == "RouteLimitExceeded"
+    };
     let is_same = |other: &&GatewayListener| {
         other.protocol == "HTTPS" && other.hostname == l.hostname && other.name != l.name
     };
     let mut same = gw.spec.listeners.iter().filter(is_same);
-    holds(l) && !same.any(|other| is_known(other) || other.name < l.name && holds(other))
+    holds(l)
+        && !same.any(|other| {
+            let is_earlier = other.name < l.name;
+            match (is_limited(l), is_limited(other) && holds(other)) {
+                // One that a limit leaves no room for keeps its place.
+                (true, is_held) => is_earlier && (is_known(other) || is_held),
+                (false, is_held) => is_known(other) || is_held || is_earlier && holds(other),
+            }
+        })
 }
 
 /// How the clients of a listener are verified, for the Gateways of [`Choices::gateway`].

@@ -1575,6 +1575,14 @@ kube_object!(Gateway {
     fn clear(&mut self) {
         let listeners = self.spec.listeners.iter();
         let verifying = listeners.filter(|l| l.is_https() && self.client_validation(l).is_some());
+        // Those also decide which routes get the hostname over plain HTTP.
+        let allowed_routes = |listener: &GatewayListener| {
+            let mut allowed = listener.allowed_routes.clone()?;
+            if selector_terms(listener) > MAX_SELECTOR_TERMS {
+                allowed.namespaces.as_mut()?.selector = None;
+            }
+            Some(allowed)
+        };
         let verifying = verifying.map(|listener| GatewayListener {
             name: listener.name.clone(),
             hostname: listener.hostname.clone(),
@@ -1584,7 +1592,7 @@ kube_object!(Gateway {
                 frontend_validation: Some(FrontendValidation::default()),
                 ..Default::default()
             }),
-            allowed_routes: None,
+            allowed_routes: allowed_routes(listener),
         });
         self.spec.listeners = verifying.collect();
         self.spec.tls = None;
