@@ -881,6 +881,10 @@ pub struct ClusterRedisConfig {
     /// Optional Redis password (empty strings deserialize to `None`; redacted from Debug output)
     #[serde(default, deserialize_with = "deserialize_non_empty_string")]
     pub password: Option<String>,
+    /// PEM file with the certificate authorities that sign the certificate of Redis, instead of the
+    /// public ones (only for `rediss://`)
+    #[serde(default, deserialize_with = "deserialize_non_empty_string")]
+    pub ca_file: Option<String>,
     /// Key namespace prefix allowing multiple gateways to share one Redis (default: "axle:")
     #[serde(default = "default_cluster_key_prefix")]
     pub key_prefix: String,
@@ -898,6 +902,7 @@ impl std::fmt::Debug for ClusterRedisConfig {
             .field("url", &redact_configured_url(&self.url))
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("ca_file", &self.ca_file)
             .field("key_prefix", &self.key_prefix)
             .field("timeout", &self.timeout)
             .field("pool_size", &self.pool_size)
@@ -966,6 +971,7 @@ impl Default for ClusterRedisConfig {
             url: String::new(),
             username: None,
             password: None,
+            ca_file: None,
             key_prefix: default_cluster_key_prefix(),
             timeout: default_cluster_redis_timeout(),
             pool_size: default_cluster_redis_pool_size(),

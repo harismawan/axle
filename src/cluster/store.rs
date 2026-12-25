@@ -1,24 +1,29 @@
+use crate::cluster::connections::{ByteBudget, Dialer, Lane, Patience, ReservedBytes};
 use crate::config::{redact_configured_url, ClusterRedisConfig, ConfigError};
 use crate::metrics::Metrics;
-use crate::util::{is_loopback_host, LogThrottle};
-use arc_swap::ArcSwapOption;
+use crate::net::trusted_roots::TrustedRoots;
+use crate::util::is_loopback_host;
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, StreamExt};
 use parking_lot::Mutex;
-use redis::aio::MultiplexedConnection;
-use redis::{AsyncConnectionConfig, ConnectionAddr, IntoConnectionInfo};
+use redis::{ConnectionAddr, IntoConnectionInfo};
 use std::fmt;
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 const FAILURE_THRESHOLD: u32 = 3;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-pub(crate) const MAX_IN_FLIGHT_DETACHED_WRITES: usize = 128;
+
+/// What detached writes may have on the way to Redis together, for each [`Lane`]. Large ones would keep
+/// the others waiting for longer than the timeout.
+const MAX_WRITES_IN_FLIGHT: usize = 16 * 1024 * 1024;
+/// The same for lookups, which count with the largest value that they accept.
+const MAX_READS_IN_FLIGHT: usize = 128 * 1024 * 1024;
+/// Each operation counts with this on top, for the command and the memory of its task.
+const OPERATION_BYTES: usize = 4 * 1024;
 
 /// The key holds the theoretical arrival time in microseconds, with nanoseconds as decimals. Versions
 /// up to 0.2.0 write no decimals and round them when they read them, so that all can share a key. As a
@@ -105,7 +110,9 @@ pub(crate) struct AvailabilityTracker {
     tripped: AtomicBool,
     dirty: AtomicBool,
     state: Mutex<TrackerState>,
-    metrics: Arc<Metrics>,
+    /// Shown by `axle_cluster_redis_up`, unless it is only about the response cache.
+    metrics: Option<Arc<Metrics>>,
+    used_for: &'static str,
     clock: Clock,
 }
 
@@ -116,12 +123,17 @@ pub(crate) struct CallGuard<'a> {
 }
 
 impl CallGuard<'_> {
-    fn record_success(mut self) -> bool {
+    /// Whether this call finds out if Redis is back.
+    pub(super) fn is_probe(&self) -> bool {
+        self.is_probe
+    }
+
+    pub(super) fn record_success(mut self) -> bool {
         self.completed = true;
         self.tracker.record_success()
     }
 
-    fn record_failure(mut self) -> bool {
+    pub(super) fn record_failure(mut self) -> bool {
         self.completed = true;
         self.tracker.record_failure_inner(self.is_probe)
     }
@@ -137,12 +149,13 @@ impl Drop for CallGuard<'_> {
 }
 
 impl AvailabilityTracker {
-    pub(crate) fn new(metrics: Arc<Metrics>) -> Self {
-        Self::with_clock(metrics, Instant::now)
+    fn new(used_for: &'static str, metrics: Option<Arc<Metrics>>) -> Self {
+        Self::with_clock(used_for, metrics, Instant::now)
     }
 
-    pub(crate) fn with_clock(
-        metrics: Arc<Metrics>,
+    fn with_clock(
+        used_for: &'static str,
+        metrics: Option<Arc<Metrics>>,
         clock: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -157,7 +170,18 @@ impl AvailabilityTracker {
                 logged_down: false,
             }),
             metrics,
+            used_for,
             clock: Arc::new(clock),
+        }
+    }
+
+    pub(super) fn used_for(&self) -> &'static str {
+        self.used_for
+    }
+
+    fn show_up(&self, is_up: bool) {
+        if let Some(metrics) = &self.metrics {
+            metrics.set_cluster_redis_up(is_up);
         }
     }
 
@@ -225,18 +249,22 @@ impl AvailabilityTracker {
             state.probe_in_flight = false;
             self.tripped.store(false, Ordering::Release);
             self.dirty.store(false, Ordering::Release);
-            self.metrics.set_cluster_redis_up(true);
+            self.show_up(true);
             (was_tripped, was_tripped || was_logged_down)
         };
         if should_log {
-            info!("cluster Redis connection recovered; resuming shared state");
+            let used_for = self.used_for;
+            info!(
+                used_for,
+                "cluster Redis connection recovered; resuming shared state"
+            );
         }
         was_tripped
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_failure(&self) {
-        self.record_failure_inner(false);
+    /// Count a failure of something that was not a call. Returns whether it was one too many.
+    pub(super) fn record_failure(&self) -> bool {
+        self.record_failure_inner(false)
     }
 
     fn record_failure_inner(&self, is_probe: bool) -> bool {
@@ -249,7 +277,7 @@ impl AvailabilityTracker {
                     state.probe_in_flight = false;
                     state.backoff = state.backoff.saturating_mul(2).min(MAX_BACKOFF);
                     state.next_probe_at = Some(now + state.backoff);
-                    self.metrics.set_cluster_redis_up(false);
+                    self.show_up(false);
                     (false, false)
                 } else {
                     (false, false)
@@ -262,7 +290,7 @@ impl AvailabilityTracker {
                     state.backoff = INITIAL_BACKOFF;
                     state.next_probe_at = Some(now + state.backoff);
                     state.probe_in_flight = false;
-                    self.metrics.set_cluster_redis_up(false);
+                    self.show_up(false);
                     let log = !state.logged_down;
                     state.logged_down = true;
                     (true, log)
@@ -273,6 +301,7 @@ impl AvailabilityTracker {
         };
         if should_log {
             warn!(
+                used_for = self.used_for,
                 failures = FAILURE_THRESHOLD,
                 backoff_secs = INITIAL_BACKOFF.as_secs(),
                 "cluster Redis unavailable; falling back to local mode"
@@ -298,69 +327,42 @@ impl AvailabilityTracker {
     }
 }
 
-/// Consecutive command timeouts on a single pooled slot before evicting it (detects half-open
-/// blackholed TCP sockets in multi-slot pools without tearing down healthy sockets on a single
-/// transient spike).
-const SLOT_CONSECUTIVE_TIMEOUT_EVICT_THRESHOLD: u32 = 3;
-
-struct SlotConn {
-    conn: MultiplexedConnection,
-    consecutive_timeouts: AtomicU32,
-}
-
-enum SlotConnectErr {
-    LockWaitTimeout,
-    ConnectTimeout,
-    Redis(redis::RedisError),
-}
-
-struct PoolSlot {
-    conn: ArcSwapOption<SlotConn>,
-    connect_lock: AsyncMutex<()>,
-}
-
-impl PoolSlot {
-    fn new() -> Self {
-        Self {
-            conn: ArcSwapOption::empty(),
-            connect_lock: AsyncMutex::new(()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupWarning {
     PlaintextNonLoopback(String),
     InsecureTls(String),
 }
 
-pub(crate) struct DetachedWriteGuard {
-    store: Arc<RedisStore>,
+/// A cache whose entries are shared through Redis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum L2 {
+    Responses,
+    Introspection,
 }
 
-impl Drop for DetachedWriteGuard {
-    fn drop(&mut self) {
-        self.store.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+impl L2 {
+    fn component(self) -> &'static str {
+        match self {
+            Self::Responses => "cache",
+            Self::Introspection => "introspection",
+        }
     }
 }
 
 /// Timeout-bounded, fallback-aware Redis client wrapper for cluster mode.
 pub struct RedisStore {
-    client: redis::Client,
-    conn_config: AsyncConnectionConfig,
-    pool: Box<[PoolSlot]>,
-    pool_epoch: AtomicU64,
-    next_conn: AtomicUsize,
-    in_flight_writes: AtomicUsize,
+    /// For small values that something depends on: rate limits, introspection results and events.
+    main: Lane,
+    /// For cached responses, which can be large and as many as clients ask for.
+    responses: Lane,
+    dialer: Arc<Dialer>,
     key_prefix: String,
     events_channel: String,
     timeout: Duration,
-    connect_timeout: Duration,
     gcra_script: redis::Script,
-    tracker: AvailabilityTracker,
     metrics: Arc<Metrics>,
     startup_warning: Option<StartupWarning>,
-    err_log_throttle: LogThrottle,
+    ca: Option<TrustedRoots>,
 }
 
 impl RedisStore {
@@ -400,18 +402,23 @@ impl RedisStore {
         };
 
         let is_tls = matches!(conn_info.addr(), ConnectionAddr::TcpTls { .. });
-        let client = redis::Client::open(conn_info).map_err(|_| {
+        let ca = read_ca(cfg)?;
+        let client = match &ca {
+            Some((_, pem)) => redis::Client::build_with_tls(
+                conn_info,
+                redis::TlsCertificates {
+                    client_tls: None,
+                    root_cert: Some(pem.clone()),
+                },
+            ),
+            None => redis::Client::open(conn_info),
+        };
+        let client = client.map_err(|_| {
             ConfigError::Compile(format!(
                 "failed to configure Redis client for '{}'",
                 redact_configured_url(&cfg.url)
             ))
         })?;
-
-        let pool_size = cfg.pool_size.max(1);
-        let pool = (0..pool_size)
-            .map(|_| PoolSlot::new())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
 
         // Give cold TCP/TLS handshakes enough budget even when per-command timeout is tight (50ms).
         let connect_timeout = if is_tls {
@@ -419,36 +426,45 @@ impl RedisStore {
         } else {
             cfg.timeout.max(Duration::from_millis(500))
         };
-        let conn_config = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(connect_timeout))
-            .set_response_timeout(Some(cfg.timeout));
-
-        let events_channel = format!("{}events", cfg.key_prefix);
-        let tracker = AvailabilityTracker::new(Arc::clone(&metrics));
+        let dialer = Arc::new(Dialer::new(client, connect_timeout, cfg.timeout));
+        let lane = |connections, tracker| {
+            Lane::new(
+                connections,
+                Arc::clone(&dialer),
+                tracker,
+                cfg.timeout,
+                Arc::clone(&metrics),
+                [MAX_READS_IN_FLIGHT, MAX_WRITES_IN_FLIGHT].map(ByteBudget::new),
+            )
+        };
+        let gauge = Some(Arc::clone(&metrics));
+        let of_main = AvailabilityTracker::new("rate limits, introspection and events", gauge);
+        let of_responses = AvailabilityTracker::new("response cache", None);
 
         Ok(Arc::new(Self {
-            client,
-            conn_config,
-            pool,
-            pool_epoch: AtomicU64::new(0),
-            next_conn: AtomicUsize::new(0),
-            in_flight_writes: AtomicUsize::new(0),
+            main: lane(cfg.pool_size, of_main),
+            responses: lane(cfg.pool_size.div_ceil(2), of_responses),
+            dialer,
             key_prefix: cfg.key_prefix.clone(),
-            events_channel,
+            events_channel: format!("{}events", cfg.key_prefix),
             timeout: cfg.timeout,
-            connect_timeout,
             gcra_script: redis::Script::new(GCRA_LUA),
-            tracker,
             metrics,
             startup_warning,
-            err_log_throttle: LogThrottle::new(10),
+            ca: ca.map(|(roots, _)| roots),
         }))
+    }
+
+    /// Whether the certificate authorities that this store trusts are still those in the file.
+    pub(crate) fn has_current_ca(&self, cfg: &ClusterRedisConfig) -> Result<bool, ConfigError> {
+        let current = read_ca(cfg)?;
+        Ok(current.map(|(roots, _)| roots) == self.ca)
     }
 
     /// Commit a prepared `RedisStore`: reset `axle_cluster_redis_up` to `0` until the first
     /// successful Redis command and emit any security warnings for the configured URI.
     pub(crate) fn activate(&self) {
-        self.tracker.mark_dirty();
+        self.main.tracker().mark_dirty();
         self.metrics.set_cluster_redis_up(false);
         match &self.startup_warning {
             Some(StartupWarning::PlaintextNonLoopback(url)) => {
@@ -460,7 +476,7 @@ impl RedisStore {
             Some(StartupWarning::InsecureTls(url)) => {
                 warn!(
                     url = %url,
-                    "cluster.redis.url disables TLS certificate verification (#insecure); do not use in production"
+                    "cluster.redis.url disables TLS certificate verification (#insecure); use cluster.redis.ca_file to trust a private CA"
                 );
             }
             None => {}
@@ -474,29 +490,6 @@ impl RedisStore {
         Ok(store)
     }
 
-    /// Reserve one bounded in-flight detached L2 write slot, returning `None` when saturated.
-    pub(crate) fn try_acquire_detached_write(self: &Arc<Self>) -> Option<DetachedWriteGuard> {
-        let mut cur = self.in_flight_writes.load(Ordering::Acquire);
-        loop {
-            if cur >= MAX_IN_FLIGHT_DETACHED_WRITES {
-                return None;
-            }
-            match self.in_flight_writes.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(DetachedWriteGuard {
-                        store: Arc::clone(self),
-                    });
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
     /// Build a Redis key with a cluster-safe hash tag around `id`:
     /// `"{prefix}{kind}:{{{id}}}{suffix}"`.
     pub fn key(&self, kind: &str, id: &str, suffix: &str) -> String {
@@ -508,235 +501,48 @@ impl RedisStore {
         self.events_channel.clone()
     }
 
-    /// Return `true` when the availability tracker has not tripped to fallback mode.
+    /// Return `true` when the availability tracker has not tripped to fallback mode. That of the
+    /// response cache is separate.
     pub fn is_available(&self) -> bool {
-        self.tracker.is_available()
+        self.main.tracker().is_available()
     }
 
     pub(crate) fn next_probe_delay(&self) -> Option<Duration> {
-        self.tracker.next_probe_delay()
+        self.main.tracker().next_probe_delay()
     }
 
-    async fn get_or_connect(
-        &self,
-        idx: usize,
-        force_fresh: bool,
-    ) -> Result<Arc<SlotConn>, SlotConnectErr> {
-        let slot = &self.pool[idx];
-        if !force_fresh {
-            if let Some(entry) = slot.conn.load_full() {
-                return Ok(entry);
-            }
-        }
-        let deadline = tokio::time::Instant::now() + self.connect_timeout;
-        let _connect_guard = tokio::time::timeout_at(deadline, slot.connect_lock.lock())
-            .await
-            .map_err(|_| SlotConnectErr::LockWaitTimeout)?;
-        if force_fresh {
-            slot.conn.store(None);
-        } else {
-            if let Some(entry) = slot.conn.load_full() {
-                return Ok(entry);
-            }
-            if !self.tracker.is_available() {
-                // Circuit tripped while queued on `connect_lock`; bail without dialing dead Redis
-                // or double-counting another failure.
-                return Err(SlotConnectErr::LockWaitTimeout);
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let min_dial_budget = (self.connect_timeout / 4).min(Duration::from_millis(50));
-        if remaining.is_zero() || remaining < min_dial_budget {
-            // Nearly all of `connect_timeout` was consumed waiting behind another dialer; do not
-            // launch a doomed short-timeout dial that would double-count failures.
-            return Err(SlotConnectErr::LockWaitTimeout);
-        }
-        let epoch = self.pool_epoch.load(Ordering::Acquire);
-        let conn = tokio::time::timeout(
-            remaining,
-            self.client
-                .get_multiplexed_async_connection_with_config(&self.conn_config),
-        )
-        .await
-        .map_err(|_| SlotConnectErr::ConnectTimeout)?
-        .map_err(SlotConnectErr::Redis)?;
-        let entry = Arc::new(SlotConn {
-            conn,
-            consecutive_timeouts: AtomicU32::new(0),
-        });
-        if self.pool_epoch.load(Ordering::Acquire) == epoch {
-            slot.conn.store(Some(Arc::clone(&entry)));
-        }
-        Ok(entry)
-    }
-
-    fn evict_slot(&self, idx: usize, failed: &Arc<SlotConn>) {
-        self.pool[idx].conn.compare_and_swap(failed, None);
-    }
-
-    fn clear_pool(&self) {
-        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
-        for slot in &self.pool {
-            slot.conn.store(None);
-        }
-    }
-
-    fn clear_pool_except(&self, keep_idx: usize, keep: &Arc<SlotConn>) {
-        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
-        for (i, slot) in self.pool.iter().enumerate() {
-            if i == keep_idx {
-                slot.conn.store(Some(Arc::clone(keep)));
-            } else {
-                slot.conn.store(None);
-            }
-        }
-    }
-
-    #[inline]
-    fn log_redis_error_rate_limited(&self, op: &'static str, detail: &str) {
-        if let Some(suppressed) = self.err_log_throttle.should_log() {
-            tracing::warn!(op, error = %detail, suppressed, "cluster Redis operation failed");
+    fn lane(&self, cache: L2) -> &Lane {
+        match cache {
+            L2::Responses => &self.responses,
+            L2::Introspection => &self.main,
         }
     }
 
     async fn run_op<T, F, Fut>(&self, op: &'static str, f: F) -> Result<T, Unavailable>
     where
-        F: FnOnce(MultiplexedConnection) -> Fut,
-        Fut: Future<Output = redis::RedisResult<T>>,
+        F: FnOnce(redis::aio::MultiplexedConnection) -> Fut,
+        Fut: std::future::Future<Output = redis::RedisResult<T>>,
     {
-        let Some(guard) = self.tracker.begin_call() else {
-            return Err(Unavailable);
-        };
-        let is_probe = guard.is_probe;
-        let idx = self.next_conn.fetch_add(1, Ordering::Relaxed) % self.pool.len();
-        let start = Instant::now();
-        let mut used_entry: Option<Arc<SlotConn>> = None;
-        enum OpErr {
-            ConnectLockWaitTimeout,
-            ConnectTimeout,
-            ConnectErr(redis::RedisError),
-            CmdTimeout,
-            CmdErr(redis::RedisError),
-        }
-        let res = async {
-            let entry = self
-                .get_or_connect(idx, is_probe)
-                .await
-                .map_err(|e| match e {
-                    SlotConnectErr::LockWaitTimeout => OpErr::ConnectLockWaitTimeout,
-                    SlotConnectErr::ConnectTimeout => OpErr::ConnectTimeout,
-                    SlotConnectErr::Redis(re) => OpErr::ConnectErr(re),
-                })?;
-            let conn = entry.conn.clone();
-            used_entry = Some(entry);
-            tokio::time::timeout(self.timeout, f(conn))
-                .await
-                .map_err(|_| OpErr::CmdTimeout)?
-                .map_err(OpErr::CmdErr)
-        }
-        .await;
-        self.metrics.observe_cluster_redis_latency(start.elapsed());
-
-        match res {
-            Ok(val) => {
-                if let Some(ref entry) = used_entry {
-                    entry.consecutive_timeouts.store(0, Ordering::Relaxed);
-                }
-                if guard.record_success() {
-                    if let Some(entry) = used_entry {
-                        self.clear_pool_except(idx, &entry);
-                    } else {
-                        self.clear_pool();
-                    }
-                }
-                Ok(val)
-            }
-            Err(OpErr::ConnectLockWaitTimeout) => {
-                // Timed out waiting behind another task's in-flight dial on this slot: do not
-                // double-count the same slow connect toward `FAILURE_THRESHOLD`.
-                self.log_redis_error_rate_limited(op, "connect lock wait timed out");
-                self.metrics.inc_cluster_redis_error(op);
-                drop(guard);
-                Err(Unavailable)
-            }
-            Err(err) => {
-                // Evict immediately on broken transport or failover/role-change errors (`LOADING`,
-                // `READONLY`, `MASTERDOWN`, `CLUSTERDOWN`, etc.). For timeouts (both our outer
-                // `tokio::time::timeout` and `redis`'s internal response timeout), tolerate
-                // isolated spikes on multiplexed sockets but evict once a slot hits consecutive
-                // timeouts so half-open/blackholed TCP sockets never stay pinned in multi-slot pools.
-                let is_cmd_timeout = matches!(&err, OpErr::CmdTimeout)
-                    || matches!(&err, OpErr::CmdErr(re) if re.is_timeout());
-                let should_evict = if is_cmd_timeout {
-                    used_entry.as_ref().is_some_and(|e| {
-                        e.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1
-                            >= SLOT_CONSECUTIVE_TIMEOUT_EVICT_THRESHOLD
-                    })
-                } else {
-                    match &err {
-                        OpErr::ConnectTimeout | OpErr::ConnectErr(_) => true,
-                        OpErr::ConnectLockWaitTimeout | OpErr::CmdTimeout => false,
-                        OpErr::CmdErr(re) => {
-                            re.is_io_error()
-                                || re.is_connection_dropped()
-                                || re.is_connection_refusal()
-                                || re.is_unrecoverable_error()
-                                || re.is_cluster_error()
-                                || matches!(
-                                    re.code(),
-                                    Some(
-                                        "LOADING"
-                                            | "READONLY"
-                                            | "MASTERDOWN"
-                                            | "TRYAGAIN"
-                                            | "CLUSTERDOWN"
-                                            | "MOVED"
-                                            | "ASK"
-                                            | "NOAUTH"
-                                            | "WRONGPASS"
-                                    )
-                                )
-                        }
-                    }
-                };
-                match &err {
-                    OpErr::ConnectLockWaitTimeout => {}
-                    OpErr::ConnectTimeout => {
-                        self.log_redis_error_rate_limited(op, "connect timed out")
-                    }
-                    OpErr::ConnectErr(re) => self.log_redis_error_rate_limited(
-                        op,
-                        &format!("connect error: {:?}", re.kind()),
-                    ),
-                    OpErr::CmdTimeout => self.log_redis_error_rate_limited(op, "command timed out"),
-                    OpErr::CmdErr(re) => self.log_redis_error_rate_limited(
-                        op,
-                        &format!("command error: {:?}", re.kind()),
-                    ),
-                }
-                if should_evict {
-                    if let Some(entry) = used_entry {
-                        self.evict_slot(idx, &entry);
-                    }
-                }
-                self.metrics.inc_cluster_redis_error(op);
-                if guard.record_failure() {
-                    self.clear_pool();
-                }
-                Err(Unavailable)
-            }
-        }
+        self.main.run(Patience::Background, op, f).await
     }
 
     pub(crate) async fn ping(&self) -> Result<(), Unavailable> {
-        self.run_op("ping", |mut conn| async move {
-            let _: String = redis::cmd("PING").query_async(&mut conn).await?;
-            Ok(())
-        })
-        .await
+        ping(&self.main).await
     }
 
-    /// Execute the atomic Lua GCRA script using Redis `TIME`.
+    /// Find out when Redis is back for the response cache, whose requests do not wait for it. Returns
+    /// when to call this again.
+    pub(crate) async fn recover_responses(&self) -> Duration {
+        const WHILE_AVAILABLE: Duration = Duration::from_secs(1);
+        let tracker = self.responses.tracker();
+        if tracker.next_probe_delay().is_some_and(|d| d.is_zero()) {
+            let _ = ping(&self.responses).await;
+        }
+        tracker.next_probe_delay().unwrap_or(WHILE_AVAILABLE)
+    }
+
+    /// Execute the atomic Lua GCRA script using Redis `TIME`. Meant for a request that waits for it, so
+    /// it takes no longer than one timeout.
     pub async fn gcra(
         &self,
         key: &str,
@@ -765,7 +571,8 @@ impl RedisStore {
         let script = self.gcra_script.clone();
 
         let (allowed, debt_ns): (i64, i64) = self
-            .run_op("gcra", |mut conn| async move {
+            .main
+            .run(Patience::Request, "gcra", |mut conn| async move {
                 script
                     .key(key)
                     .arg(nanos(interval))
@@ -868,92 +675,104 @@ impl RedisStore {
         Ok((replies, send_time))
     }
 
-    /// Fetch raw bytes for `key`, returning `Ok(None)` if the key does not exist.
+    /// Fetch raw bytes for `key`, returning `Ok(None)` if the key does not exist, is empty, or has more
+    /// than 1 MiB.
     pub async fn get(&self, key: &str) -> Result<Option<Bytes>, Unavailable> {
-        let key = key.to_string();
-        let raw: Option<Vec<u8>> = self
+        const MAX_BYTES: usize = 1024 * 1024;
+        let command = get_up_to(key, MAX_BYTES);
+        let raw: Vec<u8> = self
             .run_op("get", |mut conn| async move {
-                redis::cmd("GET").arg(key).query_async(&mut conn).await
+                command.query_async(&mut conn).await
             })
             .await?;
-        Ok(raw.map(Bytes::from))
+        Ok(complete(raw, MAX_BYTES))
     }
 
-    /// Fetch raw bytes and remaining TTL for `key` in a single Redis pipeline round-trip.
-    /// Returns `Ok(None)` if the key does not exist or has no positive expiry.
-    pub async fn get_with_pttl(&self, key: &str) -> Result<Option<(Bytes, Duration)>, Unavailable> {
+    /// Fetch a value of up to `max_bytes` and the remaining TTL of its key in a single round-trip, as part
+    /// of a request. Returns `Ok(None)` if the key does not exist, has no positive expiry, or if there is
+    /// more: Redis then only sends one byte too many.
+    async fn get_with_pttl(
+        &self,
+        lane: &Lane,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Bytes, Duration)>, Unavailable> {
         let mut pipe = redis::pipe();
-        pipe.cmd("GET").arg(key).cmd("PTTL").arg(key);
-        let (raw, pttl_ms): (Option<Vec<u8>>, i64) = self
-            .run_op("get", |mut conn| async move {
+        pipe.add_command(get_up_to(key, max_bytes));
+        pipe.cmd("PTTL").arg(key);
+        let (raw, pttl_ms): (Vec<u8>, i64) = lane
+            .run(Patience::Request, "get", |mut conn| async move {
                 pipe.query_async(&mut conn).await
             })
             .await?;
-        match raw {
-            Some(bytes) if pttl_ms > 0 => Ok(Some((
-                Bytes::from(bytes),
-                Duration::from_millis(pttl_ms as u64),
-            ))),
-            _ => Ok(None),
-        }
+        let ttl = u64::try_from(pttl_ms).ok().filter(|ms| *ms > 0);
+        let ttl = ttl.map(Duration::from_millis);
+        Ok(complete(raw, max_bytes).zip(ttl))
     }
 
     /// Store `value` at `key` with millisecond expiration `ttl`.
     pub async fn set_px(&self, key: &str, value: Bytes, ttl: Duration) -> Result<(), Unavailable> {
-        let key = key.to_string();
+        self.set_px_on(&self.main, key, value, ttl).await
+    }
+
+    async fn set_px_on(
+        &self,
+        lane: &Lane,
+        key: &str,
+        value: Bytes,
+        ttl: Duration,
+    ) -> Result<(), Unavailable> {
         let px_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1);
-        self.run_op("set_px", |mut conn| async move {
-            redis::cmd("SET")
-                .arg(key)
-                .arg(value.as_ref())
-                .arg("PX")
-                .arg(px_ms)
-                .query_async::<()>(&mut conn)
-                .await
+        let mut command = redis::cmd("SET");
+        command.arg(key).arg(value.as_ref()).arg("PX").arg(px_ms);
+        lane.run(Patience::Background, "set_px", |mut conn| async move {
+            command.query_async::<()>(&mut conn).await
         })
         .await
     }
 
-    /// Fetch an L2 cache entry and its remaining PTTL, evaluating `make_key` only when Redis is
-    /// available and recording `component` fallback metrics when Redis is unavailable or errors out.
+    /// Fetch an L2 cache entry of up to `max_bytes` and its remaining PTTL, evaluating `make_key` only
+    /// when Redis is available and recording fallback metrics when Redis is unavailable or errors out.
     pub(crate) async fn get_l2_with_fallback(
         &self,
+        cache: L2,
         make_key: impl FnOnce() -> String,
-        component: &'static str,
+        max_bytes: usize,
     ) -> Option<(Bytes, Duration)> {
-        if !self.is_available() {
-            self.metrics.inc_cluster_fallback(component);
-            return None;
-        }
-        let key = make_key();
-        match self.get_with_pttl(&key).await {
-            Ok(Some(pair)) => Some(pair),
-            Ok(None) => None,
-            Err(_) => {
-                self.metrics.inc_cluster_fallback(component);
-                None
+        let lane = self.lane(cache);
+        let found = async {
+            if !lane.tracker().is_available() {
+                return Err(Unavailable);
             }
-        }
+            let _reserved = ByteBudget::reserve(&lane.reads, max_bytes + OPERATION_BYTES);
+            _reserved.as_ref().ok_or(Unavailable)?;
+            self.get_with_pttl(lane, &make_key(), max_bytes).await
+        };
+        found.await.unwrap_or_else(|Unavailable| {
+            self.metrics.inc_cluster_fallback(cache.component());
+            None
+        })
     }
 
-    /// Fire-and-forget L2 cache write with availability gating, concurrency backpressure,
-    /// lazy key construction and value encoding, and fallback metric recording.
+    /// Fire-and-forget L2 cache write of about `size` bytes, with availability gating, a bound for what
+    /// is on the way, lazy key construction and value encoding, and fallback metric recording.
     pub(crate) fn put_l2_detached(
         self: &Arc<Self>,
+        cache: L2,
         make_key: impl FnOnce() -> String,
         encode: impl FnOnce() -> Option<Bytes>,
+        size: usize,
         ttl: Duration,
-        component: &'static str,
     ) {
         if ttl.is_zero() {
             return;
         }
-        if !self.is_available() {
-            self.metrics.inc_cluster_fallback(component);
-            return;
-        }
-        let Some(write_guard) = self.try_acquire_detached_write() else {
-            self.metrics.inc_cluster_fallback(component);
+        let reserved = match self.lane(cache).tracker().is_available() {
+            true => self.reserve_write(cache, size),
+            false => None,
+        };
+        let Some(reserved) = reserved else {
+            self.metrics.inc_cluster_fallback(cache.component());
             return;
         };
         let Some(encoded) = encode() else {
@@ -963,12 +782,18 @@ impl RedisStore {
         let store = Arc::clone(self);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _write_guard = write_guard;
-                if store.set_px(&key, encoded, ttl).await.is_err() {
-                    store.metrics.inc_cluster_fallback(component);
+                let _reserved = reserved;
+                let lane = store.lane(cache);
+                if store.set_px_on(lane, &key, encoded, ttl).await.is_err() {
+                    store.metrics.inc_cluster_fallback(cache.component());
                 }
             });
         }
+    }
+
+    fn reserve_write(self: &Arc<Self>, cache: L2, size: usize) -> Option<ReservedBytes<Writes>> {
+        let writes = Writes(Arc::clone(self), cache);
+        ByteBudget::reserve(writes, size + OPERATION_BYTES)
     }
 
     /// Delete `key` from Redis (best-effort; succeeds whether or not the key existed).
@@ -1022,13 +847,13 @@ impl RedisStore {
     pub(crate) async fn subscribe_with_sink(
         &self,
     ) -> Result<(redis::aio::PubSubSink, BoxStream<'static, Bytes>), Unavailable> {
-        let Some(guard) = self.tracker.begin_call() else {
+        let Some(guard) = self.main.tracker().begin_call() else {
             return Err(Unavailable);
         };
         let start = Instant::now();
         let channel = self.events_channel.clone();
-        let res = tokio::time::timeout(self.connect_timeout, async {
-            let mut pubsub = self.client.get_async_pubsub().await?;
+        let res = tokio::time::timeout(self.dialer.timeout(), async {
+            let mut pubsub = self.dialer.client().get_async_pubsub().await?;
             pubsub.subscribe(&channel).await?;
             Ok::<_, redis::RedisError>(pubsub)
         })
@@ -1037,9 +862,7 @@ impl RedisStore {
 
         match res {
             Ok(Ok(pubsub)) => {
-                if guard.record_success() {
-                    self.clear_pool();
-                }
+                guard.record_success();
                 let (sink, stream) = pubsub.split();
                 let mapped = stream
                     .map(|msg| Bytes::copy_from_slice(msg.get_payload_bytes()))
@@ -1047,21 +870,19 @@ impl RedisStore {
                 Ok((sink, mapped))
             }
             Ok(Err(re)) => {
-                self.log_redis_error_rate_limited(
-                    "subscribe",
-                    &format!("pubsub error: {:?}", re.kind()),
-                );
+                self.main
+                    .log_error("subscribe", &format!("pubsub error: {:?}", re.kind()));
                 self.metrics.inc_cluster_redis_error("subscribe");
                 if guard.record_failure() {
-                    self.clear_pool();
+                    self.main.clear();
                 }
                 Err(Unavailable)
             }
             Err(_) => {
-                self.log_redis_error_rate_limited("subscribe", "pubsub connect timed out");
+                self.main.log_error("subscribe", "pubsub connect timed out");
                 self.metrics.inc_cluster_redis_error("subscribe");
                 if guard.record_failure() {
-                    self.clear_pool();
+                    self.main.clear();
                 }
                 Err(Unavailable)
             }
@@ -1072,6 +893,51 @@ impl RedisStore {
     pub(crate) fn command_timeout(&self) -> Duration {
         self.timeout
     }
+}
+
+/// The budget for writes of the lane that this cache uses.
+struct Writes(Arc<RedisStore>, L2);
+
+impl AsRef<ByteBudget> for Writes {
+    fn as_ref(&self) -> &ByteBudget {
+        &self.0.lane(self.1).writes
+    }
+}
+
+async fn ping(lane: &Lane) -> Result<(), Unavailable> {
+    lane.run(Patience::Background, "ping", |mut conn| async move {
+        let _: String = redis::cmd("PING").query_async(&mut conn).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Asks for one byte more than allowed, which tells that there is more.
+fn get_up_to(key: &str, max_bytes: usize) -> redis::Cmd {
+    let mut command = redis::cmd("GETRANGE");
+    command.arg(key).arg(0).arg(max_bytes);
+    command
+}
+
+/// The answer to [`get_up_to`], unless there is no value or a larger one.
+fn complete(raw: Vec<u8>, max_bytes: usize) -> Option<Bytes> {
+    (1..=max_bytes)
+        .contains(&raw.len())
+        .then(|| Bytes::from(raw))
+}
+
+/// The certificate authorities to trust instead of the public ones, also as the file has them.
+fn read_ca(cfg: &ClusterRedisConfig) -> Result<Option<(TrustedRoots, Vec<u8>)>, ConfigError> {
+    let Some(path) = &cfg.ca_file else {
+        return Ok(None);
+    };
+    let label = "cluster.redis.ca_file";
+    let max_bytes = crate::tls::MAX_TLS_FILE_BYTES as u64;
+    let pem = crate::util::read_bounded_regular_file(path.as_ref(), label, max_bytes, true);
+    let pem = pem.map_err(|e| ConfigError::Compile(e.to_string()))?;
+    let roots = TrustedRoots::from_pem(&pem)
+        .map_err(|reason| ConfigError::Compile(format!("{label} '{path}' {reason}")))?;
+    Ok(Some((roots, pem)))
 }
 
 #[cfg(test)]
@@ -1109,8 +975,9 @@ mod tests {
         let now = Arc::new(Mutex::new(Instant::now()));
         let now_clone = Arc::clone(&now);
         let metrics = Arc::new(Metrics::new());
-        let tracker =
-            AvailabilityTracker::with_clock(Arc::clone(&metrics), move || *now_clone.lock());
+        let tracker = AvailabilityTracker::with_clock("", Some(Arc::clone(&metrics)), move || {
+            *now_clone.lock()
+        });
 
         assert!(tracker.is_available());
 
@@ -1178,8 +1045,9 @@ mod tests {
         let now = Arc::new(Mutex::new(Instant::now()));
         let now_clone = Arc::clone(&now);
         let metrics = Arc::new(Metrics::new());
-        let tracker =
-            AvailabilityTracker::with_clock(Arc::clone(&metrics), move || *now_clone.lock());
+        let tracker = AvailabilityTracker::with_clock("", Some(Arc::clone(&metrics)), move || {
+            *now_clone.lock()
+        });
 
         // Simulate 7 concurrent regular (non-probe) calls started before Redis goes down
         let g1 = tracker.begin_call().expect("g1");
@@ -1299,7 +1167,7 @@ mod tests {
         use std::sync::Barrier;
 
         let metrics = Arc::new(Metrics::new());
-        let tracker = Arc::new(AvailabilityTracker::new(Arc::clone(&metrics)));
+        let tracker = Arc::new(AvailabilityTracker::new("", Some(Arc::clone(&metrics))));
         tracker.record_success();
         assert!(metrics.is_cluster_redis_up());
 
@@ -1337,39 +1205,23 @@ mod tests {
     }
 
     #[test]
-    fn detached_write_cap_bounds_concurrent_tasks() {
-        let store = RedisStore::new(
-            &ClusterRedisConfig {
-                url: "redis://127.0.0.1:6379".into(),
-                ..Default::default()
-            },
-            Arc::new(Metrics::new()),
-        )
-        .unwrap();
-
-        let mut guards = Vec::with_capacity(MAX_IN_FLIGHT_DETACHED_WRITES);
-        for i in 0..MAX_IN_FLIGHT_DETACHED_WRITES {
-            guards.push(
-                store
-                    .try_acquire_detached_write()
-                    .unwrap_or_else(|| panic!("slot {i} should be acquired")),
-            );
-        }
-        assert!(
-            store.try_acquire_detached_write().is_none(),
-            "acquiring past MAX_IN_FLIGHT_DETACHED_WRITES must fail"
-        );
-
-        // Dropping one guard releases a slot cleanly.
-        guards.pop();
-        let reused = store
-            .try_acquire_detached_write()
-            .expect("slot must reopen after guard drop");
-        assert!(store.try_acquire_detached_write().is_none());
-
-        drop(reused);
-        drop(guards);
-        assert_eq!(store.in_flight_writes.load(Ordering::Acquire), 0);
+    fn writes_on_the_way_are_bounded_by_their_size() {
+        let cfg = ClusterRedisConfig {
+            url: "redis://127.0.0.1:6379".into(),
+            ..Default::default()
+        };
+        let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).unwrap();
+        const MIB: usize = 1024 * 1024;
+        let fill = |cache, size| -> Vec<_> {
+            std::iter::from_fn(|| store.reserve_write(cache, size)).collect()
+        };
+        let large = fill(L2::Responses, MIB);
+        assert_eq!(large.len(), 15);
+        // Introspection results are not affected.
+        assert_eq!(fill(L2::Introspection, 64 * 1024).len(), 240);
+        drop(large);
+        assert_eq!(fill(L2::Responses, 0).len(), 4096);
+        assert!(store.reserve_write(L2::Responses, 100 * MIB).is_some());
     }
 
     #[tokio::test]
@@ -1488,8 +1340,7 @@ mod tests {
     fn availability_tracker_lock_free_transitions() {
         let now = Arc::new(Mutex::new(Instant::now()));
         let now_ref = Arc::clone(&now);
-        let tracker =
-            AvailabilityTracker::with_clock(Arc::new(Metrics::new()), move || *now_ref.lock());
+        let tracker = AvailabilityTracker::with_clock("", None, move || *now_ref.lock());
 
         assert!(tracker.is_available());
         // Initial dirty=true clears on first success; subsequent successes stay on lock-free fast path

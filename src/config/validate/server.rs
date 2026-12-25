@@ -765,6 +765,13 @@ fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
         ));
     }
 
+    if cluster.redis.ca_file.is_some()
+        && (!url.starts_with("rediss://") || url.ends_with("#insecure"))
+    {
+        errors.push(
+            "cluster.redis.ca_file needs a rediss:// URL without #insecure, as nothing would be verified with it otherwise".into(),
+        );
+    }
     check_duration_bounds(
         "cluster.redis.timeout",
         cluster.redis.timeout,

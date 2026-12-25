@@ -1249,10 +1249,10 @@ async fn enforce_pre_auth_rate_limit(
         EffectiveRateLimiter::Cluster(c) => match c.try_check_pre_auth_sync(client_ip, headers) {
             Some(d) => d,
             None => {
-                if let Some((slot, req_start, timeout)) = deadline_slot {
-                    ensure_endpoint_deadline(slot, req_start, timeout);
-                }
-                Box::pin(c.check_exact_pre_auth(client_ip, headers)).await
+                let deadline = deadline_slot.map(|(slot, req_start, timeout)| {
+                    ensure_endpoint_deadline(slot, req_start, timeout)
+                });
+                Box::pin(c.check_exact_pre_auth(client_ip, headers, deadline)).await
             }
         },
     };
@@ -1831,7 +1831,7 @@ async fn dispatch_request<'a>(
                                 ctx.req_start,
                                 endpoint.timeout,
                             );
-                            Box::pin(c.check_exact_identity(key)).await
+                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
                         }
                     },
                 };
@@ -1932,7 +1932,7 @@ async fn dispatch_request<'a>(
                                 ctx.req_start,
                                 endpoint.timeout,
                             );
-                            Box::pin(c.check_exact_identity(key)).await
+                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
                         }
                     },
                 };

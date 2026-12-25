@@ -1,3 +1,4 @@
+use crate::cluster::store::L2;
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
 use crate::util::hex_encode;
 use bytes::Bytes;
@@ -48,9 +49,6 @@ fn encode_value(active: bool, claims: Option<&serde_json::Map<String, Value>>) -
 const MAX_L2_INTROSPECTION_BYTES: usize = 64 * 1024;
 
 fn decode_value(raw: &[u8]) -> Option<(bool, Arc<serde_json::Map<String, Value>>)> {
-    if raw.len() > MAX_L2_INTROSPECTION_BYTES {
-        return None;
-    }
     let decoded: DecodedIntrospection = serde_json::from_slice(raw).ok()?;
     let claims = if decoded.active {
         Arc::new(decoded.claims)
@@ -116,10 +114,11 @@ impl ClusterIntrospectionCache {
         &self,
         token_hash: &[u8; 32],
     ) -> Option<(bool, Arc<serde_json::Map<String, Value>>, Duration)> {
-        let (raw, remaining_ttl) = self
-            .store
-            .get_l2_with_fallback(|| self.redis_key(token_hash), "introspection")
-            .await?;
+        let key = || self.redis_key(token_hash);
+        let found =
+            self.store
+                .get_l2_with_fallback(L2::Introspection, key, MAX_L2_INTROSPECTION_BYTES);
+        let (raw, remaining_ttl) = found.await?;
         let (active, claims) = decode_value(&raw)?;
         Some((active, claims, remaining_ttl))
     }
@@ -134,10 +133,11 @@ impl ClusterIntrospectionCache {
         ttl: Duration,
     ) {
         self.store.put_l2_detached(
+            L2::Introspection,
             || self.redis_key(token_hash),
             || encode_value(active, claims),
+            MAX_L2_INTROSPECTION_BYTES,
             ttl,
-            "introspection",
         );
     }
 }

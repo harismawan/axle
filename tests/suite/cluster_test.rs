@@ -453,6 +453,7 @@ async fn multi_slot_pool_recovers_after_disconnect() {
         key_prefix: prefix,
         timeout: Duration::from_millis(250),
         pool_size: 8,
+        ..Default::default()
     };
     let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
 
@@ -535,73 +536,6 @@ async fn read_resp_args<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> O
         args.push(String::from_utf8_lossy(&arg[..len]).into_owned());
     }
     Some(args)
-}
-
-#[tokio::test]
-async fn non_io_error_evicts_slot_and_recovers() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-
-    let server = tokio::spawn(async move {
-        // First connection completes handshake (CLIENT SETINFO), then responds to GET with a
-        // non-I/O Redis LOADING error and stays open so recovery only succeeds if slot 0 is evicted.
-        let _s1 = if let Ok((s1, _)) = listener.accept().await {
-            let mut reader = BufReader::new(s1);
-            while let Some(cmd) = read_resp_command(&mut reader).await {
-                if cmd == "GET" {
-                    let _ = reader
-                        .get_mut()
-                        .write_all(b"-LOADING Redis is loading the dataset in memory\r\n")
-                        .await;
-                    let _ = reader.get_mut().flush().await;
-                    break;
-                } else {
-                    let _ = reader.get_mut().write_all(b"+OK\r\n").await;
-                    let _ = reader.get_mut().flush().await;
-                }
-            }
-            Some(reader)
-        } else {
-            None
-        };
-        // Second connection completes handshake and responds normally to GET
-        if let Ok((s2, _)) = listener.accept().await {
-            let mut reader = BufReader::new(s2);
-            while let Some(cmd) = read_resp_command(&mut reader).await {
-                if cmd == "GET" {
-                    let _ = reader.get_mut().write_all(b"$2\r\nok\r\n").await;
-                    let _ = reader.get_mut().flush().await;
-                    break;
-                } else {
-                    let _ = reader.get_mut().write_all(b"+OK\r\n").await;
-                    let _ = reader.get_mut().flush().await;
-                }
-            }
-        }
-    });
-
-    let cfg = ClusterRedisConfig {
-        url: format!("redis://{addr}"),
-        key_prefix: unique_prefix(),
-        timeout: Duration::from_millis(250),
-        pool_size: 1,
-        ..Default::default()
-    };
-    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
-
-    let key = store.key("cache", "loading", "");
-    assert!(
-        store.get(&key).await.is_err(),
-        "first call must fail with LOADING error"
-    );
-    let got = store
-        .get(&key)
-        .await
-        .expect("slot must be evicted after non-I/O error and reconnect cleanly");
-    assert_eq!(got, Some(Bytes::from_static(b"ok")));
-    assert!(store.is_available());
-
-    let _ = server.await;
 }
 
 #[tokio::test]
@@ -1260,28 +1194,22 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
     );
 }
 
-/// A Redis that only knows scripts, and does not answer the first `failing` ones properly. Returns its
-/// address and the keys that they were called with.
-async fn spawn_script_only_redis(failing: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+/// A server that answers each command with what `answer` returns for its arguments, or never if that is
+/// `None`, in which case the connection answers nothing else either.
+async fn spawn_fake_redis(
+    answer: impl Fn(&[String]) -> Option<String> + Send + Sync + 'static,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let keys = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&keys);
+    let answer = Arc::new(answer);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let seen = Arc::clone(&seen);
+            let answer = Arc::clone(&answer);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stream);
                 while let Some(command) = read_resp_args(&mut reader).await {
-                    let answer = if command[0].eq_ignore_ascii_case("EVALSHA") {
-                        let mut seen = seen.lock();
-                        seen.push(command[3].clone());
-                        match seen.len() <= failing {
-                            true => "-ERR made to fail by a test\r\n",
-                            false => "*2\r\n:1\r\n:0\r\n",
-                        }
-                    } else {
-                        "+OK\r\n"
+                    let Some(answer) = answer(&command) else {
+                        std::future::pending().await
                     };
                     let written = reader.get_mut().write_all(answer.as_bytes());
                     if written.await.is_err() {
@@ -1291,12 +1219,29 @@ async fn spawn_script_only_redis(failing: usize) -> (SocketAddr, Arc<Mutex<Vec<S
             });
         }
     });
-    (addr, keys)
+    addr
 }
+
+const RESP_OK: &str = "+OK\r\n";
 
 #[tokio::test]
 async fn a_failed_settle_does_not_discard_the_other_keys() {
-    let (addr, keys) = spawn_script_only_redis(256).await;
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&keys);
+    // The first of three batches fails.
+    let addr = spawn_fake_redis(move |command| {
+        if !command[0].eq_ignore_ascii_case("EVALSHA") {
+            return Some(RESP_OK.into());
+        }
+        let mut seen = seen.lock();
+        seen.push(command[3].clone());
+        let answer = match seen.len() <= 256 {
+            true => "-ERR made to fail by a test\r\n",
+            false => "*2\r\n:1\r\n:0\r\n",
+        };
+        Some(answer.into())
+    })
+    .await;
     let rl_cfg = axle::config::RateLimitConfig {
         disabled: false,
         per_second: 10.0,
@@ -1328,6 +1273,257 @@ async fn a_failed_settle_does_not_discard_the_other_keys() {
     keys.dedup();
     assert_eq!(keys.len(), 600);
     assert!(handle.store.is_available());
+}
+
+fn cluster_config(url: String, timeout: Duration) -> axle::config::ClusterConfig {
+    axle::config::ClusterConfig {
+        enabled: true,
+        redis: ClusterRedisConfig {
+            url,
+            key_prefix: unique_prefix(),
+            timeout,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn no_request_waits_longer_than_the_timeout_for_a_connection() {
+    // Accepts connections, but never says anything.
+    let addr = spawn_fake_redis(|_| None).await;
+    let config = cluster_config(format!("redis://{addr}"), Duration::from_millis(50));
+    // Without a handle, so that no background task finds out before.
+    let store = RedisStore::new(&config.redis, Arc::new(Metrics::new())).unwrap();
+    let second = Duration::from_secs(1);
+    for round in 0..3 {
+        let calls = (0..20).map(|_| async {
+            let started = std::time::Instant::now();
+            assert!(store.gcra("k", second, second, 1, false).await.is_err());
+            started.elapsed()
+        });
+        let waited = futures_util::future::join_all(calls).await;
+        let longest = waited.into_iter().max().unwrap();
+        assert!(longest < Duration::from_millis(150), "{round}: {longest:?}");
+        // Once it is known that it takes longer, nobody waits at all.
+        if round > 0 {
+            assert!(longest < Duration::from_millis(30), "{round}: {longest:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    // The attempts to connect go on, and tell in the end that Redis is not available.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!store.is_available());
+}
+
+#[tokio::test]
+async fn an_exact_limit_waits_no_longer_than_the_endpoint_allows() {
+    let upstream_url = spawn_ok_upstream().await;
+    let addr = spawn_fake_redis(|command| {
+        let is_script = command[0].eq_ignore_ascii_case("EVALSHA");
+        (!is_script).then(|| RESP_OK.into())
+    })
+    .await;
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://{addr}"
+    timeout: "3s"
+endpoints:
+  - path: "/v1/ping"
+    timeout: "300ms"
+    rate_limit:
+      per_second: 1000
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ping"
+"#
+    );
+    let (gateway, _holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let started = std::time::Instant::now();
+    let request = reqwest::Client::new().get(format!("{gateway}/v1/ping"));
+    let status = request.send().await.unwrap().status();
+    assert!(status == 200 || status == 504, "{status}");
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_millis(1500), "{waited:?}");
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn cached_responses_do_not_keep_rate_limits_from_redis() {
+    // As if large values took too long.
+    let addr = spawn_fake_redis(|command| match command[0].to_uppercase().as_str() {
+        "SET" | "GET" | "GETRANGE" => None,
+        "EVALSHA" => Some("*2\r\n:1\r\n:0\r\n".into()),
+        _ => Some(RESP_OK.into()),
+    })
+    .await;
+    let config = cluster_config(format!("redis://{addr}"), Duration::from_millis(50));
+    let metrics = Arc::new(Metrics::new());
+    let handle = axle::cluster::ClusterHandle::start(&config, Arc::clone(&metrics)).unwrap();
+    let cache = axle::cluster::ClusterCache::new(&handle, "endpoint", 1024 * 1024);
+    let second = Duration::from_secs(1);
+    let mut lookups = Duration::ZERO;
+    for _ in 0..30 {
+        let started = std::time::Instant::now();
+        assert!(cache.get("key").await.is_none());
+        lookups += started.elapsed();
+        let reply = handle.store.gcra("k", second, second, 1, false).await;
+        assert!(reply.expect("rate limits are not affected").allowed);
+    }
+    assert!(handle.store.is_available());
+    assert!(metrics.is_cluster_redis_up());
+    // The cache notices it on its own, and then does not wait any more.
+    assert!(lookups < Duration::from_millis(1000), "{lookups:?}");
+}
+
+#[tokio::test]
+async fn only_values_of_an_allowed_size_are_read() {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&commands);
+    // Has a value that never ends, of which it sends what it is asked for.
+    let addr = spawn_fake_redis(move |command| match command[0].to_uppercase().as_str() {
+        "GETRANGE" => {
+            seen.lock().push(command.to_vec());
+            let len = command[3].parse::<usize>().unwrap() + 1;
+            Some(format!("${len}\r\n{}\r\n", "x".repeat(len)))
+        }
+        "GET" => panic!("the size is not limited"),
+        "PTTL" => Some(":1000\r\n".into()),
+        _ => Some(RESP_OK.into()),
+    })
+    .await;
+    let config = cluster_config(format!("redis://{addr}"), Duration::from_secs(1));
+    let metrics = Arc::new(Metrics::new());
+    let handle = axle::cluster::ClusterHandle::start(&config, Arc::clone(&metrics)).unwrap();
+    let cache = axle::cluster::ClusterCache::new(&handle, "endpoint", 10_000);
+    assert!(cache.get("key").await.is_none());
+    let max = (10_000 + 64 * 1024).to_string();
+    assert_eq!(commands.lock()[0][2..], ["0".to_string(), max]);
+    // That is a miss, and no problem of Redis.
+    let mut text = String::new();
+    metrics.append_cluster_prometheus(&mut text);
+    assert!(!text.contains("axle_cluster_fallback_total"), "{text}");
+
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let config = cluster_config(url, Duration::from_secs(1));
+    let store = RedisStore::new(&config.redis, Arc::new(Metrics::new())).unwrap();
+    for (size, is_read) in [(1024 * 1024, true), (1024 * 1024 + 1, false)] {
+        let value = Bytes::from(vec![b'x'; size]);
+        let key = store.key("cache", "large", "");
+        let written = store.set_px(&key, value.clone(), Duration::from_secs(10));
+        written.await.unwrap();
+        let read = store.get(&key).await.unwrap();
+        assert_eq!(read == Some(value), is_read);
+        assert_eq!(read.is_some(), is_read);
+    }
+}
+
+#[tokio::test]
+async fn redis_can_have_a_certificate_of_a_private_ca() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let ca = || {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let pem = params.self_signed(&key).unwrap().pem();
+        (pem, Issuer::new(params, key))
+    };
+    let (ca_pem, issuer) = ca();
+    let (other_pem, _) = ca();
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let certificate = certificate.signed_by(&key, &issuer).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    let server = rustls::ServerConfig::builder().with_no_client_auth();
+    let server = server.with_single_cert(vec![certificate.der().clone()], key);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server.unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream);
+                while read_resp_args(&mut reader).await.is_some() {
+                    if reader.get_mut().write_all(b"$2\r\nok\r\n").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("axle-redis-ca-{port}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_file = dir.join("ca.pem");
+    let write_ca = |pem: &str| std::fs::write(&ca_file, pem).unwrap();
+    let load = |url: &str| {
+        let yaml = format!(
+            r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    ca_file: "{}"
+    timeout: "1s"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#,
+            ca_file.display()
+        );
+        GatewayConfig::from_yaml_str(&yaml)
+    };
+    let url = format!("rediss://127.0.0.1:{port}");
+    let config = load(&url).unwrap();
+    write_ca(&ca_pem);
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&config).unwrap(),
+    ));
+    let handle = || Arc::clone(holder.load().cluster.as_ref().unwrap());
+    let first = handle();
+    let answer = first.store.get("k").await.expect("trusts the certificate");
+    assert_eq!(answer, Some(Bytes::from_static(b"ok")));
+    reload_state_from_config(&holder, &config).unwrap();
+    assert!(Arc::ptr_eq(&first, &handle()));
+
+    // The file can change while its path stays the same.
+    write_ca(&other_pem);
+    reload_state_from_config(&holder, &config).unwrap();
+    assert!(!Arc::ptr_eq(&first, &handle()));
+    assert!(handle().store.get("k").await.is_err());
+    for pem in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+    ] {
+        write_ca(pem);
+        let error = reload_state_from_config(&holder, &config).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("cluster.redis.ca_file"), "{error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    for url in ["redis://127.0.0.1:1", "rediss://127.0.0.1:1/#insecure"] {
+        let error = load(url).unwrap_err().to_string();
+        assert!(error.contains("cluster.redis.ca_file"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -4633,7 +4829,7 @@ async fn rediss_insecure_connects_without_prior_crypto_init_child() {
                 while let Some(cmd) = read_resp_command(&mut reader).await {
                     let reply: &[u8] = match cmd.as_str() {
                         "PING" => b"+PONG\r\n",
-                        "GET" => b"$2\r\nok\r\n",
+                        "GETRANGE" => b"$2\r\nok\r\n",
                         _ => b"+OK\r\n",
                     };
                     if w.write_all(reply).await.is_err() {

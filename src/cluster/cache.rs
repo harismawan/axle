@@ -1,3 +1,4 @@
+use crate::cluster::store::L2;
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
 use crate::middleware::cache::CachedResponse;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -241,19 +242,20 @@ impl ClusterCache {
         self.store.key("rc", &self.id, &suffix)
     }
 
-    /// Fetch and decode a cached response from L2 using pipelined `GET` + `PTTL`.
+    /// With modest room for headers and framing.
+    fn max_value_bytes(&self) -> usize {
+        self.max_entry_bytes.saturating_add(64 * 1024)
+    }
+
+    /// Fetch and decode a cached response from L2 using pipelined `GETRANGE` + `PTTL`.
     /// Returns `None` on miss, corruption, expiry, or Redis unavailability
     /// (recording a `cache` fallback metric on unavailability).
     pub async fn get(&self, cache_key: &str) -> Option<L2Entry> {
-        let (raw, remaining_pttl) = self
+        let key = || self.redis_key(cache_key);
+        let found = self
             .store
-            .get_l2_with_fallback(|| self.redis_key(cache_key), "cache")
-            .await?;
-        // Guard against oversized/corrupt Redis values on L2 read (allow modest header/framing overhead).
-        const MAX_L2_HEADER_OVERHEAD: usize = 64 * 1024;
-        if raw.len() > self.max_entry_bytes.saturating_add(MAX_L2_HEADER_OVERHEAD) {
-            return None;
-        }
+            .get_l2_with_fallback(L2::Responses, key, self.max_value_bytes());
+        let (raw, remaining_pttl) = found.await?;
         let decoded = decode_entry(&raw, remaining_pttl)?;
         if decoded.body.len() > self.max_entry_bytes {
             return None;
@@ -283,9 +285,10 @@ impl ClusterCache {
         let must_revalidate = entry.must_revalidate;
 
         self.store.put_l2_detached(
+            L2::Responses,
             || self.redis_key(cache_key),
             || {
-                Some(encode_entry_with_metadata(
+                let encoded = encode_entry_with_metadata(
                     entry.status,
                     &entry.headers,
                     &entry.body,
@@ -296,10 +299,11 @@ impl ClusterCache {
                         allow_shared_with_auth,
                         must_revalidate,
                     },
-                ))
+                );
+                (encoded.len() <= self.max_value_bytes()).then_some(encoded)
             },
+            entry.body.len(),
             total_remaining,
-            "cache",
         );
     }
 }

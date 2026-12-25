@@ -280,7 +280,7 @@ impl ClusterRateLimiter {
 
     /// Execute the exact-mode Redis GCRA check (falling back to the local limiter on Redis error).
     pub async fn check_exact(&self, client_ip: IpAddr) -> bool {
-        self.check_exact_identity(IdentityBucketKey::from_ip(client_ip))
+        self.check_exact_identity(IdentityBucketKey::from_ip(client_ip), None)
             .await
             .allowed
     }
@@ -290,22 +290,30 @@ impl ClusterRateLimiter {
         key: &str,
         interval: Duration,
         tolerance: Duration,
+        deadline: Option<tokio::time::Instant>,
         fallback: impl FnOnce() -> RateLimitDecision,
     ) -> RateLimitDecision {
-        match self.store.gcra(key, interval, tolerance, 1, false).await {
-            Ok(reply) => self.decision_from_reply(reply, interval, tolerance),
-            Err(_) => {
+        let call = self.store.gcra(key, interval, tolerance, 1, false);
+        let reply = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, call).await.ok(),
+            None => Some(call.await),
+        };
+        match reply {
+            Some(Ok(reply)) => self.decision_from_reply(reply, interval, tolerance),
+            _ => {
                 self.metrics.inc_cluster_fallback("rate_limit");
                 fallback()
             }
         }
     }
 
-    /// Execute exact-mode Redis GCRA check for pre-auth strategies (`global`, `ip`, `header`).
+    /// Execute exact-mode Redis GCRA check for pre-auth strategies (`global`, `ip`, `header`). Waits for
+    /// Redis until `deadline` at most, if that is before its timeout.
     pub async fn check_exact_pre_auth(
         &self,
         client_ip: IpAddr,
         headers: &HeaderMap,
+        deadline: Option<tokio::time::Instant>,
     ) -> RateLimitDecision {
         if !self.store.is_available() {
             self.metrics.inc_cluster_fallback("rate_limit");
@@ -340,14 +348,19 @@ impl ClusterRateLimiter {
                 }
             }
         };
-        self.check_exact_key(key, interval, tolerance, || {
+        self.check_exact_key(key, interval, tolerance, deadline, || {
             self.local.check_pre_auth(client_ip, headers)
         })
         .await
     }
 
     /// Execute exact-mode Redis GCRA check for a resolved `IdentityBucketKey` (`api_key`, `jwt_claim`, or IP).
-    pub async fn check_exact_identity(&self, id_key: IdentityBucketKey) -> RateLimitDecision {
+    /// Waits for Redis until `deadline` at most, if that is before its timeout.
+    pub async fn check_exact_identity(
+        &self,
+        id_key: IdentityBucketKey,
+        deadline: Option<tokio::time::Instant>,
+    ) -> RateLimitDecision {
         if !self.store.is_available() {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_with_identity(id_key);
@@ -368,7 +381,7 @@ impl ClusterRateLimiter {
                 }
             }
         };
-        self.check_exact_key(key, interval, tolerance, || {
+        self.check_exact_key(key, interval, tolerance, deadline, || {
             self.local.check_with_identity(id_key)
         })
         .await

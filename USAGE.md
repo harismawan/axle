@@ -45,7 +45,8 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
     - [Failure Behavior (Redis Unreachable or Slow)](#143-failure-behavior-redis-unreachable-or-slow)
     - [Metrics](#144-metrics)
     - [Security](#145-security)
-    - [Pros / Cons](#146-pros--cons)
+    - [Different Versions on One Redis](#146-different-versions-on-one-redis)
+    - [Pros / Cons](#147-pros--cons)
     - [When to Use / When Not to Use](#147-when-to-use--when-not-to-use)
 15. [`l4` (Standalone TCP/UDP Proxy)](#15-l4-standalone-tcpudp-proxy)
 
@@ -1259,7 +1260,7 @@ Opt-in Redis/Valkey-backed cluster mode for sharing runtime state across multipl
 
 When the `cluster:` block is omitted or `cluster.enabled: false`, Axle constructs no Redis client, spawns no cluster background tasks, emits no cluster metrics, and keeps the local synchronous fast path untouched.
 
-Cluster mode v1 targets a single Redis-compatible endpoint (including managed single-endpoint services such as ElastiCache non-cluster mode, Memorystore, or Upstash). Redis Cluster sharding and Sentinel are not supported in v1, though Redis keys already use `{id}` hash tags to avoid key-layout migrations later. Prometheus metrics remain per pod and are aggregated by Prometheus; config distribution remains per pod (`axle.yaml`).
+Cluster mode v1 targets a single Redis-compatible endpoint (including managed single-endpoint services such as ElastiCache non-cluster mode, Memorystore, or Upstash). Redis Cluster sharding and Sentinel are not supported in v1, though Redis keys already use `{id}` hash tags to avoid key-layout migrations later. Axle asks each server that it connects to for its role (`HELLO`, Redis 6 or later): it does not use a **read-only replica**, says so in the log, and falls back to local state. A **node of a Redis Cluster** is used with a warning, and works only if it has all slots: the state of keys on other nodes stays local. Prometheus metrics remain per pod and are aggregated by Prometheus; config distribution remains per pod (`axle.yaml`).
 
 ### 14.1 Configuration Reference
 
@@ -1270,6 +1271,7 @@ cluster:
     url: "${AXLE_REDIS_URL}"             # redis:// or rediss:// (TLS via rustls)
     username: "${AXLE_REDIS_USER:-}"     # optional Redis ACL username
     password: "${AXLE_REDIS_PASSWORD:-}" # optional Redis password
+    # ca_file: "/etc/axle/tls/redis-ca.pem" # private CA of a rediss:// server
     key_prefix: "axle:"
     timeout: "50ms"
     pool_size: 8
@@ -1310,8 +1312,9 @@ cluster:
 | `username` | `string` | No | `null` | Optional Redis ACL username. Empty strings (e.g. `${AXLE_REDIS_USER:-}`) deserialize as unset. |
 | `password` | `string` | No | `null` | Optional Redis password. Empty strings deserialize as unset; redacted from debug output and logs. |
 | `key_prefix` | `string` | No | `"axle:"` | Namespace prefix prepended to all Redis keys and the pub/sub channel (`<key_prefix>events`), allowing multiple gateways to share one Redis instance. |
-| `timeout` | `duration` | No | `"50ms"` | Per-command timeout covering TCP connect, response wait, and overall operation deadline. Must be `> 0`. No request waits longer than one timeout on Redis. |
-| `pool_size` | `usize` | No | `8` | Number of multiplexed Redis connections maintained by the client pool. Must be `>= 1`. |
+| `ca_file` | `string` | No | `null` | PEM file with the CAs that sign the certificate of Redis, instead of the public ones. Needs a `rediss://` URL without `#insecure`. An unreadable file, or one without a valid certificate, fails startup and reloads. The file is read again on `SIGHUP`, and a new content replaces the connections. |
+| `timeout` | `duration` | No | `"50ms"` | Longest time that a request waits for one answer of Redis, including a connection if there is none. Must be `> 0`. Opening a connection may take longer than that (at least `500ms`, or `2s` with TLS), but goes on in the background, and requests use local state until it is there. |
+| `pool_size` | `usize` | No | `8` | Number of multiplexed Redis connections maintained by the client pool. Must be `>= 1`. The response cache has up to half as many of its own, and events one more. |
 
 #### `cluster.rate_limit`
 
@@ -1355,14 +1358,14 @@ Validation and reload notes:
 Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash from `(method, path or "__global__", per_second, burst, strategy)`. For `strategy: ip`, IPv4 addresses and IPv4-mapped IPv6 addresses use the IPv4 key, IPv6 addresses use their `/64` prefix, and saturated per-IP tables settle their shared overflow bucket under `:overflow`.
 
 - **`exact` (default)**:
-  - Runs an atomic Lua GCRA script in Redis using Redis `TIME` (microsecond resolution) with `PEXPIRE` on every rate-limited request.
-  - Adds one Redis round-trip per rate-limited request.
+  - Runs an atomic Lua GCRA script in Redis using Redis `TIME`, with an expiry for each key, on every rate-limited request. Intervals are exact to the nanosecond, like those of the local limiter.
+  - Adds one Redis round-trip per rate-limited request, which ends with `cluster.redis.timeout` or the `timeout` of the endpoint at the latest.
   - Enforces the exact configured `per_second` and `burst` cluster-wide while Redis is reachable.
 - **`local`**: keeps the limiter per node and never contacts Redis. Use it as a `cluster_mode` override to exempt single limiters, or as the global mode with `cluster_mode: "exact"` on the ones to share.
 - **`batched` (opt-in globally via `cluster.rate_limit.mode: "batched"` or via `rate_limit.cluster_mode: "batched"` on global `rate_limit` or `endpoints[].rate_limit`)**:
   - Decides synchronously against the pod's local GCRA bucket without awaiting Redis on the request path (across `global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies).
   - Counts admitted-but-unreported requests per key along with the relative age since the earliest unreported admission; rejections (`429`) are never counted or sent to Redis.
-  - A background settle task wakes every `settle_interval` (default `50ms`) or immediately when a key reaches `max_batch` (default `16`), drains unreported counts, and pipelines Lua GCRA updates to Redis in bounded chunks (up to 256 keys per pipeline). For idle Redis keys, Lua anchors TAT at `now - earliest_age` (never earlier than an existing TAT), and each local bucket advances monotonically relative to the settle send time (`tat = max(local_tat, send_time + shared_debt)`) so consumption by sibling pods is reflected locally without RTT or idle-settle push-forward.
+  - A background settle task wakes every `settle_interval` (default `50ms`) or immediately when a key reaches `max_batch` (default `16`), drains unreported counts, and pipelines Lua GCRA updates to Redis in bounded chunks (up to 256 keys per pipeline). For idle Redis keys, Lua anchors TAT at `now - earliest_age` (never earlier than an existing TAT), and each local bucket advances monotonically relative to the settle send time (`tat = max(local_tat, send_time + shared_debt)`) so consumption by sibling pods is reflected locally without RTT or idle-settle push-forward. If Redis does not answer for one chunk, its counts are lost, as Redis may have applied them, but the other chunks are still sent.
   - **Error direction**: over-admission only — anchoring idle keys to `now - earliest_age` and applying debt relative to settle send time ensures a pod never wrongly rejects while quota remains (when multiple pods concurrently start from an idle key and a later-admitting pod settles before an earlier-admitting pod, Redis preserves the existing TAT rather than rewinding it, which can shift refill by at most the gap between those pods' first admissions within one `settle_interval`).
   - **Over-admission bound**: over a window of duration `T`, total admitted requests per key across `P` replicas are bounded roughly by:
     ```text
@@ -1374,23 +1377,31 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
 #### Response Cache (L2)
 
 - Lookup flow: L1 in-memory hit stays on the unchanged zero-copy path. On an L1 miss, the singleflight leader checks Redis L2 (`<key_prefix>rc:{<id>}:<sha256(cache_key)>`). On a fresh L2 hit, Axle populates L1, serves `X-Axle-Cache: HIT`, and releases coalesced followers. On an L2 miss, Axle fetches upstream, writes L1, and asynchronously writes L2 (fire-and-forget, never blocking the response) if the uncompressed body is `<= cluster.cache.max_entry_bytes`.
+- **Separate from everything else**: responses have their own connections and their own fallback, so that large ones do not keep rate limits, introspection results and events from Redis. Each pod has at most 16 MiB of writes on the way (128 MiB for lookups, which count with `max_entry_bytes`). Beyond that, a response is not written, or a lookup counts as a miss, and `axle_cluster_fallback_total{component="cache"}` goes up. Larger values than `max_entry_bytes` (and 64 KiB for headers) are never read.
 - **Versioning**: L2 values use a versioned binary encoding (status, headers, uncompressed body, expiry/SWR deadlines; compressed variants remain computed lazily per pod). Keys include both the endpoint config fingerprint and the Axle build version (`CARGO_PKG_VERSION`), so pods with different configs or versions never poison each other; the trade-off is that L2 starts cold after each Axle release.
 - **Stale-while-revalidate & singleflight**: L2 entries past `expires_at` but before `stale_until` populate L1 and serve `X-Axle-Cache: STALE` with the existing background refresh. Singleflight remains per pod (at most `N` concurrent upstream fetches per key across `N` replicas).
 - Cluster mode does not change cacheability rules: authenticated endpoints, `input_headers: ["*"]`, `Set-Cookie`, and `Cache-Control: no-store`/`private` responses remain uncacheable.
 
 #### OAuth2 Introspection Cache (L2)
 
-- Uses the same L1 -> L2 -> IdP lookup flow, keyed by `<key_prefix>ic:{<id>}:<sha256(token)>` where `id` hashes `(url, client_id)`.
+- Uses the same L1 -> L2 -> IdP lookup flow, keyed by `<key_prefix>ic:{<id>}:<sha256(token)>` where `id` hashes the URL, the client and its secret, `token_type_hint`, `cache_ttl` and `negative_cache_ttl`.
+- **Only endpoints with the same `cache_ttl` and `negative_cache_ttl` share results**, so no result is ever used for longer than the `cache_ttl` of the endpoint that uses it, also if others allow more. The same holds after a reload with other values.
 - Stores only `{active, claims}` JSON (with empty claims for inactive entries) and reads remaining TTL atomically via pipelined `GET` + `PTTL` (no cross-pod wall-clock comparison). Effective TTL remains capped by the token's `exp`.
 - `auth.introspection.cache_ttl` cannot be `0s` (rejected by config validation). Setting `negative_cache_ttl: "0s"` disables negative caching entirely, including L2 reads for inactive tokens.
 - The introspection IdP circuit breaker stays local to each pod and still fails closed with `503 Service Unavailable`.
 
 #### Circuit Breaker Propagation
 
-- When a pod's backend circuit breaker transitions `Closed -> Open`, it sets a Redis OPEN marker (`<key_prefix>cb:{<id>}`) with `PX = timeout` and publishes a `cb_open` event with relative `timeout_ms` on `<key_prefix>events`. Receiving pods force their matching local breaker open for that duration.
-- When a half-open probe succeeds and closes the breaker, the pod publishes `cb_close`; receiving pods that are open for the same backend close early. Publishing `cb_close` also deletes the Redis `<key_prefix>cb:{<id>}` OPEN marker so newly started pods do not inherit a stale open state.
+- When a pod's backend circuit breaker transitions `Closed -> Open`, it sets a Redis OPEN marker (`<key_prefix>cb:{<id>}`) with `PX = timeout` and publishes a `cb_open` event with relative `timeout_ms` on `<key_prefix>events`.
+- **A pod follows it only if its own requests do not show the opposite.** A pod that has lost its route to a backend, but not to Redis, would otherwise keep the circuit open on all of them:
+  - If the last request of the receiving pod to this backend succeeded, and that was within two `timeout`s (at least 2 seconds), its circuit stays closed. For as long as the news counts, a single failure of its own opens it, instead of `max_errors`, and a success ends the suspicion. Axle logs once a minute that it does not follow another pod.
+  - Otherwise, so if it had no request for a while or the last one failed, it opens for that duration.
+  - A circuit that is already open keeps its own timer, so that others cannot extend it.
+- When a half-open probe succeeds and closes the breaker, the pod publishes `cb_close` and deletes the OPEN marker. Pods that were only open because of others close early. One that was opened by its own failures lets a single request try the backend at once.
 - Newly started pods (or pods registering a breaker after reload) check `PTTL` on the OPEN marker once and inherit any remaining open duration rather than starting fresh against a known-dead backend.
 - Each pod still executes its own half-open probe when its open timer expires (at most `N` probes per timeout window across `N` pods).
+
+> **What remains:** a pod without recent requests to a backend cannot tell who is right. If another one has a fault of its own, such a pod can answer with the `response_code` of the breaker for up to one `timeout`, until a request of its own succeeds. If it is more important that this never happens than that a failure is noticed quickly everywhere, set `cluster.circuit_breaker.enabled: false`.
 
 #### Host Health & Outlier Ejection Propagation
 
@@ -1402,10 +1413,12 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
 
 ### 14.3 Failure Behavior (Redis Unreachable or Slow)
 
-Axle never lets a Redis outage hang requests or take down the gateway. Every Redis command is bounded by `cluster.redis.timeout` (default `50ms`) and routed through an availability tracker:
+Axle never lets a Redis outage hang requests or take down the gateway. No request waits longer than `cluster.redis.timeout` (default `50ms`) for one answer, whether Redis is slow or cannot be connected, and all go through an availability tracker, of which the response cache has its own:
 
 - After **3 consecutive** Redis errors or timeouts, the tracker trips to fallback mode, sets `axle_cluster_redis_up` to `0`, emits a `WARN` log, and skips Redis calls without waiting for `timeout`.
-- While tripped, the tracker allows a single recovery probe on an exponential backoff starting at `1s` and doubling up to `30s` (while a background connectivity task probes every `5s` when healthy and follows the tracker's backoff when down).
+- If there is no connection yet, for example at startup, requests wait for one within the same time. Once it has taken longer than that, they do not wait at all.
+- While tripped, the tracker allows a single recovery probe by a background task, never by a request, on an exponential backoff starting at `1s` and doubling up to `30s` (while a background connectivity task probes every `5s` when healthy and follows the tracker's backoff when down).
+- An error of the server itself, such as `READONLY` or `LOADING`, replaces a connection only if it is older than 10 seconds, as another one leads to the same server unless there was a failover. `MOVED`, for a key on another node of a Redis Cluster, does not count as a failure of Redis.
 - On the first successful Redis call, the tracker resets, sets `axle_cluster_redis_up` to `1`, emits an `INFO` recovery log, and resumes shared state.
 
 | Component | Fallback Behavior When Redis Is Unreachable or Slow |
@@ -1421,7 +1434,7 @@ The following Prometheus metrics are appended to `GET /__metrics` only when `clu
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `axle_cluster_redis_up` | gauge | Current cluster Redis availability (`1` = up, `0` = down/fallback). |
+| `axle_cluster_redis_up` | gauge | Current cluster Redis availability (`1` = up, `0` = down/fallback), without that of the response cache: see `axle_cluster_fallback_total{component="cache"}` for it. |
 | `axle_cluster_redis_errors_total{op="..."}` | counter | Total Redis command errors and timeouts by operation (`ping`, `gcra`, `get`, `set_px`, `del`, `pttl`, `publish`, `subscribe`). Emitted once at least one error has occurred. |
 | `axle_cluster_redis_latency_seconds` | histogram | Cluster Redis command latency histogram (`_bucket`, `_sum`, `_count`) using `metrics.latency_buckets`. |
 | `axle_cluster_fallback_total{component="..."}` | counter | Total operations that fell back to local state by component (`rate_limit`, `cache`, `introspection`). Emitted once at least one fallback has occurred. |
@@ -1435,13 +1448,26 @@ The following Prometheus metrics are appended to `GET /__metrics` only when `clu
 
 ### 14.5 Security
 
-- **Transport encryption and authentication**: Use `rediss://` (TLS via `rustls`) together with Redis ACL `username` and `password` (supplied via environment variables such as `${AXLE_REDIS_USER}` and `${AXLE_REDIS_PASSWORD}`). If `cluster.redis.url` uses plaintext `redis://` against a non-loopback host, Axle logs a startup `WARN` (it warns rather than rejecting startup).
+- **Transport encryption and authentication**: Use `rediss://` (TLS via `rustls`) together with Redis ACL `username` and `password` (supplied via environment variables such as `${AXLE_REDIS_USER}` and `${AXLE_REDIS_PASSWORD}`). If `cluster.redis.url` uses plaintext `redis://` against a non-loopback host, Axle logs a startup `WARN` (it warns rather than rejecting startup). For a server with a certificate of a private CA, set `cluster.redis.ca_file` instead of adding `#insecure` to the URL, which turns off verification.
+- **Redis ACL**: Axle uses `EVALSHA`, `SCRIPT LOAD`, `TIME`, `GET`, `GETRANGE`, `SET`, `DEL`, `PTTL`, `PING`, `PUBLISH`, `SUBSCRIBE`, and `HELLO` and `CLIENT SETINFO` if they are allowed. The keys and the channel start with `key_prefix`.
 - **Credential redaction**: Embedded URI userinfo (`redis://user:pass@host`) and `cluster.redis.password` are redacted from debug output, validation errors, and startup logs.
 - **Data stored in Redis**: Redis holds cached HTTP response bodies/headers and OAuth2 introspection claims (`active` + claim JSON). Treat Redis as trusted infrastructure with the same network isolation, encryption, and access controls as Axle itself.
 - **No raw bearer tokens**: Raw bearer tokens are never written to Redis keys or values. Introspection cache keys use the SHA-256 hash of the token.
 - **Unchanged cacheability boundary**: Enabling cluster mode does not widen what gets cached — authenticated routes, `input_headers: ["*"]`, `Set-Cookie`, and `Cache-Control: no-store`/`private` responses remain uncacheable.
 
-### 14.6 Pros / Cons
+### 14.6 Different Versions on One Redis
+
+During a rolling upgrade, old and new pods use the same Redis. Keys and events of version 0.2.0 keep their format, except for introspection results:
+
+| Component | Until all pods have the new version |
+| --- | --- |
+| Rate limits | Shared by all. Old pods round what new ones have counted to 0.25 microseconds. |
+| Response cache | Not shared between versions, as with every release. |
+| Introspection results | Not shared, as the new keys contain both TTLs. So new pods ask the introspection endpoint once more for each token, and never see old results. Old pods go on accepting revoked tokens for as long as the longest `cache_ttl` of any endpoint allows. |
+| Circuit breakers | Events are understood by all. Old pods still follow every one of them, so one with a fault of its own can open the circuit on them, but not on new ones. |
+| Host health | Shared by all. |
+
+### 14.7 Pros / Cons
 
 #### Pros
 

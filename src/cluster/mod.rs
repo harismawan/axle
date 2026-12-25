@@ -1,4 +1,5 @@
 pub mod cache;
+mod connections;
 pub mod events;
 pub mod ids;
 pub mod introspection;
@@ -83,6 +84,15 @@ impl ClusterHandle {
         if tokio::runtime::Handle::try_current().is_ok() {
             let mut guard = self.bg_tasks.lock();
             guard.push(spawn_connectivity_task(Arc::clone(&self.store)));
+            if self.cfg.cache.enabled {
+                let store = Arc::clone(&self.store);
+                guard.push(tokio::spawn(async move {
+                    loop {
+                        let pause = store.recover_responses().await;
+                        tokio::time::sleep(pause.max(MIN_BACKOFF_SLEEP)).await;
+                    }
+                }));
+            }
             if let Some(rx) = event_rx {
                 guard.push(events::spawn_publisher_task(
                     Arc::clone(&self.store),
@@ -109,6 +119,12 @@ impl ClusterHandle {
         let handle = Self::prepare(cfg, metrics)?;
         handle.activate();
         Ok(handle)
+    }
+
+    /// Whether this handle can go on with `cfg`, which also depends on the content of the file with the
+    /// certificate authorities of Redis.
+    pub fn is_current(&self, cfg: &ClusterConfig) -> Result<bool, ConfigError> {
+        Ok(self.cfg == *cfg && self.store.has_current_ca(&cfg.redis)?)
     }
 
     /// Attach a cluster-scoped background task that will be aborted when this handle is dropped.

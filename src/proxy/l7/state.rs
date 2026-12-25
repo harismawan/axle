@@ -458,7 +458,7 @@ impl GatewayState {
         let (cluster, cluster_reset, is_new_cluster) = if spawn_bg {
             match active_cluster_cfg {
                 Some(new_cluster_cfg) => match prev.and_then(|p| p.cluster.as_ref()) {
-                    Some(prev_cluster) if prev_cluster.cfg == *new_cluster_cfg => {
+                    Some(prev_cluster) if prev_cluster.is_current(new_cluster_cfg)? => {
                         (Some(Arc::clone(prev_cluster)), false, false)
                     }
                     _ => {

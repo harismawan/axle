@@ -44,6 +44,7 @@ logging:
 #     url: "${AXLE_REDIS_URL:-redis://127.0.0.1:6379}" # prefer rediss:// in production
 #     username: "${AXLE_REDIS_USER:-}"
 #     password: "${AXLE_REDIS_PASSWORD:-}"
+#     # ca_file: "/etc/axle/tls/redis-ca.pem" # private CA of a rediss:// server
 #     key_prefix: "axle:"
 #     timeout: "50ms"
 #     pool_size: 8
