@@ -2784,7 +2784,7 @@ endpoints:
 
 /// Requests are held in memory until they are answered.
 #[tokio::test]
-async fn headers_and_mirrored_bodies_of_waiting_requests_are_bounded() {
+async fn mirrored_bodies_of_waiting_requests_are_bounded() {
     let counting = |count: &Arc<AtomicUsize>| {
         let count = Arc::clone(count);
         spawn_mock_server(move |req| {
@@ -2821,13 +2821,11 @@ endpoints:
         stream.read_exact(&mut answer).await.unwrap();
         String::from_utf8_lossy(&answer[9..]).to_string()
     };
-    let with_headers = |kib: usize| {
-        let headers = (0..kib).map(|i| format!("x-{i:03}: {}\r\n", "v".repeat(1015)));
-        let headers: String = headers.collect();
-        format!("GET / HTTP/1.1\r\nhost: a\r\n{headers}\r\n")
-    };
-    assert_eq!(status(with_headers(60)).await, "200");
-    assert_eq!(status(with_headers(130)).await, "431");
+    // More than `axle kube` accepts.
+    let headers = (0..30).map(|i| format!("x-{i}: {}\r\n", "v".repeat(10 * 1024)));
+    let headers: String = headers.collect();
+    let get = format!("GET / HTTP/1.1\r\nhost: a\r\n{headers}\r\n");
+    assert_eq!(status(get).await, "200");
 
     let mirrors = async |expected: usize| {
         for _ in 0..200 {

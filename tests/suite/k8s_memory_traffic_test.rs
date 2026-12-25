@@ -472,6 +472,20 @@ async fn bodies_for_mirrors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn headers_of_a_request_are_limited() {
+    let traffic = |axle: Arc<Axle>, _, _| async move {
+        for (kib, status) in [(60, 200), (130, 431)] {
+            let headers = (0..kib / 10).map(|i| format!("x-{i}: {}\r\n", "v".repeat(10 * 1024)));
+            let headers: String = headers.collect();
+            let request = format!("GET / HTTP/1.1\r\nhost: w.org\r\n{headers}\r\n");
+            expect(axle.http_port, status, vec![request]).await?;
+        }
+        Ok(())
+    };
+    run("limited headers", 1, |_| one_ingress(&[]), 1, traffic).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes"]
 async fn large_headers() {
     let make = |_| {

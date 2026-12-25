@@ -493,11 +493,6 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
     }
 }
 
-/// Headers up to this size are accepted, and from twice this size on a request gets a `431`. They are
-/// held until the answer, once as read and once as sent to the backend. The default for HTTP/3 is the
-/// same, and HTTP/2 allows 16 KiB.
-const MAX_HTTP1_HEADER_BYTES: usize = 64 * 1024;
-
 #[derive(Clone, Copy)]
 struct ConnTimeouts {
     header_read: Duration,
@@ -672,9 +667,11 @@ async fn serve_connection<I, S: RequestState>(
     });
     builder
         .http1()
-        .max_buf_size(MAX_HTTP1_HEADER_BYTES)
         .timer(TokioTimer::new())
         .header_read_timeout(timeouts.header_read);
+    if let Some(bytes) = S::MAX_HTTP1_BUFFER {
+        builder.http1().max_buf_size(bytes);
+    }
     builder
         .http2()
         .timer(TokioTimer::new())
