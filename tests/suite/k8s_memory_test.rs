@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 
 const GATEWAY_API: &str = "/apis/gateway.networking.k8s.io/v1";
 const INGRESS_API: &str = "/apis/networking.k8s.io/v1";
@@ -182,14 +183,19 @@ fn certificate(names: &[String], chain: usize) -> Value {
     secret
 }
 
-type Objects = Vec<(Kind, Value)>;
+/// As text, because a `Value` takes many times as much memory.
+type Objects = Vec<(Kind, Arc<str>)>;
+
+fn text_of(object: &Value) -> Arc<str> {
+    object.to_string().into()
+}
 
 /// Objects of one kind until they exceed the limits of the namespace a little.
 fn fill(limits: Limits, kind: Kind, make: impl Fn(usize) -> Value) -> Objects {
     let (mut objects, mut bytes) = (Vec::new(), 0);
     while bytes < limits.bytes + limits.bytes / 10 && objects.len() < 3 * limits.routes {
-        let object = make(objects.len());
-        bytes += object.to_string().len() + 512;
+        let object = text_of(&make(objects.len()));
+        bytes += object.len() + 512;
         objects.push((kind, object));
     }
     objects
@@ -1056,20 +1062,20 @@ fn routes(c: &mut Cases) {
 }
 
 /// A Service with addresses in the namespace, which are fewer than count as a route.
-fn addresses(service: &str, count: usize) -> Value {
+fn addresses(service: &str, count: usize) -> (Kind, Arc<str>) {
     let mut slice = Kind::EndpointSlice.object(1, count);
     slice["metadata"]["name"] = json!(format!("slice-{service}"));
     slice["metadata"]["labels"]["kubernetes.io/service-name"] = json!(service);
     slice["ports"] = json!([]);
-    slice
+    (Kind::EndpointSlice, text_of(&slice))
 }
 
 fn pairs(c: &mut Cases) {
     use Kind::*;
-    fn service(name: &str, ports: usize) -> (Kind, Value) {
+    fn service(name: &str, ports: usize) -> (Kind, Arc<str>) {
         let mut object = Service.object(1, ports);
         object["metadata"]["name"] = json!(name);
-        (Service, object)
+        (Service, text_of(&object))
     }
 
     for shape in ["wide", "deep"] {
@@ -1080,7 +1086,7 @@ fn pairs(c: &mut Cases) {
                 1
             };
             let mut objects = vec![service("many", 1)];
-            objects.push((EndpointSlice, addresses("many", 63)));
+            objects.push(addresses("many", 63));
             objects.extend(fill(limits, HttpRoute, |i| {
                 let mut route = HttpRoute.object(i, entries);
                 let path = json!({ "type": "ReplaceFullPath", "replaceFullPath": format!("/{}", text(i, 1000)) });
@@ -1120,7 +1126,7 @@ fn pairs(c: &mut Cases) {
             for s in 0..5 {
                 let name = format!("many{s}");
                 objects.push(service(&name, 1000));
-                objects.push((EndpointSlice, addresses(&name, 63)));
+                objects.push(addresses(&name, 63));
             }
             objects.extend(fill(limits, Ingress, |i| {
                 let mut ingress = Ingress.object(i, limits.per_object());
@@ -1142,7 +1148,7 @@ fn pairs(c: &mut Cases) {
             for s in 0..64usize {
                 let name = format!("many{s}");
                 objects.push(service(&name, 1));
-                objects.push((EndpointSlice, addresses(&name, 63)));
+                objects.push(addresses(&name, 63));
             }
             objects.extend(fill(limits, HttpRoute, |i| {
                 let mut route = HttpRoute.object(i, 1);
@@ -1167,7 +1173,7 @@ fn pairs(c: &mut Cases) {
                 each(&mut own, "/spec/listeners", |i, l| {
                     l["hostname"] = json!(format!("*.{}", ["x"; 64][i..].join(".")));
                 });
-                objects.push((Gateway, own));
+                objects.push((Gateway, text_of(&own)));
             }
             objects.extend(fill(limits, HttpRoute, |i| {
                 let mut route = HttpRoute.object(i, 1);
@@ -1208,7 +1214,7 @@ fn pairs(c: &mut Cases) {
                         format!("/{}", text(1, 1000)),
                     );
                     annotate(&mut ingress, "axle.io/rate-limit-rps", "10".into());
-                    (Ingress, ingress)
+                    (Ingress, text_of(&ingress))
                 })
                 .collect();
             let names: Vec<String> = (0..240).map(|i| hostname(i, 250)).collect();
@@ -1230,7 +1236,7 @@ fn pairs(c: &mut Cases) {
             secret["data"] = certificate(&names, 1)["data"].take();
             let mut ingress = Ingress.object(s, 1);
             ingress["spec"]["tls"] = json!([{ "secretName": format!("o{s}") }]);
-            objects.extend([(Secret, secret), (Ingress, ingress)]);
+            objects.extend([(Secret, text_of(&secret)), (Ingress, text_of(&ingress))]);
         }
         objects
     });
@@ -1272,20 +1278,21 @@ fn every_field_of_an_object_has_a_case() {
 /// A Kubernetes API that serves fixed lists, and changes on demand.
 #[derive(Default)]
 struct Api {
-    lists: Mutex<HashMap<String, Vec<String>>>,
+    lists: Mutex<HashMap<String, Vec<Arc<str>>>>,
     watches: Mutex<Vec<(String, mpsc::UnboundedSender<String>)>>,
     /// Generation in the last status of the object that shows when a configuration is in use.
     observed: AtomicU64,
 }
 
 impl Api {
-    async fn serve(self: Arc<Self>) -> String {
+    async fn serve(self: Arc<Self>, servers: &mut JoinSet<()>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        servers.spawn(async move {
+            let mut connections = JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
                 let _ = stream.set_nodelay(true);
-                tokio::spawn(Arc::clone(&self).connection(stream));
+                connections.spawn(Arc::clone(&self).connection(stream));
             }
         });
         format!("http://{address}")
@@ -1376,8 +1383,13 @@ impl Api {
     }
 
     /// Wait until the configuration with this generation of the marker is in use.
-    async fn observe(&self, generation: u64) -> Result<(), String> {
+    async fn observe(
+        &self,
+        generation: u64,
+        peak: &impl Fn() -> Result<f64, String>,
+    ) -> Result<(), String> {
         for _ in 0..6000 {
+            peak()?;
             if self.observed.load(Ordering::Acquire) >= generation {
                 return Ok(());
             }
@@ -1431,21 +1443,36 @@ struct Measured {
     routes: usize,
 }
 
+/// None that the system gives to connections, as there are thousands of them meanwhile.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let start = u64::from(std::process::id()) * 7;
+    let mut ports = std::iter::repeat_with(|| {
+        let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
+        port as u16
+    });
+    let is_free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    ports.find(is_free).unwrap()
+}
+
+/// Closed connections must not stay in TIME_WAIT, or so many of them use up the ports of the machine.
+async fn connect(port: u16) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    stream.set_zero_linger()?;
+    Ok(stream)
 }
 
 /// Accepts requests, and never answers them.
-async fn slow_backend() -> (u16, Arc<AtomicU64>) {
+async fn slow_backend(servers: &mut JoinSet<()>) -> (u16, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let arrived = Arc::new(AtomicU64::new(0));
     let count = Arc::clone(&arrived);
-    tokio::spawn(async move {
+    servers.spawn(async move {
         let mut kept = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
             count.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.set_zero_linger();
             kept.push(stream);
         }
     });
@@ -1454,7 +1481,7 @@ async fn slow_backend() -> (u16, Arc<AtomicU64>) {
 
 /// Read the metrics, and count the routes in them.
 async fn scrape(port: u16) -> std::io::Result<usize> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut stream = connect(port).await?;
     let request = "GET /__metrics HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n";
     stream.write_all(request.as_bytes()).await?;
     let mut lines = BufReader::new(stream).lines();
@@ -1466,7 +1493,9 @@ async fn scrape(port: u16) -> std::io::Result<usize> {
 }
 
 async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<Measured, String> {
-    let (slow_port, arrived) = slow_backend().await;
+    // They end with this measurement, and what they serve is freed.
+    let mut servers = JoinSet::new();
+    let (slow_port, arrived) = slow_backend(&mut servers).await;
     let api = Arc::new(Api::default());
     let mut infra = Kind::Gateway.object(0, 40);
     infra["metadata"]["name"] = json!("gw");
@@ -1481,12 +1510,12 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
     let class = |field: &str, controller: &str| {
         let mut class = json!({ "metadata": { "name": "axle" }, "spec": {} });
         class["spec"][field] = json!(controller);
-        class.to_string()
+        text_of(&class)
     };
     let service = |namespace: &str| {
         let service = json!({ "metadata": { "name": "app", "namespace": namespace },
             "spec": { "ports": [{ "port": 80 }] } });
-        service.to_string()
+        text_of(&service)
     };
     let slice = |namespace: &str, address: &str, port: u16| {
         let labels = json!({ "kubernetes.io/service-name": "app" });
@@ -1496,9 +1525,9 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
             "endpoints": [{ "addresses": [address] }],
             "ports": [{ "port": port }]
         });
-        slice.to_string()
+        text_of(&slice)
     };
-    let mut lists: HashMap<String, Vec<String>> = HashMap::from([
+    let mut lists: HashMap<String, Vec<Arc<str>>> = HashMap::from([
         (
             format!("{GATEWAY_API}/gatewayclasses"),
             vec![class("controllerName", "axle.io/gateway-controller")],
@@ -1507,7 +1536,7 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
             format!("{INGRESS_API}/ingressclasses"),
             vec![class("controller", "axle.io/ingress-controller")],
         ),
-        (Kind::Gateway.path(), vec![infra.to_string()]),
+        (Kind::Gateway.path(), vec![text_of(&infra)]),
         (
             Kind::Service.path(),
             vec![service("evil"), service("infra")],
@@ -1519,7 +1548,7 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
                 slice("infra", "127.0.0.1", slow_port),
             ],
         ),
-        (Kind::HttpRoute.path(), vec![marker(1).to_string()]),
+        (Kind::HttpRoute.path(), vec![text_of(&marker(1))]),
     ]);
     for kind in [
         Kind::Ingress,
@@ -1530,15 +1559,12 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
         lists.insert(kind.path(), Vec::new());
     }
     for (kind, object) in objects {
-        lists
-            .get_mut(&kind.path())
-            .unwrap()
-            .push(object.to_string());
+        lists.get_mut(&kind.path()).unwrap().push(object);
     }
     let kinds: Vec<String> = lists.keys().cloned().collect();
     *api.lists.lock() = lists;
 
-    let url = Arc::clone(&api).serve().await;
+    let url = Arc::clone(&api).serve(&mut servers).await;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let file = |name: &str| {
@@ -1585,12 +1611,13 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
     let memory = |field: &str| {
         let status = std::fs::read_to_string(&status).map_err(|_| "the process ended")?;
         let line = status.lines().find_map(|l| l.strip_prefix(field));
-        let kib: f64 = line.unwrap().trim_end_matches("kB").trim().parse().unwrap();
+        let line = line.ok_or("the process ended")?;
+        let kib: f64 = line.trim_end_matches("kB").trim().parse().unwrap();
         Ok::<f64, String>(kib / 1024.0)
     };
     let peak = || memory("VmHWM:");
-    api.observe(1).await?;
-    let mut scrapes = tokio::task::JoinSet::new();
+    api.observe(1, &peak).await?;
+    let mut scrapes = JoinSet::new();
     let mut waiting = Vec::new();
     if let Traffic::WaitingAndScrapes(count) = traffic {
         let request = format!(
@@ -1599,7 +1626,7 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
             "c".repeat(1000)
         );
         for _ in 0..count {
-            let stream = TcpStream::connect(("127.0.0.1", http_port)).await;
+            let stream = connect(http_port).await;
             let mut stream = stream.map_err(|e| e.to_string())?;
             stream
                 .write_all(request.as_bytes())
@@ -1620,26 +1647,33 @@ async fn measure(limits: Limits, objects: Objects, traffic: Traffic) -> Result<M
             return Err(format!("only {arrived} requests reached the backend"));
         }
         for _ in 0..2 {
-            scrapes.spawn(async move { while scrape(admin_port).await.is_ok() {} });
+            // With pauses, as the status is written by the thread that also answers these.
+            scrapes.spawn(async move {
+                let mut start = Instant::now();
+                while scrape(admin_port).await.is_ok() {
+                    tokio::time::sleep(start.elapsed().max(Duration::from_millis(50))).await;
+                    start = Instant::now();
+                }
+            });
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let first = peak()?;
     let change = |generation| {
         let route = marker(generation);
-        api.lists.lock().get_mut(&Kind::HttpRoute.path()).unwrap()[0] = route.to_string();
+        api.lists.lock().get_mut(&Kind::HttpRoute.path()).unwrap()[0] = text_of(&route);
         route
     };
     let event = json!({ "type": "MODIFIED", "object": change(2) });
     api.emit(&Kind::HttpRoute.path(), event);
-    api.observe(2).await?;
+    api.observe(2, &peak).await?;
     let second = peak()?;
     change(3);
     let expired = json!({ "type": "ERROR", "object": { "code": 410, "reason": "Expired" } });
     for path in &kinds {
         api.emit(path, expired.clone());
     }
-    api.observe(3).await?;
+    api.observe(3, &peak).await?;
     let third = peak()?;
     // Until the allocator has given back what was only needed for a moment.
     let mut kept = memory("RssAnon:")?;
@@ -1676,7 +1710,7 @@ async fn check_all(
 ) {
     let filter = std::env::var("AXLE_MEMORY_FILTER").unwrap_or_default();
     let slots = Arc::new(Semaphore::new(slots));
-    let mut running = tokio::task::JoinSet::new();
+    let mut running = JoinSet::new();
     let cases = cases().cases.into_iter();
     for case in cases.filter(|case| case.name.contains(&filter)) {
         let slots = Arc::clone(&slots);
@@ -1733,7 +1767,7 @@ async fn every_field_takes_about_what_it_is_charged_for() {
 /// For 2 MiB of objects, 1 MiB of settings and 312 routes.
 const MAX_KEPT_MIB: f64 = 29.0;
 
-/// Takes about ten minutes. For the numbers in `deploy/k8s/README.md`:
+/// Takes about four minutes, besides the build. For the numbers in `deploy/k8s/README.md`:
 /// `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes, see above"]
@@ -1773,7 +1807,10 @@ fn ordinary_namespace() -> Objects {
         service["metadata"]["name"] = json!(format!("service-{i}"));
         service["spec"]["ports"][0] = json!({ "name": "p0", "port": 80, "targetPort": "http" });
         service["spec"]["clusterIP"] = json!("10.96.12.34");
-        objects.extend([(Kind::Ingress, ingress), (Kind::Service, service)]);
+        objects.extend([
+            (Kind::Ingress, text_of(&ingress)),
+            (Kind::Service, text_of(&service)),
+        ]);
     }
     for i in 0..200 {
         let mut secret = Kind::Secret.object(i, 1);
@@ -1781,7 +1818,7 @@ fn ordinary_namespace() -> Objects {
         // As large as with a chain of three RSA certificates.
         let names: Vec<String> = (i..500).step_by(200).map(host).collect();
         secret["data"] = certificate(&names, 9)["data"].take();
-        objects.push((Kind::Secret, secret));
+        objects.push((Kind::Secret, text_of(&secret)));
     }
     for i in 0..2000 {
         let mut slice = Kind::EndpointSlice.object(i, 20);
@@ -1795,7 +1832,7 @@ fn ordinary_namespace() -> Objects {
             endpoint["nodeName"] = json!("node-1.example.com");
             endpoint["targetRef"] = json!({ "kind": "Pod", "name": format!("service-{i}-{j}") });
         });
-        objects.push((Kind::EndpointSlice, slice));
+        objects.push((Kind::EndpointSlice, text_of(&slice)));
     }
     objects
 }
