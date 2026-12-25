@@ -1494,7 +1494,9 @@ endpoints:
     };
     let url = format!("rediss://127.0.0.1:{port}");
     let config = load(&url).unwrap();
+    assert!(GatewayState::from_config_for_check(&config).is_err());
     write_ca(&ca_pem);
+    assert!(GatewayState::from_config_for_check(&config).is_ok());
     let holder = Arc::new(ArcSwap::from_pointee(
         GatewayState::from_config(&config).unwrap(),
     ));
@@ -1515,9 +1517,14 @@ endpoints:
         "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
     ] {
         write_ca(pem);
-        let error = reload_state_from_config(&holder, &config).unwrap_err();
-        let error = error.to_string();
-        assert!(error.contains("cluster.redis.ca_file"), "{error}");
+        let errors = [
+            reload_state_from_config(&holder, &config).unwrap_err(),
+            // What `axle check` does.
+            GatewayState::from_config_for_check(&config).err().unwrap(),
+        ];
+        for error in errors.map(|error| error.to_string()) {
+            assert!(error.contains("cluster.redis.ca_file"), "{error}");
+        }
     }
     std::fs::remove_dir_all(&dir).unwrap();
     for url in ["redis://127.0.0.1:1", "rediss://127.0.0.1:1/#insecure"] {

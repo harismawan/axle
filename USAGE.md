@@ -47,7 +47,7 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
     - [Security](#145-security)
     - [Different Versions on One Redis](#146-different-versions-on-one-redis)
     - [Pros / Cons](#147-pros--cons)
-    - [When to Use / When Not to Use](#147-when-to-use--when-not-to-use)
+    - [When to Use / When Not to Use](#148-when-to-use--when-not-to-use)
 15. [`l4` (Standalone TCP/UDP Proxy)](#15-l4-standalone-tcpudp-proxy)
 
 ---
@@ -1261,7 +1261,7 @@ Opt-in Redis/Valkey-backed cluster mode for sharing runtime state across multipl
 
 When the `cluster:` block is omitted or `cluster.enabled: false`, Axle constructs no Redis client, spawns no cluster background tasks, emits no cluster metrics, and keeps the local synchronous fast path untouched.
 
-Cluster mode v1 targets a single Redis-compatible endpoint (including managed single-endpoint services such as ElastiCache non-cluster mode, Memorystore, or Upstash). Redis Cluster sharding and Sentinel are not supported in v1, though Redis keys already use `{id}` hash tags to avoid key-layout migrations later. Axle asks each server that it connects to for its role (`HELLO`, Redis 6 or later): it does not use a **read-only replica**, says so in the log, and falls back to local state. A **node of a Redis Cluster** is used with a warning, and works only if it has all slots: the state of keys on other nodes stays local. Prometheus metrics remain per pod and are aggregated by Prometheus; config distribution remains per pod (`axle.yaml`).
+Cluster mode v1 targets a single Redis-compatible endpoint (including managed single-endpoint services such as ElastiCache non-cluster mode, Memorystore, or Upstash). Redis Cluster sharding and Sentinel are not supported in v1, though Redis keys already use `{id}` hash tags to avoid key-layout migrations later. Axle asks each server that it connects to for its role (`HELLO`, Redis 6.2 or later): it does not use a **read-only replica**, says so in the log, and falls back to local state. A **node of a Redis Cluster** is used with a warning, and works only if it has all slots: the state of keys on other nodes stays local. Prometheus metrics remain per pod and are aggregated by Prometheus; config distribution remains per pod (`axle.yaml`).
 
 ### 14.1 Configuration Reference
 
@@ -1331,7 +1331,7 @@ cluster:
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | No | `true` | Enables the shared L2 response cache when `cluster.enabled: true`. |
-| `max_entry_bytes` | `usize` | No | `1048576` (1 MiB) | Maximum uncompressed response body size (bytes) eligible for L2 storage. Larger responses stay L1-only. Must be `> 0`. |
+| `max_entry_bytes` | `usize` | No | `1048576` (1 MiB) | Maximum uncompressed response body size (bytes) eligible for L2 storage. Larger responses stay L1-only. No response over 2 MiB is cached at all, so more has no effect. Must be `> 0`. |
 
 #### `cluster.introspection` & `cluster.circuit_breaker`
 
@@ -1348,7 +1348,7 @@ cluster:
 | `max_remote_ejection_percent` | `u8` | No | `50` | Maximum percentage (`0..=100`) of a backend's hosts that may remain unavailable as a result of remote ejection signals. Prevents one pod with a localized network failure from ejecting every host cluster-wide; local health decisions are unaffected. |
 
 Validation and reload notes:
-- `axle check` validates all `cluster` fields (URI scheme/syntax, positive timeouts/intervals, `pool_size >= 1`, `max_batch >= 1`, `max_entry_bytes > 0`, `max_remote_ejection_percent <= 100`) without connecting to Redis.
+- `axle check` reads `cluster.redis.ca_file` and validates all `cluster` fields (URI scheme/syntax, positive timeouts/intervals, `pool_size >= 1`, `max_batch >= 1`, `max_entry_bytes > 0`, `max_remote_ejection_percent <= 100`) without connecting to Redis.
 - All shared keys and event IDs are derived from deterministic config fingerprints (128-bit truncated SHA-256 hex inside `{id}` hash tags), so pods with identical config share state and pods running different configs during a rolling deploy do not collide.
 - On `SIGHUP`, an unchanged `cluster` block reuses the existing `ClusterHandle`; changing any field under `cluster` builds a new handle and swaps it in atomically.
 
@@ -1387,7 +1387,7 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
 
 - Uses the same L1 -> L2 -> IdP lookup flow, keyed by `<key_prefix>ic:{<id>}:<sha256(token)>` where `id` hashes the URL, the client and its secret, `token_type_hint`, `cache_ttl` and `negative_cache_ttl`.
 - **Only endpoints with the same `cache_ttl` and `negative_cache_ttl` share results**, so no result is ever used for longer than the `cache_ttl` of the endpoint that uses it, also if others allow more. The same holds after a reload with other values.
-- Stores only `{active, claims}` JSON (with empty claims for inactive entries) and reads remaining TTL atomically via pipelined `GET` + `PTTL` (no cross-pod wall-clock comparison). Effective TTL remains capped by the token's `exp`.
+- Stores only `{active, claims}` JSON (with empty claims for inactive entries) and reads remaining TTL atomically via pipelined `GETRANGE` + `PTTL` (no cross-pod wall-clock comparison). Effective TTL remains capped by the token's `exp`.
 - `auth.introspection.cache_ttl` cannot be `0s` (rejected by config validation). Setting `negative_cache_ttl: "0s"` disables negative caching entirely, including L2 reads for inactive tokens.
 - The introspection IdP circuit breaker stays local to each pod and still fails closed with `503 Service Unavailable`.
 
@@ -1418,7 +1418,7 @@ Axle never lets a Redis outage hang requests or take down the gateway. No reques
 
 - After **3 consecutive** Redis errors or timeouts, the tracker trips to fallback mode, sets `axle_cluster_redis_up` to `0`, emits a `WARN` log, and skips Redis calls without waiting for `timeout`.
 - If there is no connection yet, for example at startup, requests wait for one within the same time. Once it has taken longer than that, they do not wait at all.
-- While tripped, the tracker allows a single recovery probe by a background task, never by a request, on an exponential backoff starting at `1s` and doubling up to `30s` (while a background connectivity task probes every `5s` when healthy and follows the tracker's backoff when down).
+- While tripped, the tracker allows a single recovery probe by a background task, never by a request, on an exponential backoff starting at `1s` and doubling up to `30s` (while a background connectivity task probes every `5s` when healthy and follows the tracker's backoff when down). Another one uses each connection every `10s`, so that Redis, a firewall or a load balancer does not close it for being idle.
 - An error of the server itself, such as `READONLY` or `LOADING`, replaces a connection only if it is older than 10 seconds, as another one leads to the same server unless there was a failover. `MOVED`, for a key on another node of a Redis Cluster, does not count as a failure of Redis.
 - On the first successful Redis call, the tracker resets, sets `axle_cluster_redis_up` to `1`, emits an `INFO` recovery log, and resumes shared state.
 
@@ -1486,7 +1486,7 @@ During a rolling upgrade, old and new pods use the same Redis. Keys and events o
 - **Sensitive data outside the pod**: Cached response payloads and introspection claims live in Redis rather than solely in gateway process memory.
 - **Single-instance Redis throughput ceiling**: At very high RPS, a single Redis endpoint can become the throughput bottleneck (Redis Cluster sharding and Sentinel are not supported in v1).
 
-### 14.7 When to Use / When Not to Use
+### 14.8 When to Use / When Not to Use
 
 **Use cluster mode when:**
 - You run multiple Axle replicas (e.g. Kubernetes HPA) and need rate limits in `axle.yaml` to match cluster-wide quotas rather than scaling with replica count.

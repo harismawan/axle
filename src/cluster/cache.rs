@@ -1,6 +1,6 @@
 use crate::cluster::store::L2;
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
-use crate::middleware::cache::CachedResponse;
+use crate::middleware::cache::{CachedResponse, MAX_SINGLE_ENTRY_CAP_BYTES};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE};
 use http::StatusCode;
@@ -233,7 +233,8 @@ impl ClusterCache {
         Arc::new(Self {
             store: Arc::clone(&handle.store),
             id,
-            max_entry_bytes,
+            // None is larger on any node, as only what the local cache has taken is written.
+            max_entry_bytes: max_entry_bytes.min(MAX_SINGLE_ENTRY_CAP_BYTES),
         })
     }
 
@@ -244,7 +245,7 @@ impl ClusterCache {
 
     /// With modest room for headers and framing.
     fn max_value_bytes(&self) -> usize {
-        self.max_entry_bytes.saturating_add(64 * 1024)
+        self.max_entry_bytes + 64 * 1024
     }
 
     /// Fetch and decode a cached response from L2 using pipelined `GETRANGE` + `PTTL`.
@@ -312,6 +313,25 @@ impl ClusterCache {
 mod tests {
     use super::*;
     use http::header::{HeaderName, HeaderValue};
+
+    #[test]
+    fn a_large_limit_does_not_reserve_more_than_an_entry_can_have() {
+        let cfg = crate::config::ClusterConfig {
+            enabled: true,
+            redis: crate::config::ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let metrics = Arc::new(crate::metrics::Metrics::new());
+        let handle = ClusterHandle::prepare(&cfg, metrics).unwrap();
+        const MIB: usize = 1024 * 1024;
+        for (configured, expected) in [(MIB, MIB), (100 * MIB, 2 * MIB), (usize::MAX, 2 * MIB)] {
+            let cache = ClusterCache::new(&handle, "endpoint", configured);
+            assert_eq!(cache.max_value_bytes(), expected + 64 * 1024);
+        }
+    }
 
     #[test]
     fn entry_codec_roundtrip_and_rejects_garbage() {

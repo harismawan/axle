@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, OnceCell};
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
-const MAX_SINGLE_ENTRY_CAP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard per-entry cap
+/// Hard per-entry cap, whatever `cache_max_bytes` says.
+pub(crate) const MAX_SINGLE_ENTRY_CAP_BYTES: usize = 2 * 1024 * 1024;
 const FIXED_ENTRY_OVERHEAD_BYTES: usize = 128;
 const MAX_PEER_EVICT_STEPS: usize = 64;
 

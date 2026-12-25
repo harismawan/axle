@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, ErrorKind, ServerErrorKind};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -68,8 +68,7 @@ pub(super) struct Dialer {
     client: redis::Client,
     config: AsyncConnectionConfig,
     timeout: Duration,
-    /// Some proxies close the connection when they get a command that they do not know.
-    skip_role_check: AtomicBool,
+    response_timeout: Duration,
     cluster_warning: LogThrottle,
 }
 
@@ -86,7 +85,7 @@ impl Dialer {
             client,
             config,
             timeout: connect_timeout,
-            skip_role_check: AtomicBool::new(false),
+            response_timeout,
             cluster_warning: LogThrottle::new(3600),
         }
     }
@@ -102,18 +101,17 @@ impl Dialer {
     async fn dial(&self) -> Result<MultiplexedConnection, DialError> {
         let connect = async {
             let mut conn = self.connect().await?;
-            if self.skip_role_check.load(Ordering::Relaxed) {
-                return Ok(conn);
-            }
+            // It may take as long as the rest of connecting.
+            conn.set_response_timeout(self.timeout);
             match redis::cmd("HELLO").query_async(&mut conn).await {
                 Ok(answer) => self.check_role(&answer)?,
-                Err(err) if err.is_io_error() || err.is_connection_dropped() => {
-                    conn = self.connect().await?;
-                    self.skip_role_check.store(true, Ordering::Relaxed);
-                }
-                // Not allowed, or before Redis 6.
+                // As some proxies do when they get a command that they do not know.
+                Err(err) if err.is_connection_dropped() => conn = self.connect().await?,
+                Err(err) if err.is_io_error() => return Err(DialError::Redis(err)),
+                // Not allowed, or before Redis 6.2.
                 Err(_) => {}
             }
+            conn.set_response_timeout(self.response_timeout);
             Ok(conn)
         };
         let connected = tokio::time::timeout(self.timeout, connect).await;
@@ -356,6 +354,29 @@ impl Lane {
         }
     }
 
+    /// Use each connection, so that nobody closes it for being idle. One that does not work any more is
+    /// given up before a request needs it.
+    pub(super) async fn keep_alive(&self) {
+        let pings = self
+            .pool
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| async move {
+                let Some(entry) = slot.conn.load_full() else {
+                    return;
+                };
+                let mut conn = entry.conn.clone();
+                let ping = redis::cmd("PING");
+                let ping = ping.query_async::<redis::Value>(&mut conn);
+                let result = tokio::time::timeout(self.timeout, ping).await;
+                if Outcome::of(&entry, &result).evicts(&entry) {
+                    self.pool.slots[idx].conn.compare_and_swap(&entry, None);
+                }
+            });
+        futures_util::future::join_all(pings).await;
+    }
+
     pub(super) async fn run<T, F, Fut>(
         &self,
         patience: Patience,
@@ -397,39 +418,70 @@ impl Lane {
         let result = tokio::time::timeout_at(deadline, f(entry.conn.clone())).await;
         self.metrics.observe_cluster_redis_latency(start.elapsed());
 
-        let (is_failure, evict) = match &result {
-            Ok(Ok(_)) => {
-                entry.consecutive_timeouts.store(0, Ordering::Relaxed);
+        let outcome = Outcome::of(&entry, &result);
+        // The time was up because of the connection otherwise.
+        let is_late = had_connection || patience == Patience::Background;
+        let is_failure = match outcome {
+            Outcome::Answered => {
                 guard.record_success();
                 return result.map_err(|_| Unavailable)?.map_err(|_| Unavailable);
             }
-            Ok(Err(err)) if !err.is_timeout() => {
-                self.log_error(op, &format!("command error: {:?}", err.kind()));
-                match CommandError::of(err) {
-                    CommandError::Broken => (true, true),
-                    CommandError::Refused => (true, entry.is_old()),
-                    CommandError::OtherNode => (false, entry.is_old()),
-                }
-            }
-            _ => {
+            Outcome::TimedOut { .. } => {
                 self.log_error(op, "command timed out");
-                let timeouts = entry.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
-                // The time was up because of the connection otherwise.
-                let is_failure = had_connection || patience == Patience::Background;
-                (
-                    is_failure,
-                    timeouts >= SLOT_CONSECUTIVE_TIMEOUT_EVICT_THRESHOLD,
-                )
+                is_late
+            }
+            Outcome::Failed(error) => {
+                if let Ok(Err(err)) = &result {
+                    self.log_error(op, &format!("command error: {:?}", err.kind()));
+                }
+                error != CommandError::OtherNode
             }
         };
         self.metrics.inc_cluster_redis_error(op);
-        if evict || guard.is_probe() {
+        if outcome.evicts(&entry) || guard.is_probe() {
             self.pool.slots[idx].conn.compare_and_swap(&entry, None);
         }
         if (is_failure || guard.is_probe()) && guard.record_failure() {
             self.pool.clear();
         }
         Err(Unavailable)
+    }
+}
+
+/// How a command on a connection ended.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Answered,
+    TimedOut { in_a_row: u32 },
+    Failed(CommandError),
+}
+
+impl Outcome {
+    fn of<T>(
+        entry: &SlotConn,
+        result: &Result<redis::RedisResult<T>, tokio::time::error::Elapsed>,
+    ) -> Self {
+        let timeouts = &entry.consecutive_timeouts;
+        match result {
+            Ok(Ok(_)) => {
+                timeouts.store(0, Ordering::Relaxed);
+                Self::Answered
+            }
+            Ok(Err(err)) if !err.is_timeout() => Self::Failed(CommandError::of(err)),
+            _ => Self::TimedOut {
+                in_a_row: timeouts.fetch_add(1, Ordering::Relaxed) + 1,
+            },
+        }
+    }
+
+    /// Whether to replace the connection.
+    fn evicts(self, entry: &SlotConn) -> bool {
+        match self {
+            Self::Answered => false,
+            Self::TimedOut { in_a_row } => in_a_row >= SLOT_CONSECUTIVE_TIMEOUT_EVICT_THRESHOLD,
+            Self::Failed(CommandError::Broken) => true,
+            Self::Failed(CommandError::Refused | CommandError::OtherNode) => entry.is_old(),
+        }
     }
 }
 
@@ -440,7 +492,7 @@ impl SlotConn {
 }
 
 /// What an error says about the connection it came from.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandError {
     /// It is of no use any more.
     Broken,
@@ -517,7 +569,7 @@ impl ByteBudget {
 mod tests {
     use super::*;
     use crate::cluster::RedisStore;
-    use crate::config::ClusterRedisConfig;
+    use crate::config::{ClusterHealthConfig, ClusterRedisConfig, ClusterToggle};
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::TcpListener;
 
@@ -526,6 +578,19 @@ mod tests {
     async fn fake_redis(
         answer: impl Fn(&str, usize) -> &'static str + Send + Sync + 'static,
     ) -> (Arc<RedisStore>, Arc<AtomicUsize>) {
+        let (cfg, connections) = fake_server(Duration::from_secs(60), answer).await;
+        let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).unwrap();
+        (store, connections)
+    }
+
+    /// An answer that never comes.
+    const NEVER: &str = "never";
+
+    /// The same with a limit for how long a connection may be idle, without a store.
+    async fn fake_server(
+        idle_limit: Duration,
+        answer: impl Fn(&str, usize) -> &'static str + Send + Sync + 'static,
+    ) -> (ClusterRedisConfig, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
@@ -538,7 +603,11 @@ mod tests {
                 tokio::spawn(async move {
                     let mut stream = BufReader::new(stream);
                     let mut line = String::new();
-                    while stream.read_line(&mut line).await.is_ok_and(|len| len > 0) {
+                    loop {
+                        let read = tokio::time::timeout(idle_limit, stream.read_line(&mut line));
+                        if !matches!(read.await, Ok(Ok(1..))) {
+                            return;
+                        }
                         let args: usize = line.trim()[1..].parse().unwrap();
                         let mut name = None;
                         for _ in 0..args {
@@ -552,6 +621,9 @@ mod tests {
                         }
                         line.clear();
                         let answer = answer(&name.unwrap(), number);
+                        if answer == NEVER {
+                            std::future::pending::<()>().await;
+                        }
                         let sent = stream.get_mut().write_all(answer.as_bytes()).await;
                         if answer.is_empty() || sent.is_err() {
                             return;
@@ -566,8 +638,7 @@ mod tests {
             timeout: Duration::from_millis(500),
             ..Default::default()
         };
-        let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).unwrap();
-        (store, connections)
+        (cfg, connections)
     }
 
     const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -610,10 +681,69 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
+    const REPLICA: &str =
+        "*4\r\n$4\r\nrole\r\n$7\r\nreplica\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n";
+
+    #[tokio::test]
+    async fn a_slow_answer_does_not_turn_the_check_for_replicas_off() {
+        let (store, connections) = fake_redis(|command, connection| match (command, connection) {
+            ("HELLO", 1) => NEVER,
+            ("HELLO", _) => REPLICA,
+            _ => "+OK\r\n",
+        })
+        .await;
+        for _ in 0..3 {
+            assert!(store.ping().await.is_err());
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        assert!(!store.is_available());
+    }
+
+    #[tokio::test]
+    async fn idle_connections_are_kept_alive() {
+        const IDLE_LIMIT: Duration = Duration::from_millis(600);
+        let answer = |command: &str, _: usize| match command {
+            "GETRANGE" => "$0\r\n\r\n",
+            "PTTL" => ":-2\r\n",
+            _ => "+OK\r\n",
+        };
+        let (redis, connections) = fake_server(IDLE_LIMIT, answer).await;
+        let cfg = crate::config::ClusterConfig {
+            enabled: true,
+            redis: ClusterRedisConfig {
+                pool_size: 6,
+                ..redis
+            },
+            // Without the connection for events, which has pings of its own.
+            circuit_breaker: ClusterToggle { enabled: false },
+            health: ClusterHealthConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let metrics = Arc::new(Metrics::new());
+        let handle = crate::cluster::ClusterHandle::start(&cfg, Arc::clone(&metrics)).unwrap();
+        let cache = crate::cluster::ClusterCache::new(&handle, "endpoint", 1000);
+        let lookups = async || {
+            for _ in 0..12 {
+                assert!(cache.get("key").await.is_none());
+            }
+        };
+        lookups().await;
+        // Until the slots that are still empty are connected.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = connections.load(Ordering::SeqCst);
+        tokio::time::sleep(3 * IDLE_LIMIT).await;
+        lookups().await;
+        assert_eq!(connections.load(Ordering::SeqCst), before);
+        let mut text = String::new();
+        metrics.append_cluster_prometheus(&mut text);
+        assert!(!text.contains("axle_cluster_fallback_total"), "{text}");
+    }
+
     #[tokio::test]
     async fn a_replica_is_not_used() {
-        const REPLICA: &str =
-            "*4\r\n$4\r\nrole\r\n$7\r\nreplica\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n";
         let (store, _) = fake_redis(|command, connection| match (command, connection) {
             ("HELLO", 1..=3) => REPLICA,
             _ => "+OK\r\n",

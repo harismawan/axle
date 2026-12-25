@@ -469,6 +469,10 @@ impl GatewayState {
                 None => (None, prev.is_some_and(|p| p.cluster.is_some()), false),
             }
         } else {
+            // Not used, but it tells whether it could be, also by the file with the CAs of Redis.
+            if let Some(cluster_cfg) = active_cluster_cfg {
+                ClusterHandle::prepare(cluster_cfg, Arc::clone(&metrics))?;
+            }
             (None, false, false)
         };
 

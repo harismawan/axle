@@ -530,6 +530,10 @@ impl RedisStore {
         ping(&self.main).await
     }
 
+    pub(crate) async fn keep_alive(&self) {
+        futures_util::future::join(self.main.keep_alive(), self.responses.keep_alive()).await;
+    }
+
     /// Find out when Redis is back for the response cache, whose requests do not wait for it. Returns
     /// when to call this again.
     pub(crate) async fn recover_responses(&self) -> Duration {

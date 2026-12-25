@@ -60,7 +60,7 @@ const fn next_gen(gen: u32) -> u32 {
 
 /// Lock-free generation-aware atomic circuit breaker (Closed -> Open -> HalfOpen -> Closed).
 ///
-/// Packs the 2-bit state, 22-bit generation counter, and 40-bit payload (consecutive error count
+/// Packs the 2-bit state, 2 bits of flags, 20-bit generation counter, and 40-bit payload (consecutive error count
 /// in `CLOSED`, millisecond timestamp in `OPEN` and `HALF_OPEN`) into a single `AtomicU64`.
 /// Every state transition is a single CAS, guaranteeing:
 /// - strictly at most one half-open probe per window,
