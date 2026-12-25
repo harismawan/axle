@@ -213,7 +213,14 @@ fn ca_certificate(i: usize) -> &'static str {
 
 /// This many different certificates.
 fn ca_bundle(count: usize) -> String {
-    (0..count).map(ca_certificate).collect()
+    ca_bundle_from(0, count)
+}
+
+/// The same from another one on.
+pub(crate) fn ca_bundle_from(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|i| ca_certificate(i % 300))
+        .collect()
 }
 
 /// A Secret with a private key of the largest size that is accepted.
@@ -893,7 +900,8 @@ fn policies(c: &mut Cases) {
         |limits| {
             let bundle = |i: usize| {
                 let mut bundle = ConfigMap.object(i, 1);
-                bundle["data"]["ca.crt"] = json!(ca_bundle(20 + i));
+                // As many as one backend may have together.
+                bundle["data"]["ca.crt"] = json!(ca_bundle(10 + i));
                 (ConfigMap, text_of(&bundle))
             };
             let mut objects: Objects = (0..32).map(bundle).collect();
@@ -908,6 +916,48 @@ fn policies(c: &mut Cases) {
             objects
         },
     );
+    // Many Services for a rule, which rewrites long prefixes for each of its matches.
+    for (is_deep, is_verified) in [(false, false), (true, false), (false, true)] {
+        c.together(
+            &[
+                "HttpRouteRule.backend_refs",
+                "HttpPathModifier.replace_prefix_match",
+                "HttpPathMatch.value",
+            ],
+            move |limits| {
+                let mut objects = Objects::new();
+                // The Services of a rule take about 100 KiB for each match.
+                let matches = if is_deep { limits.bytes / (240 * 1024) } else { 1 };
+                let count = if is_verified { (limits.routes / 10).min(64) } else { 64 };
+                if is_verified {
+                    let services = Limits { routes: count, ..limits };
+                    let verified = verified(services, "http", |_| json!({}));
+                    objects.extend(verified.into_iter().filter(|(kind, _)| *kind != HttpRoute));
+                } else {
+                    for i in 0..count {
+                        let mut service = Service.object(i, 1);
+                        service["spec"]["clusterIP"] = json!(address(1, i));
+                        objects.push((Service, text_of(&service)));
+                    }
+                }
+                objects.extend(fill(limits, HttpRoute, |i| {
+                    let mut route = HttpRoute.object(i, matches);
+                    let path = json!({
+                        "type": "ReplacePrefixMatch", "replacePrefixMatch": format!("/{}", text(i, 1000))
+                    });
+                    filter(&mut route, "URLRewrite", "urlRewrite", json!({ "path": path }));
+                    each(&mut route, MATCHES, |j, m| {
+                        m["path"]["value"] = json!(format!("/{}", text(j, 1000)));
+                    });
+                    let to = |j| json!({ "name": format!("o{j}"), "port": 1 });
+                    let backends: Vec<Value> = (0..count).map(to).collect();
+                    route["spec"]["rules"][0]["backendRefs"] = json!(backends);
+                    route
+                }));
+                objects
+            },
+        );
+    }
     for (field, count) in [
         ("axle.io/backend-ca-secret", 1),
         ("axle.io/backend-server-name", 1),
@@ -2042,7 +2092,7 @@ impl Axle {
         Ok(axle)
     }
 
-    fn memory(&self, field: &str) -> Result<f64, String> {
+    pub(crate) fn memory(&self, field: &str) -> Result<f64, String> {
         let status = format!("/proc/{}/status", self.child.0.id());
         let status = std::fs::read_to_string(&status).map_err(|_| "the process ended")?;
         let line = status.lines().find_map(|l| l.strip_prefix(field));
@@ -2239,7 +2289,8 @@ async fn check_all(
     let filter = std::env::var("AXLE_MEMORY_FILTER").unwrap_or_default();
     let mut cases = cases().cases;
     cases.retain(|case| {
-        case.name.contains(&filter) && (traffic != Traffic::None || case.name != MOSTLY_BUFFERS)
+        filter.split(',').any(|part| case.name.contains(part))
+            && (traffic != Traffic::None || case.name != MOSTLY_BUFFERS)
     });
     for attempt in 0..attempts {
         let slots = if attempt == 0 { slots } else { 4 };
@@ -2307,22 +2358,26 @@ async fn every_field_takes_about_what_it_is_charged_for() {
     let max = idle + MAX_KEPT_MIB;
     // No more, as other tests that run meanwhile depend on time.
     let slots = cores().min(8);
-    check_all(limits, Traffic::None, slots, 6, |m| m.kept <= max).await;
+    check_all(limits, Traffic::None, slots, 12, |m| m.kept <= max).await;
 }
 
 /// Only measured at full size. Large certificates leave between 13 and 37 MiB of free memory with the
 /// allocator for the same objects, which says nothing with small limits. Each of the fields has a case.
 const MOSTLY_BUFFERS: &str = "Secret.data x IngressSpec.tls";
 
-/// For 2 MiB of objects, 1 MiB of settings and 312 routes.
-const MAX_KEPT_MIB: f64 = 29.0;
+/// For 2 MiB of objects, 1 MiB of settings and 312 routes. At full size it is 16 times as much, and 23 MiB
+/// for the process and 70 MiB for 1000 waiting requests come on top, which is 509 MiB of the 512 in the
+/// manifest. That this is so was measured for the worst case, which keeps 24 MiB here and had a peak of
+/// 470 MiB at full size.
+const MAX_KEPT_MIB: f64 = 26.0;
 
 /// Tests with the default limits take gigabytes together, so only one of them runs at a time.
 pub(crate) static FULL_SIZE: Semaphore = Semaphore::const_new(1);
 
 /// Takes about 15 minutes, besides the build. For the numbers in `deploy/k8s/README.md`:
 /// `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`,
-/// best with a memory limit, such as with `systemd-run --user --scope -p MemoryMax=4G`.
+/// best with a memory limit, such as with `systemd-run --user --scope -p MemoryMax=4G`. Cases whose names
+/// contain one of the texts in `AXLE_MEMORY_FILTER`, with commas between them, can be run alone.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes, see above"]
 async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest() {
