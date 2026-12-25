@@ -94,13 +94,11 @@ impl Retained for IntOrString {
 
 impl Retained for OnceLock<Result<Arc<TlsCert>, &'static str>> {
     fn heap_bytes(&self) -> usize {
-        /// The parsed private key, and what surrounds it.
-        const KEY_BYTES: usize = 4096;
         let Some(Ok(tls)) = self.get() else {
             return 0;
         };
         let chain = tls.key.cert.iter().map(|der| allocation(der.len()));
-        KEY_BYTES + chain.sum::<usize>() + tls.dns_names.heap_bytes()
+        tls.key_bytes + chain.sum::<usize>() + tls.dns_names.heap_bytes()
     }
 }
 

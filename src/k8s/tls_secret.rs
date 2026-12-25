@@ -16,6 +16,8 @@ pub struct TlsCert {
     pub dns_names: Vec<String>,
     /// SHA-256 over both PEM files.
     pub fingerprint: [u8; 32],
+    /// What the private key takes once it was used, which is a multiple of its file.
+    pub key_bytes: usize,
 }
 
 impl std::fmt::Debug for TlsCert {
@@ -72,6 +74,8 @@ impl TlsCert {
             key: Arc::new(key),
             dns_names,
             fingerprint: hasher.finalize().into(),
+            // Measured with P-256 keys, and with RSA keys of 2048 to 8192 bits.
+            key_bytes: 1024 + 3 * key_pem.len(),
         }))
     }
 }
