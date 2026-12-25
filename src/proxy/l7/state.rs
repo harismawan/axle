@@ -546,7 +546,8 @@ impl GatewayState {
                         let key = key.clone();
                         move |idx| (key.clone(), crate::metrics::BackendSlot::ExtraMirror(idx))
                     });
-                    (0..ep.backends.len())
+                    // All upstreams of a split count as the first backend.
+                    (0..ep.backends.len().max(usize::from(ep.split.is_some())))
                         .map(move |idx| (key.clone(), crate::metrics::BackendSlot::Primary(idx)))
                         .chain(fb_keys)
                         .chain(mirror_key)
@@ -935,7 +936,7 @@ mod tests {
                 output_encoding: crate::config::OutputEncoding::NoOp,
                 backends: vec![BackendConfig {
                     hosts: hosts.collect(),
-                    keeps_little: true,
+                    max_kept_hosts: Some(1000),
                     ..Default::default()
                 }],
                 shared: Some(Arc::new(SharedSettings {

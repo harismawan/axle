@@ -111,10 +111,10 @@ pub struct GatewayConfig {
     /// Optional Layer 4 raw TCP and UDP proxy listeners
     #[serde(default)]
     pub l4: L4Config,
-    /// Answer with this status instead of `default_backend`, for a control plane whose default
-    /// backend is known but not available.
+    /// Used instead of `default_backend` by a control plane that has settings for it, or a status because
+    /// it is not available. Its hosts and path do not matter.
     #[serde(skip)]
-    pub default_status: Option<u16>,
+    pub default_endpoint: Option<Box<EndpointConfig>>,
     /// Set by a control plane whose routes have different owners.
     #[serde(skip)]
     pub host_scopes: Option<HostScopes>,
@@ -1772,6 +1772,9 @@ pub struct EndpointConfig {
     /// Optional ordered failover fallback backends (used by Traefik `failover` services when primary has no healthy targets or fails)
     #[serde(skip)]
     pub fallback_backends: Vec<BackendConfig>,
+    /// Used instead of `backends` by a control plane that spreads requests over different upstreams.
+    #[serde(skip)]
+    pub split: Option<Arc<SplitConfig>>,
     /// Settings already compiled by a control plane, applied on top of the plain fields above.
     /// Not part of response cache fingerprints, so not for endpoints with `cache_ttl`.
     #[serde(skip)]
@@ -1779,6 +1782,52 @@ pub struct EndpointConfig {
     /// The same, but compiled with the gateway, once for all endpoints that share them.
     #[serde(skip)]
     pub shared: Option<Arc<SharedSettings>>,
+}
+
+/// Upstreams that share the requests of an endpoint by weight, whatever number of hosts each has.
+#[derive(Debug, Clone)]
+pub struct SplitConfig {
+    /// What all upstreams have in common, without hosts.
+    pub base: BackendConfig,
+    /// Weights are greater than zero.
+    pub parts: Vec<(u32, SplitTarget)>,
+}
+
+/// One of the upstreams in a [`SplitConfig`].
+#[derive(Debug, Clone, Serialize)]
+pub enum SplitTarget {
+    Hosts {
+        hosts: HostList,
+        http2_only: bool,
+        tls: Option<Box<BackendTlsConfig>>,
+    },
+    /// The answer in place of an upstream that is not available.
+    Status(u16),
+}
+
+impl SplitConfig {
+    /// The same for equal configurations.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let json = serde_json::json!([self.base, self.base.replace_prefix, self.parts]);
+        Sha256::digest(json.to_string().as_bytes()).into()
+    }
+
+    /// The configuration of an upstream.
+    pub(crate) fn backend(
+        &self,
+        hosts: &HostList,
+        http2_only: bool,
+        tls: Option<&BackendTlsConfig>,
+    ) -> BackendConfig {
+        BackendConfig {
+            hosts: hosts.clone(),
+            http2_only,
+            tls: tls.cloned(),
+            ..self.base.clone()
+        }
+    }
 }
 
 /// Settings that a control plane gives to many endpoints, such as those for all matches of a route.
@@ -1846,6 +1895,7 @@ impl Default for EndpointConfig {
             extra_mirrors: Vec::new(),
             backends: Vec::new(),
             fallback_backends: Vec::new(),
+            split: None,
             precompiled: Default::default(),
             shared: None,
         }
@@ -2386,9 +2436,9 @@ pub struct BackendConfig {
     pub replace_prefix: Option<(String, String)>,
     /// For control planes whose users can combine many routes with many hosts, and have many requests that
     /// wait while they change both. The URI of a fixed `url_pattern` is built for each request, and a
-    /// request does not keep a long list of hosts that was replaced.
+    /// request does not keep a list of more hosts than this that was replaced.
     #[serde(skip)]
-    pub keeps_little: bool,
+    pub max_kept_hosts: Option<usize>,
     /// Optional HTTP method override (defaults to incoming request method)
     #[serde(default)]
     pub method: Option<String>,
@@ -2495,7 +2545,7 @@ impl Default for BackendConfig {
             strip_prefix: None,
             add_prefix: None,
             replace_prefix: None,
-            keeps_little: false,
+            max_kept_hosts: None,
             method: None,
             timeout: None,
             group: None,

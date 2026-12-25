@@ -1,3 +1,4 @@
+use super::ingress::IngressBackendSettings;
 use super::*;
 
 pub(super) fn tls_secret<'a>(
@@ -13,13 +14,7 @@ pub(super) fn tls_secret<'a>(
 }
 
 /// Namespace, Service and what selects one of its ports and the protocol.
-pub(super) type ServiceKey = (
-    String,
-    String,
-    Option<i32>,
-    Option<String>,
-    Option<(&'static str, bool)>,
-);
+pub(super) type ServiceKey = (String, String, Option<i32>, Option<String>, Option<Scheme>);
 pub(super) type ServiceResult = Result<ResolvedServiceEndpoints, BackendResolveErr>;
 
 #[derive(Clone)]
@@ -44,9 +39,6 @@ impl ResolvedServiceEndpoints {
 #[derive(Clone, Copy)]
 pub(super) enum BackendResolveErr {
     NoReadyEndpoints,
-    MixedProtocols,
-    /// All backendRefs resolved and were permitted, but every backendRef has `weight == 0`.
-    AllZeroWeight,
     /// The namespace of the route has no room for another list of addresses, by this limit.
     OverLimit(&'static str),
     StatusReason(&'static str),
@@ -125,16 +117,43 @@ pub(super) struct ServiceEndpointQuery<'a> {
     pub(super) svc_name: &'a str,
     pub(super) port_num: Option<i32>,
     pub(super) port_name: Option<&'a str>,
-    pub(super) protocol_override: Option<&'a str>,
+    pub(super) protocol_override: Option<Scheme>,
 }
 
-fn scheme_for(app_protocol: &str) -> (&'static str, bool) {
-    match app_protocol.to_ascii_lowercase().as_str() {
-        "https" => ("https", false),
-        "grpcs" => ("https", true),
-        "h2c" | "kubernetes.io/h2c" | "grpc" => ("http", true),
-        _ => ("http", false),
+/// How to connect to a backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Scheme {
+    pub(super) is_tls: bool,
+    pub(super) http2_only: bool,
+}
+
+impl Scheme {
+    fn name(self) -> &'static str {
+        match self.is_tls {
+            true => "https",
+            false => "http",
+        }
     }
+}
+
+pub(super) fn known_scheme(protocol: &str) -> Option<Scheme> {
+    let (is_tls, http2_only) = match protocol.to_ascii_lowercase().as_str() {
+        "http" | "ws" | "kubernetes.io/ws" => (false, false),
+        "https" | "wss" | "kubernetes.io/wss" => (true, false),
+        "h2c" | "kubernetes.io/h2c" | "grpc" => (false, true),
+        "grpcs" => (true, true),
+        _ => return None,
+    };
+    Some(Scheme { is_tls, http2_only })
+}
+
+/// `appProtocol` is a hint, which can name what Axle does not know, such as `tcp`.
+fn scheme_of(port: &crate::k8s::types::ServicePort) -> Scheme {
+    let known = port.app_protocol.as_deref().and_then(known_scheme);
+    known.unwrap_or(Scheme {
+        is_tls: false,
+        http2_only: false,
+    })
 }
 
 /// Resolve a Service port once for all routes to it. `route_ns` is charged for the first use.
@@ -148,7 +167,7 @@ pub(super) fn resolve_service_endpoints(
         q.svc_name.to_string(),
         q.port_num,
         q.port_name.map(str::to_string),
-        q.protocol_override.map(scheme_for),
+        q.protocol_override,
     );
     if let Some(known) = ctx.services.borrow().get(&key) {
         return known.clone();
@@ -236,11 +255,8 @@ fn lookup_service_endpoints(
             .ok_or(BackendResolveErr::StatusReason("BackendNotFound"))?
     };
 
-    let (scheme, http2_only) = scheme_for(
-        protocol_override
-            .or(svc_port.app_protocol.as_deref())
-            .unwrap_or("http"),
-    );
+    let scheme = protocol_override.unwrap_or_else(|| scheme_of(svc_port));
+    let (scheme, http2_only) = (scheme.name(), scheme.http2_only);
 
     let svc_port_name = svc_port.name.as_deref().unwrap_or("");
     let numeric_target_port: Option<i32> = match &svc_port.target_port {
@@ -348,7 +364,7 @@ pub(super) fn resolve_ingress_backend(
     ctx: &TranslatorCtx<'_>,
     ns: &str,
     backend: &IngressBackend,
-    ann: &BTreeMap<String, String>,
+    settings: &IngressBackendSettings,
 ) -> Result<BackendConfig, BackendResolveErr> {
     let svc_ref = backend
         .service
@@ -356,7 +372,6 @@ pub(super) fn resolve_ingress_backend(
         .ok_or(BackendResolveErr::StatusReason("BackendNotFound"))?;
     let port_num = svc_ref.port.as_ref().and_then(|p| p.number);
     let port_name = svc_ref.port.as_ref().and_then(|p| p.name.as_deref());
-    let proto_override = ann.get("axle.io/backend-protocol").map(String::as_str);
 
     let resolved = resolve_service_endpoints(
         ctx,
@@ -366,36 +381,18 @@ pub(super) fn resolve_ingress_backend(
             svc_name: &svc_ref.name,
             port_num,
             port_name,
-            protocol_override: proto_override,
+            protocol_override: settings.scheme,
         },
     )?;
 
-    let preserve_host = ann
-        .get("axle.io/preserve-host")
-        .map(|v| !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true);
-    let retries = ann
-        .get("axle.io/retries")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_INGRESS_RETRIES);
-    let strip_prefix = ann
-        .get("axle.io/strip-prefix")
-        .filter(|v| kube_path_error(v).is_none())
-        .cloned();
-    let add_prefix = ann
-        .get("axle.io/add-prefix")
-        .filter(|v| kube_path_error(v).is_none())
-        .cloned();
-
     Ok(BackendConfig {
         hosts: resolved.hosts,
-        strip_prefix,
-        add_prefix,
-        retries,
+        strip_prefix: settings.strip_prefix.clone(),
+        add_prefix: settings.add_prefix.clone(),
+        retries: settings.retries,
         http2_only: resolved.http2_only,
-        preserve_host,
-        keeps_little: true,
+        preserve_host: settings.preserve_host,
+        max_kept_hosts: Some(MAX_KEPT_HOSTS),
         ..Default::default()
     })
 }

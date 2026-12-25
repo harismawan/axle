@@ -62,7 +62,7 @@ impl Cluster {
         self
     }
 
-    fn secret(mut self, ns: &str, name: &str, hosts: &[&str]) -> Self {
+    pub(super) fn secret(mut self, ns: &str, name: &str, hosts: &[&str]) -> Self {
         let (key, secret) = object(json!({
             "metadata": { "name": name, "namespace": ns },
             "type": "kubernetes.io/tls",
@@ -83,7 +83,7 @@ impl Cluster {
     }
 
     /// An HTTPRoute with one prefix path to the Service of its own namespace.
-    fn route(
+    pub(super) fn route(
         mut self,
         ns: &str,
         name: &str,
@@ -106,7 +106,7 @@ impl Cluster {
         self
     }
 
-    fn ingress(mut self, ns: &str, name: &str, spec: Value) -> Self {
+    pub(super) fn ingress(mut self, ns: &str, name: &str, spec: Value) -> Self {
         let mut spec = spec;
         spec["ingressClassName"] = json!("axle");
         let (key, ingress) = object(json!({
@@ -246,7 +246,7 @@ impl Outcome<'_> {
         find_condition(&listener.unwrap()["conditions"], condition)
     }
 
-    fn route_accepted(&self, ns: &str, name: &str) -> (String, String) {
+    pub(super) fn route_accepted(&self, ns: &str, name: &str) -> (String, String) {
         let status = self.status(&format!("{ns}/httproutes/{name}"));
         find_condition(&status["parents"][0]["conditions"], "Accepted")
     }

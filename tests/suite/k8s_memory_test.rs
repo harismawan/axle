@@ -1230,6 +1230,50 @@ fn pairs(c: &mut Cases) {
             objects
         },
     );
+    // Different Services share requests for each match, as the replacement depends on its path.
+    c.together(
+        &[
+            "HttpPathModifier.replace_prefix_match",
+            "HttpRouteRule.backend_refs",
+        ],
+        |limits| {
+            let mut objects: Objects = (0..64).map(|s| service(&format!("many{s}"), 1)).collect();
+            objects.extend((0..64).map(|s| addresses(&format!("many{s}"), 1)));
+            objects.extend(fill(limits, HttpRoute, |i| {
+                let mut route = HttpRoute.object(i, 2);
+                let backend = |s: usize| json!({ "name": format!("many{s}"), "port": 1 });
+                let backends: Vec<Value> = (0..16).map(|s| backend(s + i % 48)).collect();
+                route["spec"]["rules"][0]["backendRefs"] = json!(backends);
+                let path = json!({ "type": "ReplacePrefixMatch", "replacePrefixMatch": "" });
+                filter(
+                    &mut route,
+                    "URLRewrite",
+                    "urlRewrite",
+                    json!({ "path": path }),
+                );
+                route
+            }));
+            objects
+        },
+    );
+    for (count, shape) in [(16, "many"), (2, "few")] {
+        let make = move |limits: Limits| {
+            fill(limits, HttpRoute, |i| {
+                let mut route = HttpRoute.object(i, 1);
+                for _ in 0..count {
+                    let mirror = json!({ "backendRef": { "name": "app", "port": 80 } });
+                    filter(&mut route, "RequestMirror", "requestMirror", mirror);
+                }
+                route
+            })
+        };
+        c.cases.push(Case {
+            fields: Vec::new(),
+            name: format!("HttpRouteRule.filters x HttpRouteFilter.request_mirror {shape}"),
+            make: Box::new(make),
+            is_served: true,
+        });
+    }
     // Every parentRef matches all listeners, and each of them all hostnames.
     for shape in ["shared", "own"] {
         let make = move |limits: Limits| {

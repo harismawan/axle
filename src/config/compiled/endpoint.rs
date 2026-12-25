@@ -1,4 +1,5 @@
 use super::backend::{CompiledHosts, KeptHosts};
+use super::split::{CompiledSplit, EndpointSplit};
 use super::*;
 use crate::config::SharedSettings;
 
@@ -114,6 +115,8 @@ pub struct CompiledEndpoint {
     pub extra_mirrors: Vec<Arc<CompiledMirror>>,
     pub backends: Vec<CompiledBackend>,
     pub fallback_backends: Vec<CompiledBackend>,
+    /// Used if there are no `backends`.
+    pub split: Option<EndpointSplit>,
     pub metrics: Arc<EndpointMetrics>,
     #[cfg(feature = "pangolin")]
     pub pangolin: Option<Box<CompiledPangolinEndpoint>>,
@@ -298,9 +301,11 @@ pub struct CarryoverState<'a> {
     pub file_stamps: FileStamps,
     /// Compiled upstream lists by [`HostList::shared_id`](crate::config::HostList), whose config
     /// outlives this state.
-    pub(super) host_lists: HashMap<usize, CompiledHosts>,
+    pub(super) host_lists: HashMap<(usize, bool), CompiledHosts>,
     /// The same for [`SharedSettings`], by their address.
     pub shared_settings: HashMap<usize, PrecompiledParts>,
+    /// The same for [`SplitConfig`](crate::config::SplitConfig).
+    pub(super) splits: HashMap<usize, Arc<CompiledSplit>>,
 }
 
 impl CarryoverState<'_> {
@@ -358,20 +363,21 @@ impl CarryoverState<'_> {
     }
 
     pub(super) fn host_list(&mut self, cfg: &BackendConfig) -> CompiledHosts {
-        let id = cfg.hosts.shared_id();
+        let is_kept = cfg.max_kept_hosts.is_none_or(|max| cfg.hosts.len() <= max);
+        let id = (cfg.hosts.shared_id(), is_kept);
         if let Some(list) = self.host_lists.get(&id) {
             return list.clone();
         }
-        let list = match cfg.keeps_little {
-            false => CompiledHosts::compile(&cfg.hosts),
-            true => {
-                let digest = cfg.hosts.digest();
+        let list = match cfg.max_kept_hosts {
+            None => CompiledHosts::compile(&cfg.hosts),
+            Some(max) => {
+                let key = (cfg.hosts.digest(), is_kept);
                 let prev = self.prev.map(|prev| &prev.host_lists);
-                let known = self.next.host_lists.get(&digest);
-                let known = known.or_else(|| prev?.get(&digest)).cloned();
-                let known = known.unwrap_or_else(|| KeptHosts::compile(&cfg.hosts));
+                let known = self.next.host_lists.get(&key);
+                let known = known.or_else(|| prev?.get(&key)).cloned();
+                let known = known.unwrap_or_else(|| KeptHosts::compile(&cfg.hosts, max));
                 let list = known.list.clone();
-                self.next.host_lists.insert(digest, known);
+                self.next.host_lists.insert(key, known);
                 list
             }
         };
@@ -389,8 +395,9 @@ pub struct ReloadStateRegistry {
     pub(super) client_tables: HashMap<Arc<str>, Arc<ClientTable>>,
     /// By [`SharedSettings::digest`].
     shared_settings: HashMap<[u8; 32], PrecompiledParts>,
-    /// By [`HostList::digest`](crate::config::HostList), of backends that keep little.
-    host_lists: HashMap<[u8; 32], KeptHosts>,
+    /// By [`HostList::digest`](crate::config::HostList), of backends with `max_kept_hosts`, and whether
+    /// requests may keep them.
+    host_lists: HashMap<([u8; 32], bool), KeptHosts>,
     pub(super) circuit_breakers:
         HashMap<(EndpointId, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
     pub(super) jwks_caches: HashMap<JwksCacheKey, Arc<JwksCache>>,
@@ -843,9 +850,14 @@ impl CompiledEndpoint {
             ep_add_req_headers: &add_request_headers,
             ep_remove_req_headers: &remove_request_headers,
             registry,
+            is_unlisted: false,
             cluster: defaults.cluster,
         };
 
+        let split = match &cfg.split {
+            Some(split) => Some(EndpointSplit::compile(split, &backend_ctx, carryover)?),
+            None => None,
+        };
         let mut backends = Vec::with_capacity(cfg.backends.len());
         for (b_idx, b) in cfg.backends.iter().enumerate() {
             backends.push(CompiledBackend::compile(
@@ -1037,6 +1049,7 @@ impl CompiledEndpoint {
             extra_mirrors,
             backends,
             fallback_backends,
+            split,
             metrics,
             #[cfg(feature = "pangolin")]
             pangolin: None,

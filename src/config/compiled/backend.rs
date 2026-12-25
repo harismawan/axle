@@ -51,18 +51,20 @@ impl CompiledHosts {
 }
 
 impl KeptHosts {
-    /// Shorter lists may stay with requests.
-    const MANY: usize = 1000;
-
-    pub(super) fn compile(hosts: &crate::config::HostList) -> Self {
-        if hosts.len() <= Self::MANY {
+    /// Lists of up to `max_kept` hosts may stay with requests.
+    pub(super) fn compile(hosts: &crate::config::HostList, max_kept: usize) -> Self {
+        if hosts.len() <= max_kept {
             return Self {
                 list: CompiledHosts::compile(hosts),
                 _all: None,
             };
         }
         let (hosts, schedule) = compile_hosts(hosts);
-        let some = hosts.iter().step_by(hosts.len() / 32).cloned().collect();
+        let some = hosts
+            .iter()
+            .step_by((hosts.len() / 32).max(1))
+            .cloned()
+            .collect();
         let all = Arc::new(AllHosts { hosts, schedule });
         let many = ManyHosts {
             all: Arc::downgrade(&all),
@@ -147,6 +149,8 @@ pub struct BackendCompileCtx<'a> {
     pub ep_add_req_headers: &'a Arc<[(HeaderName, HeaderValue)]>,
     pub ep_remove_req_headers: &'a Arc<[HeaderName]>,
     pub registry: &'a Metrics,
+    /// Its latency is not measured here, as it belongs to several endpoints.
+    pub is_unlisted: bool,
     pub cluster: Option<&'a Arc<ClusterHandle>>,
 }
 
@@ -317,7 +321,7 @@ impl CompiledBackend {
                 .as_ref()
                 .map(|(m, r)| (m.as_str(), r.as_str())),
         );
-        let static_uris = if !url_template.has_params() && !cfg.keeps_little {
+        let static_uris = if !url_template.has_params() && cfg.max_kept_hosts.is_none() {
             let mut uris = Vec::with_capacity(hosts.len());
             for h in hosts.iter() {
                 let rendered = url_template.render(h, &[], None);
@@ -634,7 +638,10 @@ impl CompiledBackend {
             discovery: cfg.discovery.clone(),
             cluster_health_pool_id,
             cluster_cb_id,
-            metrics: registry.register_backend_slot(ep_metrics_key, backend_slot),
+            metrics: match ctx.is_unlisted {
+                true => registry.unlisted_backend(),
+                false => registry.register_backend_slot(ep_metrics_key, backend_slot),
+            },
         })
     }
 

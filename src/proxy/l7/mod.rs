@@ -43,6 +43,7 @@ pub(crate) use self::state::RequestState;
 
 use crate::config::compiled::{
     validate_request_path_with_options, validate_route_param, CompiledEndpoint, HeaderFilter,
+    SplitPart,
 };
 use crate::config::OutputEncoding;
 use crate::metrics::Metrics;
@@ -827,14 +828,19 @@ async fn handle_request_parts(
                 policy.apply(&parts.headers, resp.headers_mut(), true);
                 return Ok(finish_guard.finish_early(resp, Some(ep.as_ref())));
             }
-            let effective_cors = match preflight_ep {
+            // The default backend of a control plane has settings of its own.
+            let default_ep = match preflight_ep {
+                Some(_) => None,
+                None => router.default_backend_for(is_tls, req_host),
+            };
+            let effective_cors = match preflight_ep.or(default_ep) {
                 Some(ep) if ep.static_status.is_some() => None,
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             };
             if let Some(cors) = effective_cors {
                 // Enforce effective rate limit on preflight requests to prevent unthrottled OPTIONS floods
-                let effective_rl = match preflight_ep {
+                let effective_rl = match preflight_ep.or(default_ep) {
                     Some(ep) => ep.rate_limit.as_ref(),
                     None => state.config.global_rate_limit.as_ref(),
                 };
@@ -1507,6 +1513,59 @@ async fn execute_failover_passthrough(
             message: "all failover backends unavailable".into(),
         })
     })
+}
+
+/// Send a request to the upstream of `endpoint.split` whose turn it is. Out of line like the failover, so
+/// that endpoints with a backend of their own do not pay for it.
+#[inline(never)]
+async fn execute_split_passthrough(
+    state: &GatewayState,
+    up_req: &UpstreamRequestCtx<'_>,
+    req_body: PassthroughReqBody,
+    opts: PassthroughOpts<'_>,
+) -> Result<passthrough::PassthroughResponse, aggregate::BackendCallError> {
+    let Some(split) = &up_req.endpoint.split else {
+        return Err(aggregate::BackendCallError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "no upstream backends configured".into(),
+        });
+    };
+    let backend = match split.next() {
+        SplitPart::Backend(backend) => backend,
+        SplitPart::Status(status) => {
+            let reason = status.canonical_reason().unwrap_or("backend unavailable");
+            let (parts, body) = error_json(*status, reason).into_parts();
+            return Ok(passthrough::PassthroughResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body: PassthroughBody::Stream(body),
+            });
+        }
+    };
+    let is_h1_ws_upstream = opts.client_upgrade.is_some()
+        && !backend.http2_only
+        && (opts.ws_mode == WsUpgradeMode::Http2Connect
+            || opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers));
+    let client = match is_h1_ws_upstream {
+        true => backend.select_ws_client(&state.h1_client),
+        false => backend.select_client(&state.client, &state.h2_client),
+    };
+    let metrics_enabled = state.config.server.metrics_enabled;
+    let rt = UpstreamRuntime {
+        client: &state.client,
+        h2_client: &state.h2_client,
+        fast_pool: Some(&state.fast_pool),
+        fast_http2_pool: Some(&state.fast_http2_pool),
+        metrics: &state.metrics,
+        metrics_enabled,
+    };
+    let start = metrics_enabled.then(Instant::now);
+    let response =
+        execute_passthrough_backend(client, &rt, backend, false, up_req, req_body, opts).await;
+    if let Some(start) = start {
+        split.metrics.record(start.elapsed().as_micros() as u64);
+    }
+    response
 }
 
 async fn dispatch_request<'a>(
@@ -2409,31 +2468,31 @@ async fn dispatch_request<'a>(
                         && !(is_cacheable && matched.head_fallback_to_get),
                 };
                 let res = if endpoint.fallback_backends.is_empty() {
-                    let Some(first_backend) = endpoint.backends.first() else {
-                        return Err(aggregate::BackendCallError {
-                            status: StatusCode::SERVICE_UNAVAILABLE,
-                            message: "no upstream backends configured".into(),
-                        });
-                    };
-                    let is_h1_ws_upstream = pt_opts.client_upgrade.is_some()
-                        && !first_backend.http2_only
-                        && (ctx.ws_mode == WsUpgradeMode::Http2Connect
-                            || (ctx.ws_mode == WsUpgradeMode::Http1
-                                && is_websocket_upgrade(effective_req_headers)));
-                    let upstream_client = if is_h1_ws_upstream {
-                        first_backend.select_ws_client(&state.h1_client)
+                    if let Some(first_backend) = endpoint.backends.first() {
+                        let is_h1_ws_upstream = pt_opts.client_upgrade.is_some()
+                            && !first_backend.http2_only
+                            && (ctx.ws_mode == WsUpgradeMode::Http2Connect
+                                || (ctx.ws_mode == WsUpgradeMode::Http1
+                                    && is_websocket_upgrade(effective_req_headers)));
+                        let upstream_client = if is_h1_ws_upstream {
+                            first_backend.select_ws_client(&state.h1_client)
+                        } else {
+                            first_backend.select_client(&state.client, &state.h2_client)
+                        };
+                        let rt = UpstreamRuntime {
+                            client: &state.client,
+                            h2_client: &state.h2_client,
+                            fast_pool: Some(&state.fast_pool),
+                            fast_http2_pool: Some(&state.fast_http2_pool),
+                            metrics: &state.metrics,
+                            metrics_enabled: state.config.server.metrics_enabled,
+                        };
+                        execute_passthrough(upstream_client, &rt, &up_req, req_body, pt_opts)
+                            .await?
                     } else {
-                        first_backend.select_client(&state.client, &state.h2_client)
-                    };
-                    let rt = UpstreamRuntime {
-                        client: &state.client,
-                        h2_client: &state.h2_client,
-                        fast_pool: Some(&state.fast_pool),
-                        fast_http2_pool: Some(&state.fast_http2_pool),
-                        metrics: &state.metrics,
-                        metrics_enabled: state.config.server.metrics_enabled,
-                    };
-                    execute_passthrough(upstream_client, &rt, &up_req, req_body, pt_opts).await?
+                        Box::pin(execute_split_passthrough(state, &up_req, req_body, pt_opts))
+                            .await?
+                    }
                 } else {
                     Box::pin(execute_failover_passthrough(
                         state, &up_req, req_body, pt_opts,

@@ -104,6 +104,9 @@ const MAX_INGRESS_RETRIES: u32 = 10;
 const MAX_ISSUES_PER_OBJECT: usize = 20;
 /// Characters kept of an issue, which can quote values of any length.
 const MAX_ISSUE_CHARS: usize = 256;
+/// Hosts of a backend that a waiting request may keep of a replaced configuration, for all of its backends
+/// together.
+const MAX_KEPT_HOSTS: usize = 1000;
 /// Names of certificates that count as one route.
 const ROUTE_NAMES: usize = 16;
 
@@ -287,6 +290,8 @@ pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
         // Counted for all endpoints that share them, and with the hostnames of the route.
         shared: _,
         hosts: _,
+        split: _,
+        extra_mirrors: _,
         // Not used for routes of Kubernetes.
         compression: _,
         cors: _,
@@ -302,7 +307,6 @@ pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
         auth: _,
         authorization: _,
         static_files: _,
-        extra_mirrors: _,
         fallback_backends: _,
         precompiled: _,
     } = ep;
@@ -350,7 +354,7 @@ fn backend_bytes(backend: &BackendConfig) -> usize {
         hosts: _,
         // Without memory of their own.
         lb_strategy: _,
-        keeps_little: _,
+        max_kept_hosts: _,
         timeout: _,
         is_collection: _,
         on_error: _,
@@ -415,8 +419,7 @@ pub(super) fn shared_bytes(shared: &SharedSettings) -> usize {
 #[derive(Default)]
 pub(super) struct TranslatorAcc<'a> {
     matches: Vec<routes::StagedMatch<'a>>,
-    pub(super) default_backend: Option<BackendConfig>,
-    pub(super) default_status: Option<u16>,
+    pub(super) default_endpoint: Option<Box<EndpointConfig>>,
     certs: CertTable<'a>,
     pub(super) status_patches: Vec<StatusPatch>,
     owners: HostOwners,
@@ -502,10 +505,10 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         response_headers: HashMap::new(),
         set_response_headers: HashMap::new(),
         remove_response_headers: Vec::new(),
-        default_backend: acc.default_backend,
+        default_backend: None,
         endpoints: routes::select_matches(&ctx, acc.matches),
         l4: Default::default(),
-        default_status: acc.default_status,
+        default_endpoint: acc.default_endpoint,
         host_scopes: Some(host_scopes),
     };
 
@@ -601,20 +604,17 @@ fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> MetaKey<'_> {
     )
 }
 
-fn lcm_capped(a: u64, b: u64, cap: u64) -> u64 {
-    let g = crate::util::gcd_u128(u128::from(a), u128::from(b)) as u64;
-    (a / g).saturating_mul(b).clamp(1, cap)
-}
-
-/// A timeout, or `None` for the default of the controller.
+/// A timeout, or `None` for the default of the controller. `zero` is what zero stands for, if it is allowed.
 fn parse_kube_timeout_value(
     ctx: &TranslatorCtx<'_>,
     object: &str,
     raw: Option<&str>,
     field: &str,
+    zero: Option<Duration>,
 ) -> Option<Duration> {
     let raw = raw?;
     let reason = match crate::config::duration::parse_duration(raw.trim()) {
+        Ok(d) if d.is_zero() && zero.is_some() => return zero,
         Ok(d) if d.is_zero() => "must be greater than 0".to_string(),
         Ok(d) if d <= crate::config::duration::MAX_SAFE_DURATION => return Some(d),
         Ok(_) => "is longer than 365 days".to_string(),

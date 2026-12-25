@@ -457,6 +457,7 @@ pub struct Metrics {
     ready: AtomicBool,
     per_endpoint: FastShardedMap<Arc<str>, Arc<EndpointMetrics>>,
     per_backend: FastShardedMap<BackendKey, Arc<BackendMetrics>>,
+    unlisted_backend: OnceLock<Arc<BackendMetrics>>,
     cluster_redis_up: AtomicBool,
     cluster_redis_errors: FastShardedMap<&'static str, AtomicU64>,
     cluster_redis_latency: BackendMetrics,
@@ -510,6 +511,7 @@ impl Metrics {
             ready: AtomicBool::new(true),
             per_endpoint: FastShardedMap::with_capacity(64),
             per_backend: FastShardedMap::with_capacity(64),
+            unlisted_backend: OnceLock::new(),
             cluster_redis_up: AtomicBool::new(false),
             cluster_redis_errors: FastShardedMap::new(),
             cluster_redis_latency,
@@ -711,6 +713,12 @@ impl Metrics {
             || Arc::new(BackendMetrics::new(bounds_us)),
             Arc::clone,
         )
+    }
+
+    /// For backends whose latency is not reported, which all share it.
+    pub(crate) fn unlisted_backend(&self) -> Arc<BackendMetrics> {
+        let new = || Arc::new(BackendMetrics::new(Arc::clone(&self.bounds_us)));
+        Arc::clone(self.unlisted_backend.get_or_init(new))
     }
 
     #[inline]

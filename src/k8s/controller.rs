@@ -1101,7 +1101,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         default_backend,
         endpoints,
         l4,
-        default_status,
+        default_endpoint,
         host_scopes,
     } = cfg;
     let global = serde_json::json!([
@@ -1126,12 +1126,14 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         l4,
     ]);
     let global = serde_json::to_vec(&global).ok()?;
-    let not_serialized = format!("{default_status:?} {host_scopes:?}");
+    let has_default_endpoint = default_endpoint.is_some();
+    let endpoints = || endpoints.iter().chain(default_endpoint.as_deref());
+    let not_serialized = format!("{has_default_endpoint} {host_scopes:?}");
     for part in [&global[..], not_serialized.as_bytes()] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    for endpoint in endpoints {
+    for endpoint in endpoints() {
         let bytes = serde_json::to_vec(&serde_json::to_value(endpoint).ok()?).ok()?;
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(&bytes);
@@ -1161,12 +1163,17 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
             update_replace_prefix(h, &b.replace_prefix);
         }
     };
-    hasher.update((cfg.endpoints.len() as u64).to_be_bytes());
+    hasher.update((endpoints().count() as u64).to_be_bytes());
     let mut shared_digests = HashMap::new();
-    for ep in &cfg.endpoints {
+    let mut split_digests = HashMap::new();
+    for ep in endpoints() {
         if let Some(shared) = &ep.shared {
             let digest = shared_digests.entry(Arc::as_ptr(shared));
             hasher.update(digest.or_insert_with(|| shared.digest()));
+        }
+        if let Some(split) = &ep.split {
+            let digest = split_digests.entry(Arc::as_ptr(split));
+            hasher.update(digest.or_insert_with(|| split.digest()));
         }
         update_backends(&mut hasher, &ep.backends);
         // `fallback_backends` and `extra_mirrors` are `#[serde(skip)]` on `EndpointConfig`, so

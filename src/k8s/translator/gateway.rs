@@ -260,6 +260,7 @@ pub(super) struct RouteIdentity<'a> {
     pub(super) over_limit: Option<&'static str>,
     pub(super) age: MetaKey<'a>,
     pub(super) hostnames: &'a [String],
+    pub(super) rule_count: usize,
 }
 
 impl<'a> RouteIdentity<'a> {
@@ -268,6 +269,7 @@ impl<'a> RouteIdentity<'a> {
         meta: &'a ObjectMeta,
         status: Option<&'a HttpRouteStatus>,
         hostnames: &'a [String],
+        rule_count: usize,
     ) -> Self {
         Self {
             meta: kind,
@@ -278,6 +280,7 @@ impl<'a> RouteIdentity<'a> {
             over_limit: meta.over_limit,
             age: sort_meta_key(meta),
             hostnames,
+            rule_count,
         }
     }
 
@@ -1218,6 +1221,7 @@ fn emit_route_status(
         all_refs_resolved,
         ref_error_reason,
         exceeded,
+        ref failed_rules,
         ..
     } = *rules;
     if let Some(reason) = over_limit {
@@ -1240,6 +1244,18 @@ fn emit_route_status(
                         accepted["message"] = serde_json::json!(invalid_message);
                     }
                 }
+            }
+            let is_accepted = conds
+                .iter()
+                .any(|c| c["type"] == "Accepted" && c["status"] == "True");
+            if is_accepted && !failed_rules.is_empty() {
+                conds.push(condition(
+                    "PartiallyInvalid",
+                    true,
+                    route_gen,
+                    "UnsupportedValue",
+                    &dropped_rules(failed_rules.keys()),
+                ));
             }
             conds.push(serde_json::json!({
                 "type": "ResolvedRefs",
@@ -1282,6 +1298,16 @@ fn emit_route_status(
             }),
         ));
     }
+}
+
+/// Starts as the Gateway API defines it.
+fn dropped_rules<'a>(numbers: impl Iterator<Item = &'a usize>) -> String {
+    const MAX_NAMED: usize = 20;
+    let numbers: Vec<String> = numbers.take(MAX_NAMED).map(usize::to_string).collect();
+    format!(
+        "Dropped Rule(s) {} (counted from 1) with filters that cannot be used. Their requests get a 500",
+        numbers.join(", ")
+    )
 }
 
 fn allowed_namespaces(listener: &GatewayListener) -> &str {
