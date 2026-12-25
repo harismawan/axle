@@ -199,7 +199,7 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 
 | Untrusted namespaces | Filled with the worst single field | Filled with the worst combination found |
 | --- | --- | --- |
-| 1 | 380 MiB | 470 MiB |
+| 1 | 400 MiB | 470 MiB |
 | 3 | 850 MiB | 1.0 GiB |
 | 10 | 1.9 GiB | 2.4 GiB |
 
