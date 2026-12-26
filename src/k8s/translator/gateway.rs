@@ -362,7 +362,6 @@ pub(super) fn translate_gateway_api<'a>(
         }
     }
 
-    // Collect owned Gateways in deterministic oldest-first order for TLS cert precedence
     let mut gateways: Vec<(ResourceKey, &Gateway)> = ctx
         .snapshot
         .gateways
@@ -1114,8 +1113,6 @@ impl<'a> GatewayTranslateState<'a> {
         let gw_key = candidate.gateway.clone();
         candidate.reason = "NoMatchingParent";
         for (listener, state) in self.selected_listeners(candidate.parent_ref, &gw_key, gw) {
-            // Fail closed on listeners without a usable certificate, so that routes are never served
-            // under an unrelated one, and on those that cannot verify clients.
             let is_usable = state.is_usable();
             let (Some(protocol), Ok(own_host)) =
                 (listener_protocol(listener), listener_host(listener))
@@ -1471,7 +1468,8 @@ fn emit_route_status(
     }
 
     if !route_name.is_empty() && !parent_statuses.is_empty() {
-        // Preserve existing parent statuses owned by OTHER Gateway controllers.
+        // Only so that a change of theirs has ours compared again at once. `status_to_write` takes theirs from
+        // the live object.
         let mut merged_parents: Vec<serde_json::Value> = existing_parents
             .map(|parents| {
                 parents

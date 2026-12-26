@@ -482,7 +482,6 @@ pub struct RefTo<'a> {
 /// Compile a full [`KubeSnapshot`] deterministically into an Axle [`GatewayConfig`],
 /// in-memory SNI [`SniCert`] list, and Kubernetes `.status` updates.
 pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) -> TranslatedState {
-    // Index EndpointSlices by `(namespace, service_name)` for O(1) lookup
     let mut slices_by_svc: HashMap<(String, String), Vec<&EndpointSlice>> = HashMap::new();
     for slice in snapshot.endpoint_slices.values().map(Arc::as_ref) {
         let ns = slice.metadata.namespace.clone().unwrap_or_default();

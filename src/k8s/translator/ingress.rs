@@ -60,7 +60,7 @@ pub(super) fn select_ingresses<'a>(
         .filter_map(|ic| {
             let name = ic.metadata.name.as_deref()?;
             let controller = ic.spec.as_ref().and_then(|s| s.controller.as_deref());
-            // Only match an IngressClass whose controller matches ours (never hijack another controller's class)
+            // Never take the class of another controller.
             if controller == Some(ctx.ctrl.ingress_controller_name.as_str()) {
                 Some(name.to_string())
             } else {
@@ -111,7 +111,6 @@ pub(super) fn select_ingresses<'a>(
         })
         .collect();
 
-    // Deterministic K8s ordering: oldest creationTimestamp, then namespace, then name
     ingresses.sort_by_key(|ing| sort_meta_key(&ing.metadata));
 
     let mut selected = SelectedIngresses::default();

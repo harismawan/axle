@@ -156,7 +156,7 @@ pub fn spawn_kube_reconciler(
         });
         (Some(handle), None)
     } else {
-        // Keep sender owned by status worker until shutdown (no `std::mem::forget` leak).
+        // Keep sender owned by status worker until shutdown.
         (None, Some(leader_tx))
     };
 
@@ -176,7 +176,6 @@ pub fn spawn_kube_reconciler(
         shutdown: shutdown.clone(),
     };
 
-    // Core resources: Service, EndpointSlice, Secret
     spawn_typed_watcher::<Service, _>(
         &watcher_ctx,
         vec![format!("/api/v1{ns_prefix}/services")],
@@ -219,7 +218,6 @@ pub fn spawn_kube_reconciler(
         }
     }
 
-    // Ingress resources (`networking.k8s.io/v1`)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Ingress) {
         spawn_typed_watcher::<IngressClass, _>(
             &watcher_ctx,
@@ -235,7 +233,6 @@ pub fn spawn_kube_reconciler(
         );
     }
 
-    // Gateway API resources (`gateway.networking.k8s.io/v1` + `v1`/`v1beta1` ReferenceGrant)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Gateway) {
         let optional = match cfg.mode {
             KubeMode::Auto => Availability::MayNotExist,
@@ -263,7 +260,6 @@ pub fn spawn_kube_reconciler(
             optional,
             |s| &mut s.http_routes,
         );
-        // Optional GRPCRoute CRD (`gateway.networking.k8s.io/v1`) with periodic 404 re-probing
         spawn_typed_watcher::<GrpcRoute, _>(
             &watcher_ctx,
             vec![format!(
@@ -303,7 +299,6 @@ pub fn spawn_kube_reconciler(
             Availability::MayNotExist,
             |s| &mut s.backend_tls_policies,
         );
-        // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(
             &watcher_ctx,
             vec![
@@ -315,7 +310,6 @@ pub fn spawn_kube_reconciler(
         );
     }
 
-    // Dedicated background status-patch worker (never blocks data-plane EndpointSlice / TLS hot-swaps!)
     let (status_tx, status_rx) = watch::channel::<Arc<Vec<StatusPatch>>>(Arc::new(Vec::new()));
     tokio::spawn(run_status_worker(
         client.with_own_connections(),
@@ -341,7 +335,6 @@ pub fn spawn_kube_reconciler(
         }
     });
 
-    // Debounced data-plane reconciler task
     let rec_state = Arc::clone(&state_holder);
     let rec_tls = Arc::clone(&tls_holder);
     let rec_done = Arc::clone(&reconciled);
@@ -400,7 +393,6 @@ pub fn spawn_kube_reconciler(
                 log_new_issues(&mut known_issues, &hasher, translated.issues);
             }
 
-            // 1. Update SNI TLS acceptor atomically when certificates changed (offloaded from async worker)
             let mut tls_ok = true;
             if tls_mode && cert_fp != last_cert_fingerprint {
                 let tls_certs = translated.tls_certs;
@@ -448,7 +440,6 @@ pub fn spawn_kube_reconciler(
                 }
             }
 
-            // 2. Compile and atomically swap GatewayState ONLY when translated config changed
             let mut compile_ok = true;
             let new_policies = translated.client_policies;
             let has_new_policies = new_policies != client_policies;
@@ -523,7 +514,6 @@ pub fn spawn_kube_reconciler(
                 .metrics
                 .record_controller_reconcile("k8s", compile_ok && tls_ok);
 
-            // Mark `/__ready` healthy only once initial LISTs completed, TLS built cleanly, and config compiled.
             let is_applied = compile_ok && tls_ok && synced;
             if !marked_ready && is_applied {
                 marked_ready = true;
@@ -532,7 +522,7 @@ pub fn spawn_kube_reconciler(
                 info!("k8s initial resource sync complete; /__ready is now healthy");
             }
 
-            // 3. Publish latest status patches non-blockingly only when patches actually changed,
+            // Publish latest status patches non-blockingly only when patches actually changed,
             // so unrelated EndpointSlice/Secret churn does not reset status worker retry backoff. They
             // describe what is served, so not before that is so.
             status_tx.send_if_modified(|cur| {
@@ -1078,9 +1068,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(&bytes);
     }
-    // Explicitly hash `#[serde(skip)]` fields populated by `k8s/translator.rs` so Gateway API
-    // `RequestHeaderModifier.add`, `ResponseHeaderModifier.add`, `URLRewrite.ReplacePrefixMatch`, and
-    // the CA certificates of backends always trigger live hot-reload.
+    // Fields with `#[serde(skip)]` are not in the JSON above, but have to trigger a reload too.
     let update_str = |h: &mut Sha256, s: &str| {
         h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());

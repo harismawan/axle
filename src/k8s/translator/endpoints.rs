@@ -125,10 +125,7 @@ fn is_forbidden_endpoint_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
                 return true;
             }
-            // Unwrap IPv6-embedded IPv4 prefixes:
-            // - NAT64 well-known prefix 64:ff9b::/96
-            // - SIIT IPv4-translated ::ffff:0:0:0/96 (segments [0,0,0,0,0xffff,0,hi,lo])
-            // - Deprecated IPv4-compatible ::/96 (segments [0,0,0,0,0,0,hi,lo], excluding :: and ::1)
+            // IPv4 addresses inside of IPv6 ones: NAT64, SIIT, and the deprecated `::/96`.
             let embedded_v4 = if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
                 || segs[0..6] == [0, 0, 0, 0, 0xffff, 0]
                 || segs[0..6] == [0, 0, 0, 0, 0, 0]

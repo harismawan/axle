@@ -973,7 +973,6 @@ impl KubeClient {
             }
             let resource_path = &resource_paths[path_idx % resource_paths.len()];
 
-            // 1. Initial / recovery LIST
             let list_res = tokio::select! {
                 _ = shutdown.changed() => return,
                 res = self.list_into(resource_path, &mut sink, &mut skipped) => res,
@@ -1118,7 +1117,6 @@ impl KubeClient {
                 }
             };
 
-            // 2. Streaming WATCH loop until 410 Gone or fatal error requires relist
             loop {
                 if *shutdown.borrow() {
                     return;
@@ -1549,8 +1547,6 @@ fn build_client_tls_config(
 
     Ok(cfg)
 }
-
-// Minimal Kubeconfig YAML schema
 
 #[derive(Deserialize)]
 struct KubeConfigFile {

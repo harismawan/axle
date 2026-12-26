@@ -21,7 +21,7 @@ pub enum KubeMode {
     Auto,
     /// Watch only `networking.k8s.io/v1` `Ingress` and `IngressClass`.
     Ingress,
-    /// Watch only `gateway.networking.k8s.io/v1` `GatewayClass`, `Gateway`, `HTTPRoute`, and `ReferenceGrant`.
+    /// Watch the Gateway API, but no `Ingress`.
     Gateway,
 }
 
@@ -39,7 +39,7 @@ pub struct KubeControllerConfig {
     pub namespace: Option<String>,
     /// Namespaces whose Secrets are read (`None` for all watched ones).
     pub tls_secret_namespaces: Option<Vec<String>>,
-    /// Optional explicit kubeconfig path (otherwise `$KUBECONFIG`, `~/.kube/config`, or in-cluster SA).
+    /// Optional explicit kubeconfig path (otherwise `$KUBECONFIG`, in-cluster, or `~/.kube/config`).
     pub kubeconfig: Option<PathBuf>,
     /// External IP or hostname published to `Ingress.status.loadBalancer` and `Gateway.status.addresses`.
     pub publish_address: Option<String>,

@@ -32,7 +32,7 @@ pub async fn run_leader_election(
     let collection_path = format!("/apis/coordination.k8s.io/v1/namespaces/{enc_ns}/leases");
     let item_path = format!("{collection_path}/{enc_name}");
 
-    // Track `(holder, renew_time, transitions, monotonic_observed_at)` — purely monotonic (no clock-skew races)
+    // `(holder, renew_time, transitions, observed_at)`
     let mut observed: Option<(String, String, i32, Instant)> = None;
     let mut lease_deadline: Option<Instant> = None;
 
@@ -62,7 +62,6 @@ pub async fn run_leader_election(
             break;
         }
 
-        // If our monotonic lease deadline has already elapsed before renewing, step down immediately
         if let Some(dl) = lease_deadline {
             if Instant::now() >= dl {
                 lease_deadline = None;
@@ -253,7 +252,6 @@ async fn try_acquire_or_renew(
                     Err(e) => Err(e),
                 }
             } else {
-                // Strictly monotonic expiry detection (matches client-go leaderelection; immune to clock skew)
                 let expired = if cur_holder.is_empty() {
                     true
                 } else {

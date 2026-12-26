@@ -15,8 +15,7 @@ pub(super) struct ListenerClients {
     pub(super) clients: HostClients,
     /// Status reason and message for a reference that cannot be used. There can be others.
     pub(super) ref_error: Option<(&'static str, String)>,
-    /// The same, if nobody can be accepted. The listener keeps its hostname then, as others could serve
-    /// it to everybody.
+    /// The same, if nobody can be accepted. See `reject_other_clients`.
     pub(super) refused: Option<(&'static str, String)>,
 }
 
