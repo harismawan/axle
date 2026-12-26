@@ -1401,23 +1401,12 @@ async fn execute_failover_passthrough(
             break;
         };
         let is_ws_req = pending_upgrade.is_some();
-        let is_h1_ws_upstream = is_ws_req
-            && !candidate.http2_only
-            && (opts.ws_mode == WsUpgradeMode::Http2Connect
-                || (opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers)));
-        let upstream_client = if is_h1_ws_upstream {
+        let upstream_client = if is_ws_req && opts.ws_mode.needs_http1(candidate, up_req.headers) {
             candidate.select_ws_client(&state.h1_client)
         } else {
             candidate.select_client(&state.client, &state.h2_client)
         };
-        let rt = UpstreamRuntime {
-            client: &state.client,
-            h2_client: &state.h2_client,
-            fast_pool: Some(&state.fast_pool),
-            fast_http2_pool: Some(&state.fast_http2_pool),
-            metrics: &state.metrics,
-            metrics_enabled: state.config.server.metrics_enabled,
-        };
+        let rt = state.upstream_runtime();
         let attempt_upgrade = pending_upgrade.take();
         let res = execute_passthrough_backend(
             upstream_client,
@@ -1525,10 +1514,7 @@ async fn execute_split_passthrough(
         });
     };
     let needs_http1 = |backend: &CompiledBackend| {
-        opts.client_upgrade.is_some()
-            && !backend.http2_only
-            && (opts.ws_mode == WsUpgradeMode::Http2Connect
-                || opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers))
+        opts.client_upgrade.is_some() && opts.ws_mode.needs_http1(backend, up_req.headers)
     };
     let chosen = match chosen {
         Some(chosen) => *chosen,
@@ -1557,14 +1543,7 @@ async fn execute_split_passthrough(
         None => backend.select_client(&state.client, &state.h2_client),
     };
     let metrics_enabled = state.config.server.metrics_enabled;
-    let rt = UpstreamRuntime {
-        client: &state.client,
-        h2_client: &state.h2_client,
-        fast_pool: Some(&state.fast_pool),
-        fast_http2_pool: Some(&state.fast_http2_pool),
-        metrics: &state.metrics,
-        metrics_enabled,
-    };
+    let rt = state.upstream_runtime();
     let start = metrics_enabled.then(Instant::now);
     let response =
         execute_passthrough_backend(client, &rt, backend, false, up_req, req_body, opts).await;
@@ -2435,24 +2414,16 @@ async fn dispatch_request<'a>(
                 };
                 let res = if endpoint.fallback_backends.is_empty() {
                     if let Some(first_backend) = endpoint.backends.first() {
-                        let is_h1_ws_upstream = pt_opts.client_upgrade.is_some()
-                            && !first_backend.http2_only
-                            && (ctx.ws_mode == WsUpgradeMode::Http2Connect
-                                || (ctx.ws_mode == WsUpgradeMode::Http1
-                                    && is_websocket_upgrade(effective_req_headers)));
-                        let upstream_client = if is_h1_ws_upstream {
+                        let upstream_client = if pt_opts.client_upgrade.is_some()
+                            && ctx
+                                .ws_mode
+                                .needs_http1(first_backend, effective_req_headers)
+                        {
                             first_backend.select_ws_client(&state.h1_client)
                         } else {
                             first_backend.select_client(&state.client, &state.h2_client)
                         };
-                        let rt = UpstreamRuntime {
-                            client: &state.client,
-                            h2_client: &state.h2_client,
-                            fast_pool: Some(&state.fast_pool),
-                            fast_http2_pool: Some(&state.fast_http2_pool),
-                            metrics: &state.metrics,
-                            metrics_enabled: state.config.server.metrics_enabled,
-                        };
+                        let rt = state.upstream_runtime();
                         execute_passthrough(upstream_client, &rt, &up_req, req_body, pt_opts)
                             .await?
                     } else {
@@ -2496,12 +2467,8 @@ async fn dispatch_request<'a>(
             }
             PreparedReqBody::Buffered(req_body) => {
                 let rt = UpstreamRuntime {
-                    client: &state.client,
-                    h2_client: &state.h2_client,
-                    fast_pool: Some(&state.fast_pool),
                     fast_http2_pool: None,
-                    metrics: &state.metrics,
-                    metrics_enabled: state.config.server.metrics_enabled,
+                    ..state.upstream_runtime()
                 };
                 let res = execute_aggregate(&rt, &up_req, &req_body, ctx.req_id_header).await?;
                 let cap = endpoint

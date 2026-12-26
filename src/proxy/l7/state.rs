@@ -11,6 +11,7 @@ use crate::middleware::health::{
 use crate::net::client_auth::ClientConnections;
 #[cfg(any(feature = "k8s", feature = "pangolin"))]
 use crate::net::tls::PerHostTlsConfig;
+use crate::proxy::l7::upstream::UpstreamRuntime;
 use crate::router::Router;
 use http::header::HeaderValue;
 use std::sync::Arc;
@@ -388,6 +389,18 @@ impl GatewayState {
 }
 
 impl GatewayState {
+    #[inline]
+    pub(super) fn upstream_runtime(&self) -> UpstreamRuntime<'_> {
+        UpstreamRuntime {
+            client: &self.client,
+            h2_client: &self.h2_client,
+            fast_pool: Some(&self.fast_pool),
+            fast_http2_pool: Some(&self.fast_http2_pool),
+            metrics: &self.metrics,
+            metrics_enabled: self.config.server.metrics_enabled,
+        }
+    }
+
     pub fn from_config(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
         let metrics = Arc::new(Metrics::with_latency_buckets(&cfg.metrics.latency_buckets));
         Self::from_config_with_metrics(cfg, metrics)
