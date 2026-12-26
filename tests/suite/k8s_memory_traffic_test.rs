@@ -758,7 +758,7 @@ async fn settle(axle: &Axle) -> Result<(), String> {
     }
 }
 
-/// An HTTP/2 connection to `axle` with uploads of 4 MiB, of which nobody reads anything.
+/// An upload of 4 MiB over each HTTP/2 connection, of which nobody reads anything.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes"]
 async fn uploads_over_http2() {

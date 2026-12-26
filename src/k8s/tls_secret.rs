@@ -1,8 +1,6 @@
 use crate::config::normalize_route_host;
 use crate::k8s::limits::{MAX_CERT_DNS_NAMES, MAX_TLS_CERT_PEM_BYTES, MAX_TLS_KEY_PEM_BYTES};
 use crate::util::ZeroizingBytes;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use rustls::sign::CertifiedKey;
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
@@ -42,9 +40,7 @@ impl TlsCert {
             if encoded.len() > max.div_ceil(3) * 4 {
                 return Err(too_large);
             }
-            B64.decode(encoded)
-                .map(ZeroizingBytes::new)
-                .map_err(|_| invalid)
+            ZeroizingBytes::from_base64(encoded).ok_or(invalid)
         };
         let cert_pem = decode(
             "tls.crt",
@@ -125,6 +121,8 @@ pub fn normalize_sni_host(raw: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
 
     pub(crate) fn secret_data(names: &[&str], filler: usize) -> BTreeMap<String, String> {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
@@ -141,6 +139,22 @@ pub(crate) mod tests {
                 B64.encode(cert.signing_key.serialize_pem()),
             ),
         ])
+    }
+
+    #[test]
+    fn a_key_that_is_cut_off_is_cleared_as_well() {
+        let mut data = secret_data(&["a.example.com"], 0);
+        let whole = TlsCert::from_secret_data(&data).unwrap();
+        let key = data.get_mut("tls.key").unwrap();
+        // Everything before the end is valid.
+        key.truncate(key.len() / 4 * 4 - 4);
+        key.push('!');
+        let key_len = key.len() / 4 * 3;
+        crate::util::CLEARED_BYTES.set(0);
+        let error = TlsCert::from_secret_data(&data).unwrap_err();
+        assert_eq!(error, "tls.key is not valid base64");
+        assert!(crate::util::CLEARED_BYTES.get() >= key_len);
+        assert_eq!(whole.dns_names.len(), 1);
     }
 
     #[test]

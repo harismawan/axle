@@ -2,7 +2,7 @@ use crate::cluster::{ClusterHandle, GcraReply, GcraRequest, RedisStore};
 use crate::config::{ClusterRateLimitMode, RateLimitConfig, RateLimitStrategy};
 use crate::metrics::Metrics;
 use crate::middleware::rate_limit::{
-    effective_burst, IdentityBucketKey, RateLimitDecision, RateLimiter,
+    effective_burst, interval_ns, IdentityBucketKey, RateLimitDecision, RateLimiter,
 };
 use http::header::HeaderMap;
 use parking_lot::Mutex;
@@ -91,21 +91,17 @@ impl ClusterRateLimiter {
         cfg: &RateLimitConfig,
         mode: ClusterRateLimitMode,
     ) -> Arc<Self> {
-        let interval_us = (1_000_000.0 / cfg.per_second)
-            .round()
-            .clamp(1.0, u64::MAX as f64) as u64;
-        let interval = Duration::from_micros(interval_us);
+        let interval = interval_ns(cfg.per_second);
         let burst = effective_burst(cfg);
-        let tolerance = Duration::from_micros(interval_us.saturating_mul(burst));
+        let tolerance = Duration::from_nanos(interval.saturating_mul(burst));
+        let interval = Duration::from_nanos(interval);
 
         let overflow_multiplier = cfg.overflow_multiplier.max(1) as u64;
-        let overflow_interval_us = (1_000_000.0 / (cfg.per_second * overflow_multiplier as f64))
-            .round()
-            .clamp(1.0, u64::MAX as f64) as u64;
-        let overflow_interval = Duration::from_micros(overflow_interval_us);
+        let overflow_interval = interval_ns(cfg.per_second * overflow_multiplier as f64);
         let overflow_burst = burst.saturating_mul(overflow_multiplier);
         let overflow_tolerance =
-            Duration::from_micros(overflow_interval_us.saturating_mul(overflow_burst));
+            Duration::from_nanos(overflow_interval.saturating_mul(overflow_burst));
+        let overflow_interval = Duration::from_nanos(overflow_interval);
 
         let global_key = handle.store.key("rl", &scope_id, "");
         let overflow_key = handle.store.key("rl", &scope_id, ":overflow");
@@ -279,7 +275,7 @@ impl ClusterRateLimiter {
 
     /// Execute the exact-mode Redis GCRA check (falling back to the local limiter on Redis error).
     pub async fn check_exact(&self, client_ip: IpAddr) -> bool {
-        self.check_exact_identity(IdentityBucketKey::from_ip(client_ip))
+        self.check_exact_identity(IdentityBucketKey::from_ip(client_ip), None)
             .await
             .allowed
     }
@@ -289,9 +285,12 @@ impl ClusterRateLimiter {
         key: &str,
         interval: Duration,
         tolerance: Duration,
+        deadline: Option<tokio::time::Instant>,
         fallback: impl FnOnce() -> RateLimitDecision,
     ) -> RateLimitDecision {
-        match self.store.gcra(key, interval, tolerance, 1, false).await {
+        let store = &self.store;
+        let reply = store.gcra_until(key, interval, tolerance, 1, false, deadline);
+        match reply.await {
             Ok(reply) => self.decision_from_reply(reply, interval, tolerance),
             Err(_) => {
                 self.metrics.inc_cluster_fallback("rate_limit");
@@ -300,11 +299,13 @@ impl ClusterRateLimiter {
         }
     }
 
-    /// Execute exact-mode Redis GCRA check for pre-auth strategies (`global`, `ip`, `header`).
+    /// Execute exact-mode Redis GCRA check for pre-auth strategies (`global`, `ip`, `header`). Waits for
+    /// Redis until `deadline` at most, if that is before its timeout.
     pub async fn check_exact_pre_auth(
         &self,
         client_ip: IpAddr,
         headers: &HeaderMap,
+        deadline: Option<tokio::time::Instant>,
     ) -> RateLimitDecision {
         if !self.store.is_available() {
             self.metrics.inc_cluster_fallback("rate_limit");
@@ -339,14 +340,19 @@ impl ClusterRateLimiter {
                 }
             }
         };
-        self.check_exact_key(key, interval, tolerance, || {
+        self.check_exact_key(key, interval, tolerance, deadline, || {
             self.local.check_pre_auth(client_ip, headers)
         })
         .await
     }
 
     /// Execute exact-mode Redis GCRA check for a resolved `IdentityBucketKey` (`api_key`, `jwt_claim`, or IP).
-    pub async fn check_exact_identity(&self, id_key: IdentityBucketKey) -> RateLimitDecision {
+    /// Waits for Redis until `deadline` at most, if that is before its timeout.
+    pub async fn check_exact_identity(
+        &self,
+        id_key: IdentityBucketKey,
+        deadline: Option<tokio::time::Instant>,
+    ) -> RateLimitDecision {
         if !self.store.is_available() {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_with_identity(id_key);
@@ -367,7 +373,7 @@ impl ClusterRateLimiter {
                 }
             }
         };
-        self.check_exact_key(key, interval, tolerance, || {
+        self.check_exact_key(key, interval, tolerance, deadline, || {
             self.local.check_with_identity(id_key)
         })
         .await
@@ -494,10 +500,8 @@ async fn settle_once(
                     }
                 }
             }
-            Err(_) => {
-                metrics.inc_cluster_fallback("rate_limit");
-                return;
-            }
+            // Not sent again, as Redis may have counted it. The next chunk can still arrive.
+            Err(_) => metrics.inc_cluster_fallback("rate_limit"),
         }
     }
 }

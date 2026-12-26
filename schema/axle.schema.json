@@ -193,8 +193,9 @@
         "url": { "type": "string", "default": "", "examples": ["redis://127.0.0.1:6379", "rediss://redis.internal:6380"], "description": "Redis URI starting with `redis://` or `rediss://`. Required when cluster mode is enabled." },
         "username": { "type": ["string", "null"], "default": null, "description": "Optional Redis ACL username. An empty string counts as unset." },
         "password": { "type": ["string", "null"], "default": null, "writeOnly": true, "description": "Optional Redis password. An empty string counts as unset." },
+        "ca_file": { "type": ["string", "null"], "default": null, "examples": ["/etc/axle/tls/redis-ca.pem"], "description": "PEM file with the CAs that sign the certificate of Redis, instead of the public ones. Needs a `rediss://` URL without `#insecure`. An empty string counts as unset." },
         "key_prefix": { "type": "string", "default": "axle:", "description": "Prefix for all Redis keys and the pub/sub channel, so several gateways can share one Redis." },
-        "timeout": { "type": "string", "format": "axle-duration", "default": "50ms", "description": "Per-command Redis timeout. Must be greater than 0." },
+        "timeout": { "type": "string", "format": "axle-duration", "default": "50ms", "description": "Longest time that a request waits for Redis, including a connection. Must be greater than 0." },
         "pool_size": { "type": "integer", "minimum": 1, "default": 8, "description": "Number of multiplexed Redis connections." }
       }
     },

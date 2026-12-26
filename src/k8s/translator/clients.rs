@@ -4,7 +4,7 @@
 //! the listener that decides who may serve it.
 
 use super::backend_tls::{resolve_ca_refs, CaRefError};
-use super::hosts::{find_covering, tls_wildcard, HostOwners};
+use super::hosts::{covers, find_covering, HostOwners};
 use super::*;
 use crate::config::HostScopes;
 use crate::net::tls::{ClientPolicies, ClientValidation, HostClients};
@@ -15,8 +15,7 @@ pub(super) struct ListenerClients {
     pub(super) clients: HostClients,
     /// Status reason and message for a reference that cannot be used. There can be others.
     pub(super) ref_error: Option<(&'static str, String)>,
-    /// The same, if nobody can be accepted. The listener keeps its hostname then, as others could serve
-    /// it to everybody.
+    /// The same, if nobody can be accepted. See `reject_other_clients`.
     pub(super) refused: Option<(&'static str, String)>,
 }
 
@@ -126,8 +125,7 @@ impl ClientsByListener {
             let clients = clients_of(Some(host));
             let wider = find_covering(host, |pattern| {
                 let (clients, is_one_label) = policies.hosts.get(pattern)?;
-                let covers = || pattern == host || tls_wildcard(host).as_deref() == Some(pattern);
-                (!is_one_label || covers()).then_some(clients)
+                covers(pattern, host, *is_one_label).then_some(clients)
             });
             if clients != *wider.unwrap_or(&policies.default) {
                 let policy = (clients, scope.is_one_label);

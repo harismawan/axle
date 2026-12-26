@@ -327,11 +327,15 @@ impl HostOwners {
 
     /// Whether a Gateway or its routes name exactly this pattern. Requests for others go on to a wider one.
     fn is_named(&self, host: Option<&str>) -> bool {
-        let key = host.map(str::to_string);
         self.route_claim(host).is_some()
             || host.is_some_and(|host| self.listeners.get(host).is_some())
-            || self.http_users.contains_key(&key)
-            || self.https_users.contains_key(&key)
+            || self.has_routes(&host.map(str::to_string))
+    }
+
+    /// Whether routes serve exactly this pattern. A wildcard then stands for any number of labels, also next
+    /// to an Ingress.
+    fn has_routes(&self, host: &Option<String>) -> bool {
+        self.http_users.contains_key(host) || self.https_users.contains_key(host)
     }
 
     pub(super) fn https_servers<'s>(&'s self, ingress_hosts: &'s IngressHosts) -> HttpsServers<'s> {
@@ -347,9 +351,7 @@ impl HostOwners {
         for pattern in self.gateway_hosts().chain(ingress_hosts.https_hosts()) {
             if let Some(server) = self.https_server(ingress_hosts, Some(pattern)) {
                 servers.lengths.add(pattern);
-                let key = Some(pattern.to_string());
-                let has_routes =
-                    self.http_users.contains_key(&key) || self.https_users.contains_key(&key);
+                let has_routes = self.has_routes(&Some(pattern.to_string()));
                 let is_one_label = self.owner(Some(pattern)).is_none() && !has_routes;
                 servers.patterns.insert(pattern, (server, is_one_label));
             }
@@ -409,9 +411,6 @@ impl HostOwners {
         let mut scopes = BTreeMap::new();
         for host in listeners.chain(others.map(Option::as_deref)) {
             let key = host.map(str::to_string);
-            // Of routes next to the Ingress, a wildcard stands for any number of labels.
-            let has_routes =
-                self.http_users.contains_key(&key) || self.https_users.contains_key(&key);
             let scope = match (self.owner(host), ingress_hosts.first(protocol, host)) {
                 (Some(owner), _) => {
                     let namespace = &owner.namespace;
@@ -431,7 +430,7 @@ impl HostOwners {
                         Some(_) => ScopeKey::Ingress(namespace.to_string()),
                         None => ScopeKey::IngressWithoutHost,
                     }),
-                    is_one_label: host.is_some() && !has_routes,
+                    is_one_label: host.is_some() && !self.has_routes(&key),
                     default_backend: host.is_none_or(|h| !ingress_hosts.refused.contains(h)),
                 },
                 (None, None) => continue,
@@ -479,8 +478,7 @@ impl<'a> HttpsServers<'a> {
                 .has(pattern)
                 .then(|| self.patterns.get(pattern));
             let (server, is_one_label) = *found.flatten()?;
-            let is_covered = || pattern == name || tls_wildcard(name).as_deref() == Some(pattern);
-            (!is_one_label || is_covered()).then_some(server)
+            covers(pattern, name, is_one_label).then_some(server)
         });
         server.or(self.any)
     }
@@ -541,6 +539,11 @@ impl IngressHosts {
 pub(super) fn tls_wildcard(host: &str) -> Option<String> {
     let parent = parent_domain(host).filter(|_| !host.starts_with("*."))?;
     Some(format!("*.{parent}"))
+}
+
+/// Whether a pattern that [`find_covering`] found for a name is for it, if it may stand for only one label.
+pub(super) fn covers(pattern: &str, name: &str, is_one_label: bool) -> bool {
+    !is_one_label || pattern == name || tls_wildcard(name).as_deref() == Some(pattern)
 }
 
 #[derive(PartialEq, Eq, Hash)]

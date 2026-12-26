@@ -436,6 +436,38 @@ pub async fn handle_h3_request(
     handle_request_parts(state, parts, body, conn, (None, WsUpgradeMode::None)).await
 }
 
+/// Whether the TLS connection was made with the client verification that `host` demands. A `host` that is
+/// `None` is invalid, and only asked for if any hostname verifies clients.
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+#[inline]
+fn meets_host_policy<'a>(
+    state: &GatewayState,
+    conn: &RequestConnCtx<'_>,
+    host: impl FnOnce() -> Option<Option<&'a str>>,
+) -> bool {
+    let Some(table) = state.per_host_tls.as_ref().filter(|_| conn.is_tls) else {
+        return true;
+    };
+    let is_met = table.ask(false, |hosts| {
+        let is_same =
+            |host| hosts.verify_host_policy(conn.negotiated_sni, host, conn.handshake_mtls_policy);
+        !hosts.has_mtls_hosts() || host().is_some_and(is_same)
+    });
+    is_met != Some(false)
+}
+
+/// Refuse a request on a connection whose client was verified in another way than it has to be.
+fn misdirected(state: &GatewayState, version: http::Version, message: &str) -> Response<ProxyBody> {
+    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+    state.metrics.record_tls_policy_rejection();
+    let mut resp = error_json(StatusCode::MISDIRECTED_REQUEST, message);
+    if version <= http::Version::HTTP_11 {
+        resp.headers_mut()
+            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
 async fn handle_request_parts(
     state: &GatewayState,
     parts: http::request::Parts,
@@ -478,22 +510,8 @@ async fn handle_request_parts(
             || state.config.listener_mtls_policy_hash == conn.handshake_listener_mtls_policy)
     {
         #[cfg(any(feature = "k8s", feature = "pangolin"))]
-        let per_host_ok = !is_tls
-            || state.per_host_tls.as_ref().is_none_or(|table| {
-                let is_met = table.ask(false, |ph| {
-                    !ph.has_mtls_hosts()
-                        || extract_validated_request_host(&parts)
-                            .ok()
-                            .is_some_and(|vh| {
-                                ph.verify_host_policy(
-                                    conn.negotiated_sni,
-                                    vh,
-                                    conn.handshake_mtls_policy,
-                                )
-                            })
-                });
-                is_met != Some(false)
-            });
+        let per_host_ok =
+            meets_host_policy(state, conn, || extract_validated_request_host(&parts).ok());
         #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let per_host_ok = true;
 
@@ -596,46 +614,18 @@ async fn handle_request_parts(
     // HTTP/1.1, HTTP/2, and HTTP/3 sessions to re-handshake with `421 Misdirected Request`.
     // Must execute BEFORE ACME HTTP-01 over HTTPS so stale/mismatched TLS sessions never bypass mTLS.
     if is_tls && state.config.listener_mtls_policy_hash != conn.handshake_listener_mtls_policy {
-        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-        state.metrics.record_tls_policy_rejection();
-        let mut resp = error_json(
-            StatusCode::MISDIRECTED_REQUEST,
-            "TLS client certificate policy changed; please reconnect",
-        );
-        if parts.version <= http::Version::HTTP_11 {
-            resp.headers_mut()
-                .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-        }
+        let message = "TLS client certificate policy changed; please reconnect";
+        let resp = misdirected(state, parts.version, message);
         return Ok(finish_guard.finish_early(resp, None));
     }
 
     // Enforce per-host mTLS SNI/Host binding and live CA policy match: reject TLS connection
     // coalescing, domain fronting, or stale keep-alive connections across live CA rotations (RFC 9110 §15.5.22).
     #[cfg(any(feature = "k8s", feature = "pangolin"))]
-    if is_tls {
-        if let Some(table) = &state.per_host_tls {
-            let is_met = table.ask(false, |ph| {
-                !ph.has_mtls_hosts()
-                    || ph.verify_host_policy(
-                        conn.negotiated_sni,
-                        validated_host,
-                        conn.handshake_mtls_policy,
-                    )
-            });
-            if is_met == Some(false) {
-                state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                state.metrics.record_tls_policy_rejection();
-                let mut resp = error_json(
-                    StatusCode::MISDIRECTED_REQUEST,
-                    "TLS SNI or mTLS policy does not match Host header",
-                );
-                if parts.version <= http::Version::HTTP_11 {
-                    resp.headers_mut()
-                        .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-                }
-                return Ok(finish_guard.finish_early(resp, None));
-            }
-        }
+    if !meets_host_policy(state, conn, || Some(validated_host)) {
+        let message = "TLS SNI or mTLS policy does not match Host header";
+        let resp = misdirected(state, parts.version, message);
+        return Ok(finish_guard.finish_early(resp, None));
     }
 
     // Serve active ACME HTTP-01 challenge responses on both HTTP and HTTPS before redirects or
@@ -899,11 +889,8 @@ async fn handle_request_parts(
         } else {
             None
         };
-        let routing_method = if ws_mode == WsUpgradeMode::Http2Connect {
-            &Method::GET
-        } else {
-            &parts.method
-        };
+        let is_h2_websocket = ws_mode == WsUpgradeMode::Http2Connect;
+        let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
         let pre_matched = {
             #[cfg(feature = "pangolin")]
             if router.has_traefik_routes() {
@@ -1249,10 +1236,10 @@ async fn enforce_pre_auth_rate_limit(
         EffectiveRateLimiter::Cluster(c) => match c.try_check_pre_auth_sync(client_ip, headers) {
             Some(d) => d,
             None => {
-                if let Some((slot, req_start, timeout)) = deadline_slot {
-                    ensure_endpoint_deadline(slot, req_start, timeout);
-                }
-                Box::pin(c.check_exact_pre_auth(client_ip, headers)).await
+                let deadline = deadline_slot.map(|(slot, req_start, timeout)| {
+                    ensure_endpoint_deadline(slot, req_start, timeout)
+                });
+                Box::pin(c.check_exact_pre_auth(client_ip, headers, deadline)).await
             }
         },
     };
@@ -1615,11 +1602,8 @@ async fn dispatch_request<'a>(
 ) -> (Response<ProxyBody>, Option<&'a CompiledEndpoint>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
-    let routing_method = if ctx.ws_mode == WsUpgradeMode::Http2Connect {
-        &Method::GET
-    } else {
-        &parts.method
-    };
+    let is_h2_websocket = ctx.ws_mode == WsUpgradeMode::Http2Connect;
+    let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
         #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))]
@@ -1831,7 +1815,7 @@ async fn dispatch_request<'a>(
                                 ctx.req_start,
                                 endpoint.timeout,
                             );
-                            Box::pin(c.check_exact_identity(key)).await
+                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
                         }
                     },
                 };
@@ -1932,7 +1916,7 @@ async fn dispatch_request<'a>(
                                 ctx.req_start,
                                 endpoint.timeout,
                             );
-                            Box::pin(c.check_exact_identity(key)).await
+                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
                         }
                     },
                 };
@@ -2469,7 +2453,7 @@ async fn dispatch_request<'a>(
         retry_counter: ctx.retry_counter,
     };
 
-    // 8b. Spawn mirror(s), with a slot for each now that the body is there
+    // 8b. Spawn mirror(s)
     if let Some(m_body) = mirror_body {
         for (mirror, cap) in mirror_targets {
             if m_body.len() > cap {

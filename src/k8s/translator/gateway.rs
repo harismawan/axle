@@ -242,8 +242,8 @@ pub(super) struct ListenerState {
     reason: &'static str,
     message: String,
     conflicted: bool,
-    refs_ok: bool,
-    /// For an HTTPS listener with `refs_ok`.
+    /// Why an HTTPS listener has no certificate.
+    cert_error: Option<String>,
     certs: Vec<Arc<TlsCert>>,
     /// Who may connect to an HTTPS listener.
     clients: ListenerClients,
@@ -253,7 +253,7 @@ pub(super) struct ListenerState {
 impl ListenerState {
     /// Whether it can serve anything.
     fn is_usable(&self) -> bool {
-        self.accepted && self.refs_ok && self.clients.refused.is_none()
+        self.accepted && self.cert_error.is_none() && self.clients.refused.is_none()
     }
 
     fn reject(&mut self, reason: &'static str, message: impl Into<String>) {
@@ -274,6 +274,7 @@ pub(super) struct RouteIdentity<'a> {
     pub(super) meta: &'a RouteKindMeta,
     pub(super) ns: &'a str,
     pub(super) name: &'a str,
+    pub(super) uid: &'a Option<String>,
     pub(super) generation: i64,
     pub(super) existing_parents: Option<&'a [serde_json::Value]>,
     pub(super) over_limit: Option<&'static str>,
@@ -294,6 +295,7 @@ impl<'a> RouteIdentity<'a> {
             meta: kind,
             ns: meta.namespace.as_deref().unwrap_or("default"),
             name: meta.name.as_deref().unwrap_or(""),
+            uid: &meta.uid,
             generation: meta.generation.unwrap_or(1),
             existing_parents: status.map(|s| s.parents.as_slice()),
             over_limit: meta.over_limit,
@@ -342,6 +344,7 @@ pub(super) fn translate_gateway_api<'a>(
                 let enc_name = percent_encode_component(name);
                 acc.status_patches.push(StatusPatch::new(
                     format!("/apis/gateway.networking.k8s.io/v1/gatewayclasses/{enc_name}/status"),
+                    &gc.metadata.uid,
                     &serde_json::json!({
                         "status": {
                             "conditions": [{
@@ -359,7 +362,6 @@ pub(super) fn translate_gateway_api<'a>(
         }
     }
 
-    // Collect owned Gateways in deterministic oldest-first order for TLS cert precedence
     let mut gateways: Vec<(ResourceKey, &Gateway)> = ctx
         .snapshot
         .gateways
@@ -525,7 +527,7 @@ fn keeps_hostname(
 
 /// Namespaces with Gateways of which it is not known what they protect.
 fn namespaces_with_unknown_gateways<'a>(ctx: &TranslatorCtx<'a>) -> HashSet<&'a str> {
-    let unkept = ctx.snapshot.incomplete.get("gateways");
+    let unkept = ctx.snapshot.incomplete.get(Gateway::PLURAL);
     let unkept = unkept.into_iter().flatten().map(String::as_str);
     let gateways = ctx.snapshot.gateways.iter();
     let unknown = gateways.filter(|(_, gw)| gw.is_unknown());
@@ -551,7 +553,7 @@ fn check_listener(
         reason: "Accepted",
         message: "Listener accepted".into(),
         conflicted: false,
-        refs_ok: true,
+        cert_error: None,
         certs: Vec::new(),
         clients: ListenerClients::default(),
         attached: 0,
@@ -601,15 +603,11 @@ fn check_listener(
         return state;
     }
     if is_https {
+        let is_name = |host: &str| normalize_sni_host(host).is_some();
         match resolve_listener_certs(ctx, gw_key, listener, &object) {
-            Some(certs)
-                if host
-                    .as_deref()
-                    .is_none_or(|h| normalize_sni_host(h).is_some()) =>
-            {
-                state.certs = certs;
-            }
-            _ => state.refs_ok = false,
+            Ok(certs) if host.as_deref().is_none_or(is_name) => state.certs = certs,
+            Ok(_) => state.cert_error = Some("There are no certificates for an IP address".into()),
+            Err(reason) => state.cert_error = Some(reason),
         }
         state.clients = listener_clients(ctx, gw_key, gw, listener);
         let ListenerClients {
@@ -653,20 +651,22 @@ const NAMESPACE_NOT_ALLOWED_MESSAGE: &str =
     "Gateways in this namespace are not used, as it is not \
                                              one of --gateway-namespaces";
 
-/// The certificates of a listener, or `None` if any of them cannot be used, so that the listener
-/// never presents some of them only.
+/// The certificates of a listener, or why the first one that cannot be used is not, as the listener never
+/// presents some of them only.
 fn resolve_listener_certs(
     ctx: &TranslatorCtx<'_>,
     gw_key: &ResourceKey,
     listener: &GatewayListener,
     object: &str,
-) -> Option<Vec<Arc<TlsCert>>> {
+) -> Result<Vec<Arc<TlsCert>>, String> {
     let refs = listener
         .tls
         .as_ref()
         .map_or(&[][..], |tls| &tls.certificate_refs);
     let mut certs = Vec::new();
-    let mut all_ok = !refs.is_empty();
+    let mut error = refs
+        .is_empty()
+        .then(|| "The listener has no certificateRefs".to_string());
     for cert_ref in refs {
         let ref_group = cert_ref.group.as_deref().unwrap_or("");
         let ref_kind = cert_ref
@@ -675,7 +675,7 @@ fn resolve_listener_certs(
             .filter(|s| !s.is_empty())
             .unwrap_or("Secret");
         if !is_core_group(ref_group) || ref_kind != "Secret" {
-            all_ok = false;
+            error.get_or_insert_with(|| "Only a Secret can hold a certificate".into());
             continue;
         }
         let target_ns = cert_ref
@@ -698,21 +698,19 @@ fn resolve_listener_certs(
             },
         );
         let cert = match permitted {
-            true => tls_secret(ctx.snapshot, target_ns, &cert_ref.name),
+            true => tls_secret(ctx, target_ns, &cert_ref.name),
             false => Err("is in another namespace without a ReferenceGrant"),
         };
         match cert {
             Ok(cert) => certs.push(Arc::clone(cert)),
             Err(reason) => {
-                ctx.issue(
-                    object,
-                    format!("Secret {target_ns}/{} {reason}", cert_ref.name),
-                );
-                all_ok = false;
+                let reason = format!("Secret {target_ns}/{} {reason}", cert_ref.name);
+                ctx.issue(object, reason.clone());
+                error.get_or_insert(reason);
             }
         }
     }
-    all_ok.then_some(certs)
+    error.map_or(Ok(certs), Err)
 }
 
 /// Decide which Gateway owns which hostname, in the order that [`HostOwners`] wants. Returns whether a
@@ -888,7 +886,7 @@ fn emit_gateway_status(
         } else {
             (Vec::new(), false)
         };
-        let refs_ok = state.refs_ok && !invalid_kinds && ref_error.is_none();
+        let refs_ok = state.cert_error.is_none() && !invalid_kinds && ref_error.is_none();
         let (refs_reason, refs_message) = if let Some((reason, message)) = ref_error {
             (*reason, message.as_str())
         } else if invalid_kinds {
@@ -896,13 +894,10 @@ fn emit_gateway_status(
                 "InvalidRouteKinds",
                 "One or more allowedRoutes.kinds are unsupported",
             )
-        } else if refs_ok {
-            ("ResolvedRefs", "All listener refs resolved")
+        } else if let Some(reason) = &state.cert_error {
+            ("InvalidCertificateRef", reason.as_str())
         } else {
-            (
-                "InvalidCertificateRef",
-                "Certificate reference invalid or not permitted",
-            )
+            ("ResolvedRefs", "All listener refs resolved")
         };
         // Valid kinds are served even if others next to them are not supported.
         let programmed = state.is_usable()
@@ -1001,6 +996,7 @@ fn emit_gateway_status(
         format!(
             "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/gateways/{enc_name}/status"
         ),
+        &gw.metadata.uid,
         &serde_json::json!({
             "status": {
                 "addresses": addresses,
@@ -1117,8 +1113,6 @@ impl<'a> GatewayTranslateState<'a> {
         let gw_key = candidate.gateway.clone();
         candidate.reason = "NoMatchingParent";
         for (listener, state) in self.selected_listeners(candidate.parent_ref, &gw_key, gw) {
-            // Fail closed on listeners without a usable certificate, so that routes are never served
-            // under an unrelated one, and on those that cannot verify clients.
             let is_usable = state.is_usable();
             let (Some(protocol), Ok(own_host)) =
                 (listener_protocol(listener), listener_host(listener))
@@ -1359,13 +1353,18 @@ fn report_lost_hosts(
 }
 
 pub(super) fn emit_detached_route_status_cleanup(
-    meta: &RouteKindMeta,
-    route_ns: &str,
-    route_name: &str,
-    existing_parents: Option<&[serde_json::Value]>,
+    route: &RouteIdentity<'_>,
     controller_name: &str,
     status_patches: &mut Vec<StatusPatch>,
 ) {
+    let RouteIdentity {
+        meta,
+        ns: route_ns,
+        name: route_name,
+        uid,
+        existing_parents,
+        ..
+    } = *route;
     if route_name.is_empty() {
         return;
     }
@@ -1390,6 +1389,7 @@ pub(super) fn emit_detached_route_status_cleanup(
             "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
             meta.plural
         ),
+        uid,
         &serde_json::json!({
             "status": {
                 "parents": remaining
@@ -1468,7 +1468,8 @@ fn emit_route_status(
     }
 
     if !route_name.is_empty() && !parent_statuses.is_empty() {
-        // Preserve existing parent statuses owned by OTHER Gateway controllers.
+        // Only so that a change of theirs has ours compared again at once. `status_to_write` takes theirs from
+        // the live object.
         let mut merged_parents: Vec<serde_json::Value> = existing_parents
             .map(|parents| {
                 parents
@@ -1490,6 +1491,7 @@ fn emit_route_status(
                 "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
                 meta.plural
             ),
+            route.uid,
             &serde_json::json!({
                 "status": {
                     "parents": merged_parents
@@ -1541,7 +1543,7 @@ impl SelectedNamespaces {
         let Some(selector) = allowed_namespaces(listener).1 else {
             return Some("allowedRoutes.namespaces has no selector, or one beyond a limit".into());
         };
-        if ctx.snapshot.unreadable.contains("namespaces") {
+        if ctx.snapshot.unreadable.contains(Namespace::PLURAL) {
             let reason = "allowedRoutes.namespaces.selector needs the labels of namespaces, which \
                           Axle has no permission to list and watch";
             return Some(reason.into());

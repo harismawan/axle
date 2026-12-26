@@ -1,4 +1,5 @@
 pub mod cache;
+mod connections;
 pub mod events;
 pub mod ids;
 pub mod introspection;
@@ -25,6 +26,11 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 const HEALTHY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// Shorter than any idle limit of Redis, a firewall or a load balancer that is likely.
+const KEEP_ALIVE_INTERVAL: Duration = match cfg!(test) {
+    true => Duration::from_millis(200),
+    false => Duration::from_secs(10),
+};
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
 const MIN_BACKOFF_SLEEP: Duration = Duration::from_millis(10);
 
@@ -83,12 +89,32 @@ impl ClusterHandle {
         if tokio::runtime::Handle::try_current().is_ok() {
             let mut guard = self.bg_tasks.lock();
             guard.push(spawn_connectivity_task(Arc::clone(&self.store)));
+            let store = Arc::clone(&self.store);
+            guard.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(KEEP_ALIVE_INTERVAL).await;
+                    store.keep_alive().await;
+                }
+            }));
+            if self.cfg.cache.enabled {
+                let store = Arc::clone(&self.store);
+                guard.push(tokio::spawn(async move {
+                    loop {
+                        let pause = store.recover_responses().await;
+                        tokio::time::sleep(pause.max(MIN_BACKOFF_SLEEP)).await;
+                    }
+                }));
+            }
             if let Some(rx) = event_rx {
                 guard.push(events::spawn_publisher_task(
                     Arc::clone(&self.store),
                     rx,
                     self.instance_id,
                 ));
+            }
+            if self.cfg.circuit_breaker.enabled {
+                let events = Arc::downgrade(&self.events);
+                guard.push(events::spawn_breaker_observer_task(events));
             }
             if self.cfg.circuit_breaker.enabled || self.cfg.health.enabled {
                 guard.push(events::spawn_subscriber_task(
@@ -105,6 +131,12 @@ impl ClusterHandle {
         let handle = Self::prepare(cfg, metrics)?;
         handle.activate();
         Ok(handle)
+    }
+
+    /// Whether this handle can go on with `cfg`, which also depends on the content of the file with the
+    /// certificate authorities of Redis.
+    pub fn is_current(&self, cfg: &ClusterConfig) -> Result<bool, ConfigError> {
+        Ok(self.cfg == *cfg && self.store.has_current_ca(&cfg.redis)?)
     }
 
     /// Attach a cluster-scoped background task that will be aborted when this handle is dropped.

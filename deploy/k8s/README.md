@@ -42,6 +42,7 @@ Key flags (run `axle kube --help` for the complete list):
 - `--http3` / `--http3-advertised-port <1..65535>`: Enable HTTP/3 (QUIC) on the TLS listener and configure the `Alt-Svc` advertised port.
 - `--controller-name` / `--ingress-class`: Match `GatewayClass.spec.controllerName` (`axle.io/gateway-controller`) and `IngressClass.metadata.name` (`axle`).
 - `--namespace <NS>`: Restrict watching to a single namespace (defaults to cluster-wide). See [Permissions](#permissions).
+- `--tls-secret-namespaces <NS,...>`: Read Secrets only in these namespaces, at most 64, instead of all. See [Fewer permissions](#fewer-permissions).
 - `--gateway-http-ports <PORT,...>` / `--gateway-https-ports <PORT,...>`: Ports outside of the pod that reach the plain-HTTP and the HTTPS listener. Only `Gateway` listeners on these ports are programmed. See [Gateway listener ports](#gateway-listener-ports).
 - `--gateway-namespaces <NS,...>`: Namespaces whose Gateways are used (default all). Whoever may create or edit a Gateway there is trusted with all hostnames, so set this in clusters that several teams share. See [Who owns a hostname](#who-owns-a-hostname).
 - `--allow-ingress-on-gateway-hosts`: Let Ingresses of any namespace add paths and certificates to hostnames that belong to a Gateway (off by default). See [Who owns a hostname](#who-owns-a-hostname).
@@ -51,20 +52,29 @@ Key flags (run `axle kube --help` for the complete list):
 - `--proxy-protocol` / `--trusted-proxies` / `--proxy-protocol-trusted-proxies`: Enable fail-closed HAProxy PROXY protocol v1/v2 and trusted `X-Forwarded-For` CIDRs behind cloud NLBs.
 - `--default-timeout` / `--connect-timeout` / `--max-body-bytes` / `--idle-timeout` / `--write-timeout`: Configure controller-wide default upstream timeout (default `3s`), upstream TCP connect timeout (defaults to `--default-timeout`), max request body size (default `4Mi`, overridable per Ingress via `axle.io/max-body-bytes`), keep-alive/WebSocket idle timeout (default `60s`), and response write timeout (default `60s`).
 - `--allow-loopback-endpoints`: Opt-in override allowing `EndpointSlice` targets pointing at loopback IPs (blocked by default for SSRF protection).
-- `--publish-address` / `--no-leader-election` / `--lease-namespace` / `--lease-name`: Control status address publishing and `Lease` leader election.
+- `--publish-address` / `--no-leader-election` / `--lease-namespace` / `--lease-name`: Control status address publishing and `Lease` leader election. With another Lease, adapt the `Role` `axle-controller-leader-election` in `rbac.yaml`, which only allows `axle-controller-leader` in `axle-system`. Otherwise there is no leader and no status is written, which is logged once a minute.
+- `--kubeconfig <PATH>`: Instead of `$KUBECONFIG`, the account of the pod, or `~/.kube/config`, in this order. Users can authenticate with `token`, `tokenFile` (which comes first) or a client certificate. With only `exec`, `auth-provider` or a password, with impersonation (`as`), or if the user of the context is missing, Axle does not start.
 - `--tracing-enabled` / `--tracing-endpoint <URL>` / `--tracing-protocol <grpc|http>` / `--tracing-service-name <NAME>` / `--tracing-sample-ratio <0.0..=1.0>` / `--tracing-trust-incoming`: Enable OpenTelemetry OTLP span export and W3C `traceparent`/`tracestate` propagation on `axle kube`.
 
 ### Deploy Controller Manifests (`deploy/k8s/controller/`)
 
-Kustomize-ready manifests live in [controller/](./controller/) (`namespace.yaml`, `rbac.yaml`, `classes.yaml`, `deployment.yaml`, `pdb.yaml`, `networkpolicy.yaml`, `kustomization.yaml`). They deploy a 2-replica active-active `axle-controller` in `axle-system` with Pod Security Standards `restricted` namespace labels, least-privilege RBAC, `PodDisruptionBudget`, `NetworkPolicy`, `LoadBalancer` Service (`80 -> 8080`, `443 -> 8443`), and pre-registered `GatewayClass` (`axle.io/gateway-controller`) and `IngressClass` (`axle`).
+Kustomize-ready manifests live in [controller/](./controller/) (`namespace.yaml`, `rbac.yaml`, `ingressclass.yaml`, `gatewayclass.yaml`, `deployment.yaml`, `pdb.yaml`, `networkpolicy.yaml`, `kustomization.yaml`). They deploy a 2-replica active-active `axle-controller` in `axle-system` with Pod Security Standards `restricted` namespace labels, least-privilege RBAC, `PodDisruptionBudget`, `NetworkPolicy`, `LoadBalancer` Service (`80 -> 8080`, `443 -> 8443`), and pre-registered `GatewayClass` (`axle.io/gateway-controller`) and `IngressClass` (`axle`).
 
 ```bash
-# Optional: install Gateway API CRDs first if using Gateway / HTTPRoute / GRPCRoute
-# kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/standard-install.yaml
+# Install the CRDs of the Gateway API first. Without them, remove gatewayclass.yaml from
+# kustomization.yaml, or the next command reports an error for it.
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/standard-install.yaml
 
 # Deploy Axle controller (uses ghcr.io/harismawan/axle full image)
 kubectl apply -k deploy/k8s/controller
+
+# Only with Cilium, see below
+kubectl apply -f deploy/k8s/controller/networkpolicy-cilium.yaml
 ```
+
+If the CRDs are installed later, add the `GatewayClass` then: `kubectl apply -f deploy/k8s/controller/gatewayclass.yaml`. Axle notices both within a minute.
+
+> **With Cilium, also apply `networkpolicy-cilium.yaml`.** In its default settings, Cilium does not apply the `ipBlock` of a `NetworkPolicy` to addresses inside of the cluster, so `networkpolicy.yaml` alone does not allow the API server, and Axle never becomes ready. It allows the ports 443 and 6443 of the API server, so adapt it if yours has another one. Backends with `hostNetwork: true` need the rule that is commented out there, with their ports. The same goes for services that are based on Cilium, such as Azure CNI Powered by Cilium, where you may have to allow the address of the API server in another way if they do not offer `CiliumNetworkPolicy`. The alternative is to set `policyCIDRMatchMode` of Cilium to `nodes`, for the whole cluster.
 
 #### Permissions
 
@@ -83,9 +93,26 @@ If a permission is taken away later, Axle goes on with what it read last and tri
 
 Axle asks the discovery of the API server which resources exist. All accounts may do this by default, by the `ClusterRole` `system:discovery`. If your cluster restricts it, Axle cannot tell a missing CRD from a missing permission, and does not become ready, except with `--mode=ingress`, until all CRDs of the Gateway API that it reads are installed, or it may ask again.
 
-With `--namespace`, a `Role` in this namespace is enough, except for `ingressclasses`, `gatewayclasses` and `namespaces`, which need a `ClusterRole`. Axle then only asks for the `Namespace` with this name, so the rule for it can have `resourceNames`.
+##### Fewer permissions
 
-Example `Gateway` + `HTTPRoute`:
+Kubernetes cannot limit a permission to Secrets of one type, so `rbac.yaml` lets Axle read all Secrets of the cluster, although it only asks for those of type `kubernetes.io/tls`. There are two ways to avoid this:
+
+1. **Only one namespace**: run with `--namespace=team-a` and apply [rbac-single-namespace.yaml](./controller/rbac-single-namespace.yaml) instead of `rbac.yaml`, after replacing `team-a`. It has a `Role` in this namespace, and a small `ClusterRole` for `ingressclasses`, `gatewayclasses` and the `Namespace` with this name, which a `Role` cannot allow.
+2. **All namespaces, but Secrets only in some**: remove `"secrets"` from the first rule in `rbac.yaml`, apply [rbac-secrets-in-namespace.yaml](./controller/rbac-secrets-in-namespace.yaml) for each namespace with certificates, and run with `--tls-secret-namespaces=team-a,certs`. This can be a single namespace for all certificates, which Gateways use with a `ReferenceGrant`. An Ingress can only use Secrets of its own namespace.
+
+A Secret elsewhere cannot be used, and the listener, Ingress or policy that names it says so in the log, and in its status if it has one. If the permission is missing for one of the namespaces, Axle still becomes ready, so that nobody can keep it from starting by deleting a namespace or `RoleBinding`: `axle_controller_resource_unreadable{resource="secrets",namespace="team-a"}` is `1`, and Axle tries again every minute. It does not become ready if it can read none of them, or if you remove `"secrets"` without setting the flag.
+
+If you run both files next to each other during a change, remove the old `ClusterRoleBinding` in the end, as permissions add up.
+
+##### Status
+
+Only one replica, the leader, writes the status of objects. It reads each object again before, with the permission for `list` that it has anyway, to keep the entries of other controllers and the `lastTransitionTime` of conditions that did not change, and writes nothing if the status is right already. So a change of the leader leaves no trace in the objects. It writes to up to 8 objects at the same time, and to 4 of one namespace. Namespaces take turns, so that thousands of changes in one of them do not delay the status in others.
+
+Whoever may write the status of an object can also replace what Axle has written there. Axle does not notice this at once, as it does not watch the status of Ingresses and Gateways, and does not take the loss of its own entry in a route or policy for a change. The leader therefore compares every status with what it should be once in five to ten minutes, one after another next to its other writes, and corrects it. With tens of thousands of objects this takes longer. A change of the object, of the leader, or a restart does the same at once.
+
+#### Example
+
+A `Gateway` with an `HTTPRoute`:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -293,7 +320,7 @@ Routes of Gateways count first, then Ingresses, the oldest ones first. A route t
 
 Rate limits of Ingresses remember up to 100,000 clients for all routes of a namespace together, which takes up to 8 MiB. They are forgotten once their limit has recovered completely, or was changed. Further clients share one limit until then, ten times as high.
 
-Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 small requests wait for an answer, and two clients read the metrics. This was before `BackendTLSPolicy`, client certificates and `Selector` were added, which count for the limits by what they take:
+Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 small requests wait for an answer, and two clients read the metrics. The row for one namespace includes the fields for `BackendTLSPolicy`, client certificates and `Selector`. The other two were measured before these were added:
 
 | Untrusted namespaces | Filled with the worst single field | Filled with the worst combination found |
 | --- | --- | --- |
@@ -301,7 +328,7 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 | 3 | 850 MiB | 1.0 GiB |
 | 10 | 1.9 GiB | 2.4 GiB |
 
-**One untrusted namespace with 1000 small waiting requests is meant to fit into 512 MiB**, also with the fields that were added since. This is calculated from the measurements above, and leaves no room. **So the manifest has a limit of 768 MiB, and the other 256 MiB are reserve**, for example for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
+**One untrusted namespace with 1000 small waiting requests usually fits into 512 MiB**, whichever of about 300 ways to fill its limits it uses. On a node with only two cores, or whose cores are busy, the worst combination took up to 600 MiB, as the allocator gives back less. **So the manifest has a limit of 768 MiB, and the rest is reserve**, for example for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
 
 | Each request | Takes until the answer |
 | --- | --- |
@@ -352,6 +379,7 @@ kubectl apply -k deploy/k8s
 ```
 
 Key design notes:
+- **Network policy**: Public traffic is only allowed from pods labelled `app.kubernetes.io/name: ingress-nginx` in the namespace `ingress-nginx`, so adapt this to your ingress controller. **Axle itself only reaches pods with the label `axle.io/upstream: "true"`**, in any namespace, and DNS. Add this label to your backends, and to Redis or an OpenTelemetry collector, or requests to them time out. For addresses outside of the cluster, such as an identity provider, add a rule with an `ipBlock`.
 - **Admin isolation**: `server.admin_listen: 0.0.0.0:9090` serves `/__health` (startup/liveness probes), `/__ready` (readiness probe returning `503` when draining or awaiting DNS discovery), and `/__metrics` (Prometheus scrape annotations). The public `Service` exposes only port `80 -> 8080`, and `NetworkPolicy` restricts port `9090` to the `monitoring` namespace.
 - **Hardened runtime**: non-root UID `65532`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp, topology spread across hosts and zones, HPA (2–10 replicas at 70% CPU), and PDB (`minAvailable: 1`).
 - **Config updates**: Editing `axle-config` does not automatically reload running pods. Prefer a Kustomize overlay using `configMapGenerator` (hashed ConfigMap name triggers automatic zero-downtime rolling updates), or run `kubectl rollout restart deployment/axle`.

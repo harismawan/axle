@@ -13,7 +13,7 @@ use super::gateway::{
 };
 use super::*;
 use crate::config::{SplitConfig, SplitTarget};
-use crate::k8s::types::HttpRouteTimeouts;
+use crate::k8s::types::{GrpcMethodMatch, HttpRouteTimeouts};
 
 /// Metadata distinguishing `HTTPRoute` vs `GRPCRoute` for shared Gateway API lifecycle helpers.
 pub(super) struct RouteKindMeta {
@@ -26,7 +26,7 @@ pub(super) struct RouteKindMeta {
 
 pub(super) const HTTP_ROUTE_META: RouteKindMeta = RouteKindMeta {
     kind: "HTTPRoute",
-    plural: "httproutes",
+    plural: HttpRoute::PLURAL,
     accepted_msg: "Route accepted by Axle",
     rejected_msg: "Route did not attach to listener",
     invalid_rules_msg:
@@ -35,7 +35,7 @@ pub(super) const HTTP_ROUTE_META: RouteKindMeta = RouteKindMeta {
 
 pub(super) const GRPC_ROUTE_META: RouteKindMeta = RouteKindMeta {
     kind: "GRPCRoute",
-    plural: "grpcroutes",
+    plural: GrpcRoute::PLURAL,
     accepted_msg: "GRPCRoute accepted by Axle",
     rejected_msg: "GRPCRoute did not attach to listener",
     invalid_rules_msg:
@@ -161,10 +161,7 @@ fn stage_route<'a>(
     let (parents, charged) = gw_state.candidates(ctx, names, &identity, parent_refs);
     if parents.is_empty() {
         emit_detached_route_status_cleanup(
-            identity.meta,
-            identity.ns,
-            identity.name,
-            identity.existing_parents,
+            &identity,
             &ctx.ctrl.controller_name,
             &mut acc.status_patches,
         );
@@ -326,22 +323,16 @@ pub(super) fn stage_http_routes<'a>(
                     };
 
                     for m in matches {
-                        let match_headers = match parse_header_matches(&m.headers) {
-                            Ok(h) => h,
-                            Err(reason) => {
-                                ctx.issue(&object, format!("unsupported header match: {reason}"));
-                                rule_acc.rule_validation_error.get_or_insert(reason);
-                                continue;
-                            }
+                        let Some(match_headers) = rule_acc.header_matches(ctx, &object, &m.headers)
+                        else {
+                            continue;
                         };
                         let match_query_params = match parse_query_param_matches(&m.query_params) {
                             Ok(q) => q,
                             Err(reason) => {
-                                ctx.issue(
-                                    &object,
-                                    format!("unsupported query parameter match: {reason}"),
-                                );
-                                rule_acc.rule_validation_error.get_or_insert(reason);
+                                let message =
+                                    format!("unsupported query parameter match: {reason}");
+                                rule_acc.reject(ctx, &object, message);
                                 continue;
                             }
                         };
@@ -352,10 +343,7 @@ pub(super) fn stage_http_routes<'a>(
                             .and_then(|p| p.value.as_deref())
                             .unwrap_or("/");
                         if let Some(reason) = kube_path_error(raw_path) {
-                            ctx.issue(&object, reason);
-                            rule_acc
-                                .rule_validation_error
-                                .get_or_insert("UnsupportedValue");
+                            rule_acc.reject(ctx, &object, reason);
                             continue;
                         }
 
@@ -369,13 +357,8 @@ pub(super) fn stage_http_routes<'a>(
                             "Exact" => PathType::Exact,
                             "PathPrefix" => PathType::Prefix,
                             other => {
-                                ctx.issue(
-                                    &object,
-                                    format!("unsupported path match type {other:?}"),
-                                );
-                                rule_acc
-                                    .rule_validation_error
-                                    .get_or_insert("UnsupportedValue");
+                                let message = format!("unsupported path match type {other:?}");
+                                rule_acc.reject(ctx, &object, message);
                                 continue;
                             }
                         };
@@ -386,9 +369,8 @@ pub(super) fn stage_http_routes<'a>(
                                 if Method::from_bytes(up.as_bytes()).is_ok() {
                                     up
                                 } else {
-                                    rule_acc
-                                        .rule_validation_error
-                                        .get_or_insert("UnsupportedValue");
+                                    let message = format!("invalid method {meth:?}");
+                                    rule_acc.reject(ctx, &object, message);
                                     continue;
                                 }
                             }
@@ -410,12 +392,7 @@ pub(super) fn stage_http_routes<'a>(
                             ..Default::default()
                         };
                         let filters = &parsed_filters;
-                        let Some(endpoint) =
-                            target.apply(ctx, route_ns, rule_acc, filters, endpoint)
-                        else {
-                            return;
-                        };
-                        if !rule_acc.stage(ctx, route_ns, endpoint) {
+                        if !target.stage(ctx, route_ns, rule_acc, filters, endpoint) {
                             return;
                         }
                     }
@@ -477,69 +454,21 @@ pub(super) fn stage_grpc_routes<'a>(
                     };
 
                     for m in matches {
-                        let match_headers = match parse_header_matches(&m.headers) {
-                            Ok(h) => h,
+                        let Some(match_headers) = rule_acc.header_matches(ctx, &object, &m.headers)
+                        else {
+                            continue;
+                        };
+
+                        let (path_type, path) = match grpc_path(m.method.as_ref()) {
+                            Ok(path) => path,
                             Err(reason) => {
-                                ctx.issue(&object, format!("unsupported header match: {reason}"));
-                                rule_acc.rule_validation_error.get_or_insert(reason);
+                                rule_acc.reject(ctx, &object, reason);
                                 continue;
                             }
                         };
 
-                        let (path_type, grpc_path) = match &m.method {
-                            None => (PathType::Prefix, "/".to_string()),
-                            Some(mm) => {
-                                let mt = mm
-                                    .match_type
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("Exact");
-                                if mt != "Exact" {
-                                    ctx.issue(
-                                        &object,
-                                        format!("unsupported method match type {mt:?}"),
-                                    );
-                                    rule_acc
-                                        .rule_validation_error
-                                        .get_or_insert("UnsupportedValue");
-                                    continue;
-                                }
-                                let svc = mm.service.as_deref().filter(|s| !s.is_empty());
-                                let meth = mm.method.as_deref().filter(|s| !s.is_empty());
-                                match (svc, meth) {
-                                    (Some(s), Some(me)) => {
-                                        if !is_valid_grpc_identifier(s)
-                                            || !is_valid_grpc_identifier(me)
-                                        {
-                                            rule_acc
-                                                .rule_validation_error
-                                                .get_or_insert("UnsupportedValue");
-                                            continue;
-                                        }
-                                        (PathType::Exact, format!("/{s}/{me}"))
-                                    }
-                                    (Some(s), None) => {
-                                        if !is_valid_grpc_identifier(s) {
-                                            rule_acc
-                                                .rule_validation_error
-                                                .get_or_insert("UnsupportedValue");
-                                            continue;
-                                        }
-                                        (PathType::Prefix, format!("/{s}"))
-                                    }
-                                    (None, None) => (PathType::Prefix, "/".to_string()),
-                                    (None, Some(_)) => {
-                                        rule_acc
-                                            .rule_validation_error
-                                            .get_or_insert("UnsupportedValue");
-                                        continue;
-                                    }
-                                }
-                            }
-                        };
-
                         let endpoint = EndpointConfig {
-                            path: grpc_path,
+                            path,
                             path_type,
                             method: "POST".to_string(),
                             match_headers,
@@ -551,18 +480,36 @@ pub(super) fn stage_grpc_routes<'a>(
                             ..Default::default()
                         };
                         let filters = &parsed_filters;
-                        let Some(endpoint) =
-                            target.apply(ctx, route_ns, rule_acc, filters, endpoint)
-                        else {
-                            return;
-                        };
-                        if !rule_acc.stage(ctx, route_ns, endpoint) {
+                        if !target.stage(ctx, route_ns, rule_acc, filters, endpoint) {
                             return;
                         }
                     }
                 }
             },
         ));
+    }
+}
+
+/// The path of the requests that a match for a gRPC method is for, or why it cannot be used.
+fn grpc_path(matching: Option<&GrpcMethodMatch>) -> Result<(PathType, String), String> {
+    let Some(matching) = matching else {
+        return Ok((PathType::Prefix, "/".into()));
+    };
+    let match_type = matching.match_type.as_deref().filter(|s| !s.is_empty());
+    if let Some(other) = match_type.filter(|t| *t != "Exact") {
+        return Err(format!("unsupported method match type {other:?}"));
+    }
+    let service = matching.service.as_deref().filter(|s| !s.is_empty());
+    let method = matching.method.as_deref().filter(|s| !s.is_empty());
+    let mut names = service.iter().chain(&method);
+    if let Some(name) = names.find(|name| !is_valid_grpc_identifier(name)) {
+        return Err(format!("invalid gRPC service or method name {name:?}"));
+    }
+    match (service, method) {
+        (Some(service), Some(method)) => Ok((PathType::Exact, format!("/{service}/{method}"))),
+        (Some(service), None) => Ok((PathType::Prefix, format!("/{service}"))),
+        (None, Some(_)) => Err("a gRPC method match needs a service".into()),
+        (None, None) => Ok((PathType::Prefix, "/".into())),
     }
 }
 
@@ -599,6 +546,25 @@ impl RouteRuleAccumulator {
             format!("rule {number} answers with a 500: {reason}"),
         );
         self.failed_rules.entry(number).or_insert(status_reason);
+    }
+
+    /// Give up on the whole route because of a match.
+    fn reject(&mut self, ctx: &TranslatorCtx<'_>, object: &str, reason: String) {
+        ctx.issue(object, reason);
+        self.rule_validation_error.get_or_insert("UnsupportedValue");
+    }
+
+    fn header_matches(
+        &mut self,
+        ctx: &TranslatorCtx<'_>,
+        object: &str,
+        raw: &[HttpHeaderMatch],
+    ) -> Option<Vec<HeaderMatch>> {
+        let parsed = parse_header_matches(raw);
+        let rejected = |reason| {
+            self.reject(ctx, object, format!("unsupported header match: {reason}"));
+        };
+        parsed.map_err(rejected).ok()
     }
 
     /// The filters of a rule, or none if they fail it.
@@ -645,15 +611,15 @@ impl RuleTarget {
         }
     }
 
-    /// Complete the endpoint of a match. `None` if there is no room for it.
-    fn apply(
+    /// Complete the endpoint of a match and stage it. Returns false if there is no room for it.
+    fn stage(
         &self,
         ctx: &TranslatorCtx<'_>,
         route_ns: &str,
         rule_acc: &mut RouteRuleAccumulator,
         filters: &ParsedRouteFilters,
         endpoint: EndpointConfig,
-    ) -> Option<EndpointConfig> {
+    ) -> bool {
         // Replacing the matched prefix depends on the match, and everything else is the same for all.
         let replaced = filters.rewrite_replace_prefix.as_ref();
         let replaced = replaced.map(|to| (endpoint.path.clone(), to.clone()));
@@ -669,7 +635,7 @@ impl RuleTarget {
                 };
                 let cost = Cost::bytes(split_bytes(&split));
                 if !rule_acc.charge(ctx, route_ns, Ok(cost)) {
-                    return None;
+                    return false;
                 }
                 Some(Arc::new(split))
             }
@@ -683,10 +649,10 @@ impl RuleTarget {
         let extra_mirrors: Vec<MirrorConfig> = mirrors.collect();
         let cost = Cost::bytes(extra_mirrors.len() * EXTRA_MIRROR_BYTES);
         if !rule_acc.charge(ctx, route_ns, Ok(cost)) {
-            return None;
+            return false;
         }
         let redirect = filters.redirect.clone();
-        Some(EndpointConfig {
+        let endpoint = EndpointConfig {
             redirect: redirect.filter(|_| self.status.is_none()),
             static_status: self.status,
             mirror,
@@ -694,7 +660,8 @@ impl RuleTarget {
             backends: self.backend.iter().map(rewritten).collect(),
             split,
             ..endpoint
-        })
+        };
+        rule_acc.stage(ctx, route_ns, endpoint)
     }
 }
 

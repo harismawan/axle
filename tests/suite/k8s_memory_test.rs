@@ -2,7 +2,7 @@
 //! limits of a namespace, and the memory of a real process is measured while it loads the objects,
 //! replaces its configuration, and reads all objects again.
 //!
-//! Estimates were wrong too often: what is short in an object can be repeated for each path, address or
+//! Measured and not estimated, as what is short in an object can be repeated for each path, address or
 //! listener.
 
 use axle::k8s::limits::{DEFAULT_NAMESPACE_BYTES, DEFAULT_NAMESPACE_ROUTES, MAX_OBJECT_ENTRIES};
@@ -65,6 +65,19 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    const ALL: [Kind; 10] = [
+        Kind::Ingress,
+        Kind::HttpRoute,
+        Kind::GrpcRoute,
+        Kind::Gateway,
+        Kind::Service,
+        Kind::EndpointSlice,
+        Kind::Secret,
+        Kind::ReferenceGrant,
+        Kind::ConfigMap,
+        Kind::BackendTlsPolicy,
+    ];
+
     fn path(self) -> String {
         match self {
             Kind::Ingress => format!("{INGRESS_API}/ingresses"),
@@ -211,12 +224,11 @@ fn ca_certificate(i: usize) -> &'static str {
     &known[i]
 }
 
-/// This many different certificates.
 fn ca_bundle(count: usize) -> String {
     ca_bundle_from(0, count)
 }
 
-/// The same from another one on.
+/// `count` of the 300 certificates, from number `first` on.
 pub(crate) fn ca_bundle_from(first: usize, count: usize) -> String {
     (first..first + count)
         .map(|i| ca_certificate(i % 300))
@@ -267,7 +279,6 @@ fn fill(limits: Limits, kind: Kind, make: impl Fn(usize) -> Value) -> Objects {
 type Make = Box<dyn Fn(Limits) -> Objects + Send + Sync>;
 
 struct Case {
-    /// The fields it is about.
     fields: Vec<&'static str>,
     name: String,
     make: Make,
@@ -509,18 +520,7 @@ fn cases() -> Cases {
         ],
     );
 
-    for kind in [
-        Ingress,
-        HttpRoute,
-        GrpcRoute,
-        Gateway,
-        Service,
-        EndpointSlice,
-        Secret,
-        ReferenceGrant,
-        ConfigMap,
-        BackendTlsPolicy,
-    ] {
+    for kind in Kind::ALL {
         c.field("ObjectMeta.name", kind, &[253], |o, size| {
             let name = o["metadata"]["name"].as_str().unwrap()[1..].parse();
             o["metadata"]["name"] = json!(text(name.unwrap(), size));
@@ -1155,8 +1155,9 @@ fn gateways(c: &mut Cases) {
                 ca["data"]["ca.crt"] = json!(ca_certificate(i));
                 objects.push((Kind::ConfigMap, text_of(&ca)));
             }
-            // A listener counts like each of its routes.
-            for i in 0..limits.routes / 130 {
+            // A listener counts like each of its routes, and with 8 KiB of the settings. The routes come last
+            // and need the rest of them.
+            for i in 0..limits.routes / 150 {
                 let mut gateway = Gateway.object(i, 60);
                 each(&mut gateway, LISTENERS, |j, l| {
                     let ca = format!("o{}", (i * 60 + j) % 300);
@@ -1779,6 +1780,7 @@ struct Api {
     watches: Mutex<Vec<(String, mpsc::UnboundedSender<String>)>>,
     /// Generation in the last status of the object that shows when a configuration is in use.
     observed: AtomicU64,
+    ingress_statuses: AtomicU64,
 }
 
 impl Api {
@@ -1836,7 +1838,20 @@ impl Api {
                 continue;
             }
             let mut status = "200 OK";
-            let body = if request.starts_with("GET") {
+            let one = query.strip_prefix("fieldSelector=metadata.name%3D");
+            let body = if let Some(name) = one.filter(|query| !query.contains('&')) {
+                let name = json!(name);
+                let metadata = format!(r#""name":{name}"#);
+                let is_wanted = |object: &&Arc<str>| object.contains(&metadata);
+                let lists = self.lists.lock();
+                let ingresses = lists.get(&Kind::Ingress.path());
+                let ingresses = ingresses.filter(|_| path.ends_with("/ingresses"));
+                match ingresses.and_then(|list| list.iter().find(is_wanted)) {
+                    Some(ingress) => format!(r#"{{"items":[{ingress}]}}"#),
+                    // Of the others, nobody else writes the status.
+                    None => format!(r#"{{"items":[{{"metadata":{{"name":{name}}}}}]}}"#),
+                }
+            } else if request.starts_with("GET") {
                 let lists = self.lists.lock();
                 match lists.get(path) {
                     Some(items) => {
@@ -1862,6 +1877,9 @@ impl Api {
                     let condition = &body["status"]["parents"][0]["conditions"][0];
                     let generation = condition["observedGeneration"].as_u64()?;
                     self.observed.store(generation, Ordering::Release);
+                }
+                if path.contains("/ingresses/") {
+                    self.ingress_statuses.fetch_add(1, Ordering::Release);
                 }
                 "{}".into()
             };
@@ -2035,15 +2053,8 @@ impl Axle {
             ),
             (Kind::HttpRoute.path(), vec![text_of(&marker(1))]),
         ]);
-        for kind in [
-            Kind::Ingress,
-            Kind::GrpcRoute,
-            Kind::Secret,
-            Kind::ReferenceGrant,
-            Kind::ConfigMap,
-            Kind::BackendTlsPolicy,
-        ] {
-            lists.insert(kind.path(), Vec::new());
+        for kind in Kind::ALL {
+            lists.entry(kind.path()).or_default();
         }
         for (kind, object) in objects {
             lists.get_mut(&kind.path()).unwrap().push(object);
@@ -2272,10 +2283,14 @@ async fn check_all(
     attempts: usize,
     is_allowed: impl Fn(&Measured) -> bool,
 ) {
-    let empty = measure(limits, Vec::new(), traffic).await.unwrap();
-    println!("nothing: {:.1} kept", empty.kept);
+    // What the allocator does not give back only adds to it, by as much as some cases take in total.
+    let mut empty = f64::MAX;
+    for _ in 0..5 {
+        empty = empty.min(measure(limits, Vec::new(), traffic).await.unwrap().kept);
+    }
+    println!("nothing: {empty:.1} kept");
     // Otherwise nothing was measured, for example because a limit refuses all objects.
-    let min_kept = empty.kept + 10.0 * (limits.bytes as f64 / DEFAULT.bytes as f64);
+    let min_kept = empty + 6.0 * (limits.bytes as f64 / DEFAULT.bytes as f64);
     let is_allowed = |case: &Case, measured: &Measured| {
         let is_used = match case.is_served {
             true => measured.routes >= MIN_ROUTES,
@@ -2367,8 +2382,8 @@ const MOSTLY_BUFFERS: &str = "Secret.data x IngressSpec.tls";
 
 /// For 2 MiB of objects, 1 MiB of settings and 312 routes. At full size it is 16 times as much, and 23 MiB
 /// for the process and 70 MiB for 1000 waiting requests come on top, which is 509 MiB. One namespace may take
-/// 512 MiB of the 768 in the manifest, and the rest is reserve. That this is so was measured for the worst case, which keeps 24 MiB here and had a peak of
-/// 470 MiB at full size.
+/// 512 MiB of the 768 in the manifest, and the rest is reserve. That this is so was measured for the worst
+/// case, which keeps 24 MiB here and had a peak of 470 MiB at full size.
 const MAX_KEPT_MIB: f64 = 26.0;
 
 /// Tests with the default limits take gigabytes together, so only one of them runs at a time.
@@ -2460,4 +2475,42 @@ async fn an_ordinary_large_namespace_is_accepted_completely() {
     assert_eq!(measured.log, "", "warnings");
     // With the one that shows which configuration is in use.
     assert_eq!(measured.routes, 500 * 4 + 1);
+}
+
+/// Whoever may write the status of an Ingress can put anything into it, which the leader reads for several
+/// objects at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_takes_little_whatever_is_in_it() {
+    const INGRESSES: usize = 8;
+    let junk = vec![json!({ "ip": "10.0.0.1" }); 60_000];
+    let objects = || -> Objects {
+        let ingress = |i: usize| {
+            let mut ingress = Kind::Ingress.object(i, 1);
+            ingress["metadata"]["name"] = json!(format!("ingress-{i}"));
+            ingress["metadata"]["namespace"] = json!(format!("n{i}"));
+            ingress["status"] = json!({ "loadBalancer": { "ingress": junk } });
+            (Kind::Ingress, text_of(&ingress))
+        };
+        (0..INGRESSES).map(ingress).collect()
+    };
+    let peak = async |flags: &[&str], statuses: usize| {
+        let axle = Axle::start(DEFAULT, objects(), |command| {
+            command.args(flags).env("TOKIO_WORKER_THREADS", "2");
+            command.env("MIMALLOC_PURGE_DELAY", "0");
+        });
+        let axle = axle.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while (axle.api.ingress_statuses.load(Ordering::Acquire) as usize) < statuses {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        axle.peak().unwrap()
+    };
+    let without = peak(&[], 0).await;
+    let with = peak(&["--publish-address=192.0.2.1"], INGRESSES).await;
+    println!("{with:.0} MiB with statuses, {without:.0} MiB without");
+    assert!(
+        with < without + 60.0,
+        "{with:.0} MiB, {without:.0} MiB without"
+    );
 }

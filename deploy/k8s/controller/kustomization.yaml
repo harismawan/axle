@@ -3,7 +3,9 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - rbac.yaml
-  - classes.yaml
+  - ingressclass.yaml
+  # Needs the CRDs of the Gateway API. Remove it to use Axle for Ingresses only, with `--mode=ingress`.
+  - gatewayclass.yaml
   - deployment.yaml
   - networkpolicy.yaml
   - pdb.yaml

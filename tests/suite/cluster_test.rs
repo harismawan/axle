@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use http::header::CONTENT_TYPE;
 use http::{Response, StatusCode};
 use http_body_util::Full;
+use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -452,6 +453,7 @@ async fn multi_slot_pool_recovers_after_disconnect() {
         key_prefix: prefix,
         timeout: Duration::from_millis(250),
         pool_size: 8,
+        ..Default::default()
     };
     let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
 
@@ -514,90 +516,26 @@ async fn multi_slot_pool_recovers_after_disconnect() {
 
 /// Read one RESP array command from `reader` and return its uppercase command name.
 async fn read_resp_command<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<String> {
+    let args = read_resp_args(reader).await?;
+    Some(args.first()?.to_ascii_uppercase())
+}
+
+async fn read_resp_args<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<Vec<String>> {
     let mut header = String::new();
     if reader.read_line(&mut header).await.ok()? == 0 {
         return None;
     }
     let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
-    let mut cmd_name = None;
-    for i in 0..count {
+    let mut args = Vec::new();
+    for _ in 0..count {
         let mut len_line = String::new();
         reader.read_line(&mut len_line).await.ok()?;
         let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
         let mut arg = vec![0u8; len + 2];
         reader.read_exact(&mut arg).await.ok()?;
-        if i == 0 {
-            cmd_name = Some(String::from_utf8_lossy(&arg[..len]).to_ascii_uppercase());
-        }
+        args.push(String::from_utf8_lossy(&arg[..len]).into_owned());
     }
-    cmd_name
-}
-
-#[tokio::test]
-async fn non_io_error_evicts_slot_and_recovers() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-
-    let server = tokio::spawn(async move {
-        // First connection completes handshake (CLIENT SETINFO), then responds to GET with a
-        // non-I/O Redis LOADING error and stays open so recovery only succeeds if slot 0 is evicted.
-        let _s1 = if let Ok((s1, _)) = listener.accept().await {
-            let mut reader = BufReader::new(s1);
-            while let Some(cmd) = read_resp_command(&mut reader).await {
-                if cmd == "GET" {
-                    let _ = reader
-                        .get_mut()
-                        .write_all(b"-LOADING Redis is loading the dataset in memory\r\n")
-                        .await;
-                    let _ = reader.get_mut().flush().await;
-                    break;
-                } else {
-                    let _ = reader.get_mut().write_all(b"+OK\r\n").await;
-                    let _ = reader.get_mut().flush().await;
-                }
-            }
-            Some(reader)
-        } else {
-            None
-        };
-        // Second connection completes handshake and responds normally to GET
-        if let Ok((s2, _)) = listener.accept().await {
-            let mut reader = BufReader::new(s2);
-            while let Some(cmd) = read_resp_command(&mut reader).await {
-                if cmd == "GET" {
-                    let _ = reader.get_mut().write_all(b"$2\r\nok\r\n").await;
-                    let _ = reader.get_mut().flush().await;
-                    break;
-                } else {
-                    let _ = reader.get_mut().write_all(b"+OK\r\n").await;
-                    let _ = reader.get_mut().flush().await;
-                }
-            }
-        }
-    });
-
-    let cfg = ClusterRedisConfig {
-        url: format!("redis://{addr}"),
-        key_prefix: unique_prefix(),
-        timeout: Duration::from_millis(250),
-        pool_size: 1,
-        ..Default::default()
-    };
-    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
-
-    let key = store.key("cache", "loading", "");
-    assert!(
-        store.get(&key).await.is_err(),
-        "first call must fail with LOADING error"
-    );
-    let got = store
-        .get(&key)
-        .await
-        .expect("slot must be evicted after non-I/O error and reconnect cleanly");
-    assert_eq!(got, Some(Bytes::from_static(b"ok")));
-    assert!(store.is_available());
-
-    let _ = server.await;
+    Some(args)
 }
 
 #[tokio::test]
@@ -1232,6 +1170,7 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
         .expect("raw redis conn");
     let pattern = format!("{prefix}rl:*");
     let mut settled_keys = 0usize;
+    let mut ops_delta = 0;
     for _ in 0..40 {
         let keys: Vec<String> = redis::cmd("KEYS")
             .arg(&pattern)
@@ -1239,7 +1178,9 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
             .await
             .expect("KEYS");
         settled_keys = keys.len();
-        if settled_keys == 600 {
+        // The last answer can still be on its way when all keys are there.
+        ops_delta = cluster_redis_op_count(&handle.metrics).saturating_sub(ops_before);
+        if settled_keys == 600 && ops_delta >= 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1249,11 +1190,477 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
         "all 600 dirty per-IP keys must settle across bounded 256-key chunks"
     );
 
-    let ops_delta = cluster_redis_op_count(&handle.metrics).saturating_sub(ops_before);
     assert!(
         ops_delta >= 3,
         "expected >= 3 chunked gcra_batch calls for 600 keys (256/chunk), observed {ops_delta}"
     );
+}
+
+/// A server that answers each command with what `answer` returns for its arguments, or never if that is
+/// `None`, in which case the connection answers nothing else either.
+async fn spawn_fake_redis(
+    answer: impl Fn(&[String]) -> Option<String> + Send + Sync + 'static,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let answer = Arc::clone(&answer);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                while let Some(command) = read_resp_args(&mut reader).await {
+                    let Some(answer) = answer(&command) else {
+                        std::future::pending().await
+                    };
+                    let written = reader.get_mut().write_all(answer.as_bytes());
+                    if written.await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+const RESP_OK: &str = "+OK\r\n";
+
+#[tokio::test]
+async fn a_failed_settle_does_not_discard_the_other_keys() {
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&keys);
+    // The first of three batches fails.
+    let addr = spawn_fake_redis(move |command| {
+        if !command[0].eq_ignore_ascii_case("EVALSHA") {
+            return Some(RESP_OK.into());
+        }
+        let mut seen = seen.lock();
+        seen.push(command[3].clone());
+        let answer = match seen.len() <= 256 {
+            true => "-ERR made to fail by a test\r\n",
+            false => "*2\r\n:1\r\n:0\r\n",
+        };
+        Some(answer.into())
+    })
+    .await;
+    let rl_cfg = axle::config::RateLimitConfig {
+        disabled: false,
+        per_second: 10.0,
+        burst: Some(5),
+        strategy: axle::config::RateLimitStrategy::Ip,
+        header: None,
+        claim: None,
+        overflow_multiplier: 10,
+        cluster_mode: None,
+    };
+    let url = format!("redis://{addr}");
+    let interval = Duration::from_millis(40);
+    let (handle, limiter) = make_batched_limiter(&url, "p:", "s", &rl_cfg, 1000, interval);
+    for i in 0..600u32 {
+        let ip = std::net::Ipv4Addr::from(0x0a00_0000 + i);
+        assert!(limiter.check(ip.into()).await);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while keys.lock().len() < 600 {
+        let count = keys.lock().len();
+        assert!(std::time::Instant::now() < deadline, "only {count} keys");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // What failed may have been counted, so it is not sent again.
+    let mut keys = std::mem::take(&mut *keys.lock());
+    assert_eq!(keys.len(), 600);
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 600);
+    assert!(handle.store.is_available());
+}
+
+fn cluster_config(url: String, timeout: Duration) -> axle::config::ClusterConfig {
+    axle::config::ClusterConfig {
+        enabled: true,
+        redis: ClusterRedisConfig {
+            url,
+            key_prefix: unique_prefix(),
+            timeout,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn no_request_waits_longer_than_the_timeout_for_a_connection() {
+    let addr = spawn_fake_redis(|_| None).await;
+    let config = cluster_config(format!("redis://{addr}"), Duration::from_millis(50));
+    // Without a handle, so that no background task finds out before.
+    let store = RedisStore::new(&config.redis, Arc::new(Metrics::new())).unwrap();
+    let second = Duration::from_secs(1);
+    for round in 0..3 {
+        let calls = (0..20).map(|_| async {
+            let started = std::time::Instant::now();
+            assert!(store.gcra("k", second, second, 1, false).await.is_err());
+            started.elapsed()
+        });
+        let waited = futures_util::future::join_all(calls).await;
+        let longest = waited.into_iter().max().unwrap();
+        assert!(longest < Duration::from_millis(150), "{round}: {longest:?}");
+        // Once it is known that it takes longer, nobody waits at all.
+        if round > 0 {
+            assert!(longest < Duration::from_millis(30), "{round}: {longest:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    // The attempts to connect go on, and tell in the end that Redis is not available.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!store.is_available());
+}
+
+#[tokio::test]
+async fn an_exact_limit_waits_no_longer_than_the_endpoint_allows() {
+    let upstream_url = spawn_ok_upstream().await;
+    let addr = spawn_fake_redis(|command| {
+        let is_script = command[0].eq_ignore_ascii_case("EVALSHA");
+        (!is_script).then(|| RESP_OK.into())
+    })
+    .await;
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://{addr}"
+    timeout: "3s"
+endpoints:
+  - path: "/v1/ping"
+    timeout: "300ms"
+    rate_limit:
+      per_second: 1000
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ping"
+"#
+    );
+    let (gateway, holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let started = std::time::Instant::now();
+    let request = reqwest::Client::new().get(format!("{gateway}/v1/ping"));
+    let status = request.send().await.unwrap().status();
+    assert!(status == 200 || status == 504, "{status}");
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_millis(1500), "{waited:?}");
+    // That was the time of the endpoint, which says nothing about Redis.
+    for _ in 0..4 {
+        let request = reqwest::Client::new().get(format!("{gateway}/v1/ping"));
+        request.send().await.unwrap();
+    }
+    assert!(holder.load().cluster.as_ref().unwrap().store.is_available());
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn cached_responses_do_not_keep_rate_limits_from_redis() {
+    // As if large values took too long.
+    let addr = spawn_fake_redis(|command| match command[0].to_uppercase().as_str() {
+        "SET" | "GET" | "GETRANGE" => None,
+        "EVALSHA" => Some("*2\r\n:1\r\n:0\r\n".into()),
+        _ => Some(RESP_OK.into()),
+    })
+    .await;
+    let config = cluster_config(format!("redis://{addr}"), Duration::from_millis(50));
+    let metrics = Arc::new(Metrics::new());
+    let handle = axle::cluster::ClusterHandle::start(&config, Arc::clone(&metrics)).unwrap();
+    let cache = axle::cluster::ClusterCache::new(&handle, "endpoint", 1024 * 1024);
+    let second = Duration::from_secs(1);
+    let mut lookups = Duration::ZERO;
+    for _ in 0..30 {
+        let started = std::time::Instant::now();
+        assert!(cache.get("key").await.is_none());
+        lookups += started.elapsed();
+        let reply = handle.store.gcra("k", second, second, 1, false).await;
+        assert!(reply.expect("rate limits are not affected").allowed);
+    }
+    assert!(handle.store.is_available());
+    assert!(metrics.is_cluster_redis_up());
+    // The cache notices it on its own, and then does not wait any more.
+    assert!(lookups < Duration::from_millis(1000), "{lookups:?}");
+}
+
+#[tokio::test]
+async fn only_values_of_an_allowed_size_are_read() {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&commands);
+    // Has a value that never ends, of which it sends what it is asked for.
+    let addr = spawn_fake_redis(move |command| match command[0].to_uppercase().as_str() {
+        "GETRANGE" => {
+            seen.lock().push(command.to_vec());
+            let len = command[3].parse::<usize>().unwrap() + 1;
+            Some(format!("${len}\r\n{}\r\n", "x".repeat(len)))
+        }
+        "GET" => panic!("the size is not limited"),
+        "PTTL" => Some(":1000\r\n".into()),
+        _ => Some(RESP_OK.into()),
+    })
+    .await;
+    let config = cluster_config(format!("redis://{addr}"), Duration::from_secs(1));
+    let metrics = Arc::new(Metrics::new());
+    let handle = axle::cluster::ClusterHandle::start(&config, Arc::clone(&metrics)).unwrap();
+    let cache = axle::cluster::ClusterCache::new(&handle, "endpoint", 10_000);
+    assert!(cache.get("key").await.is_none());
+    let max = (10_000 + 64 * 1024).to_string();
+    assert_eq!(commands.lock()[0][2..], ["0".to_string(), max]);
+    // That is a miss, and no problem of Redis.
+    let mut text = String::new();
+    metrics.append_cluster_prometheus(&mut text);
+    assert!(!text.contains("axle_cluster_fallback_total"), "{text}");
+
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let config = cluster_config(url, Duration::from_secs(1));
+    let store = RedisStore::new(&config.redis, Arc::new(Metrics::new())).unwrap();
+    for (size, is_read) in [(1024 * 1024, true), (1024 * 1024 + 1, false)] {
+        let value = Bytes::from(vec![b'x'; size]);
+        let key = store.key("cache", "large", "");
+        let written = store.set_px(&key, value.clone(), Duration::from_secs(10));
+        written.await.unwrap();
+        let read = store.get(&key).await.unwrap();
+        assert_eq!(read == Some(value), is_read);
+        assert_eq!(read.is_some(), is_read);
+    }
+}
+
+#[tokio::test]
+async fn redis_can_have_a_certificate_of_a_private_ca() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let ca = || {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let pem = params.self_signed(&key).unwrap().pem();
+        (pem, Issuer::new(params, key))
+    };
+    let (ca_pem, issuer) = ca();
+    let (other_pem, _) = ca();
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let certificate = certificate.signed_by(&key, &issuer).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    let server = rustls::ServerConfig::builder().with_no_client_auth();
+    let server = server.with_single_cert(vec![certificate.der().clone()], key);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server.unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream);
+                while read_resp_args(&mut reader).await.is_some() {
+                    if reader.get_mut().write_all(b"$2\r\nok\r\n").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("axle-redis-ca-{port}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_file = dir.join("ca.pem");
+    let write_ca = |pem: &str| std::fs::write(&ca_file, pem).unwrap();
+    let load = |url: &str| {
+        let yaml = format!(
+            r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    ca_file: "{}"
+    timeout: "1s"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#,
+            ca_file.display()
+        );
+        GatewayConfig::from_yaml_str(&yaml)
+    };
+    let url = format!("rediss://127.0.0.1:{port}");
+    let config = load(&url).unwrap();
+    assert!(GatewayState::from_config_for_check(&config).is_err());
+    write_ca(&ca_pem);
+    assert!(GatewayState::from_config_for_check(&config).is_ok());
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&config).unwrap(),
+    ));
+    let handle = || Arc::clone(holder.load().cluster.as_ref().unwrap());
+    let first = handle();
+    let answer = first.store.get("k").await.expect("trusts the certificate");
+    assert_eq!(answer, Some(Bytes::from_static(b"ok")));
+    reload_state_from_config(&holder, &config).unwrap();
+    assert!(Arc::ptr_eq(&first, &handle()));
+
+    // The file can change while its path stays the same.
+    write_ca(&other_pem);
+    reload_state_from_config(&holder, &config).unwrap();
+    assert!(!Arc::ptr_eq(&first, &handle()));
+    assert!(handle().store.get("k").await.is_err());
+    for pem in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+    ] {
+        write_ca(pem);
+        let errors = [
+            reload_state_from_config(&holder, &config).unwrap_err(),
+            // What `axle check` does.
+            GatewayState::from_config_for_check(&config).err().unwrap(),
+        ];
+        for error in errors.map(|error| error.to_string()) {
+            assert!(error.contains("cluster.redis.ca_file"), "{error}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    for url in ["redis://127.0.0.1:1", "rediss://127.0.0.1:1/#insecure"] {
+        let error = load(url).unwrap_err().to_string();
+        assert!(error.contains("cluster.redis.ca_file"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn very_high_limits_are_not_rounded() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
+    let store = &handle.store;
+    for (i, per_second) in [150_000.0, 400_000.0, 700_000.0, 1_000_000.0, 1_500_000.0]
+        .into_iter()
+        .enumerate()
+    {
+        let interval = Duration::from_nanos((1e9_f64 / per_second).round() as u64);
+        let key = store.key("rl", "fast", &format!(":{i}"));
+        let count = async |count, force| {
+            let tolerance = Duration::from_millis(500);
+            let reply = store.gcra(&key, interval, tolerance, count, force);
+            reply.await.expect("gcra")
+        };
+        // Single requests, so that rounding each of them would add up. The time that passes is taken off.
+        let started = std::time::Instant::now();
+        let requests = (per_second / 2.0) as u32;
+        assert!(count(requests - 1000, true).await.allowed);
+        for _ in 0..1000 {
+            count(1, true).await;
+        }
+        let reply = count(1, false).await;
+        let expected = Duration::from_millis(500);
+        let debt = reply.debt + started.elapsed();
+        assert!(
+            debt >= expected - Duration::from_millis(1),
+            "{per_second}: {debt:?}"
+        );
+        assert!(
+            reply.debt <= expected + Duration::from_millis(1),
+            "{reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_requests_add_up_to_the_nanosecond() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
+    let store = &handle.store;
+    for interval_ns in [1_429, 2_500, 6_667, 1_000_000] {
+        let key = store.key("rl", "single", &format!(":{interval_ns}"));
+        let mut stored_ns = async || {
+            let mut get = redis::cmd("GET");
+            let stored: String = get.arg(&key).query_async(&mut conn).await.unwrap();
+            let (us, decimals) = stored.split_once('.').unwrap_or((&stored, ""));
+            format!("{us}{decimals:0<3}").parse::<u64>().unwrap()
+        };
+        let interval = Duration::from_nanos(interval_ns);
+        // A debt that lasts longer than the test, so that the time that passes makes no difference.
+        let debt = (Duration::from_secs(60).as_nanos() as u64).div_ceil(interval_ns) as u32;
+        store
+            .gcra(&key, interval, interval, debt, true)
+            .await
+            .unwrap();
+        let before = stored_ns().await;
+        for _ in 0..1000 {
+            store.gcra(&key, interval, interval, 1, true).await.unwrap();
+        }
+        assert_eq!(stored_ns().await - before, 1000 * interval_ns);
+    }
+}
+
+#[tokio::test]
+async fn limits_are_shared_with_nodes_of_earlier_versions() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    // The script of version 0.2.
+    let old_script = redis::Script::new(
+        r#"
+local t = redis.call('TIME'); local now = t[1]*1000000 + t[2]
+local age = tonumber(ARGV[5] or 0)
+if age < 0 then age = 0 elseif age > now then age = now end
+local anchor = now - age
+local tat = tonumber(redis.call('GET', KEYS[1]))
+if not tat or tat < anchor then tat = anchor end
+local new = tat + tonumber(ARGV[1])*tonumber(ARGV[3])
+local allowed = 1
+if ARGV[4] == '0' and new - now > tonumber(ARGV[2]) then allowed = 0; new = tat end
+local debt = new - now
+if debt < 0 then debt = 0 end
+if allowed == 1 then
+  redis.call('SET', KEYS[1], new, 'PX', math.ceil(debt/1000) + 1000)
+end
+return {allowed, debt}
+"#,
+    );
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let handle = make_batched_handle(&url, &unique_prefix(), 1000, Duration::from_secs(60));
+    // Ten requests per minute, with an interval that has decimals and some without.
+    let intervals = [6_000_000_123, 6_000_000_000, 6_000_000_500].map(Duration::from_nanos);
+    for (round, interval) in intervals.into_iter().enumerate() {
+        let key = handle.store.key("rl", "mixed", &format!(":{round}"));
+        let mut allowed = Vec::new();
+        for i in 0..24 {
+            let is_new = i % 2 == 0;
+            allowed.push(if is_new {
+                let reply = handle.store.gcra(&key, interval, interval * 10, 1, false);
+                reply.await.unwrap().allowed
+            } else {
+                let mut call = old_script.key(&key);
+                let call = call.arg(interval.as_micros() as u64);
+                let call = call.arg((interval * 10).as_micros() as u64);
+                let reply = call.arg(1).arg("0").arg(0).invoke_async(&mut conn);
+                let (allowed, _): (i64, i64) = reply.await.unwrap();
+                allowed == 1
+            });
+        }
+        let count = allowed.iter().filter(|allowed| **allowed).count();
+        assert_eq!(count, 10, "{allowed:?}");
+    }
 }
 
 #[tokio::test]
@@ -2754,6 +3161,47 @@ async fn introspection_negative_cached_in_l2() {
 }
 
 #[tokio::test]
+async fn introspection_l2_result_is_not_older_than_the_reader_allows() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let upstream_url = spawn_introspection_upstream().await;
+    let prefix = unique_prefix();
+    // Whether the token is active at first, and then the opposite.
+    for was_active in [true, false] {
+        let is_active = Arc::new(AtomicBool::new(was_active));
+        let answer = Arc::clone(&is_active);
+        let (idp_url, _) = spawn_mock_idp(move |_| {
+            let active = answer.load(Ordering::SeqCst);
+            (StatusCode::OK, serde_json::json!({ "active": active }))
+        })
+        .await;
+        let gateway = async |ttl: &str| {
+            let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, ttl, ttl);
+            start_gateway_with_holder(&yaml).await
+        };
+        let (lax, _lax_holder, stop_lax) = gateway("10m").await;
+        let (strict, _strict_holder, stop_strict) = gateway("300ms").await;
+        let client = reqwest::Client::new();
+        let status = async |gateway: &str| {
+            let request = client.get(format!("{gateway}/v1/protected"));
+            let request = request.header("Authorization", "Bearer revoked-later");
+            request.send().await.unwrap().status().as_u16()
+        };
+        let expected = |active: bool| if active { 200 } else { 401 };
+        assert_eq!(status(&lax).await, expected(was_active));
+        wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
+        assert_eq!(status(&strict).await, expected(was_active));
+
+        is_active.store(!was_active, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(status(&strict).await, expected(!was_active));
+        let _ = stop_lax.send(());
+        let _ = stop_strict.send(());
+    }
+}
+
+#[tokio::test]
 async fn introspection_l2_never_stores_raw_token() {
     let Some(url) = redis_url() else {
         return;
@@ -2997,7 +3445,8 @@ async fn introspection_l2_rejects_locally_expired_claims() {
     .expect("store");
 
     // Same namespace as `ClusterIntrospectionCache::new`: URL, client id, SHA-256 of the client
-    // secret, client auth mode, and token type hint (the YAML above uses the defaults: `basic`, none).
+    // secret, client auth mode, token type hint (the YAML above uses the defaults: `basic`, none), and
+    // both cache TTLs.
     let introspect_url = format!("{idp_url}/introspect");
     let secret_hash: [u8; 32] = Sha256::digest(b"s3cr3t").into();
     let id = axle::cluster::id_hash(&[
@@ -3006,6 +3455,8 @@ async fn introspection_l2_rejects_locally_expired_claims() {
         &secret_hash,
         b"basic",
         b"",
+        &Duration::from_secs(60).as_nanos().to_be_bytes(),
+        &Duration::from_secs(5).as_nanos().to_be_bytes(),
     ]);
     let raw_token = "clock-skew-expired-token";
     let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
@@ -3747,17 +4198,12 @@ async fn breaker_close_propagates() {
     }
     assert!(cb_b.is_open(), "B must open after A trips");
 
-    // Push B's local open expiry forward to a full 1s at t ~ 700ms so B's own timeout
-    // will not elapse until ~1700ms (well after A's half-open probe at ~1050ms).
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let b_refreshed_at = std::time::Instant::now();
-    cb_b.force_open_for(Duration::from_secs(1));
-
     // Upstream recovers before A's half-open probe runs.
     failing.store(false, Ordering::SeqCst);
 
-    // Wait for A's 1s open timeout to elapse, then send A's half-open probe.
-    tokio::time::sleep(Duration::from_millis(380)).await;
+    // Wait for A's 1s open timeout to elapse, then send A's half-open probe. B gets no request, so only
+    // A can close it.
+    tokio::time::sleep(Duration::from_millis(1080)).await;
     let probe_resp = client
         .get(format!("{gw_a}/v1/flaky"))
         .send()
@@ -3769,7 +4215,6 @@ async fn breaker_close_propagates() {
         "A's half-open probe must succeed against recovered upstream"
     );
 
-    // B must receive CbClose and serve 200 well before its own 1s timeout elapses.
     let close_deadline = std::time::Instant::now() + Duration::from_millis(400);
     while cb_b.is_open() && std::time::Instant::now() < close_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3777,11 +4222,6 @@ async fn breaker_close_propagates() {
     assert!(
         !cb_b.is_open(),
         "gateway B breaker must close within 400ms after gateway A publishes CbClose"
-    );
-    assert!(
-        b_refreshed_at.elapsed() < Duration::from_millis(900),
-        "B must close from A's CbClose before its own 1s timeout elapsed (elapsed: {:?})",
-        b_refreshed_at.elapsed()
     );
 
     let resp_b = client
@@ -3793,6 +4233,53 @@ async fn breaker_close_propagates() {
 
     let _ = sa.send(());
     let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn one_node_that_does_not_reach_a_backend_does_not_close_it_for_others() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    // Fails for the requests of the node that has a problem of its own.
+    let upstream_url = spawn_mock_server(|req| async move {
+        let is_cut_off = req.headers().contains_key("x-cut-off");
+        let status = if is_cut_off { 500 } else { 200 };
+        let body = Full::new(Bytes::from_static(b"{}"));
+        let response = Response::builder().status(status);
+        let response = response.header(CONTENT_TYPE, "application/json");
+        response.body(body).unwrap()
+    })
+    .await;
+    let prefix = unique_prefix();
+    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 2, "300ms");
+    let yaml = yaml.replace(
+        "    backends:",
+        "    input_headers: [\"x-cut-off\"]\n    backends:",
+    );
+    let (cut_off, cut_off_holder, stop_cut_off) = start_gateway_with_holder(&yaml).await;
+    let (healthy, _healthy_holder, stop_healthy) = start_gateway_with_holder(&yaml).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client = reqwest::Client::new();
+    let mut opened = 0;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        let request = client.get(format!("{healthy}/v1/flaky"));
+        assert_eq!(request.send().await.unwrap().status(), 200);
+        let request = client.get(format!("{cut_off}/v1/flaky"));
+        let request = request.header("x-cut-off", "1");
+        let status = request.send().await.unwrap().status();
+        opened += usize::from(status == 503);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        opened > 100,
+        "the breaker of the other node is open: {opened}"
+    );
+    let backend = &cut_off_holder.load().config.endpoints[0].backends[0];
+    assert!(backend.circuit_breaker.as_ref().unwrap().state_code() != 0);
+    let _ = stop_cut_off.send(());
+    let _ = stop_healthy.send(());
 }
 
 #[tokio::test]
@@ -4392,7 +4879,7 @@ async fn rediss_insecure_connects_without_prior_crypto_init_child() {
                 while let Some(cmd) = read_resp_command(&mut reader).await {
                     let reply: &[u8] = match cmd.as_str() {
                         "PING" => b"+PONG\r\n",
-                        "GET" => b"$2\r\nok\r\n",
+                        "GETRANGE" => b"$2\r\nok\r\n",
                         _ => b"+OK\r\n",
                     };
                     if w.write_all(reply).await.is_err() {
@@ -4789,7 +5276,7 @@ endpoints:
 
     // Verify outbound emission from the live breaker still reaches the live EventBus (not a dead Weak).
     let mut sub = live_handle.store.subscribe().await.expect("subscribe");
-    live_cb.record_failure();
+    live_cb.acquire().unwrap().record_failure();
     assert!(live_cb.is_open());
     let msg = tokio::time::timeout(Duration::from_secs(1), sub.next())
         .await

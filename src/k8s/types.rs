@@ -1,7 +1,7 @@
 use crate::k8s::limits::*;
 use crate::k8s::retained::Retained;
 use crate::k8s::tls_secret::TlsCert;
-use crate::net::trusted_roots::TrustedRoots;
+use crate::net::trusted_roots::{InvalidRoots, TrustedRoots};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -430,9 +430,9 @@ impl Secret {
     pub fn ca(&self) -> Result<&TrustedRoots, &'static str> {
         let ca = self.ca.get_or_init(|| {
             use base64::Engine as _;
-            let encoded = self.data.get(CA_FILE).ok_or("has no ca.crt")?.trim();
+            let encoded = self.data.get(CA_FILE).ok_or(NO_CA)?.trim();
             if encoded.len() > MAX_CA_PEM_BYTES.div_ceil(3) * 4 {
-                return Err("has a ca.crt of more than 512 KiB");
+                return Err(CA_TOO_LARGE);
             }
             let pem = base64::engine::general_purpose::STANDARD.decode(encoded);
             parse_ca(&pem.map_err(|_| "has a ca.crt that is not valid base64")?)
@@ -447,15 +447,18 @@ impl Secret {
     }
 }
 
+const NO_CA: &str = "has no ca.crt";
+const CA_TOO_LARGE: &str = "has a ca.crt of more than 512 KiB";
+
 fn parse_ca(pem: &[u8]) -> CaResult {
     if pem.len() > MAX_CA_PEM_BYTES {
-        return Err("has a ca.crt of more than 512 KiB");
+        return Err(CA_TOO_LARGE);
     }
     TrustedRoots::from_pem(pem).map_err(|reason| match reason {
-        "is not valid PEM" => "has a ca.crt that is not valid PEM",
-        "has no certificate" => "has no certificate in ca.crt",
-        "has more than 500 certificates" => "has more than 500 certificates in ca.crt",
-        _ => "has a certificate in ca.crt that cannot be used",
+        InvalidRoots::NotPem => "has a ca.crt that is not valid PEM",
+        InvalidRoots::Empty => "has no certificate in ca.crt",
+        InvalidRoots::TooMany => "has more than 500 certificates in ca.crt",
+        InvalidRoots::Unusable => "has a certificate in ca.crt that cannot be used",
     })
 }
 
@@ -476,7 +479,7 @@ impl ConfigMap {
     /// The authorities in `ca.crt`, or why they cannot be used.
     pub fn ca(&self) -> Result<&TrustedRoots, &'static str> {
         let ca = self.ca.get_or_init(|| {
-            let pem = self.data.get(CA_FILE).ok_or("has no ca.crt")?;
+            let pem = self.data.get(CA_FILE).ok_or(NO_CA)?;
             parse_ca(pem.as_bytes())
         });
         ca.as_ref().map_err(|reason| *reason)
@@ -1355,6 +1358,9 @@ pub struct LeaseSpec {
 pub trait KubeObject:
     Serialize + serde::de::DeserializeOwned + Default + Retained + Send + Sync + 'static
 {
+    /// The name of the resource in paths of the API.
+    const PLURAL: &'static str;
+
     /// Counted against the budget of a namespace on top of the memory of the object, for what is worked
     /// out from its content, such as its status.
     fn derived_bytes(&self) -> usize {
@@ -1415,8 +1421,10 @@ pub trait KubeObject:
 const STATUS_ENTRY_BYTES: usize = 2048;
 
 macro_rules! kube_object {
-    ($ty:ty { $($methods:tt)* }) => {
+    ($ty:ident, $plural:literal, { $($methods:tt)* }) => {
         impl KubeObject for $ty {
+            const PLURAL: &'static str = $plural;
+
             #[inline]
             fn meta(&self) -> &ObjectMeta {
                 &self.metadata
@@ -1430,7 +1438,7 @@ macro_rules! kube_object {
     };
 }
 
-kube_object!(Service {
+kube_object!(Service, "services", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let ports = self.spec.as_ref().map_or(0, |spec| spec.ports.len());
         (ports > MAX_SERVICE_PORTS).then_some("has more than 1000 ports")
@@ -1440,7 +1448,7 @@ kube_object!(Service {
     }
 });
 
-kube_object!(Secret {
+kube_object!(Secret, "secrets", {
     fn clear(&mut self) {
         self.clear_data();
         self.tls = OnceLock::from(Err(DOES_NOT_FIT));
@@ -1459,9 +1467,9 @@ kube_object!(Secret {
 
 const DOES_NOT_FIT: &str = "does not fit into the limits for objects";
 
-kube_object!(ConfigMap {
+kube_object!(ConfigMap, "configmaps", {
     fn is_needed(&self) -> bool {
-        self.data.contains_key(CA_FILE) || !matches!(self.ca.get(), None | Some(Err("has no ca.crt")))
+        self.data.contains_key(CA_FILE) || !matches!(self.ca.get(), None | Some(Err(NO_CA)))
     }
     fn clear(&mut self) {
         self.data = BTreeMap::new();
@@ -1473,7 +1481,7 @@ kube_object!(ConfigMap {
     }
 });
 
-kube_object!(BackendTlsPolicy {
+kube_object!(BackendTlsPolicy, "backendtlspolicies", {
     const PROTECTS: bool = true;
 
     fn exceeded_cap(&self) -> Option<&'static str> {
@@ -1504,7 +1512,7 @@ kube_object!(BackendTlsPolicy {
     }
 });
 
-kube_object!(EndpointSlice {
+kube_object!(EndpointSlice, "endpointslices", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         (self.endpoints.len() > MAX_SLICE_ENDPOINTS || self.ports.len() > MAX_SLICE_PORTS)
             .then_some("has more than 1000 endpoints or ports")
@@ -1515,15 +1523,15 @@ kube_object!(EndpointSlice {
     }
 });
 
-kube_object!(IngressClass {
+kube_object!(IngressClass, "ingressclasses", {
     fn clear(&mut self) {}
 });
 
-kube_object!(GatewayClass {
+kube_object!(GatewayClass, "gatewayclasses", {
     fn clear(&mut self) {}
 });
 
-kube_object!(Ingress {
+kube_object!(Ingress, "ingresses", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = self.spec.as_ref()?;
         let paths = |r: &IngressRule| r.http.as_ref().map_or(1, |h| h.paths.len().max(1));
@@ -1545,7 +1553,7 @@ kube_object!(Ingress {
     }
 });
 
-kube_object!(Gateway {
+kube_object!(Gateway, "gateways", {
     const PROTECTS: bool = true;
     const PROTECTS_WHEN_CLEARED: bool = true;
 
@@ -1561,11 +1569,19 @@ kube_object!(Gateway {
         let refs = |l: &GatewayListener| l.tls.as_ref().map_or(0, |t| t.certificate_refs.len());
         if listeners.len() > MAX_GATEWAY_LISTENERS {
             Some("has more than 64 listeners")
-        } else if listeners.iter().any(|l| refs(l) > MAX_LISTENER_CERTIFICATE_REFS) {
+        } else if listeners
+            .iter()
+            .any(|l| refs(l) > MAX_LISTENER_CERTIFICATE_REFS)
+        {
             Some("has a listener with more than 64 certificateRefs")
-        } else if client_validations(&self.spec).any(|v| v.ca_certificate_refs.len() > MAX_CA_CERTIFICATE_REFS) {
+        } else if client_validations(&self.spec)
+            .any(|v| v.ca_certificate_refs.len() > MAX_CA_CERTIFICATE_REFS)
+        {
             Some("has more than 16 caCertificateRefs for clients of one port")
-        } else if listeners.iter().any(|l| selector_terms(l) > MAX_SELECTOR_TERMS) {
+        } else if listeners
+            .iter()
+            .any(|l| selector_terms(l) > MAX_SELECTOR_TERMS)
+        {
             Some("has a listener that selects namespaces by more than 1000 labels and values")
         } else {
             None
@@ -1658,14 +1674,14 @@ fn selector_terms(listener: &GatewayListener) -> usize {
     selector.map_or(0, LabelSelector::terms)
 }
 
-kube_object!(Namespace {
+kube_object!(Namespace, "namespaces", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         (self.metadata.labels.len() > MAX_NAMESPACE_LABELS).then_some("has more than 1000 labels")
     }
     fn clear(&mut self) {}
 });
 
-kube_object!(HttpRoute {
+kube_object!(HttpRoute, "httproutes", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
@@ -1689,7 +1705,7 @@ kube_object!(HttpRoute {
     }
 });
 
-kube_object!(GrpcRoute {
+kube_object!(GrpcRoute, "grpcroutes", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
@@ -1713,7 +1729,7 @@ kube_object!(GrpcRoute {
     }
 });
 
-kube_object!(ReferenceGrant {
+kube_object!(ReferenceGrant, "referencegrants", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         (self.spec.from.len() > MAX_GRANT_ENTRIES || self.spec.to.len() > MAX_GRANT_ENTRIES)
             .then_some("has more than 64 from or to entries")

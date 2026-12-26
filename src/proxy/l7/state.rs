@@ -173,6 +173,7 @@ pub(crate) trait RequestState: Send + Sync + 'static {
     /// once as read and once as sent to the backend.
     const MAX_HTTP1_BUFFER: Option<usize>;
 
+    /// `method` is the one to find the route with, see [`routing_method`](super::ws::routing_method).
     fn new(
         state: Arc<GatewayState>,
         is_tls: bool,
@@ -305,14 +306,10 @@ impl GatewayState {
     ) -> Option<Arc<Router>> {
         use http::header::{ACCESS_CONTROL_REQUEST_METHOD, ORIGIN};
         let host = super::headers::validated_request_host(headers, uri).ok()?;
-        let routing_method = match *method == http::Method::CONNECT {
-            true => &http::Method::GET,
-            false => method,
-        };
         let (path, query) = (uri.path(), uri.query());
-        let matched =
-            self.router
-                .find_for_request(is_tls, host, routing_method, path, headers, query);
+        let matched = self
+            .router
+            .find_for_request(is_tls, host, method, path, headers, query);
         let is_default = matched.is_none();
         let endpoint = match matched {
             Some(matched) => matched.endpoint,
@@ -458,7 +455,7 @@ impl GatewayState {
         let (cluster, cluster_reset, is_new_cluster) = if spawn_bg {
             match active_cluster_cfg {
                 Some(new_cluster_cfg) => match prev.and_then(|p| p.cluster.as_ref()) {
-                    Some(prev_cluster) if prev_cluster.cfg == *new_cluster_cfg => {
+                    Some(prev_cluster) if prev_cluster.is_current(new_cluster_cfg)? => {
                         (Some(Arc::clone(prev_cluster)), false, false)
                     }
                     _ => {
@@ -469,6 +466,10 @@ impl GatewayState {
                 None => (None, prev.is_some_and(|p| p.cluster.is_some()), false),
             }
         } else {
+            // Not used, but it tells whether it could be, also by the file with the CAs of Redis.
+            if let Some(cluster_cfg) = active_cluster_cfg {
+                ClusterHandle::prepare(cluster_cfg, Arc::clone(&metrics))?;
+            }
             (None, false, false)
         };
 
@@ -842,7 +843,13 @@ mod tests {
         state.separate_routes();
         let state = Arc::new(state);
 
-        let methods = [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS];
+        let methods = [
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::OPTIONS,
+            Method::CONNECT,
+        ];
         let origins = [
             None,
             Some(None),

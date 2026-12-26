@@ -588,20 +588,23 @@ async fn serve_connection<I, S: RequestState>(
         // `.await` points (avoids overflowing `arc_swap`'s 8 per-thread fast debt slots under
         // HTTP/1.1 concurrency or HTTP/2 multiplexing).
         let st = holder.load_full();
-        let held = S::new(st, is_tls, req.method(), req.uri(), req.headers());
+        let is_h2_websocket = crate::proxy::l7::passthrough::is_h2_websocket_connect(
+            req.method(),
+            req.version(),
+            req.extensions(),
+        );
+        let method = crate::proxy::l7::passthrough::routing_method(req.method(), is_h2_websocket);
+        let held = S::new(st, is_tls, method, req.uri(), req.headers());
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();
         #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let negotiated_sni = negotiated_sni.clone();
-        let ws_tracker = if (req.method() == http::Method::GET
-            && req.version() == http::Version::HTTP_11
-            && req.headers().contains_key(http::header::UPGRADE))
-            || crate::proxy::l7::passthrough::is_h2_websocket_connect(
-                req.method(),
-                req.version(),
-                req.extensions(),
-            ) {
+        let ws_tracker = if is_h2_websocket
+            || (req.method() == http::Method::GET
+                && req.version() == http::Version::HTTP_11
+                && req.headers().contains_key(http::header::UPGRADE))
+        {
             Some(svc_ws_tracker.clone())
         } else {
             None
@@ -2771,7 +2774,7 @@ pub(crate) fn worker_count() -> usize {
     resolve_worker_count(env_workers.as_deref(), available)
 }
 
-pub(crate) fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
+fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
     const MAX_WORKERS: usize = 1024;
     if let Some(raw) = env_val {
         if let Ok(n) = raw.trim().parse::<usize>() {

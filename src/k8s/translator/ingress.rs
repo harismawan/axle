@@ -1,6 +1,6 @@
 use super::backend_tls::{backend_server_name, check_backend_cas};
 use super::endpoints::{
-    known_scheme, resolve_ingress_backend, tls_secret, BackendResolveErr, Scheme,
+    known_scheme, resolve_ingress_backend, secret, tls_secret, BackendResolveErr, Scheme,
 };
 use super::hosts::Server;
 use super::routes::StagedMatch;
@@ -60,7 +60,7 @@ pub(super) fn select_ingresses<'a>(
         .filter_map(|ic| {
             let name = ic.metadata.name.as_deref()?;
             let controller = ic.spec.as_ref().and_then(|s| s.controller.as_deref());
-            // Only match an IngressClass whose controller matches ours (never hijack another controller's class)
+            // Never take the class of another controller.
             if controller == Some(ctx.ctrl.ingress_controller_name.as_str()) {
                 Some(name.to_string())
             } else {
@@ -111,7 +111,6 @@ pub(super) fn select_ingresses<'a>(
         })
         .collect();
 
-    // Deterministic K8s ordering: oldest creationTimestamp, then namespace, then name
     ingresses.sort_by_key(|ing| sort_meta_key(&ing.metadata));
 
     let mut selected = SelectedIngresses::default();
@@ -201,7 +200,7 @@ fn ingress_cost(
     }
     let cert_names = |tls: &IngressTls| {
         let secret = tls.secret_name.as_deref().unwrap_or("");
-        let cert = tls_secret(ctx.snapshot, ns, secret);
+        let cert = tls_secret(ctx, ns, secret);
         cert.map_or(0, |cert| cert.dns_names.len())
             .max(tls.hosts.len())
     };
@@ -246,7 +245,7 @@ pub(super) fn translate_ingresses<'a>(
                 continue;
             };
             // Only from its own namespace, unlike a Gateway.
-            match tls_secret(ctx.snapshot, ing.ns, name) {
+            match tls_secret(ctx, ing.ns, name) {
                 Ok(_) if tls.hosts.is_empty() && !unnamed.insert((ing.ns, name)) => {}
                 Ok(cert) => {
                     acc.certs.add_ingress(ing.ns, ing.age, &tls.hosts, cert);
@@ -526,6 +525,7 @@ fn emit_ingress_status(
     let enc_name = percent_encode_component(name);
     acc.status_patches.push(StatusPatch::new(
         format!("/apis/networking.k8s.io/v1/namespaces/{enc_ns}/ingresses/{enc_name}/status"),
+        &ing.metadata.uid,
         &serde_json::json!({ "status": { "loadBalancer": { "ingress": ingress } } }),
     ));
 }
@@ -582,11 +582,7 @@ fn parse_backend_tls(
     let server_name = value(SERVER_NAME)
         .map(|name| backend_server_name(name).map_err(|reason| format!("{SERVER_NAME} {reason}")));
     let roots = value(CA_SECRET).map(|name| {
-        let secret = ctx.snapshot.secrets.get(&ResourceKey::new(ns, name));
-        let ca = match secret {
-            Some(secret) => secret.ca(),
-            None => Err("does not exist or is not of type kubernetes.io/tls"),
-        };
+        let ca = secret(ctx, ns, name).and_then(Secret::ca);
         let ca = ca.and_then(|roots| check_backend_cas(roots).map(|()| roots));
         ca.map_err(|reason| format!("{CA_SECRET}: Secret {ns}/{name} {reason}"))
     });

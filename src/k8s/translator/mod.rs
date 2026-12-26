@@ -27,8 +27,8 @@ use crate::k8s::types::{
     BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GatewayListener, GrpcRoute,
     GrpcRouteFilter, HttpHeaderFilter, HttpHeaderMatch, HttpIngressPath, HttpPathModifier,
     HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress,
-    IngressBackend, IngressClass, IntOrString, Namespace, ParentReference, ReferenceGrant,
-    ResourceKey, Secret, Service,
+    IngressBackend, IngressClass, IntOrString, KubeObject, Namespace, ParentReference,
+    ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use crate::net::tls::ClientPolicies;
@@ -62,6 +62,8 @@ pub struct KubeSnapshot {
     pub backend_tls_policies: BTreeMap<ResourceKey, Arc<BackendTlsPolicy>>,
     /// Resources that the cluster does not have, or that may not be read.
     pub unreadable: BTreeSet<&'static str>,
+    /// Namespaces of `--tls-secret-namespaces` whose Secrets may not be read.
+    pub unreadable_secrets: BTreeSet<String>,
     /// Namespaces with objects that did not fit, for resources that protect something.
     pub incomplete: HashMap<&'static str, BTreeSet<String>>,
 }
@@ -70,16 +72,26 @@ pub struct KubeSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusPatch {
     pub status_path: String,
+    /// Of the object that this is about, as another one can have the same name later.
+    pub uid: Option<String>,
     /// JSON as text, which takes a fraction of the memory of a [`serde_json::Value`].
     pub body: Box<str>,
 }
 
 impl StatusPatch {
-    fn new(status_path: String, body: &serde_json::Value) -> Self {
+    fn new(status_path: String, uid: &Option<String>, body: &serde_json::Value) -> Self {
         Self {
             status_path,
+            uid: uid.clone(),
             body: body.to_string().into(),
         }
+    }
+
+    /// Empty for a cluster-scoped object.
+    pub(super) fn namespace(&self) -> &str {
+        let path = self.status_path.split_once("/namespaces/");
+        path.and_then(|(_, rest)| rest.split('/').next())
+            .unwrap_or("")
     }
 }
 
@@ -470,7 +482,6 @@ pub struct RefTo<'a> {
 /// Compile a full [`KubeSnapshot`] deterministically into an Axle [`GatewayConfig`],
 /// in-memory SNI [`SniCert`] list, and Kubernetes `.status` updates.
 pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) -> TranslatedState {
-    // Index EndpointSlices by `(namespace, service_name)` for O(1) lookup
     let mut slices_by_svc: HashMap<(String, String), Vec<&EndpointSlice>> = HashMap::new();
     for slice in snapshot.endpoint_slices.values().map(Arc::as_ref) {
         let ns = slice.metadata.namespace.clone().unwrap_or_default();

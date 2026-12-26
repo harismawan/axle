@@ -3,15 +3,30 @@ use super::*;
 use crate::config::BackendTlsConfig;
 
 pub(super) fn tls_secret<'a>(
-    snapshot: &'a KubeSnapshot,
+    ctx: &TranslatorCtx<'a>,
     ns: &str,
     name: &str,
 ) -> Result<&'a Arc<TlsCert>, &'static str> {
-    snapshot
-        .secrets
-        .get(&ResourceKey::new(ns, name))
-        .ok_or("does not exist or is not of type kubernetes.io/tls")?
-        .tls()
+    secret(ctx, ns, name)?.tls()
+}
+
+/// A Secret, or why it cannot be used.
+pub(super) fn secret<'a>(
+    ctx: &TranslatorCtx<'a>,
+    ns: &str,
+    name: &str,
+) -> Result<&'a Secret, &'static str> {
+    if let Some(secret) = ctx.snapshot.secrets.get(&ResourceKey::new(ns, name)) {
+        return Ok(secret);
+    }
+    let read = ctx.ctrl.tls_secret_namespaces.as_ref();
+    if read.is_some_and(|read| !read.iter().any(|read| read == ns)) {
+        return Err("is in a namespace that is not in --tls-secret-namespaces");
+    }
+    if ctx.snapshot.unreadable_secrets.contains(ns) {
+        return Err("cannot be read, as Axle has no permission to list and watch Secrets there");
+    }
+    Err("does not exist or is not of type kubernetes.io/tls")
 }
 
 /// What [`ServiceEndpointQuery`] asks for.
@@ -110,10 +125,7 @@ fn is_forbidden_endpoint_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
                 return true;
             }
-            // Unwrap IPv6-embedded IPv4 prefixes:
-            // - NAT64 well-known prefix 64:ff9b::/96
-            // - SIIT IPv4-translated ::ffff:0:0:0/96 (segments [0,0,0,0,0xffff,0,hi,lo])
-            // - Deprecated IPv4-compatible ::/96 (segments [0,0,0,0,0,0,hi,lo], excluding :: and ::1)
+            // IPv4 addresses inside of IPv6 ones: NAT64, SIIT, and the deprecated `::/96`.
             let embedded_v4 = if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
                 || segs[0..6] == [0, 0, 0, 0, 0xffff, 0]
                 || segs[0..6] == [0, 0, 0, 0, 0, 0]

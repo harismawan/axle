@@ -4,6 +4,7 @@ mod decode;
 pub mod leader;
 pub mod limits;
 pub mod retained;
+mod status;
 pub mod tls_secret;
 pub mod translator;
 pub mod types;
@@ -20,7 +21,7 @@ pub enum KubeMode {
     Auto,
     /// Watch only `networking.k8s.io/v1` `Ingress` and `IngressClass`.
     Ingress,
-    /// Watch only `gateway.networking.k8s.io/v1` `GatewayClass`, `Gateway`, `HTTPRoute`, and `ReferenceGrant`.
+    /// Watch the Gateway API, but no `Ingress`.
     Gateway,
 }
 
@@ -36,7 +37,9 @@ pub struct KubeControllerConfig {
     pub ingress_controller_name: String,
     /// Optional single-namespace scope (`None` watches all namespaces).
     pub namespace: Option<String>,
-    /// Optional explicit kubeconfig path (otherwise `$KUBECONFIG`, `~/.kube/config`, or in-cluster SA).
+    /// Namespaces whose Secrets are read (`None` for all watched ones).
+    pub tls_secret_namespaces: Option<Vec<String>>,
+    /// Optional explicit kubeconfig path (otherwise `$KUBECONFIG`, in-cluster, or `~/.kube/config`).
     pub kubeconfig: Option<PathBuf>,
     /// External IP or hostname published to `Ingress.status.loadBalancer` and `Gateway.status.addresses`.
     pub publish_address: Option<String>,
@@ -101,6 +104,7 @@ impl Default for KubeControllerConfig {
             ingress_class: "axle".to_string(),
             ingress_controller_name: "axle.io/ingress-controller".to_string(),
             namespace: None,
+            tls_secret_namespaces: None,
             kubeconfig: None,
             publish_address: None,
             server,

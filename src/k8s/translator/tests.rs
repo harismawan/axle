@@ -1382,7 +1382,74 @@ fn routes_match_no_other_methods_than_they_name() {
     assert!(allowed.is_empty(), "{allowed:?}");
 }
 
-/// A certificate in PEM.
+#[test]
+fn a_match_that_is_refused_is_logged_with_its_reason() {
+    let spec = |matching: Value| {
+        let rule = json!({ "matches": [matching], "backendRefs": [to("a", 1)] });
+        json!({ "spec": { "parentRefs": [parent("infra")], "rules": [rule] } })
+    };
+    let grpc = |method: Value| ("GRPCRoute", spec(json!({ "method": method })));
+    let http = |matching: Value| ("HTTPRoute", spec(matching));
+    let regex = json!([{ "type": "RegularExpression", "name": "v", "value": "hunter2" }]);
+    let invalid = json!([{ "name": "v", "value": "hunter2\n" }]);
+    for ((kind, route), reason) in [
+        (http(json!({ "method": "A B" })), "invalid method \"A B\""),
+        (
+            http(json!({ "headers": regex })),
+            "unsupported header match: its type is not Exact",
+        ),
+        (
+            http(json!({ "queryParams": invalid })),
+            "unsupported query parameter match: its name or value is invalid",
+        ),
+        (
+            grpc(json!({ "service": "a/b" })),
+            "invalid gRPC service or method name \"a/b\"",
+        ),
+        (
+            grpc(json!({ "service": "a.B", "method": "x y" })),
+            "invalid gRPC service or method name \"x y\"",
+        ),
+        (
+            grpc(json!({ "method": "Get" })),
+            "a gRPC method match needs a service",
+        ),
+        (
+            grpc(json!({ "type": "RegularExpression", "service": "a" })),
+            "unsupported method match type \"RegularExpression\"",
+        ),
+    ] {
+        let cluster = Cluster::new().pods("a", 1, json!({})).gateway(
+            "infra",
+            1,
+            json!([listener("web", "HTTP", "r.org", "Same")]),
+        );
+        let (cluster, plural) = match kind {
+            "GRPCRoute" => (
+                cluster.with(|s| &mut s.grpc_routes, "r", route),
+                "grpcroutes",
+            ),
+            _ => (
+                cluster.with(|s| &mut s.http_routes, "r", route),
+                "httproutes",
+            ),
+        };
+        let out = cluster.translate();
+        let issues: Vec<_> = out
+            .out
+            .issues
+            .iter()
+            .map(|i| (&*i.object, &*i.reason))
+            .collect();
+        assert_eq!(issues, [(&*format!("{kind} infra/r"), reason)]);
+        let status = out.status(&format!("infra/{plural}/r"));
+        let accepted =
+            super::isolation_tests::find_condition(&status["parents"][0]["conditions"], "Accepted");
+        assert_eq!(accepted, condition_of("False", "UnsupportedValue"));
+        assert!(out.out.config.endpoints.is_empty());
+    }
+}
+
 fn ca_pem(name: &str) -> String {
     crate::tls::ensure_crypto_provider();
     let ca = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();

@@ -9,7 +9,9 @@ use crate::k8s::types::{
 use crate::util::zeroize_bytes;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -109,6 +111,125 @@ impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
             resource_version,
             footprint,
         })
+    }
+}
+
+/// JSON of which only as much is kept as its memory may take, not counting the texts in it: each `{}` takes
+/// hundreds of times its size.
+pub(super) struct BoundedValue {
+    pub(super) value: Value,
+    /// Whether that is everything.
+    pub(super) is_complete: bool,
+}
+
+impl Default for BoundedValue {
+    fn default() -> Self {
+        Self {
+            value: Value::Null,
+            is_complete: true,
+        }
+    }
+}
+
+impl BoundedValue {
+    /// The largest status that the Gateway API allows takes 1.3 MiB, that of 64 listeners.
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+}
+
+impl<'de> Deserialize<'de> for BoundedValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let left = Cell::new(Self::MAX_BYTES);
+        let value = BoundedSeed(&left).deserialize(deserializer)?;
+        let is_complete = left.get() > 0;
+        Ok(Self { value, is_complete })
+    }
+}
+
+/// Counts down until nothing is left. What is read then is left out.
+struct BoundedSeed<'a>(&'a Cell<usize>);
+
+impl BoundedSeed<'_> {
+    /// A value in a list that grows, with the allocation of a text, and the same for a name.
+    const ENTRY: usize = 64;
+    /// A map has room for several fields at once.
+    const MAP: usize = 640;
+
+    fn take(&self, bytes: usize) {
+        self.0.set(self.0.get().saturating_sub(bytes));
+    }
+
+    fn is_over(&self) -> bool {
+        self.0.get() == 0
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedSeed<'_> {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        self.take(Self::ENTRY);
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while !self.is_over() {
+            let Some(item) = seq.next_element_seed(BoundedSeed(self.0))? else {
+                return Ok(items.into());
+            };
+            // Not the part of one.
+            if !self.is_over() {
+                items.push(item);
+            }
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(items.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        self.take(Self::MAP);
+        let mut fields = serde_json::Map::new();
+        while !self.is_over() {
+            let Some(name) = map.next_key::<String>()? else {
+                return Ok(fields.into());
+            };
+            self.take(Self::ENTRY);
+            let value = map.next_value_seed(BoundedSeed(self.0))?;
+            fields.insert(name, value);
+        }
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(fields.into())
     }
 }
 

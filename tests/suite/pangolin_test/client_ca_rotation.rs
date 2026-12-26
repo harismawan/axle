@@ -2,7 +2,7 @@
 
 use super::*;
 use axle::pangolin::controller::PangolinControllerHandles;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -296,6 +296,14 @@ async fn get(stream: &mut TlsStream<TcpStream>) -> Option<String> {
     let n = stream.read(&mut buf).await.ok().filter(|n| *n > 0)?;
     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
     text.lines().next().map(String::from)
+}
+
+/// Replace a file at once, as one that is just being written may be read while it is empty. Without client
+/// CAs, all clients are refused as if theirs were revoked, but open connections stay.
+fn replace_file(path: &Path, contents: &str) {
+    let new = path.with_extension("new");
+    std::fs::write(&new, contents).unwrap();
+    std::fs::rename(&new, path).unwrap();
 }
 
 /// Wait until `check` returns true.
@@ -1263,11 +1271,8 @@ impl Gateway {
         self.replace_dynamic_config(&dynamic);
     }
 
-    /// Replace it at once: a file that is just being written may be read as an empty configuration.
     fn replace_dynamic_config(&self, dynamic: &serde_json::Value) {
-        let new = self.dir.join("dynamic.new");
-        std::fs::write(&new, dynamic.to_string()).unwrap();
-        std::fs::rename(&new, &self.dynamic_config).unwrap();
+        replace_file(&self.dynamic_config, &dynamic.to_string());
     }
 
     /// Use a backend of `spawn_live_backend` for everything.
@@ -1368,7 +1373,7 @@ impl Gateway {
     fn write_client_cas(&self, cas: &[&ClientCa]) {
         let bundle: String = cas.iter().map(|ca| ca.pem.as_str()).collect();
         for path in [&self.http_ca, &self.tcp_ca] {
-            std::fs::write(path, &bundle).unwrap();
+            replace_file(path, &bundle);
         }
     }
 }
@@ -1739,7 +1744,7 @@ async fn certificates_revoked_during_the_handshake_are_not_accepted() {
         eventually!(is_accepted(&new).await, "both are trusted");
         let state = &gw.handles.state_holder;
         let usable = finish_after(state, port, [&old, &new], is_http, async || {
-            std::fs::write(ca, &new_ca.pem).unwrap();
+            replace_file(ca, &new_ca.pem);
             eventually!(!is_accepted(&old).await, "one is revoked");
         });
         assert_eq!(usable.await, [false, true], "HTTP: {is_http}");
@@ -1766,7 +1771,7 @@ async fn certificates_revoked_during_the_http3_handshake_are_not_accepted() {
         pause.is_paused().await;
         started.push((pause, connection));
     }
-    std::fs::write(&gw.http_ca, &new_ca.pem).unwrap();
+    replace_file(&gw.http_ca, &new_ca.pem);
     eventually!(!is_accepted(&old).await, "one is revoked");
     let before = handshakes(&gw.handles.state_holder);
     let mut usable = Vec::new();
@@ -1931,7 +1936,7 @@ async fn rotated_client_ca_files_revoke_http3_connections() {
     eventually!(!accepts(&old).await, "the removed CA is not trusted");
     eventually!(all_closed(&mut revoked).await, "open connections end");
     assert!(idle.get("/x").await.is_none());
-    // As above, new connections can be a moment behind the policy.
+    // New connections can be a moment behind the policy.
     eventually!(accepts(&new).await, "the other CA still is");
     assert!(all_open(&mut kept).await);
 }

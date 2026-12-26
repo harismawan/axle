@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -87,6 +87,109 @@ struct MockKubeApi {
     list_limits: Mutex<Vec<(String, usize)>>,
     /// Paths that there is no permission for.
     forbidden: Mutex<Vec<&'static str>>,
+    /// Called before each write of a status with its path, and tells how long it takes, or why it fails.
+    before_status: Mutex<Option<BeforeStatus>>,
+    /// Only allows what these say, if there are any.
+    roles: Mutex<Vec<Role>>,
+}
+
+/// The rules of a Role or ClusterRole that are bound to Axle.
+struct Role {
+    namespace: Option<String>,
+    rules: Vec<Value>,
+}
+
+impl Role {
+    /// Those of the manifests, as far as they are bound to the account of the controller.
+    fn read(files: &[&str], change: impl Fn(String) -> String) -> Vec<Self> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/k8s/controller");
+        let texts = files
+            .iter()
+            .map(|file| std::fs::read_to_string(dir.join(file)).unwrap());
+        let documents: Vec<Value> = texts
+            .flat_map(|text| serde_saphyr::from_multiple::<Value>(&change(text)).unwrap())
+            .collect();
+        let account = json!({ "kind": "ServiceAccount", "name": "axle-controller", "namespace": "axle-system" });
+        let is_bound = |role: &Value| {
+            documents.iter().any(|binding| {
+                binding["kind"] == format!("{}Binding", role["kind"].as_str().unwrap())
+                    && binding["roleRef"]["kind"] == role["kind"]
+                    && binding["roleRef"]["name"] == role["metadata"]["name"]
+                    && binding["metadata"]["namespace"] == role["metadata"]["namespace"]
+                    && binding["subjects"].as_array().unwrap().contains(&account)
+            })
+        };
+        let roles = documents.iter().filter(|d| !d["rules"].is_null());
+        roles
+            .map(|role| {
+                assert!(is_bound(role), "{role}");
+                Self {
+                    namespace: role["metadata"]["namespace"].as_str().map(str::to_string),
+                    rules: role["rules"].as_array().unwrap().clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn allows(&self, method: &Method, path: &str, query: &str) -> bool {
+        let (path, namespace) = split_namespace(path);
+        if self.namespace.is_some() && self.namespace != namespace {
+            return false;
+        }
+        let path = path.trim_start_matches('/');
+        let (group, rest) = match path.strip_prefix("api/v1/") {
+            Some(rest) => ("", rest),
+            None => {
+                let mut parts = path.strip_prefix("apis/").unwrap().splitn(3, '/');
+                let group = parts.next().unwrap();
+                (group, parts.nth(1).unwrap())
+            }
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        let resource = match parts[..] {
+            [resource, _, sub] => format!("{resource}/{sub}"),
+            _ => parts[0].to_string(),
+        };
+        let selected = query
+            .split('&')
+            .find_map(|q| q.strip_prefix("fieldSelector=metadata.name%3D"));
+        let name = parts.get(1).copied().or(selected);
+        let verb = match (method.as_str(), parts.len()) {
+            ("GET", 1) if query.contains("watch=true") => "watch",
+            ("GET", 1) => "list",
+            ("GET", _) => "get",
+            ("POST", _) => "create",
+            ("PUT", _) => "update",
+            _ => "patch",
+        };
+        let has = |list: &Value, value: &str| list.as_array().unwrap().contains(&json!(value));
+        self.rules.iter().any(|rule| {
+            let names = &rule["resourceNames"];
+            has(&rule["apiGroups"], group)
+                && has(&rule["resources"], &resource)
+                && has(&rule["verbs"], verb)
+                && (names.is_null() || name.is_some_and(|name| has(names, name)))
+        })
+    }
+}
+
+type BeforeStatus = Arc<dyn Fn(&str) -> Result<Duration, StatusCode> + Send + Sync>;
+
+/// The path of the list that an object is in, for all namespaces, with its namespace and the rest.
+fn split_namespace(path: &str) -> (String, Option<String>) {
+    match path.split_once("/namespaces/") {
+        Some((group, rest)) if rest.contains('/') => {
+            let (namespace, rest) = rest.split_once('/').unwrap();
+            (format!("{group}/{rest}"), Some(namespace.to_string()))
+        }
+        _ => (path.to_string(), None),
+    }
+}
+
+fn is_named(object: &Value, namespace: Option<&str>, name: &str) -> bool {
+    let metadata = &object["metadata"];
+    let is_in = |ns: &str| metadata["namespace"].as_str().unwrap_or("default") == ns;
+    metadata["name"] == name && namespace.is_none_or(is_in)
 }
 
 impl MockKubeApi {
@@ -100,6 +203,8 @@ impl MockKubeApi {
             list_gate: Mutex::new(None),
             list_limits: Mutex::new(Vec::new()),
             forbidden: Mutex::new(Vec::new()),
+            before_status: Mutex::new(None),
+            roles: Mutex::new(Vec::new()),
         })
     }
 
@@ -117,7 +222,61 @@ impl MockKubeApi {
         );
     }
 
+    /// Change the object with this name, which the controller is not told.
+    fn change(&self, path: &str, name: &str, change: impl FnOnce(&mut Value)) {
+        let mut lists = self.lists.lock();
+        let items = lists.get_mut(path).unwrap()["items"].as_array_mut();
+        let object = items.unwrap().iter_mut().find(|o| is_named(o, None, name));
+        change(object.unwrap());
+    }
+
+    fn object(&self, path: &str, name: &str) -> Value {
+        let mut object = Value::Null;
+        self.change(path, name, |found| object = found.clone());
+        object
+    }
+
+    /// Merge a status into its object, unless that has changed.
+    fn write_status(&self, path: &str, body: &Value) -> StatusCode {
+        let (path, namespace) = split_namespace(path.strip_suffix("/status").unwrap());
+        let (path, name) = path.rsplit_once('/').unwrap();
+        let mut lists = self.lists.lock();
+        let items = lists.get_mut(path).and_then(|l| l["items"].as_array_mut());
+        let mut items = items.into_iter().flatten();
+        let Some(object) = items.find(|o| is_named(o, namespace.as_deref(), name)) else {
+            return StatusCode::NOT_FOUND;
+        };
+        let version = object["metadata"]["resourceVersion"].take();
+        let expected = &body["metadata"]["resourceVersion"];
+        if !expected.is_null() && *expected != version {
+            object["metadata"]["resourceVersion"] = version;
+            return StatusCode::CONFLICT;
+        }
+        let version = version.as_str().map_or(0, |v| v.parse::<u64>().unwrap());
+        object["metadata"]["resourceVersion"] = json!((version + 1).to_string());
+        if !object["status"].is_object() {
+            object["status"] = json!({});
+        }
+        for (field, value) in body["status"].as_object().unwrap() {
+            object["status"][field] = value.clone();
+        }
+        StatusCode::OK
+    }
+
     fn emit_watch(&self, path: &str, event: Value) {
+        if let Some(list) = self.lists.lock().get_mut(path) {
+            let object = &event["object"];
+            let name = object["metadata"]["name"].as_str().unwrap_or("");
+            let namespace = object["metadata"]["namespace"].as_str();
+            let items = list["items"].as_array_mut().unwrap();
+            let known = items.iter().position(|o| is_named(o, namespace, name));
+            match (event["type"].as_str().unwrap(), known) {
+                ("ADDED" | "MODIFIED", Some(index)) => items[index] = object.clone(),
+                ("ADDED" | "MODIFIED", None) => items.push(object.clone()),
+                ("DELETED", Some(index)) => drop(items.remove(index)),
+                _ => {}
+            }
+        }
         let line = format!("{}\n", serde_json::to_string(&event).unwrap());
         let _ = self.watch_tx.send((path.to_string(), line));
     }
@@ -148,17 +307,73 @@ impl MockKubeApi {
         format!("http://{addr}")
     }
 
+    /// The same over HTTP/2 like a real one, with a limit of requests at a time for each connection.
+    async fn start_http2(self: Arc<Self>, max_streams: u32) -> String {
+        let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let key = certificate.signing_key.serialize_der().into();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key);
+        let server = rustls::ServerConfig::builder().with_no_client_auth();
+        let mut server = server
+            .with_single_cert(vec![certificate.cert.der().clone()], key)
+            .unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (api, acceptor) = (Arc::clone(&self), acceptor.clone());
+                tokio::spawn(async move {
+                    let io = TokioIo::new(acceptor.accept(stream).await.unwrap());
+                    let service = service_fn(move |req| {
+                        let api = Arc::clone(&api);
+                        async move { Ok::<_, Infallible>(api.handle(req).await) }
+                    });
+                    let executor = hyper_util::rt::TokioExecutor::new();
+                    let _ = hyper::server::conn::http2::Builder::new(executor)
+                        .max_concurrent_streams(max_streams)
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        format!("https://{addr}")
+    }
+
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<MockBody> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
 
+        let is_discovery = path.starts_with("/apis/") && path.split('/').count() <= 4;
+        let is_allowed = {
+            let roles = self.roles.lock();
+            roles.is_empty() || roles.iter().any(|r| r.allows(&method, &path, &query))
+        };
+        if !is_discovery && !is_allowed {
+            let message = format!("{method} {path}?{query} is forbidden");
+            return json_resp(
+                StatusCode::FORBIDDEN,
+                json!({ "code": 403, "message": message }),
+            );
+        }
+
         // Status PATCH
         if method == Method::PATCH && path.ends_with("/status") {
             let body = req.into_body().collect().await.unwrap().to_bytes();
             let val: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-            self.status_patches.lock().push((path, val));
-            return json_resp(StatusCode::OK, json!({ "status": "ok" }));
+            let before = self.before_status.lock().clone();
+            if let Some(before) = before {
+                match before(&path) {
+                    Ok(time) => tokio::time::sleep(time).await,
+                    Err(status) => return json_resp(status, json!({ "message": "refused" })),
+                }
+            }
+            let status = self.write_status(&path, &val);
+            if status == StatusCode::OK {
+                self.status_patches.lock().push((path, val));
+            }
+            return json_resp(status, json!({ "message": status.as_str() }));
         }
 
         // Lease CRUD (`coordination.k8s.io/v1`)
@@ -250,6 +465,20 @@ impl MockKubeApi {
             };
             let limit = param("limit=").unwrap_or(usize::MAX);
             let start = param("continue=").unwrap_or(0);
+            if let Some(name) = query.strip_prefix("fieldSelector=metadata.name%3D") {
+                if !query.contains("limit=") {
+                    let (list, namespace) = match self.lists.lock().contains_key(&path) {
+                        true => (path, None),
+                        false => split_namespace(&path),
+                    };
+                    let lists = self.lists.lock();
+                    let items = lists.get(&list).and_then(|list| list["items"].as_array());
+                    let mut items = items.into_iter().flatten();
+                    let found = items.find(|o| is_named(o, namespace.as_deref(), name));
+                    let items: Vec<&Value> = found.into_iter().collect();
+                    return json_resp(StatusCode::OK, json!({ "metadata": {}, "items": items }));
+                }
+            }
             let page = self.lists.lock().get(&path).map(|list| {
                 let items = list["items"].as_array().unwrap();
                 let mut metadata = list["metadata"].clone();
@@ -2397,8 +2626,8 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
     }
     let interval = start.elapsed() / 2;
 
-    let mut slowest = Duration::ZERO;
-    for address in 1..=4 {
+    let mut delays = Vec::new();
+    for address in 1..=6 {
         next_state().await;
         let start = std::time::Instant::now();
         eventually("the new address", || {
@@ -2409,13 +2638,15 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
         })
         .await;
         if address > 1 {
-            slowest = slowest.max(start.elapsed());
+            delays.push(start.elapsed());
         }
         // Long enough that this namespace is not a busy one itself.
         tokio::time::sleep(interval).await;
     }
     updates.abort();
-    assert!(slowest < interval, "{slowest:?} instead of {interval:?}");
+    // Not the slowest, as a busy machine can hold up a single one. If they had to wait, all of them would.
+    delays.sort();
+    assert!(delays[2] < interval, "{delays:?} instead of {interval:?}");
     let _ = stop.send(true);
 }
 
@@ -2824,7 +3055,7 @@ impl Ca {
         (vec![cert.der().clone()], key.into())
     }
 
-    /// The data of a Secret or ConfigMap with it.
+    /// A ConfigMap with it.
     fn config_map(&self, ns: &str, name: &str) -> Value {
         json!({ "metadata": { "name": name, "namespace": ns }, "data": { "ca.crt": self.pem } })
     }
@@ -3343,4 +3574,522 @@ async fn a_slow_upload_keeps_the_client_for_its_backend_when_the_cas_change() {
     let mut answer = String::new();
     slow.read_to_string(&mut answer).await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+fn gateway_with_routes(routes: Vec<Value>) -> Vec<(&'static str, Vec<Value>)> {
+    let allowed = json!({ "namespaces": { "from": "All" } });
+    let listener =
+        json!({ "name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": allowed });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "infra", "uid": "gw-1" },
+        "spec": { "gatewayClassName": "axle", "listeners": [listener] }
+    });
+    vec![(GATEWAYS, vec![gateway]), (HTTP_ROUTES, routes)]
+}
+
+const GATEWAYS: &str = "/apis/gateway.networking.k8s.io/v1/gateways";
+const HTTP_ROUTES: &str = "/apis/gateway.networking.k8s.io/v1/httproutes";
+
+fn route(ns: &str, name: &str, uid: &str) -> Value {
+    json!({
+        "metadata": { "name": name, "namespace": ns, "uid": uid, "resourceVersion": "1" },
+        "spec": {
+            "parentRefs": [{ "name": "gw", "namespace": "infra" }],
+            "hostnames": [format!("{name}.{ns}.example.com")],
+            "rules": [{}]
+        }
+    })
+}
+
+#[tokio::test]
+async fn only_a_websocket_connect_gets_the_route_for_get() {
+    let redirect = |method: Option<&str>, hostname: &str| {
+        let mut rule = json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+            "filters": [{
+                "type": "RequestRedirect",
+                "requestRedirect": { "hostname": hostname }
+            }]
+        });
+        if let Some(method) = method {
+            rule["matches"][0]["method"] = json!(method);
+        }
+        rule
+    };
+    let mut route = route("team", "r", "1");
+    route["spec"]["rules"] = json!([redirect(Some("GET"), "get.org"), redirect(None, "any.org")]);
+    let api = MockKubeApi::new();
+    let objects = gateway_with_routes(vec![route]);
+    let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("the route", || !served_hosts(&handles).is_empty()).await;
+    let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
+
+    let stream = TokioIo::new(TcpStream::connect(address).await.unwrap());
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), stream)
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let mut location = async |method: Method, protocol: Option<&'static str>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri("http://r.team.example.com/x")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        if let Some(protocol) = protocol {
+            let protocol = hyper::ext::Protocol::from_static(protocol);
+            request.extensions_mut().insert(protocol);
+        }
+        let response = sender.send_request(request).await.unwrap();
+        let location = response.headers().get("location");
+        let location = location.map(|l| l.to_str().unwrap().to_string());
+        (response.status().as_u16(), location.unwrap_or_default())
+    };
+    let get = (302, "http://get.org/x".to_string());
+    let any = (302, "http://any.org/x".to_string());
+    // Also waits for the settings of the server, which allow a protocol.
+    assert_eq!(location(Method::GET, None).await, get);
+    assert_eq!(location(Method::POST, None).await, any);
+    assert_eq!(location(Method::CONNECT, Some("websocket")).await, get);
+    assert_eq!(location(Method::CONNECT, Some("connect-udp")).await, any);
+}
+
+fn accepted_at(route: &Value) -> Option<&str> {
+    let parents = route["status"]["parents"].as_array()?;
+    let own = parents
+        .iter()
+        .find(|p| p["controllerName"] == "axle.io/gateway-controller")?;
+    own["conditions"][0]["lastTransitionTime"].as_str()
+}
+
+#[tokio::test]
+async fn an_object_that_is_created_again_gets_a_status() {
+    let api = MockKubeApi::new();
+    let objects = gateway_with_routes(vec![route("team", "r", "1")]);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    let has_status = || accepted_at(&api.object(HTTP_ROUTES, "r")).is_some();
+    eventually("the status", has_status).await;
+    // With the same content, so that only the UID differs.
+    let event = json!({ "type": "MODIFIED", "object": route("team", "r", "2") });
+    api.emit_watch(HTTP_ROUTES, event);
+    assert!(!has_status());
+    eventually("the status of the new one", has_status).await;
+    drop(handles);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn entries_of_other_controllers_are_not_lost() {
+    let api = MockKubeApi::new();
+    let theirs = json!({
+        "controllerName": "example.com/other", "parentRef": { "name": "theirs" }, "conditions": []
+    });
+    // Another controller writes its entry just before each write of Axle arrives, as long as it misses.
+    let (weak, entry) = (Arc::downgrade(&api), theirs.clone());
+    *api.before_status.lock() = Some(Arc::new(move |path: &str| {
+        let is_route = path.ends_with("/httproutes/r/status");
+        if let Some(api) = weak.upgrade().filter(|_| is_route) {
+            api.change(HTTP_ROUTES, "r", |route| {
+                if !route["status"].is_object() {
+                    route["status"] = json!({ "parents": [entry] });
+                    route["metadata"]["resourceVersion"] = json!("5");
+                }
+            });
+        }
+        Ok(Duration::ZERO)
+    }));
+    let objects = gateway_with_routes(vec![route("team", "r", "1")]);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    let current = || api.object(HTTP_ROUTES, "r");
+    eventually("the status", || accepted_at(&current()).is_some()).await;
+    assert_eq!(current()["status"]["parents"][0], theirs);
+    assert_eq!(current()["status"]["parents"].as_array().unwrap().len(), 2);
+
+    // It is noticed at once if they replace the whole list, and not only by a later check.
+    let mut replaced = current();
+    replaced["status"]["parents"] = json!([{ "controllerName": "example.com/other" }]);
+    let event = json!({ "type": "MODIFIED", "object": replaced });
+    api.emit_watch(HTTP_ROUTES, event);
+    assert!(accepted_at(&current()).is_none());
+    eventually("the entry again", || accepted_at(&current()).is_some()).await;
+    drop(handles);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn a_new_leader_keeps_what_is_right() {
+    let api = MockKubeApi::new();
+    let routes = vec![route("team", "same", "1"), route("team", "changed", "2")];
+    let objects = gateway_with_routes(routes);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    let status = |name: &str| api.object(HTTP_ROUTES, name)["status"].clone();
+    let has_status = |name: &str| accepted_at(&api.object(HTTP_ROUTES, name)).is_some();
+    eventually("the status", || has_status("same") && has_status("changed")).await;
+    let _ = stop.send(true);
+    drop(handles);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Whoever was the leader before had written something else.
+    api.change(HTTP_ROUTES, "changed", |route| {
+        let parent = &mut route["status"]["parents"][0];
+        parent["conditions"][1]["status"] = json!("True");
+        for condition in parent["conditions"].as_array_mut().unwrap() {
+            condition["lastTransitionTime"] = json!("2026-01-02T03:04:05Z");
+        }
+    });
+    let same = status("same");
+    let written = api.status_patches().len();
+    let client = test_kube_client(Arc::clone(&api).start().await);
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: false,
+        ..Default::default()
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let _handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
+    eventually("the correction", || api.status_patches().len() > written).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(status("same"), same);
+    let patches = api.status_patches().split_off(written);
+    let paths: Vec<&String> = patches.iter().map(|(path, _)| path).collect();
+    assert!(
+        matches!(&paths[..], [path] if path.contains("/changed/")),
+        "{paths:?}"
+    );
+    let conditions = &status("changed")["parents"][0]["conditions"];
+    assert_eq!(conditions[0]["lastTransitionTime"], "2026-01-02T03:04:05Z");
+    assert_eq!(conditions[1]["status"], "False");
+    assert_ne!(conditions[1]["lastTransitionTime"], "2026-01-02T03:04:05Z");
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn many_statuses_of_one_namespace_do_not_delay_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const EACH: Duration = Duration::from_millis(40);
+    let api = MockKubeApi::new();
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (now, peak) = (Arc::clone(&running), Arc::clone(&most));
+    *api.before_status.lock() = Some(Arc::new(move |_: &str| {
+        peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        let now = Arc::clone(&now);
+        tokio::spawn(async move {
+            tokio::time::sleep(EACH).await;
+            now.fetch_sub(1, Ordering::SeqCst);
+        });
+        Ok(EACH)
+    }));
+    let busy = (0..1500).map(|i| route("busy", &format!("r{i:04}"), &i.to_string()));
+    // Its routes are the last ones by name and age.
+    let routes = busy.chain([route("quiet", "z", "z")]).collect();
+    let objects = gateway_with_routes(routes);
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("the first status", || !api.status_patches().is_empty()).await;
+    let started = std::time::Instant::now();
+    let quiet = || accepted_at(&api.object(HTTP_ROUTES, "z")).is_some();
+    eventually("the status of the other namespace", quiet).await;
+    let waited = started.elapsed();
+    let before = api.status_patches().len();
+    assert!(
+        before < 60 && waited < Duration::from_secs(2),
+        "{before}, {waited:?}"
+    );
+    let most = most.load(Ordering::SeqCst);
+    assert!((2..=8).contains(&most), "{most}");
+    drop(handles);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn watches_do_not_keep_the_leader_and_statuses_waiting() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let api = MockKubeApi::new();
+    for (path, objects) in application("team-a") {
+        api.set_list(path, objects, "1");
+    }
+    // As many as there are watches in this mode.
+    const WATCHES: u32 = 5;
+    let client = KubeClient::from_config(KubeClientConfig {
+        base_url: Arc::clone(&api).start_http2(WATCHES).await,
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_tls_verify: true,
+        bearer_token: None,
+        bearer_token_file: None,
+    });
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Ingress,
+        lease_namespace: "axle-system".into(),
+        publish_address: Some("192.0.2.1".into()),
+        // Until all of them are open.
+        reconcile_debounce: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let _handles = spawn_kube_reconciler(client.unwrap(), cfg, stop_rx).unwrap();
+    eventually("a leader", || !api.leases.lock().is_empty()).await;
+    eventually("a status", || !api.status_patches().is_empty()).await;
+    assert_eq!(api.watch_tx.receiver_count(), WATCHES as usize);
+    let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn an_api_server_that_asks_for_less_gets_less() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let api = MockKubeApi::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let started = std::time::Instant::now();
+    *api.before_status.lock() = Some(Arc::new(move |_: &str| {
+        if started.elapsed() < Duration::from_secs(4) {
+            count.fetch_add(1, Ordering::SeqCst);
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        Ok(Duration::ZERO)
+    }));
+    let routes = (0..100).map(|i| route(&format!("n{i}"), &format!("r{i}"), "1"));
+    let objects = gateway_with_routes(routes.collect());
+    let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    // Those of the class, the Gateway and the routes.
+    eventually("all statuses", || api.status_patches().len() == 102).await;
+    let attempts = attempts.load(Ordering::SeqCst);
+    assert!((8..=32).contains(&attempts), "{attempts}");
+    drop(handles);
+    let _ = stop.send(true);
+}
+
+/// All kinds of objects for a route in `team-a`, which refers to a Secret.
+fn application(certificate_namespace: &str) -> Vec<(&'static str, Vec<Value>)> {
+    let certificate = rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
+    let secret = json!({
+        "metadata": { "name": "cert", "namespace": certificate_namespace },
+        "type": "kubernetes.io/tls",
+        "data": {
+            "tls.crt": B64.encode(certificate.cert.pem()),
+            "tls.key": B64.encode(certificate.signing_key.serialize_pem())
+        }
+    });
+    let reference = json!({ "name": "cert", "namespace": certificate_namespace });
+    let gateway = json!({
+        "metadata": { "name": "gw", "namespace": "team-a" },
+        "spec": { "gatewayClassName": "axle", "listeners": [{
+            "name": "https", "port": 443, "protocol": "HTTPS",
+            "tls": { "certificateRefs": [reference] }
+        }] }
+    });
+    let grant = json!({
+        "metadata": { "name": "grant", "namespace": certificate_namespace },
+        "spec": {
+            "from": [{ "group": "gateway.networking.k8s.io", "kind": "Gateway", "namespace": "team-a" }],
+            "to": [{ "group": "", "kind": "Secret" }]
+        }
+    });
+    let mut route = route("team-a", "r", "1");
+    route["spec"]["parentRefs"] = json!([{ "name": "gw" }]);
+    let policy = json!({
+        "metadata": { "name": "p", "namespace": "team-a" },
+        "spec": { "targetRefs": [], "validation": {} }
+    });
+    vec![
+        ("/api/v1/services", vec![]),
+        ("/api/v1/secrets", vec![secret]),
+        ("/api/v1/configmaps", vec![]),
+        (
+            "/api/v1/namespaces",
+            vec![json!({ "metadata": { "name": "team-a" } })],
+        ),
+        ("/apis/discovery.k8s.io/v1/endpointslices", vec![]),
+        (
+            "/apis/networking.k8s.io/v1/ingressclasses",
+            vec![json!({
+                "metadata": { "name": "axle" },
+                "spec": { "controller": "axle.io/ingress-controller" }
+            })],
+        ),
+        (
+            "/apis/networking.k8s.io/v1/ingresses",
+            vec![ingress("team-a", "i", "b.example.com")],
+        ),
+        (
+            "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+            vec![json!({
+                "metadata": { "name": "axle" },
+                "spec": { "controllerName": "axle.io/gateway-controller" }
+            })],
+        ),
+        (GATEWAYS, vec![gateway]),
+        (HTTP_ROUTES, vec![route]),
+        ("/apis/gateway.networking.k8s.io/v1/grpcroutes", vec![]),
+        (
+            "/apis/gateway.networking.k8s.io/v1/backendtlspolicies",
+            vec![policy],
+        ),
+        (
+            "/apis/gateway.networking.k8s.io/v1/referencegrants",
+            vec![grant],
+        ),
+    ]
+}
+
+/// Run a controller that may only do what `roles` say. Returns the API and the metrics once it has written
+/// all statuses, or `None` if it does not become ready.
+async fn run_with_roles(
+    roles: Vec<Role>,
+    objects: Vec<(&'static str, Vec<Value>)>,
+    cfg: KubeControllerConfig,
+) -> Option<(Arc<MockKubeApi>, String)> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let api = MockKubeApi::new();
+    *api.roles.lock() = roles;
+    for (path, items) in objects {
+        if let Some(ns) = &cfg.namespace {
+            // Lists of one namespace have their own path.
+            let is_in = |o: &Value| o["metadata"]["namespace"] == **ns;
+            let items = items.iter().filter(|o| is_in(o)).cloned().collect();
+            let (group, kind) = path.rsplit_once('/').unwrap();
+            api.set_list(&format!("{group}/namespaces/{ns}/{kind}"), items, "1");
+        }
+        for ns in cfg.tls_secret_namespaces.iter().flatten() {
+            let of_namespace = items.iter().filter(|o| o["metadata"]["namespace"] == **ns);
+            let (group, kind) = path.rsplit_once('/').unwrap();
+            if kind == "secrets" {
+                let list = format!("{group}/namespaces/{ns}/{kind}");
+                api.set_list(&list, of_namespace.cloned().collect(), "1");
+            }
+        }
+        api.set_list(path, items, "1");
+    }
+    let client = test_kube_client(Arc::clone(&api).start().await);
+    let cfg = KubeControllerConfig {
+        tls_enabled: true,
+        lease_namespace: "axle-system".into(),
+        publish_address: Some("192.0.2.1".into()),
+        reconcile_debounce: Duration::from_millis(5),
+        ..cfg
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
+    let metrics = || Arc::clone(&handles.state_holder.load().metrics);
+    let mut left = 100;
+    while !metrics().is_ready() {
+        left -= 1;
+        if left == 0 {
+            let _ = stop.send(true);
+            assert!(api.status_patches().is_empty());
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let is_written = |end: &str| {
+        api.status_patches()
+            .iter()
+            .any(|(path, _)| path.ends_with(end))
+    };
+    for status in [
+        "gatewayclasses/axle",
+        "gateways/gw",
+        "httproutes/r",
+        "ingresses/i",
+    ] {
+        let status = format!("/{status}/status");
+        eventually(&format!("{status}, which needs all permissions"), || {
+            is_written(&status)
+        })
+        .await;
+    }
+    let metrics = metrics().render_prometheus();
+    let _ = stop.send(true);
+    Some((api, metrics))
+}
+
+fn unreadable(metrics: &str) -> Vec<&str> {
+    let lines = metrics.lines();
+    let lines = lines.filter_map(|l| l.strip_prefix("axle_controller_resource_unreadable"));
+    lines.filter_map(|l| l.strip_suffix(" 1")).collect()
+}
+
+fn is_programmed(api: &MockKubeApi, gateway: &str) -> (String, String) {
+    let conditions = "/status/listeners/0/conditions";
+    let (status, _, _) = last_condition(api, gateway, conditions, "Programmed").unwrap();
+    let (_, _, reason) = last_condition(api, gateway, conditions, "ResolvedRefs").unwrap();
+    (status, reason)
+}
+
+#[tokio::test]
+async fn the_permissions_of_the_manifests_are_enough() {
+    let same = |text: String| text;
+    let all = Role::read(&["rbac.yaml"], same);
+    let (api, metrics) = run_with_roles(all, application("team-a"), Default::default())
+        .await
+        .expect("ready");
+    assert_eq!(is_programmed(&api, "gateways/gw").0, "True");
+    assert_eq!(unreadable(&metrics), [""; 0]);
+
+    let one = Role::read(&["rbac-single-namespace.yaml"], same);
+    let cfg = KubeControllerConfig {
+        namespace: Some("team-a".into()),
+        ..Default::default()
+    };
+    let (api, metrics) = run_with_roles(one, application("team-a"), cfg)
+        .await
+        .expect("ready");
+    assert_eq!(is_programmed(&api, "gateways/gw").0, "True");
+    assert_eq!(unreadable(&metrics), [""; 0]);
+}
+
+#[tokio::test]
+async fn secrets_can_be_read_in_single_namespaces_only() {
+    let without_secrets =
+        |text: String| text.replace(r#"["services", "secrets"]"#, r#"["services"]"#);
+    let files = ["rbac.yaml", "rbac-secrets-in-namespace.yaml"];
+    let read = |secrets_in: &str| {
+        let roles = Role::read(&files, |text| {
+            without_secrets(text).replace("namespace: team-a", &format!("namespace: {secrets_in}"))
+        });
+        assert_eq!(roles.len(), 3);
+        roles
+    };
+    let cfg = |namespaces: &[&str]| KubeControllerConfig {
+        tls_secret_namespaces: Some(namespaces.iter().map(|ns| ns.to_string()).collect()),
+        ..Default::default()
+    };
+    // That of the team, or one for all certificates.
+    for namespace in ["team-a", "certs"] {
+        let objects = application(namespace);
+        let (api, metrics) = run_with_roles(read(namespace), objects, cfg(&[namespace]))
+            .await
+            .expect("ready");
+        assert_eq!(is_programmed(&api, "gateways/gw").0, "True", "{namespace}");
+        assert_eq!(unreadable(&metrics), [""; 0]);
+    }
+
+    // The others go on without one that is not allowed, and it is told why.
+    let (api, metrics) = run_with_roles(
+        read("team-b"),
+        application("team-a"),
+        cfg(&["team-a", "team-b"]),
+    )
+    .await
+    .expect("ready");
+    let (programmed, reason) = is_programmed(&api, "gateways/gw");
+    assert_eq!(programmed, "False");
+    assert!(reason.contains("no permission"), "{reason}");
+    assert_eq!(
+        unreadable(&metrics),
+        [r#"{resource="secrets",namespace="team-a"}"#]
+    );
+
+    let (api, _) = run_with_roles(read("team-b"), application("team-a"), cfg(&["team-b"]))
+        .await
+        .expect("ready");
+    let (_, reason) = is_programmed(&api, "gateways/gw");
+    assert!(reason.contains("--tls-secret-namespaces"), "{reason}");
+
+    // But not if there is no certificate at all, as when the manifest was forgotten.
+    for cfg in [cfg(&["team-a", "certs"]), Default::default()] {
+        let run = run_with_roles(read("team-b"), application("team-a"), cfg).await;
+        assert!(run.is_none());
+    }
 }

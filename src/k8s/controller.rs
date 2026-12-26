@@ -2,11 +2,10 @@ use crate::config::{ConfigError, GatewayConfig};
 use crate::k8s::client::{
     percent_encode_component, Availability, Decoded, KubeClient, WatchAction, WatchSink,
 };
-use crate::k8s::leader::{format_rfc3339_utc, run_leader_election};
+use crate::k8s::leader::run_leader_election;
 use crate::k8s::limits::{content_hash, Admission, Admitted, Footprint, NamespaceBudget};
-use crate::k8s::translator::{
-    translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch, TRANSITION_TIME_PLACEHOLDER,
-};
+use crate::k8s::status::run_status_worker;
+use crate::k8s::translator::{translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch};
 use crate::k8s::types::{
     BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute,
     Ingress, IngressClass, KubeObject, Namespace, ReferenceGrant, ResourceKey, Secret, Service,
@@ -26,7 +25,7 @@ use std::future::Future;
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -121,8 +120,7 @@ pub fn spawn_kube_reconciler(
     let is_leader = Arc::new(AtomicBool::new(!cfg.leader_election));
     let (leader_tx, leader_rx) = watch::channel(!cfg.leader_election);
 
-    // Track initial LIST completion across required watchers before flipping `/__ready` to 200
-    let required_syncs = Arc::new(AtomicUsize::new(3)); // services, endpointslices, secrets
+    let required_syncs = Arc::new(AtomicUsize::new(0));
 
     // Set once all of them are part of the served configuration. Before, a status would tell of missing
     // Gateways and Secrets, so this replica should not become the leader either.
@@ -130,7 +128,7 @@ pub fn spawn_kube_reconciler(
 
     // Optional Lease leader election (gates `.status` writes)
     let (leader_task, keep_leader_tx) = if cfg.leader_election {
-        let le_client = client.clone();
+        let le_client = client.with_own_connections();
         let le_ns = cfg.lease_namespace.clone();
         let le_name = cfg.lease_name.clone();
         let le_id = cfg.holder_identity.clone();
@@ -158,7 +156,7 @@ pub fn spawn_kube_reconciler(
         });
         (Some(handle), None)
     } else {
-        // Keep sender owned by status worker until shutdown (no `std::mem::forget` leak).
+        // Keep sender owned by status worker until shutdown.
         (None, Some(leader_tx))
     };
 
@@ -170,7 +168,7 @@ pub fn spawn_kube_reconciler(
     let watcher_ctx = WatcherCtx {
         budget: NamespaceBudget::new(cfg.max_namespace_bytes),
         client: client.clone(),
-        initial_sync_counter: Some(Arc::clone(&required_syncs)),
+        unread: Some(Arc::clone(&required_syncs)),
         snapshot: Arc::clone(&snapshot),
         changes: Arc::clone(&changes),
         controller_name: cfg.controller_name.as_str().into(),
@@ -178,72 +176,76 @@ pub fn spawn_kube_reconciler(
         shutdown: shutdown.clone(),
     };
 
-    // Core resources: Service, EndpointSlice, Secret
     spawn_typed_watcher::<Service, _>(
         &watcher_ctx,
-        "services",
         vec![format!("/api/v1{ns_prefix}/services")],
         Availability::Required,
         |s| &mut s.services,
     );
     spawn_typed_watcher::<EndpointSlice, _>(
         &watcher_ctx,
-        "endpointslices",
         vec![format!(
             "/apis/discovery.k8s.io/v1{ns_prefix}/endpointslices"
         )],
         Availability::Required,
         |s| &mut s.endpoint_slices,
     );
-    spawn_typed_watcher::<Secret, _>(
-        &watcher_ctx,
-        "secrets",
-        vec![format!(
-            "/api/v1{ns_prefix}/secrets?fieldSelector=type%3Dkubernetes.io%2Ftls"
-        )],
-        Availability::Required,
-        |s| &mut s.secrets,
-    );
+    let secrets = |ns_prefix: &str| {
+        let path = format!("/api/v1{ns_prefix}/secrets");
+        vec![format!("{path}?fieldSelector=type%3Dkubernetes.io%2Ftls")]
+    };
+    match &cfg.tls_secret_namespaces {
+        None => spawn_typed_watcher::<Secret, _>(
+            &watcher_ctx,
+            secrets(&ns_prefix),
+            Availability::Required,
+            |s| &mut s.secrets,
+        ),
+        Some(namespaces) => {
+            // Whoever owns a namespace may be able to take the permission away, which must not keep Axle
+            // from starting for the others. But if there is none at all, it has no certificates.
+            required_syncs.fetch_add(1, Ordering::AcqRel);
+            let is_first = Arc::new(AtomicBool::new(true));
+            for ns in namespaces {
+                spawn_watcher_in::<Secret, _>(
+                    &watcher_ctx,
+                    Some((ns.clone(), Arc::clone(&is_first))),
+                    secrets(&format!("/namespaces/{}", percent_encode_component(ns))),
+                    Availability::MayBeForbidden,
+                    |s| &mut s.secrets,
+                );
+            }
+        }
+    }
 
-    // Ingress resources (`networking.k8s.io/v1`)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Ingress) {
-        required_syncs.fetch_add(2, Ordering::AcqRel);
         spawn_typed_watcher::<IngressClass, _>(
             &watcher_ctx,
-            "ingressclasses",
             vec!["/apis/networking.k8s.io/v1/ingressclasses".to_string()],
             Availability::Required,
             |s| &mut s.ingress_classes,
         );
         spawn_typed_watcher::<Ingress, _>(
             &watcher_ctx,
-            "ingresses",
             vec![format!("/apis/networking.k8s.io/v1{ns_prefix}/ingresses")],
             Availability::Required,
             |s| &mut s.ingresses,
         );
     }
 
-    // Gateway API resources (`gateway.networking.k8s.io/v1` + `v1`/`v1beta1` ReferenceGrant)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Gateway) {
         let optional = match cfg.mode {
             KubeMode::Auto => Availability::MayNotExist,
             _ => Availability::Required,
         };
-        // Wait for initial LIST (or confirmed 404 for optional CRDs) across all Gateway API
-        // resources including GRPCRoute and ReferenceGrant so cross-namespace refs are never
-        // temporarily denied before ReferenceGrant finishes syncing.
-        required_syncs.fetch_add(8, Ordering::AcqRel);
         spawn_typed_watcher::<GatewayClass, _>(
             &watcher_ctx,
-            "gatewayclasses",
             vec!["/apis/gateway.networking.k8s.io/v1/gatewayclasses".to_string()],
             optional,
             |s| &mut s.gateway_classes,
         );
         spawn_typed_watcher::<Gateway, _>(
             &watcher_ctx,
-            "gateways",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/gateways"
             )],
@@ -252,17 +254,14 @@ pub fn spawn_kube_reconciler(
         );
         spawn_typed_watcher::<HttpRoute, _>(
             &watcher_ctx,
-            "httproutes",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/httproutes"
             )],
             optional,
             |s| &mut s.http_routes,
         );
-        // Optional GRPCRoute CRD (`gateway.networking.k8s.io/v1`) with periodic 404 re-probing
         spawn_typed_watcher::<GrpcRoute, _>(
             &watcher_ctx,
-            "grpcroutes",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/grpcroutes"
             )],
@@ -279,7 +278,6 @@ pub fn spawn_kube_reconciler(
         };
         spawn_typed_watcher::<Namespace, _>(
             &watcher_ctx,
-            "namespaces",
             vec![namespaces],
             Availability::MayBeForbidden,
             |s| &mut s.namespaces,
@@ -287,7 +285,6 @@ pub fn spawn_kube_reconciler(
         // Certificate authorities, for clients of Gateways and for backends.
         spawn_typed_watcher::<ConfigMap, _>(
             &watcher_ctx,
-            "configmaps",
             vec![format!("/api/v1{ns_prefix}/configmaps")],
             Availability::MayBeForbidden,
             |s| &mut s.config_maps,
@@ -295,7 +292,6 @@ pub fn spawn_kube_reconciler(
         // Without permission it cannot be told which backends need TLS, so this is not optional then.
         spawn_typed_watcher::<BackendTlsPolicy, _>(
             &watcher_ctx,
-            "backendtlspolicies",
             vec![
                 format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/backendtlspolicies"),
                 format!("/apis/gateway.networking.k8s.io/v1alpha3{ns_prefix}/backendtlspolicies"),
@@ -303,10 +299,8 @@ pub fn spawn_kube_reconciler(
             Availability::MayNotExist,
             |s| &mut s.backend_tls_policies,
         );
-        // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(
             &watcher_ctx,
-            "referencegrants",
             vec![
                 format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/referencegrants"),
                 format!("/apis/gateway.networking.k8s.io/v1beta1{ns_prefix}/referencegrants"),
@@ -316,10 +310,10 @@ pub fn spawn_kube_reconciler(
         );
     }
 
-    // Dedicated background status-patch worker (never blocks data-plane EndpointSlice / TLS hot-swaps!)
     let (status_tx, status_rx) = watch::channel::<Arc<Vec<StatusPatch>>>(Arc::new(Vec::new()));
     tokio::spawn(run_status_worker(
-        client,
+        client.with_own_connections(),
+        cfg.controller_name.clone(),
         status_rx,
         leader_rx,
         keep_leader_tx,
@@ -341,7 +335,6 @@ pub fn spawn_kube_reconciler(
         }
     });
 
-    // Debounced data-plane reconciler task
     let rec_state = Arc::clone(&state_holder);
     let rec_tls = Arc::clone(&tls_holder);
     let rec_done = Arc::clone(&reconciled);
@@ -400,7 +393,6 @@ pub fn spawn_kube_reconciler(
                 log_new_issues(&mut known_issues, &hasher, translated.issues);
             }
 
-            // 1. Update SNI TLS acceptor atomically when certificates changed (offloaded from async worker)
             let mut tls_ok = true;
             if tls_mode && cert_fp != last_cert_fingerprint {
                 let tls_certs = translated.tls_certs;
@@ -448,7 +440,6 @@ pub fn spawn_kube_reconciler(
                 }
             }
 
-            // 2. Compile and atomically swap GatewayState ONLY when translated config changed
             let mut compile_ok = true;
             let new_policies = translated.client_policies;
             let has_new_policies = new_policies != client_policies;
@@ -523,7 +514,6 @@ pub fn spawn_kube_reconciler(
                 .metrics
                 .record_controller_reconcile("k8s", compile_ok && tls_ok);
 
-            // Mark `/__ready` healthy only once initial LISTs completed, TLS built cleanly, and config compiled.
             let is_applied = compile_ok && tls_ok && synced;
             if !marked_ready && is_applied {
                 marked_ready = true;
@@ -532,7 +522,7 @@ pub fn spawn_kube_reconciler(
                 info!("k8s initial resource sync complete; /__ready is now healthy");
             }
 
-            // 3. Publish latest status patches non-blockingly only when patches actually changed,
+            // Publish latest status patches non-blockingly only when patches actually changed,
             // so unrelated EndpointSlice/Secret churn does not reset status worker retry backoff. They
             // describe what is served, so not before that is so.
             status_tx.send_if_modified(|cur| {
@@ -555,263 +545,6 @@ pub fn spawn_kube_reconciler(
         reconciled,
         leader_task,
     })
-}
-
-async fn run_status_worker(
-    client: KubeClient,
-    mut status_rx: watch::Receiver<Arc<Vec<StatusPatch>>>,
-    mut leader_rx: watch::Receiver<bool>,
-    _keep_leader_tx: Option<watch::Sender<bool>>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    // Hashes of what was written, by path, as there can be megabytes of it.
-    let mut last_status_cache: HashMap<String, u64> = HashMap::new();
-    let mut transition_times: HashMap<String, TransitionTimes> = HashMap::new();
-    let hasher = RandomState::new();
-    let mut was_leader = *leader_rx.borrow_and_update();
-    let mut retry_after: Option<tokio::time::Instant> = None;
-    let mut retry_backoff = std::time::Duration::from_secs(2);
-    const MAX_STATUS_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
-
-    loop {
-        let retry_sleep = async {
-            match retry_after {
-                Some(dl) => tokio::time::sleep_until(dl).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let mut leader_event = false;
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            res = status_rx.changed() => {
-                if res.is_err() {
-                    return;
-                }
-                retry_backoff = std::time::Duration::from_secs(2);
-            }
-            res = leader_rx.changed() => {
-                if res.is_err() {
-                    return;
-                }
-                leader_event = true;
-            }
-            _ = retry_sleep => {}
-        }
-
-        let leader_changed = match leader_rx.has_changed() {
-            Ok(changed) => leader_event || changed,
-            Err(_) => return,
-        };
-        let is_leader = *leader_rx.borrow_and_update();
-        if !is_leader {
-            if was_leader {
-                last_status_cache.clear();
-            }
-            was_leader = false;
-            retry_after = None;
-            retry_backoff = std::time::Duration::from_secs(2);
-            continue;
-        }
-        if !was_leader || leader_changed {
-            // Freshly acquired leadership (or observed a `true -> false -> true` flap):
-            // clear cache so all statuses are re-synchronized cleanly.
-            last_status_cache.clear();
-            was_leader = true;
-            retry_backoff = std::time::Duration::from_secs(2);
-        }
-
-        let patches = Arc::clone(&*status_rx.borrow_and_update());
-        let active_paths: HashSet<&str> = patches.iter().map(|p| p.status_path.as_str()).collect();
-        last_status_cache.retain(|k, _| active_paths.contains(k.as_str()));
-        transition_times.retain(|p, _| active_paths.contains(p.as_str()));
-
-        let mut any_failed = false;
-        let mut lost_leadership = false;
-        for patch in patches.iter() {
-            if *shutdown.borrow() {
-                return;
-            }
-            let leader_changed = match leader_rx.has_changed() {
-                Ok(changed) => changed,
-                Err(_) => return,
-            };
-            if !*leader_rx.borrow_and_update() {
-                lost_leadership = true;
-                break;
-            }
-            if leader_changed {
-                last_status_cache.clear();
-                retry_backoff = std::time::Duration::from_secs(2);
-                any_failed = true;
-                break;
-            }
-            let hash = hasher.hash_one(&patch.body);
-            if last_status_cache.get(&patch.status_path) == Some(&hash) {
-                continue;
-            }
-            // Only after comparing, as the times change with nothing but the conditions.
-            let mut body = serde_json::from_str(&patch.body).unwrap_or_default();
-            let times = transition_times.entry(patch.status_path.clone());
-            stamp_transition_times(&mut body, times.or_default(), &hasher);
-            let patch_res = tokio::select! {
-                _ = shutdown.changed() => return,
-                res = leader_rx.changed() => {
-                    if res.is_err() {
-                        return;
-                    }
-                    if !*leader_rx.borrow_and_update() {
-                        lost_leadership = true;
-                    } else {
-                        // Observed a `true -> false -> true` leadership flap while `patch_status`
-                        // was in flight: clear cached statuses so another leader's writes are reconciled.
-                        last_status_cache.clear();
-                        retry_backoff = std::time::Duration::from_secs(2);
-                        any_failed = true;
-                    }
-                    break;
-                }
-                res = client.patch_status(&patch.status_path, &body) => res,
-            };
-            match patch_res {
-                Ok(()) => {
-                    last_status_cache.insert(patch.status_path.clone(), hash);
-                }
-                Err(crate::k8s::client::KubeError::Api { status, message })
-                    if status == http::StatusCode::NOT_FOUND
-                        || status == http::StatusCode::UNPROCESSABLE_ENTITY =>
-                {
-                    // Permanent error for the current resource/payload: cache body so we wait
-                    // for the next reconcile instead of hammering the API server.
-                    last_status_cache.insert(patch.status_path.clone(), hash);
-                    warn!(
-                        path = %patch.status_path,
-                        status = status.as_u16(),
-                        message = %message,
-                        "permanent error patching Kubernetes resource status; skipping retry until next reconcile"
-                    );
-                }
-                Err(err) => {
-                    any_failed = true;
-                    warn!(
-                        path = %patch.status_path,
-                        error = %err,
-                        backoff_secs = retry_backoff.as_secs(),
-                        "failed to patch Kubernetes resource status; will retry with backoff"
-                    );
-                }
-            }
-        }
-        if lost_leadership {
-            last_status_cache.clear();
-            was_leader = false;
-            retry_after = None;
-            retry_backoff = std::time::Duration::from_secs(2);
-        } else if any_failed {
-            retry_after = Some(Instant::now() + retry_backoff);
-            retry_backoff = (retry_backoff * 2).min(MAX_STATUS_RETRY_BACKOFF);
-        } else {
-            retry_after = None;
-            retry_backoff = std::time::Duration::from_secs(2);
-        }
-    }
-}
-
-/// Since when the conditions of one object have their status, by the hash of what they are about.
-type TransitionTimes = HashMap<u64, (ConditionStatus, SystemTime)>;
-
-#[derive(Clone, Copy, PartialEq)]
-enum ConditionStatus {
-    True,
-    False,
-    Unknown,
-}
-
-fn stamp_transition_times(
-    val: &mut serde_json::Value,
-    cache: &mut TransitionTimes,
-    hasher: &RandomState,
-) {
-    stamp_transition_times_inner("", val, cache, hasher);
-}
-
-fn stamp_transition_times_inner(
-    scope: &str,
-    val: &mut serde_json::Value,
-    cache: &mut TransitionTimes,
-    hasher: &RandomState,
-) {
-    match val {
-        serde_json::Value::Object(map) => {
-            if let (Some(cond_type), Some(cond_status), Some(lt)) = (
-                map.get("type").and_then(|v| v.as_str()),
-                map.get("status").and_then(|v| v.as_str()),
-                map.get("lastTransitionTime").and_then(|v| v.as_str()),
-            ) {
-                if lt == TRANSITION_TIME_PLACEHOLDER {
-                    let status = match cond_status {
-                        "True" => ConditionStatus::True,
-                        "False" => ConditionStatus::False,
-                        _ => ConditionStatus::Unknown,
-                    };
-                    let entry = cache.entry(hasher.hash_one((scope, cond_type)));
-                    let last = entry.or_insert_with(|| (status, SystemTime::now()));
-                    if last.0 != status {
-                        *last = (status, SystemTime::now());
-                    }
-                    map.insert(
-                        "lastTransitionTime".to_string(),
-                        serde_json::Value::String(format_rfc3339_utc(last.1)),
-                    );
-                    return;
-                }
-            }
-            let sub_name = map.get("name").and_then(|v| v.as_str()).map(str::to_string);
-            for (k, v) in map.iter_mut() {
-                let next_scope = match &sub_name {
-                    Some(n) => format!("{scope}/{n}/{k}"),
-                    None => format!("{scope}/{k}"),
-                };
-                stamp_transition_times_inner(&next_scope, v, cache, hasher);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for (idx, item) in arr.iter_mut().enumerate() {
-                // Derive stable scope keys from object identity (listener `name` or route `parentRef`
-                // + `controllerName`) so reordering/inserting sibling entries does not reset `lastTransitionTime`.
-                let elem_id = item
-                    .as_object()
-                    .and_then(|obj| {
-                        if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                            return Some(format!("name={name}"));
-                        }
-                        let parent = obj.get("parentRef").or_else(|| obj.get("ancestorRef"));
-                        if let Some(pref) = parent.and_then(|v| v.as_object()) {
-                            let ns = pref.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
-                            let name = pref.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let sec = pref
-                                .get("sectionName")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let port = pref
-                                .get("port")
-                                .and_then(|v| v.as_u64())
-                                .map(|p| p.to_string())
-                                .unwrap_or_default();
-                            let ctrl = obj
-                                .get("controllerName")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            return Some(format!("parent={ns}/{name}/{sec}:{port}@{ctrl}"));
-                        }
-                        None
-                    })
-                    .unwrap_or_else(|| idx.to_string());
-                let next_scope = format!("{scope}[{elem_id}]");
-                stamp_transition_times_inner(&next_scope, item, cache, hasher);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Namespaces with changes that no reconcile has seen yet. That of cluster-scoped objects is empty, and
@@ -926,7 +659,9 @@ impl ReconcilePace {
 struct WatcherCtx {
     budget: Arc<NamespaceBudget>,
     client: KubeClient,
-    initial_sync_counter: Option<Arc<AtomicUsize>>,
+    /// How many watchers have not read their resource yet, whether it exists or not. Before all have,
+    /// references to other namespaces would be refused for lack of their ReferenceGrant, for example.
+    unread: Option<Arc<AtomicUsize>>,
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
@@ -936,7 +671,20 @@ struct WatcherCtx {
 
 fn spawn_typed_watcher<T, FMap>(
     ctx: &WatcherCtx,
-    label: &'static str,
+    paths: Vec<String>,
+    availability: Availability,
+    map_selector: FMap,
+) where
+    T: KubeObject,
+    FMap: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>> + Send + 'static,
+{
+    spawn_watcher_in(ctx, None, paths, availability, map_selector);
+}
+
+/// Watch the objects in one namespace next to those that other watchers read, or all of them.
+fn spawn_watcher_in<T, FMap>(
+    ctx: &WatcherCtx,
+    namespace: Option<(String, Arc<AtomicBool>)>,
     paths: Vec<String>,
     availability: Availability,
     map_selector: FMap,
@@ -946,25 +694,36 @@ fn spawn_typed_watcher<T, FMap>(
 {
     let client = ctx.client.clone();
     let shutdown = ctx.shutdown.clone();
-    let sink = SnapshotSink::new(ctx, label, map_selector);
+    let mut sink = SnapshotSink::new(ctx, map_selector);
+    if let Some(counter) = &ctx.unread {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+    if let Some((namespace, is_first)) = namespace {
+        sink.namespace = Some(namespace);
+        let counter = ctx.unread.clone();
+        sink.first_of_namespaces = counter.map(|counter| (is_first, counter));
+    }
     // Until it was read for the first time.
-    ctx.metrics.set_controller_resource_failing(label, true);
+    sink.set_failing(true);
     tokio::spawn(async move {
         client
-            .watch_loop::<T, _>(label, paths, availability, sink, shutdown)
+            .watch_loop::<T, _>(paths, availability, sink, shutdown)
             .await;
     });
 }
 
 /// Writes one kind of object into the snapshot, as far as the budget of each namespace allows.
 struct SnapshotSink<T, F> {
-    kind: &'static str,
+    /// If only the objects of this one are read.
+    namespace: Option<String>,
+    /// Counts down once one of several namespaces can be read.
+    first_of_namespaces: Option<(Arc<AtomicBool>, Arc<AtomicUsize>)>,
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
     metrics: Arc<Metrics>,
-    /// Taken by the first complete LIST.
-    initial_sync_counter: Option<Arc<AtomicUsize>>,
+    /// Counted down and taken by the first complete LIST.
+    unread: Option<Arc<AtomicUsize>>,
     select: F,
     admission: Admission,
     pending: Option<(BTreeMap<ResourceKey, Arc<T>>, Admission)>,
@@ -976,16 +735,17 @@ where
     T: KubeObject,
     F: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>>,
 {
-    fn new(ctx: &WatcherCtx, kind: &'static str, select: F) -> Self {
+    fn new(ctx: &WatcherCtx, select: F) -> Self {
         Self {
-            kind,
+            namespace: None,
+            first_of_namespaces: None,
             snapshot: Arc::clone(&ctx.snapshot),
             changes: Arc::clone(&ctx.changes),
             controller_name: Arc::clone(&ctx.controller_name),
             metrics: Arc::clone(&ctx.metrics),
-            initial_sync_counter: ctx.initial_sync_counter.clone(),
+            unread: ctx.unread.clone(),
             select,
-            admission: Admission::new(kind, Arc::clone(&ctx.budget)),
+            admission: Admission::new(T::PLURAL, Arc::clone(&ctx.budget)),
             pending: None,
             warned_namespaces: HashSet::new(),
         }
@@ -1013,13 +773,29 @@ where
         } else if !self.warned_namespaces.contains(namespace) {
             warn!(
                 namespace,
-                kind = self.kind,
+                kind = T::PLURAL,
                 first = names.join(", "),
                 "namespace exceeds --max-namespace-bytes; ignoring its objects that do not fit"
             );
             self.warned_namespaces.insert(namespace.to_string());
         }
     }
+}
+
+/// Replace the objects of one namespace, and return those that were there before.
+fn replace_namespace<T>(
+    known: &mut BTreeMap<ResourceKey, Arc<T>>,
+    namespace: &str,
+    objects: BTreeMap<ResourceKey, Arc<T>>,
+) -> BTreeMap<ResourceKey, Arc<T>> {
+    let first = ResourceKey::new(namespace, "");
+    let keys = known.range(first..).map(|(key, _)| key);
+    let keys = keys.take_while(|key| key.namespace == namespace);
+    let keys: Vec<ResourceKey> = keys.cloned().collect();
+    let previous = keys.iter().filter_map(|key| known.remove_entry(key));
+    let previous = previous.collect();
+    known.extend(objects);
+    previous
 }
 
 /// Leave the writes of this controller to the status out of the hash that recognizes changes. Returns
@@ -1092,9 +868,13 @@ where
             if T::PROTECTS {
                 let namespaces = refused.iter().filter(|ns| self.is_incomplete(ns));
                 let namespaces = namespaces.cloned().collect();
-                snapshot.incomplete.insert(self.kind, namespaces);
+                snapshot.incomplete.insert(T::PLURAL, namespaces);
             }
-            std::mem::replace((self.select)(&mut snapshot), objects)
+            let known = (self.select)(&mut snapshot);
+            match &self.namespace {
+                None => std::mem::replace(known, objects),
+                Some(namespace) => replace_namespace(known, namespace, objects),
+            }
         };
         tokio::task::spawn_blocking(move || drop(previous));
         self.warned_namespaces
@@ -1102,7 +882,7 @@ where
         for namespace in &refused {
             self.warn_refused(namespace);
         }
-        if let Some(counter) = self.initial_sync_counter.take() {
+        if let Some(counter) = self.unread.take() {
             counter.fetch_sub(1, Ordering::AcqRel);
         }
         self.changes.add("");
@@ -1151,7 +931,7 @@ where
         let before = {
             let mut snapshot = self.snapshot.write();
             if T::PROTECTS {
-                let incomplete = snapshot.incomplete.entry(self.kind).or_default();
+                let incomplete = snapshot.incomplete.entry(T::PLURAL).or_default();
                 was_incomplete = Some(match is_incomplete {
                     true => !incomplete.insert(namespace.clone()),
                     false => incomplete.remove(&namespace),
@@ -1171,8 +951,18 @@ where
     }
 
     fn set_failing(&mut self, is_failing: bool) {
-        let metrics = &self.metrics;
-        metrics.set_controller_resource_failing(self.kind, is_failing);
+        let namespace = self.namespace.as_deref();
+        self.metrics
+            .set_controller_resource_failing(T::PLURAL, namespace, is_failing);
+        if is_failing {
+            return;
+        }
+        if let Some((is_first, counter)) = self.first_of_namespaces.take() {
+            if is_first.swap(false, Ordering::AcqRel) {
+                counter.fetch_sub(1, Ordering::AcqRel);
+                self.changes.add("");
+            }
+        }
     }
 
     fn wants_relist(&self) -> bool {
@@ -1181,9 +971,11 @@ where
 
     fn set_readable(&mut self, is_readable: bool) {
         let mut snapshot = self.snapshot.write();
-        match is_readable {
-            true => snapshot.unreadable.remove(self.kind),
-            false => snapshot.unreadable.insert(self.kind),
+        match (&self.namespace, is_readable) {
+            (None, true) => snapshot.unreadable.remove(T::PLURAL),
+            (None, false) => snapshot.unreadable.insert(T::PLURAL),
+            (Some(ns), true) => snapshot.unreadable_secrets.remove(ns),
+            (Some(ns), false) => snapshot.unreadable_secrets.insert(ns.clone()),
         };
         drop(snapshot);
         self.changes.add("");
@@ -1276,9 +1068,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(&bytes);
     }
-    // Explicitly hash `#[serde(skip)]` fields populated by `k8s/translator.rs` so Gateway API
-    // `RequestHeaderModifier.add`, `ResponseHeaderModifier.add`, `URLRewrite.ReplacePrefixMatch`, and
-    // the CA certificates of backends always trigger live hot-reload.
+    // Fields with `#[serde(skip)]` are not in the JSON above, but have to trigger a reload too.
     let update_str = |h: &mut Sha256, s: &str| {
         h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());
@@ -1406,37 +1196,6 @@ endpoints:
         let fp_a = config_fingerprint(&cfg_a).expect("fingerprint A");
         let fp_b = config_fingerprint(&cfg_b).expect("fingerprint B");
         assert_eq!(fp_a, fp_b);
-    }
-
-    #[test]
-    fn stamp_transition_times_distinguishes_parent_ref_ports() {
-        let mut cache = HashMap::new();
-        let mut body = serde_json::json!({
-            "status": {
-                "parents": [
-                    {
-                        "parentRef": { "namespace": "default", "name": "gw", "port": 80 },
-                        "controllerName": "axle.dev/gateway-controller",
-                        "conditions": [
-                            { "type": "Accepted", "status": "True", "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER }
-                        ]
-                    },
-                    {
-                        "parentRef": { "namespace": "default", "name": "gw", "port": 443 },
-                        "controllerName": "axle.dev/gateway-controller",
-                        "conditions": [
-                            { "type": "Accepted", "status": "False", "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER }
-                        ]
-                    }
-                ]
-            }
-        });
-        stamp_transition_times(&mut body, &mut cache, &RandomState::new());
-        assert_eq!(
-            cache.len(),
-            2,
-            "distinct parentRef ports must not collide in transition_times cache"
-        );
     }
 
     #[test]
@@ -1597,7 +1356,7 @@ endpoints:
                 bearer_token_file: None,
             })
             .unwrap(),
-            initial_sync_counter: None,
+            unread: None,
             snapshot: Arc::default(),
             changes: Arc::default(),
             controller_name: "axle".into(),
@@ -1625,7 +1384,7 @@ endpoints:
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(5 * 1024, shutdown);
         let snapshot = Arc::clone(&ctx.snapshot);
-        let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
         let names = || -> Vec<String> {
             let snapshot = snapshot.read();
             let used = snapshot.ingresses.iter();
@@ -1681,10 +1440,43 @@ endpoints:
     }
 
     #[test]
+    fn a_list_of_one_namespace_replaces_nothing_of_others() {
+        let (_stop, shutdown) = watch::channel(false);
+        let ctx = watcher_ctx(5 * 1024, shutdown);
+        let mut sinks = ["a", "b"].map(|namespace| {
+            let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
+            sink.namespace = Some(namespace.into());
+            sink
+        });
+        let mut list = |index: usize, names: &[&str]| {
+            let sink = &mut sinks[index];
+            let namespace = sink.namespace.clone().unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _runtime = runtime.enter();
+            sink.start_list();
+            sink.page(
+                names
+                    .iter()
+                    .map(|name| ingress(&namespace, name, 1000))
+                    .collect(),
+            );
+            sink.finish_list();
+            let snapshot = ctx.snapshot.read();
+            let keys = snapshot.ingresses.keys();
+            keys.map(|key| format!("{}/{}", key.namespace, key.name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(list(0, &["1", "2"]), ["a/1", "a/2"]);
+        assert_eq!(list(1, &["1"]), ["a/1", "a/2", "b/1"]);
+        assert_eq!(list(0, &["2"]), ["a/2", "b/1"]);
+        assert_eq!(list(1, &[]), ["a/2"]);
+    }
+
+    #[test]
     fn sink_reports_only_changes_that_matter() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(5 * 1024, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
         let mut is_dirty = |action| {
             sink.event(action);
             !take_changes(&ctx).is_empty()
@@ -1707,7 +1499,7 @@ endpoints:
     fn gateways_that_are_not_kept_at_all_are_noticed() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(4 * 1024, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "gateways", |s| &mut s.gateways);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.gateways);
         let gateway = |name: String, padding: usize| {
             let listener = |i| {
                 serde_json::json!({
@@ -1746,7 +1538,7 @@ endpoints:
     fn what_axle_writes_into_a_status_is_no_change() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(1024 * 1024, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "httproutes", |s| &mut s.http_routes);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.http_routes);
         let mut apply = |parents: &[&str]| {
             let count = parents.len();
             let parents = parents.iter();
@@ -1777,7 +1569,7 @@ endpoints:
     fn refused_objects_occupy_little_in_any_order() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(4096, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
         let large = "x".repeat(200 * 1024);
         let mut apply = |name: usize, class: &str| {
             let mut decoded = ingress("a", &format!("{name:05}"), 5000);

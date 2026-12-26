@@ -87,7 +87,6 @@ impl EndpointSplit {
         })
     }
 
-    /// The upstream for the next request.
     pub fn next(&self) -> &SplitPart {
         let CompiledSplit {
             schedule,

@@ -39,13 +39,13 @@ pub(super) fn parse_header_matches(
             .filter(|s| !s.is_empty())
             .unwrap_or("Exact");
         if mt != "Exact" {
-            return Err("UnsupportedValue");
+            return Err("its type is not Exact");
         }
         if hm.name.is_empty()
             || HeaderName::from_bytes(hm.name.as_bytes()).is_err()
             || HeaderValue::from_str(&hm.value).is_err()
         {
-            return Err("UnsupportedValue");
+            return Err("its name or value is invalid");
         }
         if !seen_names.insert(hm.name.to_ascii_lowercase()) {
             continue;
@@ -70,13 +70,13 @@ pub(super) fn parse_query_param_matches(
             .filter(|s| !s.is_empty())
             .unwrap_or("Exact");
         if mt != "Exact" {
-            return Err("UnsupportedValue");
+            return Err("its type is not Exact");
         }
         if qm.name.is_empty()
             || qm.name.bytes().any(|b| b <= 0x1f || b == 0x7f)
             || qm.value.bytes().any(|b| b <= 0x1f || b == 0x7f)
         {
-            return Err("UnsupportedValue");
+            return Err("its name or value is invalid");
         }
         if !seen_names.insert(qm.name.as_str()) {
             continue;

@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const MAX_IP_BUCKETS: usize = 100_000;
+/// Most clients of one limiter, or of all in a group.
+pub(crate) const MAX_IP_BUCKETS: usize = 100_000;
 const SWEEP_INTERVAL_MS: u64 = 1_000;
 const STALE_BUCKET_SECS: u64 = 60;
 const OVERFLOW_WARN_INTERVAL_MS: u64 = 10_000;
@@ -262,7 +263,7 @@ struct AtomicGcraBucket {
 
 impl AtomicGcraBucket {
     fn new(rate: f64, burst: u64, epoch: Instant) -> Self {
-        let interval_ns = (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
+        let interval_ns = interval_ns(rate);
         let burst_clamped = burst.max(1);
         let burst_window_ns = interval_ns.saturating_mul(burst_clamped);
         Self {
@@ -533,7 +534,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
             overflow_events,
             now,
         } = spec;
-        let interval_ns = (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
+        let interval_ns = interval_ns(rate);
         let burst_window_ns = interval_ns.saturating_mul(burst);
         let limit_u32 = burst.min(u32::MAX as u64) as u32;
         let stale_after_ms = u64::try_from(stale_after.as_millis())
@@ -940,6 +941,11 @@ enum RateLimiterInner {
     PerKey(Box<PerKeyLimiter>),
     /// Never part of a cluster.
     Group(Box<GroupLimiter>),
+}
+
+/// Nanoseconds between two requests at this rate per second.
+pub(crate) fn interval_ns(rate: f64) -> u64 {
+    (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64
 }
 
 /// Effective burst capacity for a rate-limit rule.
