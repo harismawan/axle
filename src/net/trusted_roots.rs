@@ -9,6 +9,27 @@ use std::sync::Arc;
 /// Most certificates in one bundle. That of all public authorities has about 150.
 const MAX_CERTIFICATES: usize = 500;
 
+/// Why a bundle cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidRoots {
+    NotPem,
+    Empty,
+    TooMany,
+    /// One of the certificates.
+    Unusable,
+}
+
+impl std::fmt::Display for InvalidRoots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPem => write!(f, "is not valid PEM"),
+            Self::Empty => write!(f, "has no certificate"),
+            Self::TooMany => write!(f, "has more than {MAX_CERTIFICATES} certificates"),
+            Self::Unusable => write!(f, "has a certificate that cannot be used"),
+        }
+    }
+}
+
 /// The certificate authorities of a bundle, parsed once for everything that trusts them, and compared by
 /// a digest.
 #[derive(Clone)]
@@ -19,21 +40,20 @@ pub struct TrustedRoots {
 
 impl TrustedRoots {
     /// Fails if any of the certificates cannot be used, or if there is none.
-    pub fn from_pem(pem: &[u8]) -> Result<Self, &'static str> {
+    pub fn from_pem(pem: &[u8]) -> Result<Self, InvalidRoots> {
         let mut store = RootCertStore::empty();
         let mut hasher = Sha256::new();
         for der in CertificateDer::pem_slice_iter(pem) {
-            let der = der.map_err(|_| "is not valid PEM")?;
+            let der = der.map_err(|_| InvalidRoots::NotPem)?;
             if store.len() == MAX_CERTIFICATES {
-                return Err("has more than 500 certificates");
+                return Err(InvalidRoots::TooMany);
             }
             hasher.update((der.len() as u64).to_be_bytes());
             hasher.update(&der);
-            let added = store.add(der);
-            added.map_err(|_| "has a certificate that cannot be used")?;
+            store.add(der).map_err(|_| InvalidRoots::Unusable)?;
         }
         if store.is_empty() {
-            return Err("has no certificate");
+            return Err(InvalidRoots::Empty);
         }
         store.roots.shrink_to_fit();
         Ok(Self {

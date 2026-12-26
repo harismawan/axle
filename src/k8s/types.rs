@@ -1,7 +1,7 @@
 use crate::k8s::limits::*;
 use crate::k8s::retained::Retained;
 use crate::k8s::tls_secret::TlsCert;
-use crate::net::trusted_roots::TrustedRoots;
+use crate::net::trusted_roots::{InvalidRoots, TrustedRoots};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -430,9 +430,9 @@ impl Secret {
     pub fn ca(&self) -> Result<&TrustedRoots, &'static str> {
         let ca = self.ca.get_or_init(|| {
             use base64::Engine as _;
-            let encoded = self.data.get(CA_FILE).ok_or("has no ca.crt")?.trim();
+            let encoded = self.data.get(CA_FILE).ok_or(NO_CA)?.trim();
             if encoded.len() > MAX_CA_PEM_BYTES.div_ceil(3) * 4 {
-                return Err("has a ca.crt of more than 512 KiB");
+                return Err(CA_TOO_LARGE);
             }
             let pem = base64::engine::general_purpose::STANDARD.decode(encoded);
             parse_ca(&pem.map_err(|_| "has a ca.crt that is not valid base64")?)
@@ -447,15 +447,18 @@ impl Secret {
     }
 }
 
+const NO_CA: &str = "has no ca.crt";
+const CA_TOO_LARGE: &str = "has a ca.crt of more than 512 KiB";
+
 fn parse_ca(pem: &[u8]) -> CaResult {
     if pem.len() > MAX_CA_PEM_BYTES {
-        return Err("has a ca.crt of more than 512 KiB");
+        return Err(CA_TOO_LARGE);
     }
     TrustedRoots::from_pem(pem).map_err(|reason| match reason {
-        "is not valid PEM" => "has a ca.crt that is not valid PEM",
-        "has no certificate" => "has no certificate in ca.crt",
-        "has more than 500 certificates" => "has more than 500 certificates in ca.crt",
-        _ => "has a certificate in ca.crt that cannot be used",
+        InvalidRoots::NotPem => "has a ca.crt that is not valid PEM",
+        InvalidRoots::Empty => "has no certificate in ca.crt",
+        InvalidRoots::TooMany => "has more than 500 certificates in ca.crt",
+        InvalidRoots::Unusable => "has a certificate in ca.crt that cannot be used",
     })
 }
 
@@ -476,7 +479,7 @@ impl ConfigMap {
     /// The authorities in `ca.crt`, or why they cannot be used.
     pub fn ca(&self) -> Result<&TrustedRoots, &'static str> {
         let ca = self.ca.get_or_init(|| {
-            let pem = self.data.get(CA_FILE).ok_or("has no ca.crt")?;
+            let pem = self.data.get(CA_FILE).ok_or(NO_CA)?;
             parse_ca(pem.as_bytes())
         });
         ca.as_ref().map_err(|reason| *reason)
@@ -1466,8 +1469,7 @@ const DOES_NOT_FIT: &str = "does not fit into the limits for objects";
 
 kube_object!(ConfigMap, "configmaps", {
     fn is_needed(&self) -> bool {
-        self.data.contains_key(CA_FILE)
-            || !matches!(self.ca.get(), None | Some(Err("has no ca.crt")))
+        self.data.contains_key(CA_FILE) || !matches!(self.ca.get(), None | Some(Err(NO_CA)))
     }
     fn clear(&mut self) {
         self.data = BTreeMap::new();
