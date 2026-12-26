@@ -152,11 +152,6 @@ impl ClusterRateLimiter {
         self.mode
     }
 
-    #[cfg(test)]
-    fn key_for_ip(&self, client_ip: IpAddr) -> String {
-        self.key_for_identity(IdentityBucketKey::from_ip(client_ip))
-    }
-
     fn key_for_identity(&self, key: IdentityBucketKey) -> String {
         let suffix = key.redis_suffix();
         self.store.key("rl", &self.scope_id, &suffix)
@@ -576,18 +571,16 @@ mod tests {
 
         let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
         let mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x6407));
-        assert_eq!(limiter.key_for_ip(v4), "p:rl:{deadbeef}:198.51.100.7");
-        assert_eq!(limiter.key_for_ip(mapped), "p:rl:{deadbeef}:198.51.100.7");
+        let key_for_ip = |ip| limiter.key_for_identity(IdentityBucketKey::from_ip(ip));
+        assert_eq!(key_for_ip(v4), "p:rl:{deadbeef}:198.51.100.7");
+        assert_eq!(key_for_ip(mapped), "p:rl:{deadbeef}:198.51.100.7");
 
         let v6_a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
         let v6_b: IpAddr = "2001:db8:abcd:1:ffff:ffff:ffff:ffff".parse().unwrap();
         let v6_other: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
-        assert_eq!(limiter.key_for_ip(v6_a), limiter.key_for_ip(v6_b));
-        assert_eq!(
-            limiter.key_for_ip(v6_a),
-            "p:rl:{deadbeef}:2001:db8:abcd:1::/64"
-        );
-        assert_ne!(limiter.key_for_ip(v6_a), limiter.key_for_ip(v6_other));
+        assert_eq!(key_for_ip(v6_a), key_for_ip(v6_b));
+        assert_eq!(key_for_ip(v6_a), "p:rl:{deadbeef}:2001:db8:abcd:1::/64");
+        assert_ne!(key_for_ip(v6_a), key_for_ip(v6_other));
     }
 
     #[test]

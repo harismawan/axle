@@ -2325,7 +2325,7 @@ async fn start_ingress_controller(
     )
 }
 
-async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+async fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     for _ in 0..1000 {
         if check() {
             return;
@@ -2339,7 +2339,7 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
 async fn serve_pod(api: &MockKubeApi, holder: &ArcSwap<GatewayState>, pod: SocketAddr) {
     let [_, (path, slice)] = service_with_pod("good", "app", pod);
     let address = pod.to_string();
-    eventually("the address of the pod", || {
+    wait_until("the address of the pod", || {
         // Repeated, as the WATCH may start after the first event.
         api.emit_watch(path, json!({ "type": "ADDED", "object": slice }));
         let state = holder.load();
@@ -2352,7 +2352,7 @@ async fn serve_pod(api: &MockKubeApi, holder: &ArcSwap<GatewayState>, pod: Socke
 
 /// Wait until another state than `current` is in use.
 async fn next_state(holder: &ArcSwap<GatewayState>, current: &Weak<GatewayState>) {
-    eventually("the next state", || {
+    wait_until("the next state", || {
         !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
     })
     .await;
@@ -2418,7 +2418,7 @@ async fn large_objects_of_one_namespace_do_not_keep_others_from_syncing() {
         let config = acceptor.as_ref().as_ref().unwrap().config().clone();
         config
     };
-    eventually("the first sync", || {
+    wait_until("the first sync", || {
         handles.state_holder.load().metrics.is_ready()
     })
     .await;
@@ -2463,7 +2463,7 @@ async fn a_namespace_beyond_its_budget_loses_only_its_own_objects() {
         ..Default::default()
     };
     let (handles, stop) = start_ingress_controller(&api, vec![], ingresses, cfg).await;
-    eventually("the first sync", || {
+    wait_until("the first sync", || {
         handles.state_holder.load().metrics.is_ready()
     })
     .await;
@@ -2477,7 +2477,7 @@ async fn a_namespace_beyond_its_budget_loses_only_its_own_objects() {
     let mut grown = ingress("evil", "i00", "h00.evil.com");
     grown["metadata"]["annotations"] = json!({ "axle.io/add-prefix": "/x".repeat(8 * 1024) });
     api.emit_watch(path, json!({ "type": "MODIFIED", "object": grown }));
-    eventually("removal of the grown Ingress", || {
+    wait_until("removal of the grown Ingress", || {
         !served_hosts(&handles).contains(&"h00.evil.com".to_string())
     })
     .await;
@@ -2800,7 +2800,7 @@ async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
     let (stop, stop_rx) = watch::channel(false);
     let handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
     // Without Gateways, the status that Axle wrote before would be removed from the route.
-    eventually("the other lists", || api.list_limits.lock().len() >= 7).await;
+    wait_until("the other lists", || api.list_limits.lock().len() >= 7).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(api.status_patches().is_empty());
     assert!(api.leases.lock().is_empty());
@@ -2809,7 +2809,7 @@ async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
 
     gate_tx.send(true).unwrap();
     let path = format!("{GATEWAY_API}/namespaces/infra/httproutes/r/status");
-    eventually("the status of the route", || {
+    wait_until("the status of the route", || {
         api.status_patches().iter().any(|(p, _)| *p == path)
     })
     .await;
@@ -2904,7 +2904,7 @@ async fn the_labels_of_a_namespace_decide_about_its_routes_as_they_change() {
     let mut objects = selecting_gateway();
     objects.push(("/api/v1/namespaces", vec![team(json!({ "other": "x" }))]));
     let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
-    eventually("ready without the route", || {
+    wait_until("ready without the route", || {
         handles.state_holder.load().metrics.is_ready() && served_hosts(&handles).is_empty()
     })
     .await;
@@ -2913,13 +2913,13 @@ async fn the_labels_of_a_namespace_decide_about_its_routes_as_they_change() {
         api.emit_watch("/api/v1/namespaces", event);
     };
     // Until the watch has started, there is nobody to tell.
-    eventually("the route is served", || {
+    wait_until("the route is served", || {
         change(json!({ "gateway": "public" }));
         served_hosts(&handles) == ["team.org"]
     })
     .await;
     change(json!({ "gateway": "internal" }));
-    eventually("the route is gone", || served_hosts(&handles).is_empty()).await;
+    wait_until("the route is gone", || served_hosts(&handles).is_empty()).await;
 }
 
 #[tokio::test]
@@ -2931,9 +2931,9 @@ async fn without_permission_for_namespaces_only_selecting_listeners_are_affected
     api.forbidden.lock().push(policies);
     let objects = selecting_gateway();
     let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
-    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    wait_until("ready", || handles.state_holder.load().metrics.is_ready()).await;
     let conditions = "/status/listeners/0/conditions";
-    eventually("the status tells it", || {
+    wait_until("the status tells it", || {
         let accepted = last_condition(&api, "gateways/gw", conditions, "Accepted");
         accepted.is_some_and(|(.., message)| message.contains("no permission to list and watch"))
     })
@@ -3095,7 +3095,7 @@ async fn a_backend_is_verified_by_the_ca_and_name_of_its_policy() {
     ];
     let api = MockKubeApi::new();
     let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
-    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    wait_until("ready", || handles.state_holder.load().metrics.is_ready()).await;
     let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
 
     let good = get(address, "a.org", "/good").await;
@@ -3111,7 +3111,7 @@ async fn a_backend_is_verified_by_the_ca_and_name_of_its_policy() {
         let object = format!("backendtlspolicies/{policy}");
         last_condition(&api, &object, "/status/ancestors/0/conditions", kind)
     };
-    eventually("a status", || condition("good", "Accepted").is_some()).await;
+    wait_until("a status", || condition("good", "Accepted").is_some()).await;
     assert_eq!(condition("good", "Accepted").unwrap().0, "True");
 
     // Another CA is used at once, and one that is gone makes all requests fail.
@@ -3128,7 +3128,7 @@ async fn a_backend_is_verified_by_the_ca_and_name_of_its_policy() {
     changed(200).await;
     change("DELETED", ca.config_map("infra", "ca"));
     changed(500).await;
-    eventually("the status tells it", || {
+    wait_until("the status tells it", || {
         let accepted = condition("good", "Accepted");
         accepted.is_some_and(|(_, reason, _)| reason == "NoValidCACertificate")
     })
@@ -3296,7 +3296,7 @@ async fn a_gateway_verifies_clients_by_hostname() {
     cfg.server.http3 = true;
     let api = MockKubeApi::new();
     let (handles, stop) = start_gateway_controller(&api, &objects, cfg).await;
-    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    wait_until("ready", || handles.state_holder.load().metrics.is_ready()).await;
     let mut server_stop = stop.subscribe();
     tokio::spawn(axle::server::run_server_with_tls_holder(
         Arc::clone(&handles.state_holder),
@@ -3361,6 +3361,7 @@ async fn a_gateway_verifies_clients_by_hostname() {
     let event = json!({ "type": "DELETED", "object": other.config_map("infra", "clients") });
     api.emit_watch("/api/v1/configmaps", event);
     eventually!(strict(Some(&foreign)).await.is_none(), "no CA");
+    assert_eq!(strict(Some(&foreign)).await, None);
     assert_eq!(answer("open.org", "open.org", None).await, ok("nobody"));
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         while open.ready().await.is_ok() {
@@ -3368,7 +3369,7 @@ async fn a_gateway_verifies_clients_by_hostname() {
         }
     });
     closed.await.expect("an open connection must be closed");
-    eventually("the status tells it", || {
+    wait_until("the status tells it", || {
         let conditions = "/status/listeners/0/conditions";
         let accepted = last_condition(&api, "gateways/gw", conditions, "Accepted");
         accepted.is_some_and(|(_, reason, _)| reason == "NoValidCACertificate")
@@ -3423,7 +3424,7 @@ async fn a_slow_upload_keeps_the_client_for_its_backend_when_the_cas_change() {
     ];
     let api = MockKubeApi::new();
     let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
-    eventually("ready", || handles.state_holder.load().metrics.is_ready()).await;
+    wait_until("ready", || handles.state_holder.load().metrics.is_ready()).await;
     let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
     assert_eq!(get(address, "a.org", "/").await.0, 200);
 
@@ -3436,7 +3437,7 @@ async fn a_slow_upload_keeps_the_client_for_its_backend_when_the_cas_change() {
     let event = json!({ "type": "MODIFIED", "object": Ca::new().config_map("infra", "ca") });
     api.emit_watch("/api/v1/configmaps", event);
     // With the state, the configuration gives up its clients.
-    eventually("another state", || state.strong_count() == 0).await;
+    wait_until("another state", || state.strong_count() == 0).await;
     assert_eq!(get(address, "a.org", "/").await.0, 502);
 
     slow.write_all(b" last").await.unwrap();
@@ -3487,7 +3488,7 @@ async fn only_a_websocket_connect_gets_the_route_for_get() {
     let api = MockKubeApi::new();
     let objects = gateway_with_routes(vec![route]);
     let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
-    eventually("the route", || !served_hosts(&handles).is_empty()).await;
+    wait_until("the route", || !served_hosts(&handles).is_empty()).await;
     let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
 
     let stream = TokioIo::new(TcpStream::connect(address).await.unwrap());
@@ -3534,12 +3535,12 @@ async fn an_object_that_is_created_again_gets_a_status() {
     let objects = gateway_with_routes(vec![route("team", "r", "1")]);
     let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
     let has_status = || accepted_at(&api.object(HTTP_ROUTES, "r")).is_some();
-    eventually("the status", has_status).await;
+    wait_until("the status", has_status).await;
     // With the same content, so that only the UID differs.
     let event = json!({ "type": "MODIFIED", "object": route("team", "r", "2") });
     api.emit_watch(HTTP_ROUTES, event);
     assert!(!has_status());
-    eventually("the status of the new one", has_status).await;
+    wait_until("the status of the new one", has_status).await;
     drop(handles);
     let _ = stop.send(true);
 }
@@ -3567,7 +3568,7 @@ async fn entries_of_other_controllers_are_not_lost() {
     let objects = gateway_with_routes(vec![route("team", "r", "1")]);
     let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
     let current = || api.object(HTTP_ROUTES, "r");
-    eventually("the status", || accepted_at(&current()).is_some()).await;
+    wait_until("the status", || accepted_at(&current()).is_some()).await;
     assert_eq!(current()["status"]["parents"][0], theirs);
     assert_eq!(current()["status"]["parents"].as_array().unwrap().len(), 2);
 
@@ -3577,7 +3578,7 @@ async fn entries_of_other_controllers_are_not_lost() {
     let event = json!({ "type": "MODIFIED", "object": replaced });
     api.emit_watch(HTTP_ROUTES, event);
     assert!(accepted_at(&current()).is_none());
-    eventually("the entry again", || accepted_at(&current()).is_some()).await;
+    wait_until("the entry again", || accepted_at(&current()).is_some()).await;
     drop(handles);
     let _ = stop.send(true);
 }
@@ -3590,7 +3591,7 @@ async fn a_new_leader_keeps_what_is_right() {
     let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
     let status = |name: &str| api.object(HTTP_ROUTES, name)["status"].clone();
     let has_status = |name: &str| accepted_at(&api.object(HTTP_ROUTES, name)).is_some();
-    eventually("the status", || has_status("same") && has_status("changed")).await;
+    wait_until("the status", || has_status("same") && has_status("changed")).await;
     let _ = stop.send(true);
     drop(handles);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3613,7 +3614,7 @@ async fn a_new_leader_keeps_what_is_right() {
     };
     let (stop, stop_rx) = watch::channel(false);
     let _handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
-    eventually("the correction", || api.status_patches().len() > written).await;
+    wait_until("the correction", || api.status_patches().len() > written).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(status("same"), same);
     let patches = api.status_patches().split_off(written);
@@ -3651,10 +3652,10 @@ async fn many_statuses_of_one_namespace_do_not_delay_others() {
     let routes = busy.chain([route("quiet", "z", "z")]).collect();
     let objects = gateway_with_routes(routes);
     let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
-    eventually("the first status", || !api.status_patches().is_empty()).await;
+    wait_until("the first status", || !api.status_patches().is_empty()).await;
     let started = std::time::Instant::now();
     let quiet = || accepted_at(&api.object(HTTP_ROUTES, "z")).is_some();
-    eventually("the status of the other namespace", quiet).await;
+    wait_until("the status of the other namespace", quiet).await;
     let waited = started.elapsed();
     let before = api.status_patches().len();
     assert!(
@@ -3691,8 +3692,8 @@ async fn watches_do_not_keep_the_leader_and_statuses_waiting() {
     };
     let (stop, stop_rx) = watch::channel(false);
     let _handles = spawn_kube_reconciler(client.unwrap(), cfg, stop_rx).unwrap();
-    eventually("a leader", || !api.leases.lock().is_empty()).await;
-    eventually("a status", || !api.status_patches().is_empty()).await;
+    wait_until("a leader", || !api.leases.lock().is_empty()).await;
+    wait_until("a status", || !api.status_patches().is_empty()).await;
     assert_eq!(api.watch_tx.receiver_count(), WATCHES as usize);
     let _ = stop.send(true);
 }
@@ -3715,7 +3716,7 @@ async fn an_api_server_that_asks_for_less_gets_less() {
     let objects = gateway_with_routes(routes.collect());
     let (handles, stop) = start_gateway_controller(&api, &objects, Default::default()).await;
     // Those of the class, the Gateway and the routes.
-    eventually("all statuses", || api.status_patches().len() == 102).await;
+    wait_until("all statuses", || api.status_patches().len() == 102).await;
     let attempts = attempts.load(Ordering::SeqCst);
     assert!((8..=32).contains(&attempts), "{attempts}");
     drop(handles);
@@ -3847,7 +3848,7 @@ async fn run_with_roles(
         "ingresses/i",
     ] {
         let status = format!("/{status}/status");
-        eventually(&format!("{status}, which needs all permissions"), || {
+        wait_until(&format!("{status}, which needs all permissions"), || {
             is_written(&status)
         })
         .await;

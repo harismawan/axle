@@ -2707,10 +2707,10 @@ async fn serve_listener_inner(
                         }
                     }
                 };
-                match hdr {
-                    ProxyHeader::Proxied { src } => ctx.peer_addr = src,
-                    ProxyHeader::Local => ctx.allow_l7_proxy_trust = false,
-                }
+                (ctx.peer_addr, ctx.allow_l7_proxy_trust) = match hdr {
+                    ProxyHeader::Proxied { src } => (src, true),
+                    ProxyHeader::Local => (peer_addr, false),
+                };
                 serve_stream_with_optional_tls(prefixed, ctx, conn_shutdown).await;
             } else {
                 serve_stream_with_optional_tls(stream, ctx, conn_shutdown).await;
