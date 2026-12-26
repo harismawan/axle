@@ -450,25 +450,16 @@ async fn serve_h3_connection<S: RequestState>(
         }
         res = tokio::time::timeout(handshake_timeout, connecting) => match res {
             Ok(Ok(c)) => {
-                let st = state_holder.load();
-                if st.config.server.metrics_enabled {
-                    st.metrics.record_tls_handshake(true);
-                }
+                crate::server::record_tls_handshake(&state_holder, true);
                 c
             }
             Ok(Err(e)) => {
-                let st = state_holder.load();
-                if st.config.server.metrics_enabled {
-                    st.metrics.record_tls_handshake(false);
-                }
+                crate::server::record_tls_handshake(&state_holder, false);
                 debug!(error = %e, "QUIC handshake failed");
                 return;
             }
             Err(_) => {
-                let st = state_holder.load();
-                if st.config.server.metrics_enabled {
-                    st.metrics.record_tls_handshake(false);
-                }
+                crate::server::record_tls_handshake(&state_holder, false);
                 debug!("QUIC handshake timed out");
                 return;
             }
