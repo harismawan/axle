@@ -402,9 +402,7 @@ pub fn build_upstream_client_h2c(cfg: &ServerConfig) -> UpstreamClient {
 
 fn build_default_tls_client_config() -> rustls::ClientConfig {
     crate::tls::ensure_crypto_provider();
-    rustls::ClientConfig::builder()
-        .with_webpki_roots()
-        .with_no_client_auth()
+    public_roots_builder().with_no_client_auth()
 }
 
 /// Build a worker-sharded upstream HTTP/2 client pool (one independent `UpstreamClient` per
@@ -530,7 +528,7 @@ fn build_client_from_parsed_tls_config(
 }
 
 /// A configuration that trusts public CAs, whose list is shared.
-fn public_roots_builder(
+pub(crate) fn public_roots_builder(
 ) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
     static BUILDER: std::sync::OnceLock<
         rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
@@ -702,7 +700,7 @@ pub fn build_upstream_client_with_tls(
                 .map_err(|e| ConfigError::Compile(e.to_string()))?;
         rustls::ClientConfig::builder().with_root_certificates(roots)
     } else {
-        rustls::ClientConfig::builder().with_webpki_roots()
+        public_roots_builder()
     };
 
     Ok(build_client_from_parsed_tls_config(

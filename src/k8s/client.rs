@@ -1504,8 +1504,6 @@ fn build_client_tls_config(
     client_key_pem: Option<&[u8]>,
     insecure_skip_tls_verify: bool,
 ) -> Result<rustls::ClientConfig, KubeError> {
-    use hyper_rustls::ConfigBuilderExt as _;
-
     let builder = if insecure_skip_tls_verify {
         warn!("k8s API client TLS certificate verification is disabled (insecure-skip-tls-verify)");
         rustls::ClientConfig::builder()
@@ -1529,7 +1527,7 @@ fn build_client_tls_config(
         }
         rustls::ClientConfig::builder().with_root_certificates(roots)
     } else {
-        rustls::ClientConfig::builder().with_webpki_roots()
+        crate::proxy::l7::client::public_roots_builder()
     };
 
     if client_cert_pem.is_some() != client_key_pem.is_some() {
