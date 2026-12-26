@@ -3704,6 +3704,14 @@ async fn entries_of_other_controllers_are_not_lost() {
     eventually("the status", || accepted_at(&current()).is_some()).await;
     assert_eq!(current()["status"]["parents"][0], theirs);
     assert_eq!(current()["status"]["parents"].as_array().unwrap().len(), 2);
+
+    // It is noticed at once if they replace the whole list, and not only by a later check.
+    let mut replaced = current();
+    replaced["status"]["parents"] = json!([{ "controllerName": "example.com/other" }]);
+    let event = json!({ "type": "MODIFIED", "object": replaced });
+    api.emit_watch(HTTP_ROUTES, event);
+    assert!(accepted_at(&current()).is_none());
+    eventually("the entry again", || accepted_at(&current()).is_some()).await;
     drop(handles);
     let _ = stop.send(true);
 }
