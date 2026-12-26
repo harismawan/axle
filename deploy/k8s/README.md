@@ -328,7 +328,7 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 | 3 | 850 MiB | 1.0 GiB |
 | 10 | 1.9 GiB | 2.4 GiB |
 
-**One untrusted namespace with 1000 small waiting requests fits into 512 MiB, the limit in the manifest**, whichever of about 300 ways to fill its limits it uses. **This leaves only about 40 MiB** for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. So raise the limit to 768 MiB if you do not trust all users, or expect this many slow requests with a namespace that full. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
+**One untrusted namespace with 1000 small waiting requests fits into 512 MiB, the limit in the manifest**, whichever of about 300 ways to fill its limits it uses. **This leaves only about 40 MiB** for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. **On a node with only two cores, or whose cores are busy, it does not fit**: the worst combination took up to 600 MiB there, as the allocator gives back less. So raise the limit to 768 MiB if you do not trust all users, or expect a namespace that full on such a node. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
 
 | Each request | Takes until the answer |
 | --- | --- |
