@@ -1,5 +1,5 @@
 use super::common::{
-    parse_nonzero_port, parse_positive_byte_size, split_os_flag, CommonServerFlags,
+    flag_value, parse_nonzero_port, parse_positive_byte_size, split_os_flag, CommonServerFlags,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -106,6 +106,14 @@ fn is_dns1123(s: &str) -> bool {
         && !s.ends_with('-')
 }
 
+fn check_dns1123(flag: &str, name: &Option<String>) -> Result<(), i32> {
+    if let Some(name) = name.as_ref().filter(|name| !is_dns1123(name)) {
+        eprintln!("error: invalid Kubernetes {flag} '{name}'");
+        return Err(2);
+    }
+    Ok(())
+}
+
 pub(super) fn parse_kube_flags(
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<KubeCliArgs, i32> {
@@ -171,18 +179,7 @@ pub(super) fn parse_kube_flags(
 
         let (flag_owned, inline_os_val) = split_os_flag(&arg);
         let flag = flag_owned.as_str();
-        let mut next_os_val = |name: &str| -> Result<OsString, i32> {
-            if let Some(v) = inline_os_val.clone() {
-                return Ok(v);
-            }
-            match args.next() {
-                Some(v) => Ok(v),
-                None => {
-                    eprintln!("error: a value is required for '{name}'");
-                    Err(2)
-                }
-            }
-        };
+        let mut next_os_val = |name: &str| flag_value(name, &inline_os_val, &mut args);
         let mut next_val = |name: &str| -> Result<String, i32> {
             next_os_val(name).map(|v| v.to_string_lossy().into_owned())
         };
@@ -297,12 +294,7 @@ pub(super) fn parse_kube_flags(
         eprintln!("error: --https-redirect-port requires --https-redirect");
         return Err(2);
     }
-    if let Some(ns) = &namespace {
-        if !is_dns1123(ns) {
-            eprintln!("error: invalid Kubernetes --namespace '{ns}'");
-            return Err(2);
-        }
-    }
+    check_dns1123("--namespace", &namespace)?;
     if let Some(namespaces) = &tls_secret_namespaces {
         // Each of them is a request that stays open, like those for up to 13 kinds of objects, on a
         // connection for which the API server allows 100 at a time by default.
@@ -318,18 +310,8 @@ pub(super) fn parse_kube_flags(
             return Err(2);
         }
     }
-    if let Some(ns) = &lease_namespace {
-        if !is_dns1123(ns) {
-            eprintln!("error: invalid Kubernetes --lease-namespace '{ns}'");
-            return Err(2);
-        }
-    }
-    if let Some(name) = &lease_name {
-        if !is_dns1123(name) {
-            eprintln!("error: invalid Kubernetes --lease-name '{name}'");
-            return Err(2);
-        }
-    }
+    check_dns1123("--lease-namespace", &lease_namespace)?;
+    check_dns1123("--lease-name", &lease_name)?;
 
     Ok(KubeCliArgs {
         mode,
