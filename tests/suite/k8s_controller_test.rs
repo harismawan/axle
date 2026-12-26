@@ -28,12 +28,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 fn test_kube_client(base_url: String) -> KubeClient {
     KubeClient::from_config(KubeClientConfig {
         base_url,
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        insecure_skip_tls_verify: false,
-        bearer_token: None,
-        bearer_token_file: None,
+        ..Default::default()
     })
     .unwrap()
 }
@@ -644,12 +639,8 @@ async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
     let api_url = Arc::clone(&api).start().await;
     let kube_client = KubeClient::from_config(KubeClientConfig {
         base_url: api_url,
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        insecure_skip_tls_verify: false,
         bearer_token: Some("test-token".into()),
-        bearer_token_file: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -1394,16 +1385,7 @@ async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readin
     );
 
     let api_url = Arc::clone(&api).start().await;
-    let kube_client = KubeClient::from_config(KubeClientConfig {
-        base_url: api_url,
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        insecure_skip_tls_verify: false,
-        bearer_token: None,
-        bearer_token_file: None,
-    })
-    .unwrap();
+    let kube_client = test_kube_client(api_url);
 
     let mut cfg = KubeControllerConfig {
         mode: KubeMode::Gateway,
@@ -3802,12 +3784,8 @@ async fn watches_do_not_keep_the_leader_and_statuses_waiting() {
     const WATCHES: u32 = 5;
     let client = KubeClient::from_config(KubeClientConfig {
         base_url: Arc::clone(&api).start_http2(WATCHES).await,
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
         insecure_skip_tls_verify: true,
-        bearer_token: None,
-        bearer_token_file: None,
+        ..Default::default()
     });
     let cfg = KubeControllerConfig {
         mode: KubeMode::Ingress,

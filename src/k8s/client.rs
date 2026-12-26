@@ -223,6 +223,7 @@ impl fmt::Debug for KubeClient {
 }
 
 /// Configuration input for constructing a [`KubeClient`].
+#[derive(Default)]
 pub struct KubeClientConfig {
     pub base_url: String,
     pub ca_pem: Option<Vec<u8>>,
@@ -1790,12 +1791,7 @@ mod tests {
 
         let client = KubeClient::from_config(KubeClientConfig {
             base_url: format!("http://{addr}"),
-            ca_pem: None,
-            client_cert_pem: None,
-            client_key_pem: None,
-            insecure_skip_tls_verify: false,
-            bearer_token: None,
-            bearer_token_file: None,
+            ..Default::default()
         })
         .unwrap();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -2074,12 +2070,7 @@ mod tests {
         });
         KubeClient::from_config(KubeClientConfig {
             base_url: format!("http://{addr}"),
-            ca_pem: None,
-            client_cert_pem: None,
-            client_key_pem: None,
-            insecure_skip_tls_verify: false,
-            bearer_token: None,
-            bearer_token_file: None,
+            ..Default::default()
         })
         .unwrap()
     }
@@ -2164,12 +2155,7 @@ mod tests {
         });
         let mut client = KubeClient::from_config(KubeClientConfig {
             base_url: format!("http://{addr}"),
-            ca_pem: None,
-            client_cert_pem: None,
-            client_key_pem: None,
-            insecure_skip_tls_verify: false,
-            bearer_token: None,
-            bearer_token_file: None,
+            ..Default::default()
         })
         .unwrap();
         client.gone_after = Duration::from_millis(600);

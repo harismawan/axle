@@ -1341,12 +1341,7 @@ endpoints:
             budget: NamespaceBudget::new(max_bytes),
             client: KubeClient::from_config(crate::k8s::client::KubeClientConfig {
                 base_url: "http://127.0.0.1:1".into(),
-                ca_pem: None,
-                client_cert_pem: None,
-                client_key_pem: None,
-                insecure_skip_tls_verify: false,
-                bearer_token: None,
-                bearer_token_file: None,
+                ..Default::default()
             })
             .unwrap(),
             unread: None,

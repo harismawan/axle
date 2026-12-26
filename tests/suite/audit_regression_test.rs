@@ -846,12 +846,7 @@ async fn kube_client_body_read_enforces_request_timeout() {
 
     let client = axle::k8s::client::KubeClient::from_config(axle::k8s::client::KubeClientConfig {
         base_url: format!("http://{addr}"),
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        insecure_skip_tls_verify: false,
-        bearer_token: None,
-        bearer_token_file: None,
+        ..Default::default()
     })
     .unwrap();
     let start = std::time::Instant::now();
@@ -1053,12 +1048,7 @@ async fn kube_reconciler_preserves_https_redirect_after_reconcile() {
 
     let client = axle::k8s::client::KubeClient::from_config(axle::k8s::client::KubeClientConfig {
         base_url: mock_api,
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        insecure_skip_tls_verify: false,
-        bearer_token: None,
-        bearer_token_file: None,
+        ..Default::default()
     })
     .unwrap();
 
