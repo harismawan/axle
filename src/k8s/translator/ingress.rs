@@ -441,14 +441,11 @@ impl IngressSettings<'_> {
             timeout: self.timeout,
             max_body_bytes: self.max_body_bytes,
             shared: self.shared.clone(),
-            output_encoding: OutputEncoding::NoOp,
-            input_headers: Some(vec!["*".to_string()]),
-            input_query_strings: Some(vec!["*".to_string()]),
             rate_limit: self.rate_limit.clone(),
             rate_limit_group: Some(Arc::clone(&self.rate_limit_group)),
             static_status: backends.is_empty().then_some(503),
             backends,
-            ..Default::default()
+            ..passthrough_endpoint()
         }
     }
 }

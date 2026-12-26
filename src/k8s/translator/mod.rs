@@ -649,6 +649,16 @@ fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> MetaKey<'_> {
     )
 }
 
+/// Sends requests and answers on as they are, with all headers and query parameters.
+fn passthrough_endpoint() -> EndpointConfig {
+    EndpointConfig {
+        output_encoding: OutputEncoding::NoOp,
+        input_headers: Some(vec!["*".to_string()]),
+        input_query_strings: Some(vec!["*".to_string()]),
+        ..Default::default()
+    }
+}
+
 /// The objects in the namespaces that are read, in the order of their precedence.
 fn sorted_by_age<'a, T: KubeObject>(
     ctx: &TranslatorCtx<'_>,

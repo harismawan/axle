@@ -360,11 +360,8 @@ pub(super) fn stage_http_routes<'a>(
                             match_query_params,
                             timeout,
                             matching: ROUTE_MATCHING,
-                            output_encoding: OutputEncoding::NoOp,
-                            input_headers: Some(vec!["*".to_string()]),
-                            input_query_strings: Some(vec!["*".to_string()]),
                             shared: shared.clone(),
-                            ..Default::default()
+                            ..passthrough_endpoint()
                         };
                         let filters = &parsed_filters;
                         if !target.stage(ctx, route_ns, rule_acc, filters, endpoint) {
@@ -448,11 +445,8 @@ pub(super) fn stage_grpc_routes<'a>(
                             method: "POST".to_string(),
                             match_headers,
                             matching: ROUTE_MATCHING,
-                            output_encoding: OutputEncoding::NoOp,
-                            input_headers: Some(vec!["*".to_string()]),
-                            input_query_strings: Some(vec!["*".to_string()]),
                             shared: shared.clone(),
-                            ..Default::default()
+                            ..passthrough_endpoint()
                         };
                         let filters = &parsed_filters;
                         if !target.stage(ctx, route_ns, rule_acc, filters, endpoint) {
