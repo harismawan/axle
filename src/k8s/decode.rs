@@ -6,7 +6,7 @@ use crate::k8s::types::{
     entries, KubeList, KubeObject, KubeStatusObj, ListMeta, ObjectMeta, ResourceKey,
     TOO_MANY_ENTRIES, UNREADABLE,
 };
-use crate::util::zeroize_bytes;
+use crate::util::ZeroizingBytes;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -15,45 +15,15 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 
-/// Response bytes, cleared when dropped and when they move to a larger allocation.
-#[derive(Default)]
-pub(super) struct ClearedBuf(Vec<u8>);
-
-impl ClearedBuf {
-    pub(super) fn extend(&mut self, bytes: &[u8]) {
-        let needed = self.0.len() + bytes.len();
-        if needed > self.0.capacity() {
-            let mut larger = Vec::with_capacity(needed.max(self.0.capacity() * 2));
-            larger.extend_from_slice(&self.0);
-            zeroize_bytes(&mut self.0);
-            self.0 = larger;
-        }
-        self.0.extend_from_slice(bytes);
-    }
-}
-
-impl std::ops::Deref for ClearedBuf {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Drop for ClearedBuf {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.0);
-    }
-}
-
 /// Splits a WATCH stream into lines. Of a line longer than `max` only the start is kept.
 pub(super) struct LineSplitter {
     max: usize,
-    line: ClearedBuf,
+    line: ZeroizingBytes,
     truncated: bool,
 }
 
 pub(super) struct WatchLine {
-    pub(super) bytes: ClearedBuf,
+    pub(super) bytes: ZeroizingBytes,
     /// The rest of the line was discarded for its length.
     pub(super) truncated: bool,
 }
@@ -62,7 +32,7 @@ impl LineSplitter {
     pub(super) fn new(max: usize) -> Self {
         Self {
             max,
-            line: ClearedBuf::default(),
+            line: ZeroizingBytes::default(),
             truncated: false,
         }
     }
@@ -434,7 +404,7 @@ mod tests {
     use crate::util::CLEARED_BYTES;
 
     fn line(text: &str, truncated: bool) -> WatchLine {
-        let mut bytes = ClearedBuf::default();
+        let mut bytes = ZeroizingBytes::default();
         bytes.extend(text.as_bytes());
         WatchLine { bytes, truncated }
     }
@@ -442,7 +412,7 @@ mod tests {
     #[test]
     fn buffers_clear_every_allocation_they_used() {
         CLEARED_BYTES.set(0);
-        let mut buf = ClearedBuf::default();
+        let mut buf = ZeroizingBytes::default();
         for _ in 0..100 {
             buf.extend(&[b's'; 100]);
         }

@@ -1,7 +1,7 @@
 pub use crate::k8s::decode::Decoded;
 use crate::k8s::decode::{
-    decode_event, decode_page, object_name, peek_page, unreadable, BoundedValue, ClearedBuf,
-    LineSplitter, WatchEvent,
+    decode_event, decode_page, object_name, peek_page, unreadable, BoundedValue, LineSplitter,
+    WatchEvent,
 };
 use crate::k8s::types::{KubeObject, KubeStatusObj, ResourceKey};
 use crate::util::{LogThrottle, ZeroizingBytes};
@@ -590,9 +590,9 @@ impl KubeClient {
         mut body: Incoming,
         max_bytes: usize,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<(ClearedBuf, bool), KubeError> {
+    ) -> Result<(ZeroizingBytes, bool), KubeError> {
         let read_fut = async move {
-            let mut buf = ClearedBuf::default();
+            let mut buf = ZeroizingBytes::default();
             while let Some(frame_res) = body.frame().await {
                 let frame =
                     frame_res.map_err(|e| KubeError::Http(format!("body read error: {e}")))?;
@@ -618,7 +618,7 @@ impl KubeClient {
         body: Incoming,
         max_bytes: usize,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<ClearedBuf, KubeError> {
+    ) -> Result<ZeroizingBytes, KubeError> {
         match Self::read_capped_body(body, max_bytes, deadline).await? {
             (buf, true) => Ok(buf),
             (_, false) => Err(KubeError::TooLarge(max_bytes)),
@@ -633,7 +633,7 @@ impl KubeClient {
         body: Bytes,
         max_resp_bytes: usize,
         timeout: Duration,
-    ) -> Result<ClearedBuf, KubeError> {
+    ) -> Result<ZeroizingBytes, KubeError> {
         let deadline = Some(tokio::time::Instant::now() + timeout);
         let resp = self
             .send_request_with_auth_retry_deadline(
