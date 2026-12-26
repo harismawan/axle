@@ -6,6 +6,7 @@ use crate::middleware::rate_limit::{
 };
 use http::header::HeaderMap;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -151,6 +152,7 @@ impl ClusterRateLimiter {
         self.mode
     }
 
+    #[cfg(test)]
     fn key_for_ip(&self, client_ip: IpAddr) -> String {
         self.key_for_identity(IdentityBucketKey::from_ip(client_ip))
     }
@@ -280,6 +282,27 @@ impl ClusterRateLimiter {
             .allowed
     }
 
+    /// The key in Redis and its limit. Clients without room of their own share `overflow_key`.
+    #[inline]
+    fn exact_params(
+        &self,
+        id_key: impl FnOnce() -> IdentityBucketKey,
+    ) -> (Cow<'_, str>, Duration, Duration) {
+        if self.strategy == RateLimitStrategy::Global {
+            return ((&self.global_key).into(), self.interval, self.tolerance);
+        }
+        let id_key = id_key();
+        if self.local.admit_exact_identity(id_key) {
+            let key = self.key_for_identity(id_key);
+            return (key.into(), self.interval, self.tolerance);
+        }
+        (
+            (&self.overflow_key).into(),
+            self.overflow_interval,
+            self.overflow_tolerance,
+        )
+    }
+
     async fn check_exact_key(
         &self,
         key: &str,
@@ -311,36 +334,9 @@ impl ClusterRateLimiter {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_pre_auth(client_ip, headers);
         }
-        let dyn_key;
-        let (key, interval, tolerance): (&str, Duration, Duration) = match self.strategy {
-            RateLimitStrategy::Global => (&self.global_key, self.interval, self.tolerance),
-            RateLimitStrategy::Ip => {
-                if self.local.admit_exact_ip(client_ip) {
-                    dyn_key = self.key_for_ip(client_ip);
-                    (&dyn_key, self.interval, self.tolerance)
-                } else {
-                    (
-                        &self.overflow_key,
-                        self.overflow_interval,
-                        self.overflow_tolerance,
-                    )
-                }
-            }
-            RateLimitStrategy::Header | RateLimitStrategy::ApiKey | RateLimitStrategy::JwtClaim => {
-                let id_key = self.local.pre_auth_identity_key(client_ip, headers);
-                if self.local.admit_exact_identity(id_key) {
-                    dyn_key = self.key_for_identity(id_key);
-                    (&dyn_key, self.interval, self.tolerance)
-                } else {
-                    (
-                        &self.overflow_key,
-                        self.overflow_interval,
-                        self.overflow_tolerance,
-                    )
-                }
-            }
-        };
-        self.check_exact_key(key, interval, tolerance, deadline, || {
+        let id_key = || self.local.pre_auth_identity_key(client_ip, headers);
+        let (key, interval, tolerance) = self.exact_params(id_key);
+        self.check_exact_key(&key, interval, tolerance, deadline, || {
             self.local.check_pre_auth(client_ip, headers)
         })
         .await
@@ -357,23 +353,8 @@ impl ClusterRateLimiter {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_with_identity(id_key);
         }
-        let dyn_key;
-        let (key, interval, tolerance): (&str, Duration, Duration) = match self.strategy {
-            RateLimitStrategy::Global => (&self.global_key, self.interval, self.tolerance),
-            _ => {
-                if self.local.admit_exact_identity(id_key) {
-                    dyn_key = self.key_for_identity(id_key);
-                    (&dyn_key, self.interval, self.tolerance)
-                } else {
-                    (
-                        &self.overflow_key,
-                        self.overflow_interval,
-                        self.overflow_tolerance,
-                    )
-                }
-            }
-        };
-        self.check_exact_key(key, interval, tolerance, deadline, || {
+        let (key, interval, tolerance) = self.exact_params(|| id_key);
+        self.check_exact_key(&key, interval, tolerance, deadline, || {
             self.local.check_with_identity(id_key)
         })
         .await

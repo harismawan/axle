@@ -1193,21 +1193,6 @@ impl RateLimiter {
         IdentityBucketKey::from_ip(client_ip)
     }
 
-    /// Track `client_ip` in the local bounded key table for cluster `Exact` mode.
-    /// Returns `false` when the table is saturated so callers route to the shared overflow Redis key.
-    #[inline]
-    pub(crate) fn admit_exact_ip(&self, client_ip: IpAddr) -> bool {
-        match &self.inner {
-            RateLimiterInner::Global(_) | RateLimiterInner::Group(_) => true,
-            RateLimiterInner::PerIp(table) => {
-                table.admit_key_bounded(IpBucketKey::from_ip(client_ip))
-            }
-            RateLimiterInner::PerKey(pk) => pk
-                .table
-                .admit_key_bounded(IdentityBucketKey::from_ip(client_ip)),
-        }
-    }
-
     #[inline]
     fn ip_bucket(key: IdentityBucketKey) -> IpBucketKey {
         match key {
