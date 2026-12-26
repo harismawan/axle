@@ -374,27 +374,12 @@ impl CircuitBreaker {
             return;
         }
 
-        let mut cur = self.state_and_data.load(Ordering::Acquire);
-        loop {
-            if unpack_state(cur) != STATE_CLOSED || unpack_gen(cur) != permit_gen {
-                // Stale outcome from an older generation (breaker opened or moved on): ignore.
-                return;
-            }
-            if cur & (FLAGS_MASK | PAYLOAD_MASK) == 0 {
-                // Hot path: healthy CLOSED breaker with 0 errors needs zero atomic writes.
-                return;
-            }
-            let target = pack_state(STATE_CLOSED, permit_gen, 0);
-            match self.state_and_data.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+        // The outcome of an older generation does not count, and a healthy breaker needs no write.
+        self.update(|cur| {
+            let is_current = unpack_state(cur) == STATE_CLOSED && unpack_gen(cur) == permit_gen;
+            let is_clean = cur & (FLAGS_MASK | PAYLOAD_MASK) == 0;
+            (is_current && !is_clean).then(|| pack_state(STATE_CLOSED, permit_gen, 0))
+        });
     }
 
     #[inline]
@@ -412,104 +397,21 @@ impl CircuitBreaker {
             return;
         }
 
-        let mut cur = self.state_and_data.load(Ordering::Acquire);
-        loop {
+        let mut is_tripped = false;
+        let before = self.update(|cur| {
             if unpack_state(cur) != STATE_CLOSED || unpack_gen(cur) != permit_gen {
-                // Stale failure after breaker already opened or moved on: never restart open timer.
-                return;
+                // Late, after the breaker has opened: this must not restart its timer.
+                return None;
             }
             let errs = unpack_payload(cur).saturating_add(1);
-            let tripped = errs >= self.max_errors as u64 || cur & FLAG_SUSPECT != 0;
-            let target = if tripped {
-                pack_state(STATE_OPEN, next_gen(permit_gen), self.now_ms())
-            } else {
-                pack_state(STATE_CLOSED, permit_gen, errs) | cur & FLAGS_MASK
-            };
-            match self.state_and_data.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if tripped {
-                        self.emit_open();
-                    }
-                    return;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    #[inline]
-    pub fn record_success(&self) {
-        let mut cur = self.state_and_data.load(Ordering::Acquire);
-        loop {
-            let state = unpack_state(cur);
-            let gen = unpack_gen(cur);
-            let (target, closed_from_half_open) = match state {
-                STATE_CLOSED => {
-                    if cur & (FLAGS_MASK | PAYLOAD_MASK) == 0 {
-                        return;
-                    }
-                    (pack_state(STATE_CLOSED, gen, 0), false)
-                }
-                STATE_HALF_OPEN => (pack_state(STATE_CLOSED, next_gen(gen), 0), true),
-                // Never close an OPEN breaker directly via record_success.
-                _ => return,
-            };
-            match self.state_and_data.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if closed_from_half_open {
-                        self.emit_close();
-                    }
-                    return;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    #[inline]
-    pub fn record_failure(&self) {
-        let mut cur = self.state_and_data.load(Ordering::Acquire);
-        loop {
-            let state = unpack_state(cur);
-            let gen = unpack_gen(cur);
-            let (target, opened) = match state {
-                STATE_CLOSED => {
-                    let errs = unpack_payload(cur).saturating_add(1);
-                    if errs >= self.max_errors as u64 || cur & FLAG_SUSPECT != 0 {
-                        (pack_state(STATE_OPEN, next_gen(gen), self.now_ms()), true)
-                    } else {
-                        let flags = cur & FLAGS_MASK;
-                        (pack_state(STATE_CLOSED, gen, errs) | flags, false)
-                    }
-                }
-                STATE_HALF_OPEN => (pack_state(STATE_OPEN, next_gen(gen), self.now_ms()), true),
-                // Already OPEN: never restart the open timer.
-                _ => return,
-            };
-            match self.state_and_data.compare_exchange_weak(
-                cur,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if opened {
-                        self.emit_open();
-                    }
-                    return;
-                }
-                Err(actual) => cur = actual,
-            }
+            is_tripped = errs >= self.max_errors as u64 || cur & FLAG_SUSPECT != 0;
+            Some(match is_tripped {
+                true => pack_state(STATE_OPEN, next_gen(permit_gen), self.now_ms()),
+                false => pack_state(STATE_CLOSED, permit_gen, errs) | cur & FLAGS_MASK,
+            })
+        });
+        if before.is_some() && is_tripped {
+            self.emit_open();
         }
     }
 
@@ -591,7 +493,7 @@ mod tests {
             .collect();
 
         for round in 0..rounds {
-            cb.record_failure();
+            cb.acquire().unwrap().record_failure();
             assert!(cb.is_open(), "round {round}: breaker must be open");
             granted.store(0, Ordering::Relaxed);
 
@@ -965,6 +867,7 @@ mod tests {
             captured.lock().push(ev);
         });
 
+        let late = cb.acquire().unwrap();
         for _ in 0..5 {
             cb.acquire().unwrap().record_failure();
         }
@@ -979,7 +882,7 @@ mod tests {
         );
 
         // Subsequent failures while already OPEN must not emit again
-        cb.record_failure();
+        late.record_failure();
         assert_eq!(events.lock().len(), 1);
 
         // Half-open probe failure emits CbOpen again
@@ -1038,7 +941,7 @@ mod tests {
 
         // Attach to bus1: emits to bus1 only.
         cb.attach_cluster(&bus1, "cb-bus1".to_string());
-        cb.record_failure();
+        cb.acquire().unwrap().record_failure();
         assert_eq!(
             rx1.try_recv().expect("bus1 must receive CbOpen"),
             ClusterEvent::CbOpen {

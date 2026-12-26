@@ -611,7 +611,7 @@ mod tests {
         );
 
         // Tripping after EventBus drop must not panic
-        cb.record_failure();
+        cb.acquire().unwrap().record_failure();
         assert!(cb.is_open());
     }
 

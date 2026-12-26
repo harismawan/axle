@@ -5278,7 +5278,7 @@ endpoints:
 
     // Verify outbound emission from the live breaker still reaches the live EventBus (not a dead Weak).
     let mut sub = live_handle.store.subscribe().await.expect("subscribe");
-    live_cb.record_failure();
+    live_cb.acquire().unwrap().record_failure();
     assert!(live_cb.is_open());
     let msg = tokio::time::timeout(Duration::from_secs(1), sub.next())
         .await
