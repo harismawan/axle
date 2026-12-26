@@ -237,10 +237,8 @@ impl EventBus {
             let key = store.key("cb", &id, "");
             tokio::spawn(async move {
                 if let Ok(Some(remaining)) = store.pttl(&key).await {
-                    if !remaining.is_zero() {
-                        if let Some(breaker) = weak.upgrade() {
-                            breaker.open_as_told(remaining);
-                        }
+                    if let Some(breaker) = weak.upgrade() {
+                        breaker.open_as_told(remaining);
                     }
                 }
             });
@@ -272,9 +270,7 @@ impl EventBus {
             };
             let key = self.store.key("cb", &id, "");
             if let Ok(Some(remaining)) = self.store.pttl(&key).await {
-                if !remaining.is_zero() {
-                    breaker.open_as_told(remaining);
-                }
+                breaker.open_as_told(remaining);
             }
         }
     }

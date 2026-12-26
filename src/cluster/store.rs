@@ -911,33 +911,24 @@ impl RedisStore {
         .await;
         self.metrics.observe_cluster_redis_latency(start.elapsed());
 
-        match res {
+        let reason = match res {
             Ok(Ok(pubsub)) => {
                 guard.record_success();
                 let (sink, stream) = pubsub.split();
                 let mapped = stream
                     .map(|msg| Bytes::copy_from_slice(msg.get_payload_bytes()))
                     .boxed();
-                Ok((sink, mapped))
+                return Ok((sink, mapped));
             }
-            Ok(Err(re)) => {
-                self.main
-                    .log_error("subscribe", &format!("pubsub error: {:?}", re.kind()));
-                self.metrics.inc_cluster_redis_error("subscribe");
-                if guard.record_failure() {
-                    self.main.clear();
-                }
-                Err(Unavailable)
-            }
-            Err(_) => {
-                self.main.log_error("subscribe", "pubsub connect timed out");
-                self.metrics.inc_cluster_redis_error("subscribe");
-                if guard.record_failure() {
-                    self.main.clear();
-                }
-                Err(Unavailable)
-            }
+            Ok(Err(re)) => format!("pubsub error: {:?}", re.kind()),
+            Err(_) => "pubsub connect timed out".to_string(),
+        };
+        self.main.log_error("subscribe", &reason);
+        self.metrics.inc_cluster_redis_error("subscribe");
+        if guard.record_failure() {
+            self.main.clear();
         }
+        Err(Unavailable)
     }
 
     #[inline]
@@ -983,8 +974,7 @@ fn read_ca(cfg: &ClusterRedisConfig) -> Result<Option<(TrustedRoots, Vec<u8>)>, 
         return Ok(None);
     };
     let label = "cluster.redis.ca_file";
-    let max_bytes = crate::tls::MAX_TLS_FILE_BYTES as u64;
-    let pem = crate::util::read_bounded_regular_file(path.as_ref(), label, max_bytes, true);
+    let pem = crate::tls::read_bounded_tls_file(path, label, crate::tls::MAX_TLS_FILE_BYTES);
     let pem = pem.map_err(|e| ConfigError::Compile(e.to_string()))?;
     let roots = TrustedRoots::from_pem(&pem)
         .map_err(|reason| ConfigError::Compile(format!("{label} '{path}' {reason}")))?;
