@@ -25,6 +25,24 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
 
+/// Wait until `check` returns true.
+#[allow(unused_macros)]
+macro_rules! eventually {
+    ($check:expr, $what:expr) => {{
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !$check {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out: {}",
+                $what
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }};
+}
+#[allow(unused_imports)]
+pub(crate) use eventually;
+
 /// A port of 127.0.0.1 that nobody uses for TCP or UDP. It is none of those that the system gives to
 /// connections and sockets without a port of their own, as one of another test could get it before the
 /// caller binds it.

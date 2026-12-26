@@ -1,4 +1,6 @@
-use crate::common::{build_insecure_tls_connector, free_port, spawn_mock_server_addr as spawn_pod};
+use crate::common::{
+    build_insecure_tls_connector, eventually, free_port, spawn_mock_server_addr as spawn_pod,
+};
 use arc_swap::ArcSwap;
 use axle::k8s::client::{KubeClient, KubeClientConfig};
 use axle::k8s::controller::spawn_kube_reconciler;
@@ -19,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -2313,6 +2315,29 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     panic!("timed out: {what}");
 }
 
+/// Let `pod` be the only one of the Service `app` in `good`, and wait until it is used.
+async fn serve_pod(api: &MockKubeApi, holder: &ArcSwap<GatewayState>, pod: SocketAddr) {
+    let [_, (path, slice)] = service_with_pod("good", "app", pod);
+    let address = pod.to_string();
+    eventually("the address of the pod", || {
+        // Repeated, as the WATCH may start after the first event.
+        api.emit_watch(path, json!({ "type": "ADDED", "object": slice }));
+        let state = holder.load();
+        let backends = state.config.endpoints.iter().flat_map(|ep| &ep.backends);
+        let mut hosts = backends.flat_map(|b| b.hosts.iter());
+        hosts.any(|host| host.contains(&address))
+    })
+    .await;
+}
+
+/// Wait until another state than `current` is in use.
+async fn next_state(holder: &ArcSwap<GatewayState>, current: &Weak<GatewayState>) {
+    eventually("the next state", || {
+        !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
+    })
+    .await;
+}
+
 fn ingress(ns: &str, name: &str, host: &str) -> Value {
     json!({
         "metadata": { "name": name, "namespace": ns },
@@ -2477,25 +2502,7 @@ async fn slow_requests_do_not_keep_replaced_routes_alive() {
     };
     let (handles, stop) = start_ingress_controller(&api, vec![], vec![slow(0)], cfg).await;
     let holder = Arc::clone(&handles.state_holder);
-    let slice = json!({
-        "metadata": {
-            "name": "app-1",
-            "namespace": "good",
-            "labels": { "kubernetes.io/service-name": "app" }
-        },
-        "endpoints": [{ "addresses": ["127.0.0.1"] }],
-        "ports": [{ "port": pod.port() }]
-    });
-    eventually("the address of the pod", || {
-        // Repeated, as the WATCH may start after the first event.
-        let event = json!({ "type": "ADDED", "object": slice });
-        api.emit_watch("/apis/discovery.k8s.io/v1/endpointslices", event);
-        let state = holder.load();
-        let backends = state.config.endpoints.iter().flat_map(|ep| &ep.backends);
-        let mut hosts = backends.flat_map(|b| b.hosts.iter());
-        hosts.any(|h| h.contains("127.0.0.1"))
-    })
-    .await;
+    serve_pod(&api, &holder, pod).await;
 
     let (addr, srv_tx) = spawn_http_gw_listener(&holder).await;
     let client = reqwest::Client::new();
@@ -2517,10 +2524,7 @@ async fn slow_requests_do_not_keep_replaced_routes_alive() {
             "/apis/networking.k8s.io/v1/ingresses",
             json!({ "type": "MODIFIED", "object": slow(generation) }),
         );
-        eventually("the next state", || {
-            !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
-        })
-        .await;
+        next_state(&holder, &current).await;
         generations.push(current);
     }
     let live = generations.iter().filter(|g| g.strong_count() > 0).count();
@@ -2558,17 +2562,6 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
         ing["metadata"]["annotations"] = json!({ "axle.io/timeout": format!("{}s", 5 + revision) });
         ing
     };
-    let slice = |address: usize| {
-        json!({
-            "metadata": {
-                "name": "app-1",
-                "namespace": "good",
-                "labels": { "kubernetes.io/service-name": "app" }
-            },
-            "endpoints": [{ "addresses": [format!("10.1.0.{address}")] }],
-            "ports": [{ "port": 8080 }]
-        })
-    };
     let api = MockKubeApi::new();
     let mut ingresses = vec![ingress("good", "app", "good.example.com")];
     ingresses.extend((0..6).map(|name| busy(name, 0)));
@@ -2584,41 +2577,25 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
-    let is_served = |address: usize| {
-        let address = format!("10.1.0.{address}");
-        let state = holder.load();
-        let backends = state.config.endpoints.iter().flat_map(|ep| &ep.backends);
-        let mut hosts = backends.flat_map(|b| b.hosts.iter());
-        hosts.any(|h| h.contains(&address))
-    };
-    let next_state = async || {
+    let any_next_state = async || {
         let current = Arc::downgrade(&holder.load_full());
-        eventually("the next state", || {
-            !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
-        })
-        .await;
+        next_state(&holder, &current).await;
     };
     // How often the changes of the busy namespace are used, once its pauses have reached their full length.
     for _ in 0..5 {
-        next_state().await;
+        any_next_state().await;
     }
     let start = std::time::Instant::now();
     for _ in 0..2 {
-        next_state().await;
+        any_next_state().await;
     }
     let interval = start.elapsed() / 2;
 
     let mut delays = Vec::new();
     for address in 1..=6 {
-        next_state().await;
+        any_next_state().await;
         let start = std::time::Instant::now();
-        eventually("the new address", || {
-            // Repeated, as the WATCH may start after the first event.
-            let event = json!({ "type": "MODIFIED", "object": slice(address) });
-            api.emit_watch("/apis/discovery.k8s.io/v1/endpointslices", event);
-            is_served(address)
-        })
-        .await;
+        serve_pod(&api, &holder, SocketAddr::from(([10, 1, 0, address], 8080))).await;
         if address > 1 {
             delays.push(start.elapsed());
         }
@@ -2700,25 +2677,7 @@ async fn http3_and_websocket_requests_keep_only_their_own_route() {
     cfg.server.http3 = true;
     let (handles, stop) = start_ingress_controller(&api, vec![secret], vec![slow(0)], cfg).await;
     let holder = Arc::clone(&handles.state_holder);
-    let slice = json!({
-        "metadata": {
-            "name": "app-1",
-            "namespace": "good",
-            "labels": { "kubernetes.io/service-name": "app" }
-        },
-        "endpoints": [{ "addresses": ["127.0.0.1"] }],
-        "ports": [{ "port": pod.port() }]
-    });
-    eventually("the address of the pod", || {
-        // Repeated, as the WATCH may start after the first event.
-        let event = json!({ "type": "ADDED", "object": slice });
-        api.emit_watch("/apis/discovery.k8s.io/v1/endpointslices", event);
-        let state = holder.load();
-        let backends = state.config.endpoints.iter().flat_map(|ep| &ep.backends);
-        let mut hosts = backends.flat_map(|b| b.hosts.iter());
-        hosts.any(|h| h.contains("127.0.0.1"))
-    })
-    .await;
+    serve_pod(&api, &holder, pod).await;
     let mut server_stop = stop.subscribe();
     let server = axle::server::run_server_with_tls_holder(
         Arc::clone(&holder),
@@ -2753,10 +2712,7 @@ async fn http3_and_websocket_requests_keep_only_their_own_route() {
             "/apis/networking.k8s.io/v1/ingresses",
             json!({ "type": "MODIFIED", "object": slow(generation) }),
         );
-        eventually("the next state", || {
-            !std::ptr::eq(Arc::as_ptr(&holder.load_full()), current.as_ptr())
-        })
-        .await;
+        next_state(&holder, &current).await;
         generations.push(current);
     }
     let live = generations.iter().filter(|g| g.strong_count() > 0).count();
@@ -3174,13 +3130,7 @@ async fn a_backend_is_verified_by_the_ca_and_name_of_its_policy() {
         api.emit_watch("/api/v1/configmaps", event);
     };
     let changed = |status: u16| async move {
-        for _ in 0..500 {
-            if get(address, "a.org", "/good").await.0 == status {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("no {status}");
+        eventually!(get(address, "a.org", "/good").await.0 == status, status);
     };
     change("MODIFIED", other.config_map("infra", "ca"));
     changed(502).await;
@@ -3224,16 +3174,14 @@ async fn an_ingress_verifies_its_backend_by_the_ca_of_a_secret() {
     let (handles, _stop) = start_ingress_controller(&api, secrets, ingresses, cfg).await;
     let [_, (path, slice)] = service_with_pod("good", "app", pod);
     let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
-    let mut answer = (0, String::new());
-    for _ in 0..500 {
-        api.emit_watch(path, json!({ "type": "ADDED", "object": slice }));
-        answer = get(address, "right.org", "/").await;
-        if answer.0 == 200 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(answer, (200, "app.good.svc".to_string()));
+    let expected = (200, "app.good.svc".to_string());
+    eventually!(
+        {
+            api.emit_watch(path, json!({ "type": "ADDED", "object": slice }));
+            get(address, "right.org", "/").await == expected
+        },
+        "the backend"
+    );
     assert_eq!(get(address, "wrong.org", "/").await.0, 502);
 }
 
@@ -3369,15 +3317,7 @@ async fn a_gateway_verifies_clients_by_hostname() {
             let _ = server_stop.changed().await;
         },
     ));
-    let mut is_listening = false;
-    for _ in 0..500 {
-        is_listening = TcpStream::connect(address).await.is_ok();
-        if is_listening {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(is_listening);
+    eventually!(TcpStream::connect(address).await.is_ok(), "the server");
 
     let (valid, foreign) = (ca.issue("alice"), other.issue("mallory"));
     let answer = async |name: &str, host: &str, cert: Option<&ClientCert>| {
@@ -3419,23 +3359,11 @@ async fn a_gateway_verifies_clients_by_hostname() {
     assert_eq!(send(&mut open, "a.strict.org").await, ok("alice"));
     let event = json!({ "type": "MODIFIED", "object": other.config_map("infra", "clients") });
     api.emit_watch("/api/v1/configmaps", event);
-    let mut is_changed = false;
-    for _ in 0..500 {
-        is_changed = answer("a.strict.org", "a.strict.org", Some(&foreign))
-            .await
-            .is_some();
-        if is_changed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(is_changed);
+    let strict = |cert| answer("a.strict.org", "a.strict.org", cert);
+    eventually!(strict(Some(&foreign)).await.is_some(), "the other CA");
     let last = send(&mut open, "a.strict.org").await;
     assert!(last.is_none_or(|(status, _)| status == 421));
-    assert_eq!(
-        answer("a.strict.org", "a.strict.org", Some(&valid)).await,
-        None
-    );
+    assert_eq!(strict(Some(&valid)).await, None);
 
     // Without the CA nobody is let in or stays, but other hostnames go on.
     let mut open = connect_tls(address, "a.strict.org", Some(&foreign))
@@ -3444,17 +3372,7 @@ async fn a_gateway_verifies_clients_by_hostname() {
     assert_eq!(send(&mut open, "a.strict.org").await, ok("mallory"));
     let event = json!({ "type": "DELETED", "object": other.config_map("infra", "clients") });
     api.emit_watch("/api/v1/configmaps", event);
-    for _ in 0..500 {
-        let refused = answer("a.strict.org", "a.strict.org", Some(&foreign)).await;
-        if refused.is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        answer("a.strict.org", "a.strict.org", Some(&foreign)).await,
-        None
-    );
+    eventually!(strict(Some(&foreign)).await.is_none(), "no CA");
     assert_eq!(answer("open.org", "open.org", None).await, ok("nobody"));
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         while open.ready().await.is_ok() {

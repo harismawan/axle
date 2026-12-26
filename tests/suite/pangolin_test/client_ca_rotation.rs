@@ -306,21 +306,6 @@ fn replace_file(path: &Path, contents: &str) {
     std::fs::rename(&new, path).unwrap();
 }
 
-/// Wait until `check` returns true.
-macro_rules! eventually {
-    ($check:expr, $what:expr) => {{
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while !$check {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out: {}",
-                $what
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }};
-}
-
 #[tokio::test]
 async fn rotated_client_ca_files_revoke_open_and_new_connections() {
     let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
