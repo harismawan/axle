@@ -9,11 +9,14 @@ pub(super) struct RateLimitFingerprint {
     pub(super) header: Option<String>,
     pub(super) claim: Option<String>,
     pub(super) overflow_multiplier: u32,
+    /// The clients belong to it.
+    pub(super) group: Option<Arc<str>>,
 }
 
 impl RateLimitFingerprint {
-    pub(super) fn from_cfg(cfg: &RateLimitConfig) -> Self {
+    pub(super) fn from_cfg(cfg: &RateLimitConfig, group: Option<&Arc<str>>) -> Self {
         Self {
+            group: group.cloned(),
             per_second_bits: cfg.per_second.to_bits(),
             burst: cfg.burst,
             strategy: cfg.strategy,
@@ -305,10 +308,8 @@ pub(super) struct EndpointCacheFingerprint {
     pub(super) input_query_strings: Vec<String>,
     pub(super) request_headers: BTreeMap<String, String>,
     pub(super) add_request_headers: BTreeMap<String, String>,
-    pub(super) extra_add_request_headers: Vec<(String, String)>,
     pub(super) remove_request_headers: Vec<String>,
     pub(super) response_headers: BTreeMap<String, String>,
-    pub(super) extra_response_headers: Vec<(String, String)>,
     pub(super) set_response_headers: BTreeMap<String, String>,
     pub(super) remove_response_headers: Vec<String>,
     pub(super) compression: Option<CompressionFingerprint>,
@@ -438,20 +439,10 @@ impl EndpointCacheFingerprint {
 
         let request_headers = merge_lowercase_map(defaults.request_headers, &cfg.request_headers);
         let add_request_headers = merge_lowercase_map(&HashMap::new(), &cfg.add_request_headers);
-        let extra_add_request_headers: Vec<(String, String)> = cfg
-            .extra_add_request_headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
         let remove_request_headers =
             merge_lowercase_list(defaults.remove_request_headers, &cfg.remove_request_headers);
         let response_headers =
             merge_lowercase_map(defaults.response_headers, &cfg.response_headers);
-        let extra_response_headers: Vec<(String, String)> = cfg
-            .extra_response_headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
         let set_response_headers =
             merge_lowercase_map(defaults.set_response_headers, &cfg.set_response_headers);
         let remove_response_headers = merge_lowercase_list(
@@ -508,10 +499,8 @@ impl EndpointCacheFingerprint {
             input_query_strings,
             request_headers,
             add_request_headers,
-            extra_add_request_headers,
             remove_request_headers,
             response_headers,
-            extra_response_headers,
             set_response_headers,
             remove_response_headers,
             compression: effective_comp,

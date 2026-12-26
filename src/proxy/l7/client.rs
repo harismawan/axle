@@ -464,6 +464,11 @@ fn apply_upstream_client_options(
             .http2_keep_alive_timeout(cfg.upstream_http2_keep_alive_timeout)
             .http2_keep_alive_while_idle(true);
     }
+    if let Some([stream, connection]) = cfg.upstream_http2_windows {
+        builder
+            .http2_initial_stream_window_size(stream)
+            .http2_initial_connection_window_size(connection);
+    }
     if http2_only {
         builder.http2_only(true);
     }

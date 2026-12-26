@@ -1,4 +1,6 @@
-use super::common::{parse_nonzero_port, split_os_flag, CommonServerFlags};
+use super::common::{
+    parse_nonzero_port, parse_positive_byte_size, split_os_flag, CommonServerFlags,
+};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -29,6 +31,14 @@ Options:
   --ingress-class <NAME>                IngressClass name [default: axle]
   --namespace <NS>                      Watch only a single Kubernetes namespace (default: all)
   --kubeconfig <PATH>                   Path to kubeconfig (default: $KUBECONFIG, in-cluster, or ~/.kube/config)
+  --gateway-namespaces <NS,...>         Namespaces whose Gateways are used, which are trusted with all hostnames [default: all]
+  --gateway-http-ports <PORT,...>       Ports that reach the plain-HTTP listener, for Gateway listeners [default: 80 and its own port]
+  --gateway-https-ports <PORT,...>      Ports that reach the HTTPS listener, for Gateway listeners [default: 443 and its own port]
+  --allow-ingress-on-gateway-hosts      Let Ingresses of any namespace add paths and certificates to hostnames of a Gateway
+  --default-backend-ingress <NS/NAME>   Ingress whose spec.defaultBackend answers unmatched requests for all hosts
+  --max-connections <N>                 Most client connections at the same time, over all listeners [default: 10000]
+  --max-namespace-bytes <SIZE>          Most bytes of Kubernetes objects held for one namespace [default: 32Mi]
+  --max-namespace-routes <N>            Most routes (hostname and path pairs) of one namespace [default: 5000]
   --publish-address <IP_OR_HOST>        External address written to Ingress/Gateway status
   --no-leader-election                  Disable coordination.k8s.io/v1 Lease leader election
   --allow-loopback-endpoints            Allow loopback EndpointSlice/ClusterIP targets (local dev/bench only)
@@ -68,6 +78,14 @@ pub(crate) struct KubeCliArgs {
     pub namespace: Option<String>,
     pub kubeconfig: Option<PathBuf>,
     pub publish_address: Option<String>,
+    pub gateway_namespaces: Option<Vec<String>>,
+    pub gateway_http_ports: Vec<u16>,
+    pub gateway_https_ports: Vec<u16>,
+    pub allow_ingress_on_gateway_hosts: bool,
+    pub default_backend_ingress: Option<axle::k8s::types::ResourceKey>,
+    pub max_connections: Option<usize>,
+    pub max_namespace_bytes: Option<usize>,
+    pub max_namespace_routes: Option<usize>,
     pub leader_election: bool,
     pub allow_loopback_endpoints: bool,
     pub lease_namespace: Option<String>,
@@ -101,6 +119,14 @@ pub(super) fn parse_kube_flags(
     let mut namespace = None;
     let mut kubeconfig = None;
     let mut publish_address = None;
+    let mut gateway_namespaces = None;
+    let mut gateway_http_ports = Vec::new();
+    let mut gateway_https_ports = Vec::new();
+    let mut allow_ingress_on_gateway_hosts = false;
+    let mut default_backend_ingress = None;
+    let mut max_connections = None;
+    let mut max_namespace_bytes = None;
+    let mut max_namespace_routes = None;
     let mut leader_election = true;
     let mut allow_loopback_endpoints = false;
     let mut lease_namespace = None;
@@ -129,6 +155,10 @@ pub(super) fn parse_kube_flags(
         }
         if arg == "--no-leader-election" {
             leader_election = false;
+            continue;
+        }
+        if arg == "--allow-ingress-on-gateway-hosts" {
+            allow_ingress_on_gateway_hosts = true;
             continue;
         }
         if arg == "--allow-loopback-endpoints" {
@@ -182,6 +212,60 @@ pub(super) fn parse_kube_flags(
             "--controller-name" => controller_name = next_val("--controller-name")?,
             "--ingress-class" => ingress_class = next_val("--ingress-class")?,
             "--namespace" => namespace = Some(next_val("--namespace")?),
+            "--gateway-http-ports" | "--gateway-https-ports" => {
+                let ports = next_val(flag)?
+                    .split(',')
+                    .map(|port| parse_nonzero_port(flag, port.trim()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                match flag {
+                    "--gateway-http-ports" => gateway_http_ports = ports,
+                    _ => gateway_https_ports = ports,
+                }
+            }
+            "--gateway-namespaces" => {
+                let v = next_val("--gateway-namespaces")?;
+                let namespaces: Vec<String> =
+                    v.split(',').map(|ns| ns.trim().to_string()).collect();
+                if let Some(bad) = namespaces.iter().find(|ns| !is_dns1123(ns)) {
+                    eprintln!(
+                        "error: invalid Kubernetes namespace '{bad}' in --gateway-namespaces"
+                    );
+                    return Err(2);
+                }
+                gateway_namespaces = Some(namespaces);
+            }
+            "--default-backend-ingress" => {
+                let v = next_val("--default-backend-ingress")?;
+                let key = v
+                    .split_once('/')
+                    .filter(|(ns, name)| is_dns1123(ns) && !name.is_empty() && !name.contains('/'))
+                    .map(|(ns, name)| axle::k8s::types::ResourceKey::new(ns, name));
+                if key.is_none() {
+                    eprintln!(
+                        "error: invalid --default-backend-ingress '{v}' (expected <namespace>/<name>)"
+                    );
+                    return Err(2);
+                }
+                default_backend_ingress = key;
+            }
+            "--max-namespace-bytes" => {
+                let v = next_val("--max-namespace-bytes")?;
+                max_namespace_bytes = Some(parse_positive_byte_size("--max-namespace-bytes", &v)?);
+            }
+            "--max-namespace-routes" | "--max-connections" => {
+                let v = next_val(flag)?;
+                let number = match v.parse::<u32>() {
+                    Ok(number) if number > 0 => Some(number as usize),
+                    _ => {
+                        eprintln!("error: invalid {flag} '{v}'");
+                        return Err(2);
+                    }
+                };
+                match flag {
+                    "--max-connections" => max_connections = number,
+                    _ => max_namespace_routes = number,
+                }
+            }
             "--publish-address" => publish_address = Some(next_val("--publish-address")?),
             "--lease-namespace" => lease_namespace = Some(next_val("--lease-namespace")?),
             "--lease-name" => lease_name = Some(next_val("--lease-name")?),
@@ -247,6 +331,14 @@ pub(super) fn parse_kube_flags(
         namespace,
         kubeconfig,
         publish_address,
+        gateway_namespaces,
+        gateway_http_ports,
+        gateway_https_ports,
+        allow_ingress_on_gateway_hosts,
+        default_backend_ingress,
+        max_connections,
+        max_namespace_bytes,
+        max_namespace_routes,
         leader_election,
         allow_loopback_endpoints,
         lease_namespace,

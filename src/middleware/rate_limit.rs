@@ -351,6 +351,128 @@ fn should_retain_bucket(
     pinned || is_bucket_fresh(now_ms, v.last_seen_ms.load(Ordering::Relaxed), stale_ms)
 }
 
+/// The clients of all rate limiters of a group, such as those for the routes of a namespace. They share
+/// one table, as thousands of tables with a few clients each take many times as much. New clients beyond
+/// `max` share the overflow bucket of their limiter.
+///
+/// Only a control plane creates it, which has to call [`Self::remove_recovered`] from time to time.
+pub struct ClientTable {
+    /// Theoretical arrival times by limiter and client, in nanoseconds since `epoch`.
+    clients: ShardedMap<(u64, IpBucketKey), AtomicU64>,
+    epoch: Instant,
+    max: usize,
+    last_warn_ms: AtomicU64,
+}
+
+impl ClientTable {
+    pub fn new(max: usize) -> Self {
+        Self {
+            clients: ShardedMap::new(),
+            epoch: Instant::now(),
+            max,
+            last_warn_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.clients.is_empty()
+    }
+
+    fn nanos(&self, now: Instant) -> u64 {
+        duration_to_ns_and_coarse_ms(now.saturating_duration_since(self.epoch), false).0
+    }
+
+    /// Remove clients that are the same as new ones, because their limit has recovered completely, and
+    /// those of limiters that were replaced: all before `newer` that are not among `limiters`. A client
+    /// that was only idle for a while could start again otherwise.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn remove_recovered(
+        &self,
+        limiters: &std::collections::HashSet<u64>,
+        newer: LimiterId,
+    ) {
+        let now = self.nanos(Instant::now());
+        let is_kept = |(limiter, _): &(u64, IpBucketKey), arrival: &mut AtomicU64| {
+            let is_replaced = *limiter < newer.0 && !limiters.contains(limiter);
+            *arrival.get_mut() > now && !is_replaced
+        };
+        self.clients.retain(is_kept);
+    }
+
+    /// A warning is due, which others do not log for a while then.
+    fn may_warn(&self, now: u64) -> bool {
+        let now = now / 1_000_000 + 1;
+        let last = self.last_warn_ms.load(Ordering::Relaxed);
+        let is_due = last == 0 || now.saturating_sub(last) >= OVERFLOW_WARN_INTERVAL_MS;
+        let next = || {
+            let exchanged =
+                self.last_warn_ms
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed);
+            exchanged.is_ok()
+        };
+        is_due && next()
+    }
+}
+
+static NEXT_LIMITER: AtomicU64 = AtomicU64::new(0);
+
+/// Limiters of groups in the order in which they were created.
+#[cfg(feature = "k8s")]
+#[derive(Clone, Copy)]
+pub(crate) struct LimiterId(u64);
+
+#[cfg(feature = "k8s")]
+impl LimiterId {
+    /// Of the next one.
+    pub(crate) fn next() -> Self {
+        Self(NEXT_LIMITER.load(Ordering::Relaxed))
+    }
+}
+
+/// A limit for each client, which are kept in the table of a group.
+struct GroupLimiter {
+    id: u64,
+    table: Arc<ClientTable>,
+    interval_ns: u64,
+    burst_window_ns: u64,
+    limit_u32: u32,
+    overflow: AtomicGcraBucket,
+    overflow_events: Arc<AtomicU64>,
+}
+
+impl GroupLimiter {
+    fn check(&self, client: IpBucketKey, now: Instant) -> RateLimitDecision {
+        let table = &self.table;
+        let now_ns = table.nanos(now);
+        let acquire = |arrival: &AtomicU64| {
+            gcra_try_acquire(
+                arrival,
+                now_ns,
+                self.interval_ns,
+                self.burst_window_ns,
+                self.limit_u32,
+            )
+        };
+        let key = (self.id, client);
+        if let Some(arrival) = table.clients.get(&key) {
+            return acquire(&arrival);
+        }
+        if table.clients.len() >= table.max {
+            self.overflow_events.fetch_add(1, Ordering::Relaxed);
+            if table.may_warn(now_ns) {
+                tracing::warn!(
+                    max_clients = table.max,
+                    "too many clients of rate limits in one namespace; new ones share a limit"
+                );
+            }
+            return self.overflow.try_acquire(now);
+        }
+        table
+            .clients
+            .or_insert_with_and(key, || AtomicU64::new(0), acquire)
+    }
+}
+
 struct SweepGuard(Arc<AtomicBool>);
 
 impl Drop for SweepGuard {
@@ -437,7 +559,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
             overflow_warn_count: AtomicU64::new(0),
             #[cfg(test)]
             on_sweep_visit: Mutex::new(None),
-            buckets: Arc::new(ShardedMap::with_capacity(max_buckets.min(1024))),
+            buckets: Arc::new(ShardedMap::new()),
             dirty: Mutex::new(Vec::new()),
             overflow: AtomicGcraBucket::new(
                 rate * overflow_multiplier as f64,
@@ -816,6 +938,8 @@ enum RateLimiterInner {
     Global(AtomicGcraBucket),
     PerIp(BoundedKeyTable<IpBucketKey>),
     PerKey(Box<PerKeyLimiter>),
+    /// Never part of a cluster.
+    Group(Box<GroupLimiter>),
 }
 
 /// Effective burst capacity for a rate-limit rule.
@@ -934,6 +1058,43 @@ impl RateLimiter {
         }
     }
 
+    /// A limiter for each client IP that keeps them in the table of a group.
+    pub fn for_group(
+        cfg: &RateLimitConfig,
+        table: Arc<ClientTable>,
+        overflow_events: Arc<AtomicU64>,
+    ) -> Self {
+        let burst = effective_burst(cfg);
+        let shared = u64::from(cfg.overflow_multiplier.max(1));
+        let limit = |times: u64| {
+            let rate = cfg.per_second * times as f64;
+            AtomicGcraBucket::new(rate, burst.saturating_mul(times), Instant::now())
+        };
+        let own = limit(1);
+        let limiter = GroupLimiter {
+            id: NEXT_LIMITER.fetch_add(1, Ordering::Relaxed),
+            table,
+            interval_ns: own.interval_ns,
+            burst_window_ns: own.burst_window_ns,
+            limit_u32: own.limit_u32,
+            overflow: limit(shared),
+            overflow_events,
+        };
+        Self {
+            inner: RateLimiterInner::Group(Box::new(limiter)),
+            batched_active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The table of the group, and what identifies this limiter in it.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn group(&self) -> Option<(&Arc<ClientTable>, u64)> {
+        match &self.inner {
+            RateLimiterInner::Group(limiter) => Some((&limiter.table, limiter.id)),
+            _ => None,
+        }
+    }
+
     /// Enable or disable batched unreported-count tracking on this limiter.
     ///
     /// - Disabling (`active == false`) turns off recording immediately so in-flight requests
@@ -966,7 +1127,7 @@ impl RateLimiter {
     pub fn strategy(&self) -> RateLimitStrategy {
         match &self.inner {
             RateLimiterInner::Global(_) => RateLimitStrategy::Global,
-            RateLimiterInner::PerIp(_) => RateLimitStrategy::Ip,
+            RateLimiterInner::PerIp(_) | RateLimiterInner::Group(_) => RateLimitStrategy::Ip,
             RateLimiterInner::PerKey(pk) => pk.strategy,
         }
     }
@@ -1031,13 +1192,21 @@ impl RateLimiter {
     #[inline]
     pub(crate) fn admit_exact_ip(&self, client_ip: IpAddr) -> bool {
         match &self.inner {
-            RateLimiterInner::Global(_) => true,
+            RateLimiterInner::Global(_) | RateLimiterInner::Group(_) => true,
             RateLimiterInner::PerIp(table) => {
                 table.admit_key_bounded(IpBucketKey::from_ip(client_ip))
             }
             RateLimiterInner::PerKey(pk) => pk
                 .table
                 .admit_key_bounded(IdentityBucketKey::from_ip(client_ip)),
+        }
+    }
+
+    #[inline]
+    fn ip_bucket(key: IdentityBucketKey) -> IpBucketKey {
+        match key {
+            IdentityBucketKey::Ip(ip) => ip,
+            IdentityBucketKey::KeyHash(h) => Self::fold_key_hash_to_ip_bucket(h),
         }
     }
 
@@ -1051,7 +1220,7 @@ impl RateLimiter {
     #[inline]
     pub(crate) fn admit_exact_identity(&self, id_key: IdentityBucketKey) -> bool {
         match &self.inner {
-            RateLimiterInner::Global(_) => true,
+            RateLimiterInner::Global(_) | RateLimiterInner::Group(_) => true,
             RateLimiterInner::PerIp(table) => match id_key {
                 IdentityBucketKey::Ip(ip_key) => table.admit_key_bounded(ip_key),
                 IdentityBucketKey::KeyHash(h) => {
@@ -1118,6 +1287,9 @@ impl RateLimiter {
                 count_batch,
                 &self.batched_active,
             ),
+            RateLimiterInner::Group(limiter) => {
+                (limiter.check(IpBucketKey::from_ip(client_ip), now), false)
+            }
         }
     }
 
@@ -1162,6 +1334,9 @@ impl RateLimiter {
                 let key = self.pre_auth_identity_key(client_ip, headers);
                 pk.table.check(key, now, count_batch, &self.batched_active)
             }
+            RateLimiterInner::Group(limiter) => {
+                (limiter.check(IpBucketKey::from_ip(client_ip), now), false)
+            }
         }
     }
 
@@ -1197,12 +1372,9 @@ impl RateLimiter {
                 pk.table.check(key, now, count_batch, &self.batched_active)
             }
             RateLimiterInner::PerIp(table) => {
-                let ip_key = match key {
-                    IdentityBucketKey::Ip(ip) => ip,
-                    IdentityBucketKey::KeyHash(h) => Self::fold_key_hash_to_ip_bucket(h),
-                };
-                table.check(ip_key, now, count_batch, &self.batched_active)
+                table.check(Self::ip_bucket(key), now, count_batch, &self.batched_active)
             }
+            RateLimiterInner::Group(limiter) => (limiter.check(Self::ip_bucket(key), now), false),
         }
     }
 
@@ -1213,6 +1385,7 @@ impl RateLimiter {
             RateLimiterInner::Global(_) => 0,
             RateLimiterInner::PerIp(table) => table.overflow_events.load(Ordering::Relaxed),
             RateLimiterInner::PerKey(pk) => pk.table.overflow_events.load(Ordering::Relaxed),
+            RateLimiterInner::Group(limiter) => limiter.overflow_events.load(Ordering::Relaxed),
         }
     }
 
@@ -1267,6 +1440,7 @@ impl RateLimiter {
             RateLimiterInner::PerKey(pk) => {
                 pk.table.drain_unreported_with_earliest(f);
             }
+            RateLimiterInner::Group(_) => {}
         }
     }
 
@@ -1303,15 +1477,12 @@ impl RateLimiter {
                 bucket.apply_shared_debt(debt, reference);
             }
             RateLimiterInner::PerIp(table) => {
-                let ip_key = key.map(|k| match k {
-                    IdentityBucketKey::Ip(ip) => ip,
-                    IdentityBucketKey::KeyHash(h) => Self::fold_key_hash_to_ip_bucket(h),
-                });
-                table.apply_shared_debt_at(ip_key, debt, reference);
+                table.apply_shared_debt_at(key.map(Self::ip_bucket), debt, reference);
             }
             RateLimiterInner::PerKey(pk) => {
                 pk.table.apply_shared_debt_at(key, debt, reference);
             }
+            RateLimiterInner::Group(_) => {}
         }
     }
 
@@ -1321,13 +1492,14 @@ impl RateLimiter {
             RateLimiterInner::Global(_) => 1,
             RateLimiterInner::PerIp(table) => table.buckets.len(),
             RateLimiterInner::PerKey(pk) => pk.table.buckets.len(),
+            RateLimiterInner::Group(limiter) => limiter.table.clients.len(),
         }
     }
 
     #[cfg(test)]
     fn overflow_warn_count(&self) -> u64 {
         match &self.inner {
-            RateLimiterInner::Global(_) => 0,
+            RateLimiterInner::Global(_) | RateLimiterInner::Group(_) => 0,
             RateLimiterInner::PerIp(table) => table.overflow_warn_count.load(Ordering::Relaxed),
             RateLimiterInner::PerKey(pk) => pk.table.overflow_warn_count.load(Ordering::Relaxed),
         }
@@ -1864,7 +2036,7 @@ mod tests {
                     }
                     table.dirty.lock().push(key);
                 }
-                RateLimiterInner::PerKey(_) => {}
+                RateLimiterInner::PerKey(_) | RateLimiterInner::Group(_) => {}
             }
 
             // Re-enable batched mode: clears any residual counts before enabling recording
@@ -2180,6 +2352,21 @@ mod tests {
             past_50_days - 1_000,
             stale_ms
         ));
+    }
+
+    #[test]
+    fn unused_limiter_allocates_no_buckets() {
+        let limiter = RateLimiter::from_config(&RateLimitConfig {
+            per_second: 10.0,
+            strategy: RateLimitStrategy::Ip,
+            ..Default::default()
+        });
+        let RateLimiterInner::PerIp(table) = &limiter.inner else {
+            panic!("expected a per-IP limiter");
+        };
+        assert_eq!(table.buckets.allocated_capacity(), 0);
+        assert!(limiter.check("192.0.2.1".parse().unwrap()));
+        assert!(table.buckets.allocated_capacity() > 0);
     }
 
     #[test]

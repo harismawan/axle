@@ -1,7 +1,13 @@
+mod certs;
 mod endpoints;
 mod filters;
 mod gateway;
+mod hosts;
 mod ingress;
+#[cfg(test)]
+mod isolation_tests;
+#[cfg(test)]
+mod property_tests;
 mod routes;
 #[cfg(test)]
 mod tests;
@@ -10,54 +16,82 @@ use crate::config::compiled::normalize_k8s_prefix;
 use crate::config::validate::{canonical_route_protocols, is_valid_path_prefix, RouteConflictKey};
 use crate::config::{
     normalize_route_host, BackendConfig, CorsConfig, EndpointConfig, GatewayConfig, HeaderMatch,
-    HostEntry, ListenerProtocol, MirrorConfig, OutputEncoding, PathType, QueryParamMatch,
-    RateLimitConfig, RateLimitStrategy, RedirectConfig,
+    HostEntry, HostList, ListenerProtocol, MirrorConfig, OutputEncoding, PathType, QueryParamMatch,
+    RateLimitConfig, RateLimitStrategy, RedirectConfig, SharedSettings,
 };
 use crate::k8s::client::percent_encode_component;
+use crate::k8s::tls_secret::{normalize_sni_host, TlsCert};
 use crate::k8s::types::{
     EndpointSlice, Gateway, GatewayClass, GrpcRoute, GrpcRouteFilter, HttpHeaderFilter,
-    HttpHeaderMatch, HttpPathModifier, HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute,
-    HttpRouteFilter, Ingress, IngressBackend, IngressClass, IntOrString, ParentReference,
-    ReferenceGrant, ResourceKey, Secret, Service,
+    HttpHeaderMatch, HttpIngressPath, HttpPathModifier, HttpQueryParamMatch,
+    HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress, IngressBackend, IngressClass,
+    IntOrString, ParentReference, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
-use crate::tls::PemCertEntry;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
+use certs::CertTable;
+use hosts::{HostOwners, IngressHosts, Protocols};
 use http::header::{HeaderName, HeaderValue};
 use http::Method;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
-use tracing::warn;
 
 /// Complete in-memory snapshot of watched Kubernetes resources.
 #[derive(Debug, Clone, Default)]
 pub struct KubeSnapshot {
-    pub services: BTreeMap<ResourceKey, Service>,
-    pub endpoint_slices: BTreeMap<ResourceKey, EndpointSlice>,
-    pub secrets: BTreeMap<ResourceKey, Secret>,
-    pub ingress_classes: BTreeMap<ResourceKey, IngressClass>,
-    pub ingresses: BTreeMap<ResourceKey, Ingress>,
-    pub gateway_classes: BTreeMap<ResourceKey, GatewayClass>,
-    pub gateways: BTreeMap<ResourceKey, Gateway>,
-    pub http_routes: BTreeMap<ResourceKey, HttpRoute>,
-    pub grpc_routes: BTreeMap<ResourceKey, GrpcRoute>,
-    pub reference_grants: BTreeMap<ResourceKey, ReferenceGrant>,
+    pub services: BTreeMap<ResourceKey, Arc<Service>>,
+    pub endpoint_slices: BTreeMap<ResourceKey, Arc<EndpointSlice>>,
+    pub secrets: BTreeMap<ResourceKey, Arc<Secret>>,
+    pub ingress_classes: BTreeMap<ResourceKey, Arc<IngressClass>>,
+    pub ingresses: BTreeMap<ResourceKey, Arc<Ingress>>,
+    pub gateway_classes: BTreeMap<ResourceKey, Arc<GatewayClass>>,
+    pub gateways: BTreeMap<ResourceKey, Arc<Gateway>>,
+    pub http_routes: BTreeMap<ResourceKey, Arc<HttpRoute>>,
+    pub grpc_routes: BTreeMap<ResourceKey, Arc<GrpcRoute>>,
+    pub reference_grants: BTreeMap<ResourceKey, Arc<ReferenceGrant>>,
 }
 
 /// Status merge-patch queued for the leader replica to push back to the Kubernetes API server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusPatch {
     pub status_path: String,
-    pub body: serde_json::Value,
+    /// JSON as text, which takes a fraction of the memory of a [`serde_json::Value`].
+    pub body: Box<str>,
+}
+
+impl StatusPatch {
+    fn new(status_path: String, body: &serde_json::Value) -> Self {
+        Self {
+            status_path,
+            body: body.to_string().into(),
+        }
+    }
+}
+
+/// Certificate to present for `hosts`, shared with the other entries that use the same Secret.
+#[derive(Debug, Clone)]
+pub struct SniCert {
+    pub hosts: Vec<String>,
+    pub cert: Arc<TlsCert>,
+    pub default: bool,
+}
+
+/// An object, or a part of it, that is not used.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Issue {
+    pub object: String,
+    pub reason: String,
 }
 
 /// Result of compiling a [`KubeSnapshot`] into Axle's live data-plane configuration + TLS certs.
 pub struct TranslatedState {
     pub config: GatewayConfig,
-    pub pem_certs: Vec<PemCertEntry>,
+    pub tls_certs: Vec<SniCert>,
     pub status_patches: Vec<StatusPatch>,
+    pub issues: BTreeSet<Issue>,
 }
 
 /// Sentinel timestamp stamped by the translator and replaced by the controller's monotonic
@@ -66,21 +100,327 @@ pub(crate) const TRANSITION_TIME_PLACEHOLDER: &str = "__AXLE_TRANSITION_TIME__";
 
 const MAX_INGRESS_RETRIES: u32 = 10;
 
+/// Issues kept for one object. The rest would only repeat them.
+const MAX_ISSUES_PER_OBJECT: usize = 20;
+/// Characters kept of an issue, which can quote values of any length.
+const MAX_ISSUE_CHARS: usize = 256;
+/// Names of certificates that count as one route.
+const ROUTE_NAMES: usize = 16;
+
 pub(super) struct TranslatorCtx<'a> {
     pub(super) snapshot: &'a KubeSnapshot,
     pub(super) ctrl: &'a KubeControllerConfig,
     pub(super) slices_by_svc: HashMap<(String, String), Vec<&'a EndpointSlice>>,
+    /// Resolved Service ports, so that all routes to one share its address list.
+    services: RefCell<HashMap<endpoints::ServiceKey, endpoints::ServiceResult>>,
+    /// What the addresses of a Service take for one of its ports, so that it costs little to refuse them
+    /// to many routes.
+    address_bytes: RefCell<HashMap<(String, String), usize>>,
+    /// Counted so far, by namespace.
+    used: RefCell<HashMap<String, Cost>>,
+    /// Hosts kept of Ingresses beyond the limit, by namespace.
+    refused_hosts: RefCell<HashMap<String, usize>>,
+    issues: RefCell<BTreeMap<String, BTreeSet<String>>>,
+}
+
+impl TranslatorCtx<'_> {
+    /// Tell the operator that an object, or a part of it, is not used. Unlike a log line this can be
+    /// repeated by every reconcile.
+    pub(super) fn issue(&self, object: &str, reason: impl Into<String>) {
+        let mut issues = self.issues.borrow_mut();
+        if !issues.contains_key(object) {
+            issues.insert(object.to_string(), BTreeSet::new());
+        }
+        if let Some(reasons) = issues.get_mut(object) {
+            if reasons.len() < MAX_ISSUES_PER_OBJECT {
+                let mut reason: String = reason.into();
+                if let Some((end, _)) = reason.char_indices().nth(MAX_ISSUE_CHARS) {
+                    reason.truncate(end);
+                }
+                reasons.insert(reason);
+            }
+        }
+    }
+
+    /// Count something against the limits of the namespace, or tell which one it exceeds.
+    pub(super) fn charge(&self, namespace: &str, cost: Cost) -> Result<(), &'static str> {
+        let mut used = self.used.borrow_mut();
+        let used = used.entry(namespace.to_string()).or_default();
+        let total = *used + cost;
+        if total.routes > self.ctrl.max_namespace_routes {
+            return Err("does not fit into --max-namespace-routes of its namespace");
+        }
+        if total.bytes > self.ctrl.max_namespace_bytes / SETTINGS_SHARE {
+            return Err("has settings that do not fit into --max-namespace-bytes of its namespace");
+        }
+        if total.pairs > self.ctrl.max_namespace_routes.saturating_mul(ROUTE_PAIRS) {
+            return Err("has too many hostnames and listeners to compare for its namespace");
+        }
+        *used = total;
+        Ok(())
+    }
+
+    /// Count hosts of Ingresses that do not fit, for which there is as much room again.
+    pub(super) fn charge_refused_hosts(&self, namespace: &str, hosts: usize) -> bool {
+        let mut used = self.refused_hosts.borrow_mut();
+        let used = used.entry(namespace.to_string()).or_default();
+        let fits = *used + hosts <= self.ctrl.max_namespace_routes;
+        if fits {
+            *used += hosts;
+        }
+        fits
+    }
+
+    pub(super) fn refund(&self, namespace: &str, cost: Cost) {
+        if let Some(used) = self.used.borrow_mut().get_mut(namespace) {
+            used.routes -= cost.routes;
+            used.bytes -= cost.bytes;
+        }
+    }
+}
+
+/// The part of `--max-namespace-bytes` that routes may take for their settings, which are kept in other
+/// forms than in the objects, and for a while twice while the configuration is replaced.
+const SETTINGS_SHARE: usize = 2;
+
+/// What the settings of one Ingress, rule or match may take. Each request that waits can keep those of
+/// another version.
+const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+
+fn settings_cost(bytes: usize) -> Result<Cost, &'static str> {
+    match bytes <= MAX_SETTINGS_BYTES {
+        true => Ok(Cost::bytes(bytes)),
+        false => Err("has settings of more than 64 KiB for one Ingress, rule or match"),
+    }
+}
+
+/// Pairs of hostnames and listeners for each route of `--max-namespace-routes`, which only cost time. A
+/// route for a Gateway with 64 listeners has a few hundred.
+const ROUTE_PAIRS: usize = 1000;
+
+/// What counts against the limits of a namespace. Nothing is free because it is short, as everything
+/// can be there for each of thousands of routes.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cost {
+    pub(super) routes: usize,
+    pub(super) bytes: usize,
+    /// Hostnames of routes that are compared with those of listeners.
+    pub(super) pairs: usize,
+}
+
+impl std::ops::Add for Cost {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self {
+            routes: self.routes.saturating_add(other.routes),
+            bytes: self.bytes.saturating_add(other.bytes),
+            pairs: self.pairs.saturating_add(other.pairs),
+        }
+    }
+}
+
+impl Cost {
+    pub(super) fn bytes(bytes: usize) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn route(bytes: usize) -> Self {
+        Self {
+            routes: 1,
+            bytes,
+            pairs: 0,
+        }
+    }
+}
+
+/// A text with the memory around it.
+fn text_bytes(text: &str) -> usize {
+    text.len() + 40
+}
+
+fn optional_bytes<'a>(texts: impl IntoIterator<Item = &'a Option<String>>) -> usize {
+    texts.into_iter().flatten().map(|t| text_bytes(t)).sum()
+}
+
+fn pair_bytes((name, value): (&String, &String)) -> usize {
+    text_bytes(name) + text_bytes(value)
+}
+
+/// Addresses of a new upstream list, which are kept as configured and as compiled.
+pub(super) fn address_bytes(hosts: &HostList) -> usize {
+    hosts.iter().map(|host| 2 * text_bytes(host.url())).sum()
+}
+
+/// The table that spreads requests over weighted addresses has a place for each unit of weight, up to a
+/// limit.
+pub(super) fn schedule_bytes(addresses: usize, total_weight: usize) -> usize {
+    const MAX_PLACES: usize = 4096;
+    2 * total_weight.min(MAX_PLACES) + 8 * addresses
+}
+
+/// What the settings of an endpoint take, without those that it shares. A new field does not compile
+/// until it is listed here.
+pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
+    let EndpointConfig {
+        path,
+        match_headers,
+        match_query_params,
+        backends,
+        mirror,
+        redirect,
+        // Without memory of their own, or the same few bytes for each endpoint.
+        path_type: _,
+        listener_protocol: _,
+        method: _,
+        timeout: _,
+        max_body_bytes: _,
+        access_log: _,
+        output_encoding: _,
+        input_headers: _,
+        input_query_strings: _,
+        rate_limit: _,
+        rate_limit_group: _,
+        static_status: _,
+        // Counted for all endpoints that share them, and with the hostnames of the route.
+        shared: _,
+        hosts: _,
+        // Not used for routes of Kubernetes.
+        compression: _,
+        cors: _,
+        request_headers: _,
+        add_request_headers: _,
+        remove_request_headers: _,
+        response_headers: _,
+        set_response_headers: _,
+        remove_response_headers: _,
+        cache_ttl: _,
+        cache_max_bytes: _,
+        cache_stale_while_revalidate: _,
+        auth: _,
+        authorization: _,
+        static_files: _,
+        extra_mirrors: _,
+        fallback_backends: _,
+        precompiled: _,
+    } = ep;
+    let headers = match_headers.iter().map(|m| (&m.name, &m.value));
+    let params = match_query_params.iter().map(|m| (&m.name, &m.value));
+    let mirror = mirror.iter().map(|m| {
+        let MirrorConfig {
+            backend,
+            percentage: _,
+            max_body_size: _,
+        } = m;
+        backend
+    });
+    let redirect = redirect.iter().map(redirect_bytes);
+    text_bytes(path)
+        + headers.chain(params).map(pair_bytes).sum::<usize>()
+        + backends
+            .iter()
+            .chain(mirror)
+            .map(backend_bytes)
+            .sum::<usize>()
+        + redirect.sum::<usize>()
+}
+
+fn redirect_bytes(redirect: &RedirectConfig) -> usize {
+    let RedirectConfig {
+        status_code: _,
+        scheme,
+        hostname,
+        port: _,
+        path,
+        replace_prefix,
+    } = redirect;
+    optional_bytes([scheme, hostname, path, replace_prefix])
+}
+
+/// Without its hosts, which routes share.
+fn backend_bytes(backend: &BackendConfig) -> usize {
+    let BackendConfig {
+        url_pattern,
+        strip_prefix,
+        add_prefix,
+        replace_prefix,
+        host_header,
+        hosts: _,
+        // Without memory of their own.
+        lb_strategy: _,
+        keeps_little: _,
+        timeout: _,
+        is_collection: _,
+        on_error: _,
+        retries: _,
+        retry_backoff: _,
+        retry_non_idempotent: _,
+        http2_only: _,
+        http1_only: _,
+        connect_timeout: _,
+        pool_max_idle_per_host: _,
+        pool_idle_timeout: _,
+        http2_keep_alive_interval: _,
+        http2_keep_alive_timeout: _,
+        preserve_host: _,
+        // Not used for routes of Kubernetes.
+        discovery: _,
+        method: _,
+        group: _,
+        target: _,
+        allow: _,
+        deny: _,
+        mapping: _,
+        extra_headers: _,
+        remove_request_headers: _,
+        fallback: _,
+        retry_on_status: _,
+        retry_budget: _,
+        circuit_breaker: _,
+        tls: _,
+        health_check: _,
+        outlier_detection: _,
+    } = backend;
+    let replaced = replace_prefix
+        .iter()
+        .map(|(from, to)| pair_bytes((from, to)));
+    optional_bytes([url_pattern, strip_prefix, add_prefix, host_header]) + replaced.sum::<usize>()
+}
+
+/// What settings take that several endpoints share.
+pub(super) fn shared_bytes(shared: &SharedSettings) -> usize {
+    let SharedSettings {
+        request_headers,
+        add_request_headers,
+        remove_request_headers,
+        set_response_headers,
+        add_response_headers,
+        remove_response_headers,
+        cors,
+    } = shared;
+    let maps = request_headers.iter().chain(set_response_headers);
+    let lists = add_request_headers.iter().chain(add_response_headers);
+    let names = remove_request_headers.iter().chain(remove_response_headers);
+    let origins = cors.iter().flat_map(|cors| &cors.allow_origins);
+    maps.map(pair_bytes).sum::<usize>()
+        + lists.map(|(k, v)| pair_bytes((k, v))).sum::<usize>()
+        + names
+            .chain(origins)
+            .map(|n| 2 * text_bytes(n))
+            .sum::<usize>()
 }
 
 #[derive(Default)]
-pub(super) struct TranslatorAcc {
-    pub(super) endpoints: Vec<EndpointConfig>,
+pub(super) struct TranslatorAcc<'a> {
+    matches: Vec<routes::StagedMatch<'a>>,
     pub(super) default_backend: Option<BackendConfig>,
-    pub(super) seen_routes: HashSet<RouteConflictKey>,
-    pub(super) pem_certs: Vec<PemCertEntry>,
-    pub(super) deferred_hostless_certs: Vec<(Vec<u8>, Vec<u8>)>,
-    pub(super) seen_tls_hosts: HashSet<String>,
+    pub(super) default_status: Option<u16>,
+    certs: CertTable<'a>,
     pub(super) status_patches: Vec<StatusPatch>,
+    owners: HostOwners,
+    ingress_hosts: IngressHosts,
 }
 
 /// Source object coordinates for [`is_ref_permitted`] (`ReferenceGrant` `from` clause).
@@ -101,11 +441,11 @@ pub struct RefTo<'a> {
 }
 
 /// Compile a full [`KubeSnapshot`] deterministically into an Axle [`GatewayConfig`],
-/// in-memory SNI [`PemCertEntry`] list, and Kubernetes `.status` updates.
+/// in-memory SNI [`SniCert`] list, and Kubernetes `.status` updates.
 pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) -> TranslatedState {
     // Index EndpointSlices by `(namespace, service_name)` for O(1) lookup
     let mut slices_by_svc: HashMap<(String, String), Vec<&EndpointSlice>> = HashMap::new();
-    for slice in snapshot.endpoint_slices.values() {
+    for slice in snapshot.endpoint_slices.values().map(Arc::as_ref) {
         let ns = slice.metadata.namespace.clone().unwrap_or_default();
         if let Some(svc_name) = slice.metadata.labels.get("kubernetes.io/service-name") {
             slices_by_svc
@@ -119,44 +459,30 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         snapshot,
         ctrl,
         slices_by_svc,
+        services: RefCell::default(),
+        address_bytes: RefCell::default(),
+        used: RefCell::default(),
+        refused_hosts: RefCell::default(),
+        issues: RefCell::default(),
     };
     let mut acc = TranslatorAcc::default();
 
-    // 1. Kubernetes Gateway API (`gateway.networking.k8s.io/v1`)
-    if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Gateway) {
-        gateway::translate_gateway_api(&ctx, &mut acc);
-    }
-
-    // 2. Kubernetes Ingress (`networking.k8s.io/v1`) — evaluated after Gateway API so unprivileged
-    //    Ingresses cannot hijack Gateway certs/routes
-    if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Ingress) {
-        ingress::translate_ingresses(&ctx, &mut acc);
-    }
-
-    // Second pass for hostnameless Gateway listeners / empty-`hosts` Ingress TLS entries:
-    // extract DNS SANs from each leaf X.509 cert only for hostnames not already claimed by
-    // an explicit-hostname cert, and elect the first as the fallback default certificate.
-    let mut has_default_cert = false;
-    for (cert_pem, key_pem) in acc.deferred_hostless_certs {
-        let mut san_hosts = Vec::new();
-        for san in endpoints::extract_dns_sans_from_cert_pem(&cert_pem) {
-            if acc.seen_tls_hosts.insert(san.clone()) {
-                san_hosts.push(san);
-            }
+    let select_ingresses = |ctx: &TranslatorCtx<'_>| match ctrl.mode {
+        KubeMode::Auto | KubeMode::Ingress => ingress::select_ingresses(ctx, snapshot),
+        KubeMode::Gateway => Default::default(),
+    };
+    let ingresses = match ctrl.mode {
+        KubeMode::Auto | KubeMode::Gateway => {
+            gateway::translate_gateway_api(&ctx, &mut acc, select_ingresses)
         }
-        let is_def = !has_default_cert;
-        if is_def || !san_hosts.is_empty() {
-            if is_def {
-                has_default_cert = true;
-            }
-            acc.pem_certs.push(PemCertEntry {
-                hosts: san_hosts,
-                cert_pem,
-                key_pem,
-                default: is_def,
-            });
-        }
-    }
+        KubeMode::Ingress => select_ingresses(&ctx),
+    };
+    ingress::translate_ingresses(&ctx, &mut acc, ingresses);
+    let host_scopes = acc.owners.scopes(&acc.ingress_hosts);
+    let hosts = acc.ingress_hosts.https_hosts();
+    let hosts = hosts.chain(acc.owners.gateway_hosts());
+    let servers = acc.owners.https_servers(&acc.ingress_hosts);
+    let tls_certs = acc.certs.finish(hosts, |name| servers.get(name));
 
     let config = GatewayConfig {
         version: 1,
@@ -177,14 +503,27 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         set_response_headers: HashMap::new(),
         remove_response_headers: Vec::new(),
         default_backend: acc.default_backend,
-        endpoints: acc.endpoints,
+        endpoints: routes::select_matches(&ctx, acc.matches),
         l4: Default::default(),
+        default_status: acc.default_status,
+        host_scopes: Some(host_scopes),
     };
 
     TranslatedState {
         config,
-        pem_certs: acc.pem_certs,
+        tls_certs,
         status_patches: acc.status_patches,
+        issues: ctx
+            .issues
+            .into_inner()
+            .into_iter()
+            .flat_map(|(object, reasons)| {
+                reasons.into_iter().map(move |reason| Issue {
+                    object: object.clone(),
+                    reason,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -194,10 +533,11 @@ pub fn is_ref_permitted(snapshot: &KubeSnapshot, from: RefFrom<'_>, to: RefTo<'_
         return true;
     }
     let to_is_core = is_core_group(to.group);
-    for grant in snapshot.reference_grants.values() {
-        if grant.metadata.namespace.as_deref() != Some(to.namespace) {
-            continue;
-        }
+    let grants = snapshot
+        .reference_grants
+        .range(ResourceKey::new(to.namespace, "")..)
+        .take_while(|(key, _)| key.namespace == to.namespace);
+    for (_, grant) in grants {
         let from_ok =
             grant.spec.from.iter().any(|f| {
                 f.group == from.group && f.kind == from.kind && f.namespace == from.namespace
@@ -229,14 +569,31 @@ fn is_core_group(g: &str) -> bool {
     g.is_empty() || g.eq_ignore_ascii_case("core")
 }
 
-/// Strictly validate any Kubernetes path value (route path, rewrite path, redirect path, prefix).
-/// Prevents SSRF via authority injection (`@host`), query/fragment smuggling, template brace
-/// interpretation, and CRLF / control-byte injection.
-fn is_valid_kube_path_value(p: &str) -> bool {
-    is_valid_path_prefix(p) && !p.contains('{') && !p.contains('}')
+/// The limit of the Gateway API, which Kubernetes does not have for Ingresses.
+const MAX_PATH_BYTES: usize = 1024;
+
+/// Why a path cannot be used, whether of a route, a rewrite, a redirect or a prefix. Prevents SSRF via
+/// authority injection (`@host`), query/fragment smuggling, template brace interpretation, and CRLF /
+/// control-byte injection.
+fn kube_path_error(path: &str) -> Option<String> {
+    if path.len() > MAX_PATH_BYTES {
+        let start = &path[..path.floor_char_boundary(64)];
+        return Some(format!(
+            "path {start:?}... is longer than {MAX_PATH_BYTES} bytes"
+        ));
+    }
+    let is_valid = is_valid_path_prefix(path) && !path.contains(['{', '}']);
+    (!is_valid).then(|| format!("invalid path {path:?}"))
 }
 
-fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> (&str, &str, &str) {
+fn in_watched_namespace(ctx: &TranslatorCtx<'_>, meta: &crate::k8s::types::ObjectMeta) -> bool {
+    ctx.ctrl.namespace.is_none() || meta.namespace == ctx.ctrl.namespace
+}
+
+/// Creation, namespace and name, by which the older of two objects takes precedence.
+type MetaKey<'a> = (&'a str, &'a str, &'a str);
+
+fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> MetaKey<'_> {
     (
         meta.creation_timestamp.as_deref().unwrap_or(""),
         meta.namespace.as_deref().unwrap_or(""),
@@ -249,43 +606,20 @@ fn lcm_capped(a: u64, b: u64, cap: u64) -> u64 {
     (a / g).saturating_mul(b).clamp(1, cap)
 }
 
+/// A timeout, or `None` for the default of the controller.
 fn parse_kube_timeout_value(
+    ctx: &TranslatorCtx<'_>,
+    object: &str,
     raw: Option<&str>,
-    kind: &str,
-    ns: &str,
-    name: &str,
     field: &str,
 ) -> Option<Duration> {
     let raw = raw?;
-    match crate::config::duration::parse_duration(raw.trim()) {
-        Ok(d) if !d.is_zero() && d <= crate::config::duration::MAX_SAFE_DURATION => Some(d),
-        Ok(d) if d.is_zero() => {
-            warn!(
-                resource = %format!("{kind}/{ns}/{name}"),
-                field,
-                value = %raw,
-                "ignoring zero timeout (must be > 0); using controller default"
-            );
-            None
-        }
-        Ok(_) => {
-            warn!(
-                resource = %format!("{kind}/{ns}/{name}"),
-                field,
-                value = %raw,
-                "ignoring timeout exceeding maximum safe duration (365d); using controller default"
-            );
-            None
-        }
-        Err(reason) => {
-            warn!(
-                resource = %format!("{kind}/{ns}/{name}"),
-                field,
-                value = %raw,
-                reason = %reason,
-                "ignoring invalid timeout; using controller default"
-            );
-            None
-        }
-    }
+    let reason = match crate::config::duration::parse_duration(raw.trim()) {
+        Ok(d) if d.is_zero() => "must be greater than 0".to_string(),
+        Ok(d) if d <= crate::config::duration::MAX_SAFE_DURATION => return Some(d),
+        Ok(_) => "is longer than 365 days".to_string(),
+        Err(reason) => reason.to_string(),
+    };
+    ctx.issue(object, format!("{field} is not used: {reason}"));
+    None
 }

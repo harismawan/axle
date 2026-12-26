@@ -1,65 +1,54 @@
 use super::*;
 
-pub(super) fn extract_dns_sans_from_cert_pem(cert_pem: &[u8]) -> Vec<String> {
-    use rustls::pki_types::pem::PemObject as _;
-    use rustls::pki_types::CertificateDer;
-    use x509_cert::der::Decode as _;
-    use x509_cert::ext::pkix::name::GeneralName;
-    use x509_cert::ext::pkix::SubjectAltName;
-
-    let mut out = Vec::new();
-    let Ok(leaf_der) = CertificateDer::pem_slice_iter(cert_pem)
-        .next()
-        .transpose()
-        .map_err(|_| ())
-        .and_then(|opt| opt.ok_or(()))
-    else {
-        return out;
-    };
-    let Ok(cert) = x509_cert::Certificate::from_der(leaf_der.as_ref()) else {
-        return out;
-    };
-    if let Ok(Some((_, san_ext))) = cert.tbs_certificate().get_extension::<SubjectAltName>() {
-        for gn in &san_ext.0 {
-            if let GeneralName::DnsName(d) = gn {
-                if let Ok(norm) = normalize_route_host(d.as_str()) {
-                    if !norm.starts_with('[')
-                        && norm.parse::<IpAddr>().is_err()
-                        && !out.contains(&norm)
-                    {
-                        out.push(norm);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-pub(super) fn extract_tls_secret(
-    snapshot: &KubeSnapshot,
+pub(super) fn tls_secret<'a>(
+    snapshot: &'a KubeSnapshot,
     ns: &str,
     name: &str,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let secret = snapshot.secrets.get(&ResourceKey::new(ns, name))?;
-    let cert_b64 = secret.data.get("tls.crt")?;
-    let key_b64 = secret.data.get("tls.key")?;
-    let cert_pem = B64.decode(cert_b64.trim()).ok()?;
-    let key_pem = B64.decode(key_b64.trim()).ok()?;
-    crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, "k8s TLS secret").ok()?;
-    Some((cert_pem, key_pem))
+) -> Result<&'a Arc<TlsCert>, &'static str> {
+    snapshot
+        .secrets
+        .get(&ResourceKey::new(ns, name))
+        .ok_or("does not exist or is not of type kubernetes.io/tls")?
+        .tls()
 }
 
+/// Namespace, Service and what selects one of its ports and the protocol.
+pub(super) type ServiceKey = (
+    String,
+    String,
+    Option<i32>,
+    Option<String>,
+    Option<(&'static str, bool)>,
+);
+pub(super) type ServiceResult = Result<ResolvedServiceEndpoints, BackendResolveErr>;
+
+#[derive(Clone)]
 pub(super) struct ResolvedServiceEndpoints {
-    pub(super) urls: Vec<String>,
+    pub(super) hosts: HostList,
+    /// What the list takes.
+    pub(super) bytes: usize,
     pub(super) http2_only: bool,
 }
 
+impl ResolvedServiceEndpoints {
+    fn new(urls: Vec<String>, http2_only: bool) -> Self {
+        let hosts: HostList = urls.into_iter().map(HostEntry::Url).collect();
+        Self {
+            bytes: address_bytes(&hosts),
+            hosts,
+            http2_only,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum BackendResolveErr {
     NoReadyEndpoints,
     MixedProtocols,
     /// All backendRefs resolved and were permitted, but every backendRef has `weight == 0`.
     AllZeroWeight,
+    /// The namespace of the route has no room for another list of addresses, by this limit.
+    OverLimit(&'static str),
     StatusReason(&'static str),
 }
 
@@ -139,10 +128,70 @@ pub(super) struct ServiceEndpointQuery<'a> {
     pub(super) protocol_override: Option<&'a str>,
 }
 
+fn scheme_for(app_protocol: &str) -> (&'static str, bool) {
+    match app_protocol.to_ascii_lowercase().as_str() {
+        "https" => ("https", false),
+        "grpcs" => ("https", true),
+        "h2c" | "kubernetes.io/h2c" | "grpc" => ("http", true),
+        _ => ("http", false),
+    }
+}
+
+/// Resolve a Service port once for all routes to it. `route_ns` is charged for the first use.
 pub(super) fn resolve_service_endpoints(
     ctx: &TranslatorCtx<'_>,
+    route_ns: &str,
     q: &ServiceEndpointQuery<'_>,
-) -> Result<ResolvedServiceEndpoints, BackendResolveErr> {
+) -> ServiceResult {
+    let key: ServiceKey = (
+        q.ns.to_string(),
+        q.svc_name.to_string(),
+        q.port_num,
+        q.port_name.map(str::to_string),
+        q.protocol_override.map(scheme_for),
+    );
+    if let Some(known) = ctx.services.borrow().get(&key) {
+        return known.clone();
+    }
+    // Before the list is built, as a Service can have many addresses for each of a thousand ports.
+    let expected = expected_address_bytes(ctx, q);
+    ctx.charge(route_ns, Cost::bytes(expected))
+        .map_err(BackendResolveErr::OverLimit)?;
+    let resolved = lookup_service_endpoints(ctx, q);
+    let bytes = resolved.as_ref().map_or(0, |service| service.bytes);
+    ctx.refund(route_ns, Cost::bytes(expected.saturating_sub(bytes)));
+    ctx.services.borrow_mut().insert(key, resolved.clone());
+    resolved
+}
+
+/// The most that the list for one port of a Service can take.
+fn expected_address_bytes(ctx: &TranslatorCtx<'_>, q: &ServiceEndpointQuery<'_>) -> usize {
+    /// Of an address with the longest scheme and port.
+    const URL: &str = "https://[]:65535";
+    let service = (q.ns.to_string(), q.svc_name.to_string());
+    if let Some(known) = ctx.address_bytes.borrow().get(&service) {
+        return *known;
+    }
+    let slices = ctx.slices_by_svc.get(&service).into_iter().flatten();
+    let addresses = slices.flat_map(|slice| &slice.endpoints);
+    let addresses = addresses.flat_map(|endpoint| &endpoint.addresses);
+    /// IPv6 addresses can be shorter here than in the URL.
+    const LONGEST: usize = "ffff:".len() * 8;
+    let bytes = |address: &String| match address.contains(':') {
+        true => 2 * (text_bytes(URL) + LONGEST),
+        false => 2 * (text_bytes(URL) + address.len()),
+    };
+    // At least that of the Service itself.
+    let cluster_ip = 2 * (text_bytes(URL) + LONGEST);
+    let expected = addresses.map(bytes).sum::<usize>().max(cluster_ip);
+    ctx.address_bytes.borrow_mut().insert(service, expected);
+    expected
+}
+
+fn lookup_service_endpoints(
+    ctx: &TranslatorCtx<'_>,
+    q: &ServiceEndpointQuery<'_>,
+) -> ServiceResult {
     let snapshot = ctx.snapshot;
     let slices_by_svc = &ctx.slices_by_svc;
     let allow_loopback_endpoints = ctx.ctrl.allow_loopback_endpoints;
@@ -187,17 +236,11 @@ pub(super) fn resolve_service_endpoints(
             .ok_or(BackendResolveErr::StatusReason("BackendNotFound"))?
     };
 
-    let app_proto = protocol_override
-        .or(svc_port.app_protocol.as_deref())
-        .unwrap_or("http")
-        .to_ascii_lowercase();
-
-    let (scheme, http2_only) = match app_proto.as_str() {
-        "https" => ("https", false),
-        "grpcs" => ("https", true),
-        "h2c" | "kubernetes.io/h2c" | "grpc" => ("http", true),
-        _ => ("http", false),
-    };
+    let (scheme, http2_only) = scheme_for(
+        protocol_override
+            .or(svc_port.app_protocol.as_deref())
+            .unwrap_or("http"),
+    );
 
     let svc_port_name = svc_port.name.as_deref().unwrap_or("");
     let numeric_target_port: Option<i32> = match &svc_port.target_port {
@@ -248,10 +291,9 @@ pub(super) fn resolve_service_endpoints(
                 for addr in &ep.addresses {
                     if let Ok(ip) = addr.parse::<IpAddr>() {
                         if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
-                            warn!(
-                                service = %format!("{ns}/{svc_name}"),
-                                ip = %ip,
-                                "rejecting forbidden special-purpose EndpointSlice IP (SSRF protection)"
+                            ctx.issue(
+                                &format!("Service {ns}/{svc_name}"),
+                                format!("address {ip} is not allowed (SSRF protection)"),
                             );
                             continue;
                         }
@@ -270,7 +312,7 @@ pub(super) fn resolve_service_endpoints(
     urls.dedup();
 
     if !urls.is_empty() {
-        return Ok(ResolvedServiceEndpoints { urls, http2_only });
+        return Ok(ResolvedServiceEndpoints::new(urls, http2_only));
     }
 
     // If EndpointSlices exist for this Service and have 0 ready pods, return 503 (never route to dead VIP)
@@ -283,10 +325,9 @@ pub(super) fn resolve_service_endpoints(
         if cip != "None" && (1..=65535).contains(&svc_port.port) {
             if let Ok(ip) = cip.parse::<IpAddr>() {
                 if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
-                    warn!(
-                        service = %format!("{ns}/{svc_name}"),
-                        ip = %ip,
-                        "rejecting forbidden special-purpose Service ClusterIP (SSRF protection)"
+                    ctx.issue(
+                        &format!("Service {ns}/{svc_name}"),
+                        format!("address {ip} is not allowed (SSRF protection)"),
                     );
                     return Err(BackendResolveErr::NoReadyEndpoints);
                 }
@@ -295,7 +336,7 @@ pub(super) fn resolve_service_endpoints(
                     IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{}", svc_port.port),
                 };
                 urls.push(url);
-                return Ok(ResolvedServiceEndpoints { urls, http2_only });
+                return Ok(ResolvedServiceEndpoints::new(urls, http2_only));
             }
         }
     }
@@ -319,6 +360,7 @@ pub(super) fn resolve_ingress_backend(
 
     let resolved = resolve_service_endpoints(
         ctx,
+        ns,
         &ServiceEndpointQuery {
             ns,
             svc_name: &svc_ref.name,
@@ -339,20 +381,21 @@ pub(super) fn resolve_ingress_backend(
         .min(MAX_INGRESS_RETRIES);
     let strip_prefix = ann
         .get("axle.io/strip-prefix")
-        .filter(|v| is_valid_kube_path_value(v))
+        .filter(|v| kube_path_error(v).is_none())
         .cloned();
     let add_prefix = ann
         .get("axle.io/add-prefix")
-        .filter(|v| is_valid_kube_path_value(v))
+        .filter(|v| kube_path_error(v).is_none())
         .cloned();
 
     Ok(BackendConfig {
-        hosts: resolved.urls.into_iter().map(HostEntry::Url).collect(),
+        hosts: resolved.hosts,
         strip_prefix,
         add_prefix,
         retries,
         http2_only: resolved.http2_only,
         preserve_host,
+        keeps_little: true,
         ..Default::default()
     })
 }

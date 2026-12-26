@@ -1931,7 +1931,8 @@ async fn rotated_client_ca_files_revoke_http3_connections() {
     eventually!(!accepts(&old).await, "the removed CA is not trusted");
     eventually!(all_closed(&mut revoked).await, "open connections end");
     assert!(idle.get("/x").await.is_none());
-    assert!(accepts(&new).await);
+    // As above, new connections can be a moment behind the policy.
+    eventually!(accepts(&new).await, "the other CA still is");
     assert!(all_open(&mut kept).await);
 }
 

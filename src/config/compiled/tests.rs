@@ -813,7 +813,7 @@ endpoints:
             path: "/items".into(),
             method: "GET".into(),
             backends: vec![BackendConfig {
-                hosts: vec![HostEntry::Url("http://127.0.0.1:8080".into())],
+                hosts: vec![HostEntry::Url("http://127.0.0.1:8080".into())].into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -851,7 +851,7 @@ endpoints:
 
         let mut ep_fb = ep_base.clone();
         ep_fb.fallback_backends.push(BackendConfig {
-            hosts: vec![HostEntry::Url("http://127.0.0.1:8081".into())],
+            hosts: vec![HostEntry::Url("http://127.0.0.1:8081".into())].into(),
             ..Default::default()
         });
         assert_ne!(fp(&ep_fb), base_fp);
@@ -859,12 +859,6 @@ endpoints:
         let mut ep_h1 = ep_base.clone();
         ep_h1.backends[0].http1_only = true;
         assert_ne!(fp(&ep_h1), base_fp);
-
-        let mut ep_extra_resp = ep_base.clone();
-        ep_extra_resp
-            .extra_response_headers
-            .push(("Set-Cookie".into(), "a=1".into()));
-        assert_ne!(fp(&ep_extra_resp), base_fp);
 
         // Compression filter fields must affect EndpointCacheFingerprint
         let mut ep_comp_excl = ep_base.clone();
@@ -987,4 +981,34 @@ mod shared_tls_tests {
             serde_json::json!(["a", "b"])
         );
     }
+}
+
+#[test]
+fn endpoints_with_one_upstream_list_share_its_compiled_form() {
+    use crate::config::compiled::CompiledGateway;
+    use crate::config::GatewayConfig;
+    use crate::metrics::Metrics;
+    use std::sync::Arc;
+
+    let mut cfg = GatewayConfig::from_yaml_str(
+        r#"
+endpoints:
+  - path: /a
+    backends:
+      - hosts: ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
+"#,
+    )
+    .unwrap();
+    let mut second = cfg.endpoints[0].clone();
+    second.path = "/b".into();
+    let mut distinct = second.clone();
+    distinct.path = "/c".into();
+    distinct.backends[0].hosts = distinct.backends[0].hosts.iter().cloned().collect();
+    cfg.endpoints.extend([second, distinct]);
+
+    let compiled = CompiledGateway::compile(&cfg, &Metrics::new()).unwrap();
+    let list = |i: usize| &compiled.endpoints[i].backends[0].hosts;
+    assert!(Arc::ptr_eq(list(0), list(1)));
+    assert!(!Arc::ptr_eq(list(0), list(2)));
+    assert_eq!(list(0), list(2));
 }

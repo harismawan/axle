@@ -249,8 +249,22 @@ async fn main() -> ExitCode {
                 tls_enabled: cli.tls,
                 leader_election: cli.leader_election,
                 allow_loopback_endpoints: cli.allow_loopback_endpoints,
+                gateway_namespaces: cli.gateway_namespaces,
+                gateway_http_ports: cli.gateway_http_ports,
+                gateway_https_ports: cli.gateway_https_ports,
+                allow_ingress_on_gateway_hosts: cli.allow_ingress_on_gateway_hosts,
+                default_backend_ingress: cli.default_backend_ingress,
                 ..Default::default()
             };
+            if let Some(connections) = cli.max_connections {
+                ctrl_cfg.server.max_connections = connections;
+            }
+            if let Some(bytes) = cli.max_namespace_bytes {
+                ctrl_cfg.max_namespace_bytes = bytes;
+            }
+            if let Some(routes) = cli.max_namespace_routes {
+                ctrl_cfg.max_namespace_routes = routes;
+            }
             if let Some(ns) = cli.lease_namespace {
                 ctrl_cfg.lease_namespace = ns;
             }
@@ -645,6 +659,68 @@ mod tests {
             Err(2)
         );
         assert_eq!(parse_cli_from(os(&["help", "kube"])), Err(0));
+    }
+
+    #[cfg(feature = "k8s")]
+    #[test]
+    fn cli_parses_kube_isolation_and_limit_flags() {
+        use axle::k8s::types::ResourceKey;
+        let parse = |args: &[&str]| {
+            let args: Vec<&str> = ["kube"].iter().chain(args).copied().collect();
+            match parse_cli_from(os(&args))? {
+                Commands::Kube(k) => Ok(k),
+                other => panic!("expected Kube, got {other:?}"),
+            }
+        };
+        let k = parse(&[]).unwrap();
+        assert!(k.gateway_http_ports.is_empty() && k.gateway_https_ports.is_empty());
+        assert_eq!(k.gateway_namespaces, None);
+        assert!(!k.allow_ingress_on_gateway_hosts);
+        assert_eq!(k.default_backend_ingress, None);
+        assert_eq!(
+            (k.max_namespace_bytes, k.max_namespace_routes),
+            (None, None)
+        );
+
+        let k = parse(&[
+            "--gateway-namespaces=infra, edge",
+            "--gateway-http-ports=80, 8888",
+            "--gateway-https-ports",
+            "8443",
+            "--allow-ingress-on-gateway-hosts",
+            "--default-backend-ingress=infra/fallback",
+            "--max-namespace-bytes=64Mi",
+            "--max-namespace-routes=100",
+            "--max-connections=4000",
+        ])
+        .unwrap();
+        let namespaces = k.gateway_namespaces.as_deref();
+        assert_eq!(namespaces, Some(&["infra".into(), "edge".into()][..]));
+        assert_eq!(k.gateway_http_ports, [80, 8888]);
+        assert_eq!(k.gateway_https_ports, [8443]);
+        assert!(k.allow_ingress_on_gateway_hosts);
+        assert_eq!(
+            k.default_backend_ingress,
+            Some(ResourceKey::new("infra", "fallback"))
+        );
+        assert_eq!(k.max_namespace_bytes, Some(64 * 1024 * 1024));
+        assert_eq!(k.max_namespace_routes, Some(100));
+        assert_eq!(k.max_connections, Some(4000));
+
+        for bad in [
+            "--gateway-namespaces=",
+            "--gateway-namespaces=infra,",
+            "--gateway-http-ports=0",
+            "--gateway-https-ports=443,",
+            "--default-backend-ingress=fallback",
+            "--default-backend-ingress=a/b/c",
+            "--max-namespace-bytes=0",
+            "--max-namespace-routes=0",
+            "--max-connections=0",
+            "--max-connections=many",
+        ] {
+            assert_eq!(parse(&[bad]).err(), Some(2), "{bad}");
+        }
     }
 
     #[cfg(feature = "pangolin")]

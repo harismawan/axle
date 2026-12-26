@@ -91,12 +91,7 @@ pub(super) fn parse_query_param_matches(
 
 #[derive(Default)]
 pub(super) struct ParsedRouteFilters {
-    pub(super) req_set_headers: HashMap<String, String>,
-    pub(super) req_add_headers: Vec<(String, String)>,
-    pub(super) req_remove_headers: Vec<String>,
-    pub(super) resp_set_headers: HashMap<String, String>,
-    pub(super) resp_add_headers: Vec<(String, String)>,
-    pub(super) resp_remove_headers: Vec<String>,
+    pub(super) shared: SharedSettings,
     pub(super) redirect: Option<RedirectConfig>,
     pub(super) rewrite_hostname: Option<String>,
     pub(super) rewrite_replace_full: Option<String>,
@@ -178,14 +173,14 @@ fn parse_path_modifier(
         let val = modifier
             .replace_full_path
             .as_deref()
-            .filter(|s| is_valid_kube_path_value(s))
+            .filter(|s| kube_path_error(s).is_none())
             .ok_or("UnsupportedValue")?;
         Ok((Some(val.to_string()), None))
     } else if modifier.modifier_type == "ReplacePrefixMatch" {
         let val = modifier
             .replace_prefix_match
             .as_deref()
-            .filter(|s| is_valid_kube_path_value(s))
+            .filter(|s| kube_path_error(s).is_none())
             .ok_or("UnsupportedValue")?;
         Ok((None, Some(val.to_string())))
     } else {
@@ -220,9 +215,9 @@ fn apply_common_route_filter(
             state.saw_req_hdr_mod = true;
             apply_header_modifier(
                 filter.req_hdr_mod,
-                &mut out.req_set_headers,
-                &mut out.req_add_headers,
-                &mut out.req_remove_headers,
+                &mut out.shared.request_headers,
+                &mut out.shared.add_request_headers,
+                &mut out.shared.remove_request_headers,
             )?;
             Ok(true)
         }
@@ -233,9 +228,9 @@ fn apply_common_route_filter(
             state.saw_resp_hdr_mod = true;
             apply_header_modifier(
                 filter.resp_hdr_mod,
-                &mut out.resp_set_headers,
-                &mut out.resp_add_headers,
-                &mut out.resp_remove_headers,
+                &mut out.shared.set_response_headers,
+                &mut out.shared.add_response_headers,
+                &mut out.shared.remove_response_headers,
             )?;
             Ok(true)
         }
@@ -255,9 +250,9 @@ pub(super) fn parse_grpc_route_filters(
     for f in filters {
         let common = CommonRouteFilter {
             filter_type: f.filter_type.as_str(),
-            req_hdr_mod: f.request_header_modifier.as_ref(),
-            resp_hdr_mod: f.response_header_modifier.as_ref(),
-            req_mirror: f.request_mirror.as_ref(),
+            req_hdr_mod: f.request_header_modifier.as_deref(),
+            resp_hdr_mod: f.response_header_modifier.as_deref(),
+            req_mirror: f.request_mirror.as_deref(),
         };
         if !apply_common_route_filter(common, &mut state, &mut out)? {
             return Err("UnsupportedValue");
@@ -276,9 +271,9 @@ pub(super) fn parse_http_route_filters(
     for f in filters {
         let common = CommonRouteFilter {
             filter_type: f.filter_type.as_str(),
-            req_hdr_mod: f.request_header_modifier.as_ref(),
-            resp_hdr_mod: f.response_header_modifier.as_ref(),
-            req_mirror: f.request_mirror.as_ref(),
+            req_hdr_mod: f.request_header_modifier.as_deref(),
+            resp_hdr_mod: f.response_header_modifier.as_deref(),
+            req_mirror: f.request_mirror.as_deref(),
         };
         if apply_common_route_filter(common, &mut state, &mut out)? {
             continue;

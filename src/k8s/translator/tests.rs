@@ -3,6 +3,10 @@ use super::gateway::{intersect_hostnames, intersect_single_host, HostIntersectio
 use super::*;
 use crate::k8s::types::*;
 
+fn body(patch: &StatusPatch) -> serde_json::Value {
+    serde_json::from_str(&patch.body).unwrap()
+}
+
 #[test]
 fn reference_grant_enforces_cross_namespace_isolation() {
     let mut snap = KubeSnapshot::default();
@@ -54,7 +58,8 @@ fn reference_grant_enforces_cross_namespace_isolation() {
                     name: Some("api".into()),
                 }],
             },
-        },
+        }
+        .into(),
     );
     assert!(is_ref_permitted(
         &snap,
@@ -113,14 +118,14 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // SSRF via @169.254.169.254 in URLRewrite must be rejected
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "URLRewrite".into(),
-        url_rewrite: Some(HttpUrlRewriteFilter {
+        url_rewrite: Some(Box::new(HttpUrlRewriteFilter {
             hostname: None,
             path: Some(HttpPathModifier {
                 modifier_type: "ReplaceFullPath".into(),
                 replace_full_path: Some("@169.254.169.254/latest/meta-data/".into()),
                 replace_prefix_match: None,
             }),
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
@@ -128,10 +133,10 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // javascript: scheme in RequestRedirect must be rejected
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestRedirect".into(),
-        request_redirect: Some(HttpRequestRedirectFilter {
+        request_redirect: Some(Box::new(HttpRequestRedirectFilter {
             scheme: Some("javascript".into()),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
@@ -139,25 +144,25 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // CRLF / forbidden Host in RequestHeaderModifier must be rejected
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestHeaderModifier".into(),
-        request_header_modifier: Some(HttpHeaderFilter {
+        request_header_modifier: Some(Box::new(HttpHeaderFilter {
             set: vec![HttpHeader {
                 name: "X-Test".into(),
                 value: "bad\r\nInjected: 1".into(),
             }],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestHeaderModifier".into(),
-        request_header_modifier: Some(HttpHeaderFilter {
+        request_header_modifier: Some(Box::new(HttpHeaderFilter {
             set: vec![HttpHeader {
                 name: "Host".into(),
                 value: "evil.com".into(),
             }],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
@@ -173,12 +178,12 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     assert!(parse_http_route_filters(&[
         HttpRouteFilter {
             filter_type: "URLRewrite".into(),
-            url_rewrite: Some(HttpUrlRewriteFilter::default()),
+            url_rewrite: Some(Box::new(HttpUrlRewriteFilter::default())),
             ..Default::default()
         },
         HttpRouteFilter {
             filter_type: "RequestRedirect".into(),
-            request_redirect: Some(HttpRequestRedirectFilter::default()),
+            request_redirect: Some(Box::new(HttpRequestRedirectFilter::default())),
             ..Default::default()
         }
     ])
@@ -187,7 +192,7 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
     // RequestMirror validation: valid percent/fraction pass, out-of-range/incompatible fail
     let ok_mirror = parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestMirror".into(),
-        request_mirror: Some(HttpRequestMirrorFilter {
+        request_mirror: Some(Box::new(HttpRequestMirrorFilter {
             backend_ref: BackendObjectReference {
                 name: "shadow-svc".into(),
                 port: Some(80),
@@ -195,7 +200,7 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
             },
             percent: Some(25),
             fraction: None,
-        }),
+        })),
         ..Default::default()
     }])
     .unwrap();
@@ -203,21 +208,21 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
 
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestMirror".into(),
-        request_mirror: Some(HttpRequestMirrorFilter {
+        request_mirror: Some(Box::new(HttpRequestMirrorFilter {
             backend_ref: BackendObjectReference {
                 name: "shadow-svc".into(),
                 ..Default::default()
             },
             percent: Some(150),
             fraction: None,
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
 
     assert!(parse_http_route_filters(&[HttpRouteFilter {
         filter_type: "RequestMirror".into(),
-        request_mirror: Some(HttpRequestMirrorFilter {
+        request_mirror: Some(Box::new(HttpRequestMirrorFilter {
             backend_ref: BackendObjectReference {
                 name: "shadow-svc".into(),
                 ..Default::default()
@@ -227,7 +232,7 @@ fn security_hardening_rejects_ssrf_rewrite_bad_redirect_and_poison_headers() {
                 numerator: 1,
                 denominator: Some(0),
             }),
-        }),
+        })),
         ..Default::default()
     }])
     .is_err());
@@ -261,7 +266,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
             spec: GatewayClassSpec {
                 controller_name: "axle.io/gateway-controller".into(),
             },
-        },
+        }
+        .into(),
     );
     snap.gateways.insert(
         ResourceKey::new("infra", "gw"),
@@ -288,7 +294,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                     }),
                 }],
             },
-        },
+        }
+        .into(),
     );
     snap.services.insert(
         ResourceKey::new("app", "grpc-svc"),
@@ -307,7 +314,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                 }],
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
     );
     snap.grpc_routes.insert(
         ResourceKey::new("app", "users-grpc"),
@@ -357,7 +365,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                 }],
             },
             status: None,
-        },
+        }
+        .into(),
     );
     // Invalid method-only match without service must be rejected atomically (fail-closed)
     snap.grpc_routes.insert(
@@ -394,7 +403,8 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
                 }],
             },
             status: None,
-        },
+        }
+        .into(),
     );
 
     let ctrl = KubeControllerConfig {
@@ -421,7 +431,7 @@ fn grpc_route_translation_enforces_exact_prefix_http2_and_ref_grant() {
     assert!(out.status_patches.iter().any(|p| {
         p.status_path
             == "/apis/gateway.networking.k8s.io/v1/namespaces/app/grpcroutes/invalid-grpc/status"
-            && p.body["status"]["parents"][0]["conditions"]
+            && body(p)["status"]["parents"][0]["conditions"]
                 .as_array()
                 .is_some_and(|cs| {
                     cs.iter()
@@ -451,7 +461,8 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
                 }],
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
     );
     let mut slice_labels = BTreeMap::new();
     slice_labels.insert("kubernetes.io/service-name".into(), "svc".into());
@@ -479,7 +490,8 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
                 protocol: Some("TCP".into()),
                 app_protocol: None,
             }],
-        },
+        }
+        .into(),
     );
 
     let make_ing = |name: &str, host: &str, max_body: Option<&str>, timeout: Option<&str>| {
@@ -524,11 +536,11 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
 
     snap.ingresses.insert(
         ResourceKey::new("app", "a-large"),
-        make_ing("a-large", "photos.example.com", Some("512m"), Some("5m")),
+        make_ing("a-large", "photos.example.com", Some("512m"), Some("5m")).into(),
     );
     snap.ingresses.insert(
         ResourceKey::new("app", "b-zero"),
-        make_ing("b-zero", "zero.example.com", Some("0"), Some("0s")),
+        make_ing("b-zero", "zero.example.com", Some("0"), Some("0s")).into(),
     );
     snap.ingresses.insert(
         ResourceKey::new("app", "c-bad"),
@@ -537,7 +549,8 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
             "bad.example.com",
             Some("not-a-size"),
             Some("1000y"),
-        ),
+        )
+        .into(),
     );
 
     let mut ctrl = KubeControllerConfig {
@@ -595,7 +608,7 @@ fn ingress_max_body_bytes_annotation_and_server_defaults() {
         };
         snap64.ingresses.insert(
             ResourceKey::new("app", "huge"),
-            make_ing("huge", "huge.example.com", Some("10g"), None),
+            make_ing("huge", "huge.example.com", Some("10g"), None).into(),
         );
         let out64 = translate_snapshot(&snap64, &ctrl);
         assert_eq!(
@@ -618,7 +631,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
             spec: GatewayClassSpec {
                 controller_name: "axle.io/gateway-controller".into(),
             },
-        },
+        }
+        .into(),
     );
     snap.gateways.insert(
         ResourceKey::new("app", "gw"),
@@ -640,7 +654,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
                     allowed_routes: None,
                 }],
             },
-        },
+        }
+        .into(),
     );
     snap.services.insert(
         ResourceKey::new("app", "backend"),
@@ -661,7 +676,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
                     app_protocol: None,
                 }],
             }),
-        },
+        }
+        .into(),
     );
 
     // Route 1: ReplacePrefixMatch `/` -> `/v2` and `/v1` -> `/v2/`, plus two Set-Cookie `add` entries
@@ -694,7 +710,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
     }))
     .unwrap();
     snap.http_routes
-        .insert(ResourceKey::new("app", "ok-route"), route_ok);
+        .insert(ResourceKey::new("app", "ok-route"), route_ok.into());
 
     // Route 2: Duplicate ResponseHeaderModifier filters -> must reject as IncompatibleFilters
     let route_dup: HttpRoute = serde_json::from_value(serde_json::json!({
@@ -714,7 +730,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
     }))
     .unwrap();
     snap.http_routes
-        .insert(ResourceKey::new("app", "dup-filter"), route_dup);
+        .insert(ResourceKey::new("app", "dup-filter"), route_dup.into());
 
     // Route 3: Detached HTTPRoute (no longer references our Gateway, but has stale axle parent status)
     let route_detached: HttpRoute = serde_json::from_value(serde_json::json!({
@@ -731,8 +747,10 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         }
     }))
     .unwrap();
-    snap.http_routes
-        .insert(ResourceKey::new("app", "detached-route"), route_detached);
+    snap.http_routes.insert(
+        ResourceKey::new("app", "detached-route"),
+        route_detached.into(),
+    );
 
     let ctrl = KubeControllerConfig {
         mode: KubeMode::Gateway,
@@ -752,7 +770,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         Some(("/".to_string(), "/v2".to_string()))
     );
     assert_eq!(
-        root_ep.extra_response_headers,
+        root_ep.shared.as_ref().unwrap().add_response_headers,
         vec![
             ("set-cookie".to_string(), "a=1; Path=/".to_string()),
             ("set-cookie".to_string(), "b=2; Path=/".to_string()),
@@ -798,7 +816,7 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         .find(|p| p.status_path.contains("/dup-filter/status"))
         .expect("status patch for dup-filter");
     assert_eq!(
-        dup_patch.body["status"]["parents"][0]["conditions"][0]["reason"],
+        body(dup_patch)["status"]["parents"][0]["conditions"][0]["reason"],
         "IncompatibleFilters"
     );
 
@@ -808,7 +826,8 @@ fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detach
         .iter()
         .find(|p| p.status_path.contains("/detached-route/status"))
         .expect("status patch clearing stale parent on detached-route");
-    let parents = detached_patch.body["status"]["parents"].as_array().unwrap();
+    let body = body(detached_patch);
+    let parents = body["status"]["parents"].as_array().unwrap();
     assert_eq!(parents.len(), 1);
     assert_eq!(parents[0]["controllerName"], "other.io/controller");
 }

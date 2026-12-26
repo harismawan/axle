@@ -27,7 +27,7 @@ use self::headers::{
     rate_limit_response, resolve_effective_scheme,
 };
 pub(crate) use self::headers::{error_json, is_grpc_content_type, otel_normalized_method};
-use self::mirror::spawn_mirror_request;
+use self::mirror::{counted_body, spawn_mirror_request};
 pub use self::ops::handle_admin_request;
 #[cfg(feature = "pangolin")]
 pub use self::ops::handle_traefik_api_request;
@@ -37,6 +37,9 @@ use self::ops::try_serve_operational;
 #[cfg(feature = "pangolin")]
 pub(crate) use self::pangolin_chain::detect_basic_content_type;
 pub use self::state::GatewayState;
+#[cfg(feature = "k8s")]
+pub(crate) use self::state::OwnRoute;
+pub(crate) use self::state::RequestState;
 
 use crate::config::compiled::{
     validate_request_path_with_options, validate_route_param, CompiledEndpoint, HeaderFilter,
@@ -57,7 +60,7 @@ use crate::proxy::l7::passthrough::{
 };
 use crate::proxy::l7::upstream::{UpstreamRequestCtx, UpstreamRuntime};
 use crate::regex_engine::RegexBudget;
-use crate::router::{RouteMatch, RoutingLimit};
+use crate::router::{RouteMatch, Router, RoutingLimit};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, ALT_SVC,
@@ -185,6 +188,8 @@ impl Drop for InFlightGuard<'_> {
 /// Connection-level metadata shared across all L7 request entry points (`server.rs`, `http3.rs`).
 #[derive(Clone, Copy)]
 pub struct RequestConnCtx<'a> {
+    /// The routes to match the request against, usually those of the state it is handled with.
+    pub router: &'a Router,
     pub peer_addr: SocketAddr,
     pub peer_ip_header: &'a HeaderValue,
     pub is_tls: bool,
@@ -205,6 +210,7 @@ pub struct RequestConnCtx<'a> {
 /// `cache_flow` so async state machines store a single pointer instead of 12+ fields.
 #[derive(Clone, Copy)]
 pub(super) struct RequestDispatchCtx<'a> {
+    router: &'a Router,
     pub peer_ip: IpAddr,
     pub peer_ip_header: &'a HeaderValue,
     pub client_ip: IpAddr,
@@ -433,6 +439,7 @@ async fn handle_request_parts(
     ws: (Option<OnUpgrade>, WsUpgradeMode),
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let (client_upgrade, ws_mode) = ws;
+    let router = conn.router;
     let peer_addr = conn.peer_addr;
     let is_tls = conn.is_tls;
     let metrics_enabled = state.config.server.metrics_enabled;
@@ -669,7 +676,7 @@ async fn handle_request_parts(
     // repeated slashes (`//admin`), backslashes, and non-'/' paths (`OPTIONS *`) cannot bypass
     // `PathPrefix` / `Path` rules or Badger auth and reach upstream path normalization.
     #[cfg(feature = "pangolin")]
-    if state.router.has_traefik_routes() {
+    if router.has_traefik_routes() {
         if let Err(msg) = validate_request_path_with_options(path, allow_encoded_slash) {
             return Ok(finish_guard.finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
         }
@@ -687,8 +694,8 @@ async fn handle_request_parts(
         }
 
         // Prevent open redirects when all configured routes are host-scoped: only redirect known hosts
-        if state.router.has_host_routes() && !state.router.has_unscoped_routes() {
-            let known_host = match validated_host.map(|h| state.router.host_is_configured(h)) {
+        if router.has_host_routes() && !router.has_unscoped_routes() {
+            let known_host = match validated_host.map(|h| router.host_is_configured(h)) {
                 Some(Ok(known)) => known,
                 Some(Err(limit)) => {
                     return Ok(finish_guard.finish_early(routing_limit_response(limit), None));
@@ -734,7 +741,7 @@ async fn handle_request_parts(
     // or no explicit OPTIONS endpoint), so non-CORS OPTIONS requests route normally.
     let regex_budget = RegexBudget::default();
     if parts.method == Method::OPTIONS && parts.headers.contains_key(ORIGIN) {
-        let req_host = if state.router.has_host_routes() {
+        let req_host = if router.has_host_routes() {
             validated_host
         } else {
             None
@@ -745,14 +752,13 @@ async fn handle_request_parts(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| Method::from_bytes(s.as_bytes()).ok());
         #[cfg(feature = "pangolin")]
-        let has_traefik = state.router.has_traefik_routes();
+        let has_traefik = router.has_traefik_routes();
         #[cfg(not(feature = "pangolin"))]
         let has_traefik = false;
 
         let is_browser_preflight = req_method.is_some()
             || (!has_traefik
-                && state
-                    .router
+                && router
                     .find_for_request(
                         is_tls,
                         req_host,
@@ -775,7 +781,7 @@ async fn handle_request_parts(
                         query: parts.uri.query(),
                         client_ip,
                     };
-                    match state.router.find_traefik_route(&query, &regex_budget) {
+                    match router.find_traefik_route(&query, &regex_budget) {
                         Ok(found) => found.map(|m| m.endpoint),
                         Err(limit) => {
                             let resp =
@@ -784,20 +790,10 @@ async fn handle_request_parts(
                         }
                     }
                 } else {
-                    state.router.find_for_preflight_protocol(
-                        is_tls,
-                        req_host,
-                        path,
-                        req_method.as_ref(),
-                    )
+                    router.find_for_preflight_protocol(is_tls, req_host, path, req_method.as_ref())
                 }
                 #[cfg(not(feature = "pangolin"))]
-                state.router.find_for_preflight_protocol(
-                    is_tls,
-                    req_host,
-                    path,
-                    req_method.as_ref(),
-                )
+                router.find_for_preflight_protocol(is_tls, req_host, path, req_method.as_ref())
             };
             #[cfg(feature = "pangolin")]
             if let Some((ep, policy)) = preflight_ep.and_then(|ep| {
@@ -868,6 +864,7 @@ async fn handle_request_parts(
     }
 
     let dispatch_ctx = RequestDispatchCtx {
+        router,
         peer_ip,
         peer_ip_header: conn.peer_ip_header,
         client_ip,
@@ -886,7 +883,7 @@ async fn handle_request_parts(
 
     let (mut resp, matched_ep) = if state.config.tracing_enabled {
         // Resolve route once when tracing is enabled and pass into dispatch_request (no double lookup).
-        let req_host = if state.router.has_host_routes() {
+        let req_host = if router.has_host_routes() {
             validated_host
         } else {
             None
@@ -898,8 +895,8 @@ async fn handle_request_parts(
         };
         let pre_matched = {
             #[cfg(feature = "pangolin")]
-            if state.router.has_traefik_routes() {
-                state.router.find_traefik_route(
+            if router.has_traefik_routes() {
+                router.find_traefik_route(
                     &crate::router::TraefikRouteQuery {
                         is_tls,
                         host: req_host,
@@ -912,7 +909,7 @@ async fn handle_request_parts(
                     &regex_budget,
                 )
             } else {
-                Ok(state.router.find_for_request(
+                Ok(router.find_for_request(
                     is_tls,
                     req_host,
                     routing_method,
@@ -922,7 +919,7 @@ async fn handle_request_parts(
                 ))
             }
             #[cfg(not(feature = "pangolin"))]
-            Ok(state.router.find_for_request(
+            Ok(router.find_for_request(
                 is_tls,
                 req_host,
                 routing_method,
@@ -979,9 +976,8 @@ async fn handle_request_parts(
                 .and_then(Option::as_ref)
                 .map(|m| m.endpoint.path.as_str())
                 .or_else(|| {
-                    if state.router.default_backend().is_some()
-                        && state
-                            .router
+                    if router.default_backend_for(is_tls, req_host).is_some()
+                        && router
                             .allowed_methods_for_request(
                                 is_tls,
                                 req_host,
@@ -1087,24 +1083,20 @@ async fn handle_request_parts(
     let effective_cors = match &matched_ep {
         Some(ep) => ep.cors.as_ref(),
         None => {
-            let req_host = if state.router.has_host_routes() {
+            let req_host = if router.has_host_routes() {
                 validated_host
             } else {
                 None
             };
             #[cfg(feature = "pangolin")]
-            let fallback_ep = if state.router.has_traefik_routes() {
+            let fallback_ep = if router.has_traefik_routes() {
                 // Its rules were tried already, without a result.
                 None
             } else {
-                state
-                    .router
-                    .find_for_preflight_protocol(is_tls, req_host, path, None)
+                router.find_for_preflight_protocol(is_tls, req_host, path, None)
             };
             #[cfg(not(feature = "pangolin"))]
-            let fallback_ep = state
-                .router
-                .find_for_preflight_protocol(is_tls, req_host, path, None);
+            let fallback_ep = router.find_for_preflight_protocol(is_tls, req_host, path, None);
             match fallback_ep {
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
@@ -1537,14 +1529,14 @@ async fn dispatch_request<'a>(
         PreMatch::Resolved(m) => m,
         #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))]
         PreMatch::Unresolved(regex_budget) => {
-            let req_host = if state.router.has_host_routes() {
+            let req_host = if ctx.router.has_host_routes() {
                 ctx.validated_host
             } else {
                 None
             };
             #[cfg(feature = "pangolin")]
-            if state.router.has_traefik_routes() {
-                state.router.find_traefik_route(
+            if ctx.router.has_traefik_routes() {
+                ctx.router.find_traefik_route(
                     &crate::router::TraefikRouteQuery {
                         is_tls: ctx.is_tls,
                         host: req_host,
@@ -1557,7 +1549,7 @@ async fn dispatch_request<'a>(
                     &regex_budget,
                 )
             } else {
-                Ok(state.router.find_for_request(
+                Ok(ctx.router.find_for_request(
                     ctx.is_tls,
                     req_host,
                     routing_method,
@@ -1567,7 +1559,7 @@ async fn dispatch_request<'a>(
                 ))
             }
             #[cfg(not(feature = "pangolin"))]
-            Ok(state.router.find_for_request(
+            Ok(ctx.router.find_for_request(
                 ctx.is_tls,
                 req_host,
                 routing_method,
@@ -1584,12 +1576,12 @@ async fn dispatch_request<'a>(
             return (resp, None);
         }
         Ok(None) => {
-            let req_host = if state.router.has_host_routes() {
+            let req_host = if ctx.router.has_host_routes() {
                 ctx.validated_host
             } else {
                 None
             };
-            let allowed = state.router.allowed_methods_for_request(
+            let allowed = ctx.router.allowed_methods_for_request(
                 ctx.is_tls,
                 req_host,
                 path,
@@ -1623,7 +1615,7 @@ async fn dispatch_request<'a>(
                 return (r, None);
             }
 
-            if let Some(def_ep) = state.router.default_backend() {
+            if let Some(def_ep) = ctx.router.default_backend_for(ctx.is_tls, req_host) {
                 RouteMatch {
                     endpoint: def_ep,
                     params: SmallVec::new(),
@@ -2235,7 +2227,7 @@ async fn dispatch_request<'a>(
     if (endpoint.mirror.is_some() || !endpoint.extra_mirrors.is_empty())
         && client_upgrade.is_none()
         && !is_unbounded_grpc_stream
-        && state.mirror_semaphore.available_permits() > 0
+        && state.mirror_limits.has_free_request()
     {
         for mirror in endpoint.mirror.iter().chain(endpoint.extra_mirrors.iter()) {
             let cap = mirror
@@ -2253,6 +2245,27 @@ async fn dispatch_request<'a>(
         && !is_unbounded_grpc_stream
         && parsed_content_length.is_none_or(|cl| cl <= MAX_MIRROR_BODY_BYTES as u64)
         && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some());
+    // Without a length, a body is only read at once if all that is allowed can be mirrored.
+    let is_read_at_once = endpoint.output_encoding == OutputEncoding::Json
+        || parsed_content_length.is_some()
+        || max_body <= max_selected_mirror_cap
+        || can_buffer_for_failover;
+    let mut mirror_room = None;
+    if has_incoming_body && !mirror_targets.is_empty() {
+        // Before it is read, so that clients that send slowly count as well.
+        if is_read_at_once {
+            let length = parsed_content_length.map_or(usize::MAX, |cl| cl as usize);
+            let most = length.min(max_body).min(max_selected_mirror_cap);
+            mirror_room = state.mirror_limits.body(most);
+        }
+        if mirror_room.is_none() {
+            mirror_targets.clear();
+        }
+    }
+    let mut count = |body: Bytes| match mirror_room.take() {
+        Some(room) if body.len() <= max_selected_mirror_cap => counted_body(body, room),
+        _ => body,
+    };
     // Pre-buffer small retry-eligible `no-op` bodies (<= 64 KiB with explicit Content-Length and
     // no `Expect: 100-continue`) so retries and `fast_http1` keep-alive replay work seamlessly.
     let can_buffer_for_retry = client_upgrade.is_none()
@@ -2281,8 +2294,7 @@ async fn dispatch_request<'a>(
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
             } else {
-                let need_mirror_buffer = !mirror_targets.is_empty()
-                    && (max_body <= max_selected_mirror_cap || parsed_content_length.is_some());
+                let need_mirror_buffer = !mirror_targets.is_empty();
                 if need_mirror_buffer || can_buffer_for_failover || can_buffer_for_retry {
                     let read_cap = if !need_mirror_buffer && !can_buffer_for_failover {
                         max_body.min(MAX_RETRY_BODY_BYTES)
@@ -2296,7 +2308,7 @@ async fn dispatch_request<'a>(
                     )
                     .await
                     {
-                        Ok(b) => b,
+                        Ok(b) => count(b),
                         Err(resp) => return (resp, matched_ep),
                     };
                     if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
@@ -2313,7 +2325,7 @@ async fn dispatch_request<'a>(
                 Bytes::new()
             } else {
                 match read_incoming_body_bounded(incoming_body, max_body, endpoint_deadline).await {
-                    Ok(b) => b,
+                    Ok(b) => count(b),
                     Err(resp) => return (resp, matched_ep),
                 }
             };
@@ -2353,13 +2365,13 @@ async fn dispatch_request<'a>(
         retry_counter: ctx.retry_counter,
     };
 
-    // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror(s)
+    // 8b. Spawn mirror(s), with a slot for each now that the body is there
     if let Some(m_body) = mirror_body {
         for (mirror, cap) in mirror_targets {
             if m_body.len() > cap {
                 continue;
             }
-            if let Ok(permit) = state.mirror_semaphore.clone().try_acquire_owned() {
+            if let Some(permit) = state.mirror_limits.request() {
                 spawn_mirror_request(state, mirror, permit, &up_req, m_body.clone());
             }
         }

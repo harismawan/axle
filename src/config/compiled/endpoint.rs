@@ -1,4 +1,6 @@
+use super::backend::{CompiledHosts, KeptHosts};
 use super::*;
+use crate::config::SharedSettings;
 
 /// Canonical endpoint identity: `(sorted_normalized_hosts, uppercase_method, path)`.
 pub type EndpointId = (Vec<String>, String, String);
@@ -78,7 +80,7 @@ pub struct CompiledEndpoint {
     /// Exact URL query parameter matchers (sorted by parameter name for deterministic equality checks).
     pub match_query_params: Vec<CompiledQueryParamMatch>,
     /// Stable Prometheus label key (e.g. `"GET /v1/users"` or `"GET api.example.com/v1/users"`).
-    pub metrics_key: String,
+    pub metrics_key: Arc<str>,
     pub timeout: Duration,
     pub max_body_bytes: usize,
     pub access_log: bool,
@@ -97,7 +99,7 @@ pub struct CompiledEndpoint {
     pub cache_serves_byte_ranges: bool,
     pub input_query_strings: QueryFilter,
     pub remove_request_headers: Arc<[HeaderName]>,
-    pub response_headers: Vec<(HeaderName, HeaderValue)>,
+    pub response_headers: Arc<[(HeaderName, HeaderValue)]>,
     pub set_response_headers: Arc<[(HeaderName, HeaderValue)]>,
     pub remove_response_headers: Arc<[HeaderName]>,
     pub cache: Option<Arc<ResponseCache>>,
@@ -179,7 +181,7 @@ impl CompiledEndpoint {
             }
         }
         if !self.response_headers.is_empty() {
-            for (k, v) in &self.response_headers {
+            for (k, v) in self.response_headers.iter() {
                 let _ = headers.try_append(k.clone(), v.clone());
             }
         }
@@ -190,9 +192,59 @@ impl CompiledEndpoint {
 #[derive(Default)]
 pub struct StaticHeaders {
     pub set_request: Arc<[(HeaderName, HeaderValue)]>,
+    pub add_request: Arc<[(HeaderName, HeaderValue)]>,
     pub remove_request: Arc<[HeaderName]>,
     pub set_response: Arc<[(HeaderName, HeaderValue)]>,
+    pub add_response: Arc<[(HeaderName, HeaderValue)]>,
     pub remove_response: Arc<[HeaderName]>,
+}
+
+fn header_pairs<'a>(
+    pairs: impl Iterator<Item = (&'a String, &'a String)>,
+    label: &str,
+) -> Result<Arc<[(HeaderName, HeaderValue)]>, ConfigError> {
+    let compile = |(k, v): (&String, &String)| {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| ConfigError::Compile(format!("invalid {label} '{k}': {e}")))?;
+        let value = HeaderValue::from_str(v)
+            .map_err(|e| ConfigError::Compile(format!("invalid {label} value for '{k}': {e}")))?;
+        Ok((name, value))
+    };
+    pairs.map(compile).collect()
+}
+
+/// Both lists after each other, without a copy if one of them is empty.
+fn joined_pairs(
+    first: Arc<[(HeaderName, HeaderValue)]>,
+    second: Option<&Arc<[(HeaderName, HeaderValue)]>>,
+) -> Arc<[(HeaderName, HeaderValue)]> {
+    match second.filter(|second| !second.is_empty()) {
+        None => first,
+        Some(second) if first.is_empty() => Arc::clone(second),
+        Some(second) => first.iter().chain(second.iter()).cloned().collect(),
+    }
+}
+
+impl StaticHeaders {
+    fn compile(cfg: &SharedSettings) -> Result<Self, ConfigError> {
+        let pairs = |map: &HashMap<String, String>, label| {
+            let mut headers = HashMap::with_capacity(map.len());
+            insert_header_map(&mut headers, map, label)?;
+            Ok::<_, ConfigError>(headers.into_iter().collect())
+        };
+        let list = |list: &[(String, String)], label| {
+            header_pairs(list.iter().map(|(k, v)| (k, v)), label)
+        };
+        let names = |list, label| merge_header_names(list, &[], None, label);
+        Ok(Self {
+            set_request: pairs(&cfg.request_headers, "request header")?,
+            add_request: list(&cfg.add_request_headers, "add_request_headers")?,
+            remove_request: names(&cfg.remove_request_headers, "remove_request_headers")?,
+            set_response: pairs(&cfg.set_response_headers, "set_response_headers")?,
+            add_response: list(&cfg.add_response_headers, "response header")?,
+            remove_response: names(&cfg.remove_response_headers, "remove_response_headers")?,
+        })
+    }
 }
 
 /// Endpoint settings compiled once by a control plane and shared by the endpoints that use them.
@@ -244,6 +296,88 @@ pub struct CarryoverState<'a> {
     pub next: &'a mut ReloadStateRegistry,
     pub resets: &'a mut Vec<String>,
     pub file_stamps: FileStamps,
+    /// Compiled upstream lists by [`HostList::shared_id`](crate::config::HostList), whose config
+    /// outlives this state.
+    pub(super) host_lists: HashMap<usize, CompiledHosts>,
+    /// The same for [`SharedSettings`], by their address.
+    pub shared_settings: HashMap<usize, PrecompiledParts>,
+}
+
+impl CarryoverState<'_> {
+    /// The clients of all rate limiters in a group, which outlive a reload like those of each limiter.
+    fn client_table(&mut self, group: &Arc<str>) -> Arc<ClientTable> {
+        /// As many as a single limiter may have.
+        const MAX_CLIENTS: usize = 100_000;
+        let prev = self.prev.and_then(|prev| prev.client_tables.get(group));
+        let table = self.next.client_tables.entry(Arc::clone(group));
+        let table = table.or_insert_with(|| match prev {
+            Some(table) => Arc::clone(table),
+            None => Arc::new(ClientTable::new(MAX_CLIENTS)),
+        });
+        Arc::clone(table)
+    }
+
+    /// Keep the tables of groups that have no limiter any more until a cleanup has emptied them. Requests
+    /// that wait since an earlier version have them, and nothing else would.
+    pub(super) fn keep_client_tables(&mut self) {
+        for (group, table) in self.prev.iter().flat_map(|prev| &prev.client_tables) {
+            if !table.is_empty() {
+                let next = self.next.client_tables.entry(Arc::clone(group));
+                next.or_insert_with(|| Arc::clone(table));
+            }
+        }
+    }
+
+    fn shared_settings(
+        &mut self,
+        cfg: &Arc<SharedSettings>,
+    ) -> Result<PrecompiledParts, ConfigError> {
+        let id = Arc::as_ptr(cfg) as usize;
+        if let Some(parts) = self.shared_settings.get(&id) {
+            return Ok(parts.clone());
+        }
+        // Requests that wait since an earlier version have the same settings then.
+        let digest = cfg.digest();
+        let prev = self.prev.map(|prev| &prev.shared_settings);
+        let known = self.next.shared_settings.get(&digest);
+        let known = known.or_else(|| prev?.get(&digest));
+        let parts = match known {
+            Some(parts) => parts.clone(),
+            None => {
+                let cors = cfg.cors.as_ref().map(CompiledCors::compile).transpose()?;
+                PrecompiledParts {
+                    headers: Some(Arc::new(StaticHeaders::compile(cfg)?)),
+                    cors: cors.map(Arc::new),
+                    compression: None,
+                }
+            }
+        };
+        self.next.shared_settings.insert(digest, parts.clone());
+        self.shared_settings.insert(id, parts.clone());
+        Ok(parts)
+    }
+
+    pub(super) fn host_list(&mut self, cfg: &BackendConfig) -> CompiledHosts {
+        let id = cfg.hosts.shared_id();
+        if let Some(list) = self.host_lists.get(&id) {
+            return list.clone();
+        }
+        let list = match cfg.keeps_little {
+            false => CompiledHosts::compile(&cfg.hosts),
+            true => {
+                let digest = cfg.hosts.digest();
+                let prev = self.prev.map(|prev| &prev.host_lists);
+                let known = self.next.host_lists.get(&digest);
+                let known = known.or_else(|| prev?.get(&digest)).cloned();
+                let known = known.unwrap_or_else(|| KeptHosts::compile(&cfg.hosts));
+                let list = known.list.clone();
+                self.next.host_lists.insert(digest, known);
+                list
+            }
+        };
+        self.host_lists.insert(id, list.clone());
+        list
+    }
 }
 
 /// Registry of stateful components owned by a `CompiledGateway`, used to carry unchanged
@@ -252,6 +386,11 @@ pub struct CarryoverState<'a> {
 pub struct ReloadStateRegistry {
     pub(super) global_rate_limit: Option<(RateLimitFingerprint, Arc<RateLimiter>)>,
     pub(super) endpoint_rate_limits: HashMap<EndpointId, (RateLimitFingerprint, Arc<RateLimiter>)>,
+    pub(super) client_tables: HashMap<Arc<str>, Arc<ClientTable>>,
+    /// By [`SharedSettings::digest`].
+    shared_settings: HashMap<[u8; 32], PrecompiledParts>,
+    /// By [`HostList::digest`](crate::config::HostList), of backends that keep little.
+    host_lists: HashMap<[u8; 32], KeptHosts>,
     pub(super) circuit_breakers:
         HashMap<(EndpointId, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
     pub(super) jwks_caches: HashMap<JwksCacheKey, Arc<JwksCache>>,
@@ -262,6 +401,13 @@ pub struct ReloadStateRegistry {
     pub(super) response_caches: HashMap<EndpointId, (EndpointCacheFingerprint, Arc<ResponseCache>)>,
     pub(super) retry_budgets: HashMap<(EndpointId, usize), (RetryBudgetConfig, Arc<RetryBudget>)>,
     pub(super) custom_tls_clients: HashMap<CustomTlsClientKey, Arc<ShardedUpstreamClient>>,
+}
+
+impl ReloadStateRegistry {
+    #[cfg(feature = "k8s")]
+    pub(crate) fn client_tables(&self) -> impl Iterator<Item = &Arc<ClientTable>> {
+        self.client_tables.values()
+    }
 }
 
 pub(super) fn insert_header_map(
@@ -552,17 +698,22 @@ impl CompiledEndpoint {
             );
             (format!("{proto_prefix}{}{pred_suffix}", cfg.path), key)
         };
+        let metrics_key: Arc<str> = crate::metrics::bounded_label(&metrics_key).into();
         let ep_id: EndpointId = (hosts.clone(), method.clone(), ep_id_path);
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);
         let cache_max_bytes = cfg.cache_max_bytes.unwrap_or(defaults.cache_max_bytes);
         let access_log = cfg.access_log.unwrap_or(defaults.access_log);
 
-        let precompiled_headers = cfg.precompiled.headers.as_deref();
+        let shared = match &cfg.shared {
+            Some(shared) => Some(carryover.shared_settings(shared)?),
+            None => None,
+        };
+        let precompiled = shared.as_ref().unwrap_or(&cfg.precompiled);
+        let precompiled_headers = precompiled.headers.as_deref();
         let compression = match &cfg.compression {
-            None if cfg.precompiled.compression.is_some() => {
-                let precompiled = cfg.precompiled.compression.clone();
-                precompiled.filter(|c| c.enabled)
+            None if precompiled.compression.is_some() => {
+                precompiled.compression.clone().filter(|c| c.enabled)
             }
             Some(c) if c.enabled => Some(CompiledCompression::compile(c)),
             Some(_) => None, // explicitly disabled on endpoint
@@ -570,7 +721,7 @@ impl CompiledEndpoint {
         };
 
         let cors = match &cfg.cors {
-            None if cfg.precompiled.cors.is_some() => cfg.precompiled.cors.clone(),
+            None if precompiled.cors.is_some() => precompiled.cors.clone(),
             Some(c) if c.disabled => None,
             Some(c) => Some(Arc::new(CompiledCors::compile(c)?)),
             None => defaults.cors.cloned(),
@@ -579,7 +730,10 @@ impl CompiledEndpoint {
         let rate_limit = match &cfg.rate_limit {
             Some(rl) if rl.disabled => None,
             Some(rl) => {
-                let fp = RateLimitFingerprint::from_cfg(rl);
+                let group = cfg.rate_limit_group.as_ref();
+                let group = group.filter(|_| rl.strategy == RateLimitStrategy::Ip);
+                let fp = RateLimitFingerprint::from_cfg(rl, group);
+                let table = group.map(|group| carryover.client_table(group));
                 let limiter = reuse_or_init_fingerprinted(
                     ep_id.clone(),
                     fp,
@@ -588,10 +742,11 @@ impl CompiledEndpoint {
                     carryover.prev.is_some().then_some(&mut *carryover.resets),
                     || format!("endpoint {metrics_key} rate_limit"),
                     || {
-                        Arc::new(RateLimiter::from_config_with_overflow_counter(
-                            rl,
-                            registry.rate_limit_overflow_counter(),
-                        ))
+                        let overflow = registry.rate_limit_overflow_counter();
+                        Arc::new(match table {
+                            Some(table) => RateLimiter::for_group(rl, table, overflow),
+                            None => RateLimiter::from_config_with_overflow_counter(rl, overflow),
+                        })
                     },
                 );
                 Some(wrap_rate_limit(
@@ -644,44 +799,23 @@ impl CompiledEndpoint {
             "remove_request_headers",
         )?;
 
-        let mut add_request_headers: Vec<(HeaderName, HeaderValue)> =
-            Vec::with_capacity(cfg.add_request_headers.len() + cfg.extra_add_request_headers.len());
-        for (k, v) in cfg
-            .add_request_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .chain(
-                cfg.extra_add_request_headers
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
-            )
-        {
-            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid add_request_headers '{k}': {e}"))
-            })?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid add_request_headers value: {e}"))
-            })?;
-            add_request_headers.push((hn, hv));
-        }
+        let add_request_headers = joined_pairs(
+            header_pairs(cfg.add_request_headers.iter(), "add_request_headers")?,
+            precompiled_headers.map(|h| &h.add_request),
+        );
 
         // Merge global response_headers with endpoint response_headers (endpoint wins on same key, case-insensitive)
-        let mut response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
+        let response_headers = merge_header_maps(
             defaults.response_headers,
             &cfg.response_headers,
             None,
             "global response header",
             "response header",
-        )?
-        .to_vec();
-        for (k, v) in &cfg.extra_response_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| ConfigError::Compile(format!("invalid response header '{k}': {e}")))?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid response header value for '{k}': {e}"))
-            })?;
-            response_headers.push((hn, hv));
-        }
+        )?;
+        let response_headers = joined_pairs(
+            response_headers,
+            precompiled_headers.map(|h| &h.add_response),
+        );
 
         // Merge global set_response_headers with endpoint set_response_headers (endpoint wins)
         let set_response_headers = merge_header_maps(

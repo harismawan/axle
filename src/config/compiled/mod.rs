@@ -57,7 +57,7 @@ use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
 use crate::middleware::health::{HostHealthPool, HostInFlightGuard, HostSlot, WeightedSchedule};
-use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
+use crate::middleware::rate_limit::{ClientTable, EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::l7::client::{
     build_custom_sharded_upstream_client_with_mode, ShardedUpstreamClient, UpstreamClient,
@@ -528,11 +528,13 @@ impl CompiledGateway {
             next: &mut next_state,
             resets: &mut resets,
             file_stamps: Default::default(),
+            host_lists: HashMap::new(),
+            shared_settings: HashMap::new(),
         };
 
         let global_rate_limit = match &cfg.rate_limit {
             Some(rl) if !rl.disabled => {
-                let fp = RateLimitFingerprint::from_cfg(rl);
+                let fp = RateLimitFingerprint::from_cfg(rl, None);
                 let reused = carryover
                     .prev
                     .and_then(|p| p.global_rate_limit.as_ref())
@@ -625,26 +627,31 @@ impl CompiledGateway {
             )?));
         }
 
-        let default_backend = match &cfg.default_backend {
-            Some(backend_cfg) => {
-                let synth_ep = EndpointConfig {
-                    path: "/".to_string(),
-                    path_type: PathType::Prefix,
-                    method: "ANY".to_string(),
-                    output_encoding: OutputEncoding::NoOp,
-                    backends: vec![backend_cfg.clone()],
-                    ..Default::default()
-                };
-                Some(Arc::new(CompiledEndpoint::compile(
-                    &synth_ep,
-                    &defaults,
-                    metrics,
-                    &mut carryover,
-                    true,
-                )?))
-            }
-            None => None,
+        let default_backend = if cfg.default_backend.is_some() || cfg.default_status.is_some() {
+            let synth_ep = EndpointConfig {
+                path: "/".to_string(),
+                path_type: PathType::Prefix,
+                method: "ANY".to_string(),
+                output_encoding: OutputEncoding::NoOp,
+                backends: match cfg.default_status {
+                    Some(_) => Vec::new(),
+                    None => cfg.default_backend.iter().cloned().collect(),
+                },
+                static_status: cfg.default_status,
+                ..Default::default()
+            };
+            Some(Arc::new(CompiledEndpoint::compile(
+                &synth_ep,
+                &defaults,
+                metrics,
+                &mut carryover,
+                true,
+            )?))
+        } else {
+            None
         };
+
+        carryover.keep_client_tables();
 
         let any_access_log = cfg.server.access_log
             || endpoints.iter().any(|e| e.access_log)
@@ -703,6 +710,39 @@ impl CompiledGateway {
             },
             resets,
         ))
+    }
+
+    /// The same settings without any endpoint or state to carry over.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn without_endpoints(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            server: self.server.clone(),
+            logging: self.logging.clone(),
+            startup_tls_enabled: self.startup_tls_enabled,
+            active_mtls_required: self.active_mtls_required,
+            listener_mtls_policy_hash: self.listener_mtls_policy_hash,
+            alt_svc_header: self.alt_svc_header.clone(),
+            metrics_latency_buckets: self.metrics_latency_buckets.clone(),
+            tracing: self.tracing.clone(),
+            tracing_enabled: self.tracing_enabled,
+            trust_incoming_trace: self.trust_incoming_trace,
+            trusted_proxies: self.trusted_proxies.clone(),
+            proxy_protocol_trusted_proxies: self.proxy_protocol_trusted_proxies.clone(),
+            https_redirect: self.https_redirect.clone(),
+            compression: self.compression.clone(),
+            request_id_header: self.request_id_header.clone(),
+            cors: self.cors.clone(),
+            global_rate_limit: self.global_rate_limit.clone(),
+            global_cache_budget: Arc::clone(&self.global_cache_budget),
+            default_backend: None,
+            endpoints: Vec::new(),
+            l4: self.l4.clone(),
+            any_access_log: self.any_access_log,
+            #[cfg(feature = "pangolin")]
+            allow_encoded_slash: self.allow_encoded_slash,
+            reload_state: ReloadStateRegistry::default(),
+        }
     }
 
     /// Iterate over all configured endpoints plus the optional `default_backend`.

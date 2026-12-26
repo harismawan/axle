@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn routers_sharing_an_error_page_keep_their_own_state() {
         let backend = BackendConfig {
-            hosts: vec![crate::config::HostEntry::Url("https://127.0.0.1:1".into())],
+            hosts: vec![crate::config::HostEntry::Url("https://127.0.0.1:1".into())].into(),
             tls: Some(crate::config::BackendTlsConfig {
                 insecure_skip_verify: true,
                 ..Default::default()

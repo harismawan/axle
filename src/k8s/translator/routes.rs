@@ -6,8 +6,8 @@ use super::filters::{
     parse_query_param_matches, ParsedRouteFilters,
 };
 use super::gateway::{
-    attach_route_to_gateways, commit_route_and_emit_status, emit_detached_route_status_cleanup,
-    GatewayTranslateState, RouteCommitOutcome, RouteIdentity,
+    emit_detached_route_status_cleanup, GatewayTranslateState, ListenerNames, ParentCandidate,
+    RouteIdentity,
 };
 use super::*;
 
@@ -38,152 +38,239 @@ pub(super) const GRPC_ROUTE_META: RouteKindMeta = RouteKindMeta {
         "One or more GRPCRoute rules contain unsupported or invalid matchers/filters",
 };
 
-struct RouteRuleAccumulator {
-    all_refs_resolved: bool,
-    ref_error_reason: &'static str,
-    rule_validation_error: Option<&'static str>,
-    staged_endpoints: Vec<EndpointConfig>,
+pub(super) struct RouteRuleAccumulator {
+    pub(super) all_refs_resolved: bool,
+    pub(super) ref_error_reason: &'static str,
+    pub(super) rule_validation_error: Option<&'static str>,
+    /// Endpoints without hosts and protocol, which depend on the listeners of the route.
+    pub(super) staged_endpoints: Vec<EndpointConfig>,
+    /// What the hostnames cost for each of them.
+    hosts: Cost,
+    /// Counted against the limits of the namespace.
+    charged: Cost,
+    /// Which limit left no room.
+    pub(super) exceeded: Option<&'static str>,
 }
 
+/// Status reason of a route that the limits of its namespace leave no room for.
+pub(super) const ROUTE_LIMIT_EXCEEDED: &str = "RouteLimitExceeded";
+
 impl RouteRuleAccumulator {
-    fn new() -> Self {
+    fn new(hosts: Cost) -> Self {
         Self {
             all_refs_resolved: true,
             ref_error_reason: "ResolvedRefs",
             rule_validation_error: None,
             staged_endpoints: Vec::new(),
+            hosts,
+            charged: Cost::default(),
+            exceeded: None,
         }
+    }
+
+    fn exceed(&mut self, limit: &'static str) {
+        self.rule_validation_error = Some(ROUTE_LIMIT_EXCEEDED);
+        self.exceeded = Some(limit);
+    }
+
+    /// Returns false if there is no room, or if the cost is beyond a limit of its own.
+    fn charge(
+        &mut self,
+        ctx: &TranslatorCtx<'_>,
+        route_ns: &str,
+        cost: Result<Cost, &'static str>,
+    ) -> bool {
+        match cost.and_then(|cost| ctx.charge(route_ns, cost).map(|()| cost)) {
+            Ok(cost) => self.charged = self.charged + cost,
+            Err(limit) => self.exceed(limit),
+        }
+        self.exceeded.is_none()
+    }
+
+    /// Returns false if the namespace has no room, in which case the route is rejected.
+    fn stage(&mut self, ctx: &TranslatorCtx<'_>, route_ns: &str, ep: EndpointConfig) -> bool {
+        let hosts = self.hosts;
+        let cost = settings_cost(endpoint_bytes(&ep)).map(|cost| cost + hosts);
+        let fits = self.charge(ctx, route_ns, cost);
+        if fits {
+            self.staged_endpoints.push(ep);
+        }
+        fits
+    }
+
+    /// The settings that all matches of a rule share, or `None` if there is no room.
+    fn share(
+        &mut self,
+        ctx: &TranslatorCtx<'_>,
+        route_ns: &str,
+        filters: &mut ParsedRouteFilters,
+    ) -> Option<Option<Arc<SharedSettings>>> {
+        let shared = std::mem::take(&mut filters.shared);
+        let bytes = shared_bytes(&shared);
+        if bytes == 0 {
+            return Some(None);
+        }
+        let fits = self.charge(ctx, route_ns, settings_cost(bytes));
+        fits.then(|| Some(Arc::new(shared)))
     }
 }
 
-/// Shared Gateway API route translation lifecycle for both `HTTPRoute` and `GRPCRoute`:
-/// attaches to owned Gateway listeners, emits detached status cleanup when unattached,
-/// invokes `stage_rules` to populate `RouteRuleAccumulator`, and atomically commits routes + status.
-fn translate_gateway_route_lifecycle<F>(
+/// A route with its rules checked, before it is known which hostnames it may serve.
+pub(super) struct StagedRoute<'a> {
+    pub(super) identity: RouteIdentity<'a>,
+    pub(super) parents: Vec<ParentCandidate<'a>>,
+    pub(super) rules: RouteRuleAccumulator,
+}
+
+impl StagedRoute<'_> {
+    pub(super) fn is_valid(&self) -> bool {
+        self.rules.rule_validation_error.is_none()
+    }
+}
+
+/// Check the rules of a route once, whatever number of listeners it attaches to, and count it against
+/// the limit of its namespace. Routes of other Gateways get their old status removed.
+fn stage_route<'a>(
     ctx: &TranslatorCtx<'_>,
-    gw_state: &mut GatewayTranslateState<'_>,
+    gw_state: &GatewayTranslateState<'a>,
+    names: &ListenerNames<'_>,
     acc: &mut TranslatorAcc,
-    route: &RouteIdentity<'_>,
-    parent_refs: &[ParentReference],
-    hostnames: &[String],
-    stage_rules: F,
-) where
-    F: FnOnce(&[(ListenerProtocol, Vec<String>)], &mut RouteRuleAccumulator),
-{
-    let attachment = attach_route_to_gateways(
-        route.meta,
-        route.ns,
-        route.generation,
-        parent_refs,
-        hostnames,
-        gw_state,
-        &ctx.ctrl.controller_name,
-    );
-    if !attachment.matched_any_owned_parent {
+    identity: RouteIdentity<'a>,
+    parent_refs: &'a [ParentReference],
+    stage_rules: impl FnOnce(&mut RouteRuleAccumulator),
+) -> Option<StagedRoute<'a>> {
+    let (parents, charged) = gw_state.candidates(ctx, names, &identity, parent_refs);
+    if parents.is_empty() {
         emit_detached_route_status_cleanup(
-            route.meta,
-            route.ns,
-            route.name,
-            route.existing_parents,
+            identity.meta,
+            identity.ns,
+            identity.name,
+            identity.existing_parents,
             &ctx.ctrl.controller_name,
             &mut acc.status_patches,
         );
-        return;
+        return None;
+    }
+    let mut hosts: BTreeSet<(bool, Option<String>)> = BTreeSet::new();
+    for parent in &parents {
+        for listener in &parent.listeners {
+            let is_https = listener.protocol == ListenerProtocol::Https;
+            // With the hostnames that other listeners have so far, as those may still lose them.
+            let used = names.hosts_for(parent.namespace(), listener, &identity);
+            let all = used.into_iter().chain(listener.hosts.iter().cloned());
+            hosts.extend(all.map(|host| (is_https, host)));
+        }
     }
 
-    let mut rule_acc = RouteRuleAccumulator::new();
-    if !attachment.protocol_scopes.is_empty() {
-        stage_rules(&attachment.protocol_scopes, &mut rule_acc);
+    let names = hosts.iter().flat_map(|(_, host)| host);
+    let host_cost = Cost {
+        routes: hosts.len(),
+        bytes: names.map(|name| text_bytes(name)).sum(),
+        pairs: 0,
+    };
+    let mut rules = RouteRuleAccumulator::new(host_cost);
+    if identity.over_limit.is_some() {
+        rules.rule_validation_error = Some("UnsupportedValue");
+    } else if let Err(limit) = charged {
+        rules.exceed(limit);
+    } else if !hosts.is_empty() {
+        stage_rules(&mut rules);
+        if rules.staged_endpoints.is_empty() && rules.rule_validation_error.is_none() {
+            rules.charge(ctx, identity.ns, Ok(host_cost));
+        }
     }
-
-    commit_route_and_emit_status(
-        ctx,
-        gw_state,
-        acc,
-        route,
-        RouteCommitOutcome {
-            attachment,
-            rule_validation_error: rule_acc.rule_validation_error,
-            all_refs_resolved: rule_acc.all_refs_resolved,
-            ref_error_reason: rule_acc.ref_error_reason,
-            staged_endpoints: rule_acc.staged_endpoints,
-        },
-    );
+    if rules.rule_validation_error.is_some() {
+        rules.staged_endpoints = Vec::new();
+        ctx.refund(identity.ns, rules.charged);
+    }
+    if let Some(limit) = rules.exceeded {
+        ctx.issue(&identity.object(), limit);
+    }
+    Some(StagedRoute {
+        identity,
+        parents,
+        rules,
+    })
 }
 
-pub(super) fn translate_http_routes(
-    ctx: &TranslatorCtx<'_>,
-    gw_state: &mut GatewayTranslateState<'_>,
-    acc: &mut TranslatorAcc,
-) {
+/// Routes in the order of their precedence, the oldest first.
+fn sorted_http_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a HttpRoute> {
     let mut routes: Vec<&HttpRoute> = ctx
         .snapshot
         .http_routes
         .values()
-        .filter(|r| match &ctx.ctrl.namespace {
-            Some(ns_filter) => r.metadata.namespace.as_deref() == Some(ns_filter.as_str()),
-            None => true,
-        })
+        .map(Arc::as_ref)
+        .filter(|r| in_watched_namespace(ctx, &r.metadata))
         .collect();
     routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
+    routes
+}
 
-    for route in routes {
-        let route_ns = route.metadata.namespace.as_deref().unwrap_or("default");
-        let route_name = route.metadata.name.as_deref().unwrap_or("");
-        let identity = RouteIdentity {
-            meta: &HTTP_ROUTE_META,
-            ns: route_ns,
-            name: route_name,
-            generation: route.metadata.generation.unwrap_or(1),
-            existing_parents: route.status.as_ref().map(|s| s.parents.as_slice()),
-        };
+fn sorted_grpc_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a GrpcRoute> {
+    let mut routes: Vec<&GrpcRoute> = ctx
+        .snapshot
+        .grpc_routes
+        .values()
+        .map(Arc::as_ref)
+        .filter(|r| in_watched_namespace(ctx, &r.metadata))
+        .collect();
+    routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
+    routes
+}
 
-        translate_gateway_route_lifecycle(
+pub(super) fn stage_http_routes<'a>(
+    ctx: &TranslatorCtx<'a>,
+    gw_state: &GatewayTranslateState<'a>,
+    names: &ListenerNames<'_>,
+    acc: &mut TranslatorAcc,
+    staged: &mut Vec<StagedRoute<'a>>,
+) {
+    for route in sorted_http_routes(ctx) {
+        let identity = RouteIdentity::new(
+            &HTTP_ROUTE_META,
+            &route.metadata,
+            route.status.as_ref(),
+            &route.spec.hostnames,
+        );
+        let (route_ns, object) = (identity.ns, identity.object());
+
+        staged.extend(stage_route(
             ctx,
             gw_state,
+            names,
             acc,
-            &identity,
+            identity,
             &route.spec.parent_refs,
-            &route.spec.hostnames,
-            |protocol_scopes, rule_acc| {
+            |rule_acc| {
                 for rule in &route.spec.rules {
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
-                        warn!(
-                            httproute = %format!("{route_ns}/{route_name}"),
-                            "rejecting HTTPRoute rule with unsupported backendRef filters (fail-closed)"
-                        );
+                        ctx.issue(&object, "backendRef filters are not supported");
                         rule_acc
                             .rule_validation_error
                             .get_or_insert("UnsupportedValue");
                         continue;
                     }
-                    let parsed_filters = match parse_http_route_filters(&rule.filters) {
+                    let mut parsed_filters = match parse_http_route_filters(&rule.filters) {
                         Ok(f) => f,
                         Err(reason) => {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                reason,
-                                "rejecting HTTPRoute rule with invalid/unsupported filter (fail-closed)"
-                            );
+                            ctx.issue(&object, format!("unsupported filter: {reason}"));
                             rule_acc.rule_validation_error.get_or_insert(reason);
                             continue;
                         }
                     };
 
                     let ep_timeout = parse_kube_timeout_value(
+                        ctx,
+                        &object,
                         rule.timeouts.as_ref().and_then(|t| t.request.as_deref()),
-                        "HTTPRoute",
-                        route_ns,
-                        route_name,
                         "timeouts.request",
                     );
                     let backend_timeout = parse_kube_timeout_value(
+                        ctx,
+                        &object,
                         rule.timeouts
                             .as_ref()
                             .and_then(|t| t.backend_request.as_deref()),
-                        "HTTPRoute",
-                        route_ns,
-                        route_name,
                         "timeouts.backendRequest",
                     );
 
@@ -201,9 +288,16 @@ pub(super) fn translate_http_routes(
                             rule_acc,
                         )
                     else {
+                        // Nothing else of a route is used that is beyond a limit.
+                        if rule_acc.exceeded.is_some() {
+                            return;
+                        }
                         continue;
                     };
 
+                    let Some(shared) = rule_acc.share(ctx, route_ns, &mut parsed_filters) else {
+                        return;
+                    };
                     let default_matches = [crate::k8s::types::HttpRouteMatch::default()];
                     let matches = if rule.matches.is_empty() {
                         &default_matches[..]
@@ -215,11 +309,7 @@ pub(super) fn translate_http_routes(
                         let match_headers = match parse_header_matches(&m.headers) {
                             Ok(h) => h,
                             Err(reason) => {
-                                warn!(
-                                    httproute = %format!("{route_ns}/{route_name}"),
-                                    reason,
-                                    "rejecting HTTPRoute match with invalid/unsupported headers matcher (fail-closed)"
-                                );
+                                ctx.issue(&object, format!("unsupported header match: {reason}"));
                                 rule_acc.rule_validation_error.get_or_insert(reason);
                                 continue;
                             }
@@ -227,10 +317,9 @@ pub(super) fn translate_http_routes(
                         let match_query_params = match parse_query_param_matches(&m.query_params) {
                             Ok(q) => q,
                             Err(reason) => {
-                                warn!(
-                                    httproute = %format!("{route_ns}/{route_name}"),
-                                    reason,
-                                    "rejecting HTTPRoute match with invalid/unsupported queryParams matcher (fail-closed)"
+                                ctx.issue(
+                                    &object,
+                                    format!("unsupported query parameter match: {reason}"),
                                 );
                                 rule_acc.rule_validation_error.get_or_insert(reason);
                                 continue;
@@ -242,12 +331,8 @@ pub(super) fn translate_http_routes(
                             .as_ref()
                             .and_then(|p| p.value.as_deref())
                             .unwrap_or("/");
-                        if !is_valid_kube_path_value(raw_path) {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                path = raw_path,
-                                "rejecting HTTPRoute match with invalid path"
-                            );
+                        if let Some(reason) = kube_path_error(raw_path) {
+                            ctx.issue(&object, reason);
                             rule_acc
                                 .rule_validation_error
                                 .get_or_insert("UnsupportedValue");
@@ -264,10 +349,9 @@ pub(super) fn translate_http_routes(
                             "Exact" => PathType::Exact,
                             "PathPrefix" => PathType::Prefix,
                             other => {
-                                warn!(
-                                    httproute = %format!("{route_ns}/{route_name}"),
-                                    match_type = other,
-                                    "rejecting unsupported HTTPRoute path match type (fail-closed)"
+                                ctx.issue(
+                                    &object,
+                                    format!("unsupported path match type {other:?}"),
                                 );
                                 rule_acc
                                     .rule_validation_error
@@ -282,9 +366,9 @@ pub(super) fn translate_http_routes(
                             .is_some_and(|r| r.replace_prefix.is_some())
                             && path_type != PathType::Prefix
                         {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                "rejecting RequestRedirect ReplacePrefixMatch on Exact path match"
+                            ctx.issue(
+                                &object,
+                                "RequestRedirect with replacePrefixMatch needs a PathPrefix match",
                             );
                             rule_acc
                                 .rule_validation_error
@@ -294,9 +378,9 @@ pub(super) fn translate_http_routes(
                         if parsed_filters.rewrite_replace_prefix.is_some()
                             && path_type != PathType::Prefix
                         {
-                            warn!(
-                                httproute = %format!("{route_ns}/{route_name}"),
-                                "rejecting URLRewrite ReplacePrefixMatch on Exact path match"
+                            ctx.issue(
+                                &object,
+                                "URLRewrite with replacePrefixMatch needs a PathPrefix match",
                             );
                             rule_acc
                                 .rule_validation_error
@@ -328,93 +412,69 @@ pub(super) fn translate_http_routes(
                             apply_path_rewrite(&mut mc.backend, raw_path, &parsed_filters);
                         }
 
-                        for (proto, effective_hosts) in protocol_scopes {
-                            rule_acc.staged_endpoints.push(EndpointConfig {
-                                hosts: effective_hosts.clone(),
-                                path: raw_path.to_string(),
-                                path_type,
-                                listener_protocol: Some(*proto),
-                                method: method.clone(),
-                                match_headers: match_headers.clone(),
-                                match_query_params: match_query_params.clone(),
-                                timeout: ep_timeout,
-                                output_encoding: OutputEncoding::NoOp,
-                                input_headers: Some(vec!["*".to_string()]),
-                                input_query_strings: Some(vec!["*".to_string()]),
-                                request_headers: parsed_filters.req_set_headers.clone(),
-                                extra_add_request_headers: parsed_filters.req_add_headers.clone(),
-                                remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                                extra_response_headers: parsed_filters.resp_add_headers.clone(),
-                                set_response_headers: parsed_filters.resp_set_headers.clone(),
-                                remove_response_headers: parsed_filters.resp_remove_headers.clone(),
-                                redirect: parsed_filters.redirect.clone(),
-                                static_status,
-                                mirror: mirror_opt.clone(),
-                                backends: backend_opt.clone().into_iter().collect(),
-                                ..Default::default()
-                            });
+                        let endpoint = EndpointConfig {
+                            path: raw_path.to_string(),
+                            path_type,
+                            method: method.clone(),
+                            match_headers: match_headers.clone(),
+                            match_query_params: match_query_params.clone(),
+                            timeout: ep_timeout,
+                            output_encoding: OutputEncoding::NoOp,
+                            input_headers: Some(vec!["*".to_string()]),
+                            input_query_strings: Some(vec!["*".to_string()]),
+                            shared: shared.clone(),
+                            redirect: parsed_filters.redirect.clone(),
+                            static_status,
+                            mirror: mirror_opt.clone(),
+                            backends: backend_opt.clone().into_iter().collect(),
+                            ..Default::default()
+                        };
+                        if !rule_acc.stage(ctx, route_ns, endpoint) {
+                            return;
                         }
                     }
                 }
             },
-        );
+        ));
     }
 }
 
-pub(super) fn translate_grpc_routes(
-    ctx: &TranslatorCtx<'_>,
-    gw_state: &mut GatewayTranslateState<'_>,
+pub(super) fn stage_grpc_routes<'a>(
+    ctx: &TranslatorCtx<'a>,
+    gw_state: &GatewayTranslateState<'a>,
+    names: &ListenerNames<'_>,
     acc: &mut TranslatorAcc,
+    staged: &mut Vec<StagedRoute<'a>>,
 ) {
-    let mut sorted_grpc_routes: Vec<&GrpcRoute> = ctx
-        .snapshot
-        .grpc_routes
-        .values()
-        .filter(|r| match &ctx.ctrl.namespace {
-            Some(ns) => r.metadata.namespace.as_deref() == Some(ns.as_str()),
-            None => true,
-        })
-        .collect();
-    sorted_grpc_routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
+    for route in sorted_grpc_routes(ctx) {
+        let identity = RouteIdentity::new(
+            &GRPC_ROUTE_META,
+            &route.metadata,
+            route.status.as_ref(),
+            &route.spec.hostnames,
+        );
+        let (route_ns, object) = (identity.ns, identity.object());
 
-    for route in sorted_grpc_routes {
-        let route_ns = route.metadata.namespace.as_deref().unwrap_or("default");
-        let route_name = route.metadata.name.as_deref().unwrap_or("");
-        let identity = RouteIdentity {
-            meta: &GRPC_ROUTE_META,
-            ns: route_ns,
-            name: route_name,
-            generation: route.metadata.generation.unwrap_or(1),
-            existing_parents: route.status.as_ref().map(|s| s.parents.as_slice()),
-        };
-
-        translate_gateway_route_lifecycle(
+        staged.extend(stage_route(
             ctx,
             gw_state,
+            names,
             acc,
-            &identity,
+            identity,
             &route.spec.parent_refs,
-            &route.spec.hostnames,
-            |protocol_scopes, rule_acc| {
+            |rule_acc| {
                 for rule in &route.spec.rules {
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
-                        warn!(
-                            grpcroute = %format!("{route_ns}/{route_name}"),
-                            "rejecting GRPCRoute rule with unsupported backendRef filters (fail-closed)"
-                        );
+                        ctx.issue(&object, "backendRef filters are not supported");
                         rule_acc
                             .rule_validation_error
                             .get_or_insert("UnsupportedValue");
                         continue;
                     }
-                    let parsed_filters = match parse_grpc_route_filters(&rule.filters) {
+                    let mut parsed_filters = match parse_grpc_route_filters(&rule.filters) {
                         Ok(f) => f,
                         Err(reason) => {
-                            warn!(
-                                grpcroute = %format!("{route_ns}/{route_name}"),
-                                reason,
-                                "rejecting GRPCRoute rule with invalid/unsupported filter (fail-closed)"
-                            );
+                            ctx.issue(&object, format!("unsupported filter: {reason}"));
                             rule_acc.rule_validation_error.get_or_insert(reason);
                             continue;
                         }
@@ -434,9 +494,16 @@ pub(super) fn translate_grpc_routes(
                             rule_acc,
                         )
                     else {
+                        // Nothing else of a route is used that is beyond a limit.
+                        if rule_acc.exceeded.is_some() {
+                            return;
+                        }
                         continue;
                     };
 
+                    let Some(shared) = rule_acc.share(ctx, route_ns, &mut parsed_filters) else {
+                        return;
+                    };
                     let default_matches = [crate::k8s::types::GrpcRouteMatch::default()];
                     let matches = if rule.matches.is_empty() {
                         &default_matches[..]
@@ -448,11 +515,7 @@ pub(super) fn translate_grpc_routes(
                         let match_headers = match parse_header_matches(&m.headers) {
                             Ok(h) => h,
                             Err(reason) => {
-                                warn!(
-                                    grpcroute = %format!("{route_ns}/{route_name}"),
-                                    reason,
-                                    "rejecting GRPCRoute match with invalid/unsupported headers matcher (fail-closed)"
-                                );
+                                ctx.issue(&object, format!("unsupported header match: {reason}"));
                                 rule_acc.rule_validation_error.get_or_insert(reason);
                                 continue;
                             }
@@ -467,10 +530,9 @@ pub(super) fn translate_grpc_routes(
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("Exact");
                                 if mt != "Exact" {
-                                    warn!(
-                                        grpcroute = %format!("{route_ns}/{route_name}"),
-                                        match_type = mt,
-                                        "rejecting unsupported GRPCRoute method match type (fail-closed)"
+                                    ctx.issue(
+                                        &object,
+                                        format!("unsupported method match type {mt:?}"),
                                     );
                                     rule_acc
                                         .rule_validation_error
@@ -511,33 +573,27 @@ pub(super) fn translate_grpc_routes(
                             }
                         };
 
-                        for (proto, effective_hosts) in protocol_scopes {
-                            rule_acc.staged_endpoints.push(EndpointConfig {
-                                hosts: effective_hosts.clone(),
-                                path: grpc_path.clone(),
-                                path_type,
-                                listener_protocol: Some(*proto),
-                                method: "POST".to_string(),
-                                match_headers: match_headers.clone(),
-                                output_encoding: OutputEncoding::NoOp,
-                                input_headers: Some(vec!["*".to_string()]),
-                                input_query_strings: Some(vec!["*".to_string()]),
-                                request_headers: parsed_filters.req_set_headers.clone(),
-                                extra_add_request_headers: parsed_filters.req_add_headers.clone(),
-                                remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                                extra_response_headers: parsed_filters.resp_add_headers.clone(),
-                                set_response_headers: parsed_filters.resp_set_headers.clone(),
-                                remove_response_headers: parsed_filters.resp_remove_headers.clone(),
-                                static_status,
-                                mirror: resolved_mirror.clone(),
-                                backends: resolved_backend.clone().into_iter().collect(),
-                                ..Default::default()
-                            });
+                        let endpoint = EndpointConfig {
+                            path: grpc_path.clone(),
+                            path_type,
+                            method: "POST".to_string(),
+                            match_headers: match_headers.clone(),
+                            output_encoding: OutputEncoding::NoOp,
+                            input_headers: Some(vec!["*".to_string()]),
+                            input_query_strings: Some(vec!["*".to_string()]),
+                            shared: shared.clone(),
+                            static_status,
+                            mirror: resolved_mirror.clone(),
+                            backends: resolved_backend.clone().into_iter().collect(),
+                            ..Default::default()
+                        };
+                        if !rule_acc.stage(ctx, route_ns, endpoint) {
+                            return;
                         }
                     }
                 }
             },
-        );
+        ));
     }
 }
 
@@ -558,7 +614,7 @@ fn resolve_rule_backends_and_mirror(
     let (resolved_backend, static_status) = if spec.parsed_filters.redirect.is_some() {
         (None, None)
     } else {
-        match resolve_route_backend(ctx, spec) {
+        match resolve_route_backend(ctx, spec, rule_acc) {
             Ok((b, warn_reason)) => {
                 if let Some(r) = warn_reason {
                     super::gateway::record_ref_error(
@@ -575,6 +631,10 @@ fn resolve_rule_backends_and_mirror(
                 rule_acc
                     .rule_validation_error
                     .get_or_insert("UnsupportedValue");
+                return None;
+            }
+            Err(BackendResolveErr::OverLimit(limit)) => {
+                rule_acc.exceed(limit);
                 return None;
             }
             Err(BackendResolveErr::StatusReason(reason)) => {
@@ -600,6 +660,10 @@ fn resolve_rule_backends_and_mirror(
                     .rule_validation_error
                     .get_or_insert("UnsupportedValue");
                 None
+            }
+            Err(BackendResolveErr::OverLimit(limit)) => {
+                rule_acc.exceed(limit);
+                return None;
             }
             Err(BackendResolveErr::StatusReason(reason)) => {
                 super::gateway::record_ref_error(
@@ -630,89 +694,84 @@ fn apply_path_rewrite(
     }
 }
 
-pub(super) struct RouteKeySpec<'a> {
-    pub(super) proto: Option<ListenerProtocol>,
-    pub(super) method: &'a str,
-    pub(super) path_type: PathType,
-    pub(super) raw_path: &'a str,
-    pub(super) match_headers: &'a [HeaderMatch],
-    pub(super) match_query_params: &'a [QueryParamMatch],
+/// One match of a route, or path of an Ingress, with the hosts and protocols it may serve.
+pub(super) struct StagedMatch<'a> {
+    pub(super) age: MetaKey<'a>,
+    pub(super) object: Rc<str>,
+    /// From `spec.defaultBackend`, which nobody expects to be used if there is a path `/`.
+    pub(super) is_default: bool,
+    pub(super) endpoint: EndpointConfig,
 }
 
-pub(super) fn claim_route_keys(
-    seen: &mut HashSet<RouteConflictKey>,
-    hosts: &mut Vec<String>,
-    spec: &RouteKeySpec<'_>,
-) -> bool {
-    let RouteKeySpec {
-        proto,
-        method,
-        path_type,
-        raw_path,
-        match_headers,
-        match_query_params,
-    } = *spec;
-    let is_prefix = path_type == PathType::Prefix;
-    let norm_path = if is_prefix {
-        normalize_k8s_prefix(raw_path)
-    } else {
-        raw_path.to_string()
-    };
+/// Of matches for the same requests keep the oldest, whatever kind of object it is from. Each host and
+/// protocol is looked at for itself, so that a conflict on one of them does not affect the others.
+pub(super) fn select_matches(
+    ctx: &TranslatorCtx<'_>,
+    mut matches: Vec<StagedMatch<'_>>,
+) -> Vec<EndpointConfig> {
+    matches.sort_by_key(|m| m.age);
+    let mut seen: HashSet<RouteConflictKey> = HashSet::new();
+    let mut selected = Vec::with_capacity(matches.len());
+    for staged in matches {
+        let ep = staged.endpoint;
+        let is_prefix = ep.path_type == PathType::Prefix;
+        let path = match is_prefix {
+            true => normalize_k8s_prefix(&ep.path),
+            false => ep.path.clone(),
+        };
+        let mut match_headers: Vec<(String, String)> = ep
+            .match_headers
+            .iter()
+            .map(|h| (h.name.to_ascii_lowercase(), h.value.clone()))
+            .collect();
+        match_headers.sort();
+        let mut match_query_params: Vec<(String, String)> = ep
+            .match_query_params
+            .iter()
+            .map(|q| (q.name.clone(), q.value.clone()))
+            .collect();
+        match_query_params.sort();
 
-    let mut norm_hdrs: Vec<(String, String)> = match_headers
-        .iter()
-        .map(|h| (h.name.to_ascii_lowercase(), h.value.clone()))
-        .collect();
-    norm_hdrs.sort();
-
-    let mut norm_qps: Vec<(String, String)> = match_query_params
-        .iter()
-        .map(|q| (q.name.clone(), q.value.clone()))
-        .collect();
-    norm_qps.sort();
-
-    // An unscoped (`proto = None`) route claims both HTTP and HTTPS slots so Ingress vs Gateway conflicts are caught
-    let protos = canonical_route_protocols(proto);
-    let make_key = |host: Option<String>, protocol: ListenerProtocol| RouteConflictKey {
-        host,
-        protocol,
-        method: method.to_string(),
-        is_prefix,
-        path: norm_path.clone(),
-        match_headers: norm_hdrs.clone(),
-        match_query_params: norm_qps.clone(),
-    };
-
-    if hosts.is_empty() {
-        if protos.iter().any(|&p| seen.contains(&make_key(None, p))) {
-            return false;
+        let mut hosts: Vec<Option<&String>> = ep.hosts.iter().map(Some).collect();
+        if hosts.is_empty() {
+            hosts.push(None);
         }
-        for &p in protos {
-            seen.insert(make_key(None, p));
+        let mut free = Vec::new();
+        for protocol in canonical_route_protocols(ep.listener_protocol) {
+            let is_free = |host: &Option<&String>| {
+                seen.insert(RouteConflictKey {
+                    host: host.cloned(),
+                    protocol: *protocol,
+                    method: ep.method.clone(),
+                    is_prefix,
+                    path: path.clone(),
+                    match_headers: match_headers.clone(),
+                    match_query_params: match_query_params.clone(),
+                })
+            };
+            let used: Vec<Option<&String>> = hosts.iter().copied().filter(is_free).collect();
+            free.push((Some(*protocol), used));
         }
-        true
-    } else {
-        // Filter `hosts` to only unclaimed hosts so a conflict on one host never drops
-        // traffic for non-conflicting sibling hosts on the same multi-host route.
-        let mut retained_hosts = Vec::with_capacity(hosts.len());
-        for h in hosts.iter() {
-            let conflicted = protos
-                .iter()
-                .any(|&p| seen.contains(&make_key(Some(h.clone()), p)));
-            if !conflicted {
-                for &p in protos {
-                    seen.insert(make_key(Some(h.clone()), p));
-                }
-                retained_hosts.push(h.clone());
-            }
+        if !staged.is_default && free.iter().any(|(_, used)| used.len() < hosts.len()) {
+            let reason = format!(
+                "path {} is already served by another match or an older object",
+                ep.path
+            );
+            ctx.issue(&staged.object, reason);
         }
-        if retained_hosts.is_empty() {
-            false
-        } else {
-            *hosts = retained_hosts;
-            true
+        if free.windows(2).all(|pair| pair[0].1 == pair[1].1) {
+            free.truncate(1);
+            free[0].0 = ep.listener_protocol;
+        }
+        for (listener_protocol, used) in free.iter().filter(|(_, used)| !used.is_empty()) {
+            selected.push(EndpointConfig {
+                hosts: used.iter().copied().flatten().cloned().collect(),
+                listener_protocol: *listener_protocol,
+                ..ep.clone()
+            });
         }
     }
+    selected
 }
 
 fn is_valid_grpc_identifier(s: &str) -> bool {
@@ -763,6 +822,7 @@ fn resolve_gateway_service_ref(
     }
     resolve_service_endpoints(
         ctx,
+        route_ns,
         &ServiceEndpointQuery {
             ns: target_ns,
             svc_name: bref.name,
@@ -798,11 +858,12 @@ fn resolve_mirror_filter(
     };
     Ok(MirrorConfig {
         backend: BackendConfig {
-            hosts: resolved.urls.into_iter().map(HostEntry::Url).collect(),
+            hosts: resolved.hosts,
             timeout: spec.backend_timeout,
             http2_only: spec.force_grpc || resolved.http2_only,
             host_header,
             preserve_host,
+            keeps_little: true,
             ..Default::default()
         },
         percentage,
@@ -813,12 +874,13 @@ fn resolve_mirror_filter(
 fn resolve_route_backend(
     ctx: &TranslatorCtx<'_>,
     spec: &RuleBackendSpec<'_>,
+    rule_acc: &mut RouteRuleAccumulator,
 ) -> Result<(BackendConfig, Option<&'static str>), BackendResolveErr> {
     if spec.backend_refs.is_empty() {
         return Err(BackendResolveErr::StatusReason("BackendNotFound"));
     }
 
-    let mut per_svc: Vec<(Vec<String>, u32, bool)> = Vec::new();
+    let mut per_svc: Vec<(ResolvedServiceEndpoints, u32)> = Vec::new();
     let mut ref_err: Option<&'static str> = None;
     let mut saw_no_ready = false;
     let mut saw_zero_weight_valid = false;
@@ -844,11 +906,7 @@ fn resolve_route_backend(
         ) {
             Ok(resolved) => {
                 if weight > 0 {
-                    per_svc.push((
-                        resolved.urls,
-                        weight,
-                        spec.force_grpc || resolved.http2_only,
-                    ));
+                    per_svc.push((resolved, weight));
                 } else {
                     saw_zero_weight_valid = true;
                 }
@@ -860,8 +918,8 @@ fn resolve_route_backend(
                     saw_zero_weight_valid = true;
                 }
             }
-            Err(BackendResolveErr::MixedProtocols) => {
-                return Err(BackendResolveErr::MixedProtocols);
+            Err(err @ (BackendResolveErr::MixedProtocols | BackendResolveErr::OverLimit(_))) => {
+                return Err(err);
             }
             Err(BackendResolveErr::AllZeroWeight) => {
                 saw_zero_weight_valid = true;
@@ -885,34 +943,33 @@ fn resolve_route_backend(
         return Err(BackendResolveErr::StatusReason("BackendNotFound"));
     }
 
-    let all_http2 = per_svc.iter().all(|(_, _, h2)| *h2);
-    let any_http2 = per_svc.iter().any(|(_, _, h2)| *h2);
+    let is_http2 =
+        |(service, _): &(ResolvedServiceEndpoints, u32)| spec.force_grpc || service.http2_only;
+    let all_http2 = per_svc.iter().all(is_http2);
+    let any_http2 = per_svc.iter().any(is_http2);
     if any_http2 && !all_http2 {
         return Err(BackendResolveErr::MixedProtocols);
     }
 
-    let mut pod_lcm: u64 = 1;
-    for (urls, _, _) in &per_svc {
-        let n = (urls.len() as u64).max(1);
-        pod_lcm = lcm_capped(pod_lcm, n, 1024);
-    }
-
-    let mut hosts: Vec<HostEntry> = Vec::new();
-    for (urls, svc_weight, _) in per_svc {
-        let count = (urls.len() as u64).max(1);
-        let per_pod_w =
-            (((svc_weight as u64).saturating_mul(pod_lcm)) / count).clamp(1, 10_000) as u32;
-        for url in urls {
-            if per_pod_w == 1 {
-                hosts.push(HostEntry::Url(url));
-            } else {
-                hosts.push(HostEntry::Weighted {
-                    url,
-                    weight: per_pod_w,
-                });
+    let hosts = match per_svc.as_slice() {
+        [(service, _)] => service.hosts.clone(),
+        _ => {
+            let weighted = weights(&per_svc);
+            let of_all = |f: fn(&ResolvedServiceEndpoints, u32) -> usize| -> usize {
+                let services = weighted.iter().map(|(service, weight)| f(service, *weight));
+                services.sum()
+            };
+            let addresses = of_all(|service, _| service.hosts.len());
+            let total_weight = of_all(|service, weight| service.hosts.len() * weight as usize);
+            let bytes = of_all(|service, _| service.bytes);
+            let cost = Cost::bytes(bytes + schedule_bytes(addresses, total_weight));
+            if !rule_acc.charge(ctx, spec.route_ns, Ok(cost)) {
+                let limit = rule_acc.exceeded.unwrap_or_default();
+                return Err(BackendResolveErr::OverLimit(limit));
             }
+            weighted_hosts(&weighted)
         }
-    }
+    };
 
     let (host_header, preserve_host) = match &spec.parsed_filters.rewrite_hostname {
         Some(hh) => (Some(hh.clone()), false),
@@ -926,8 +983,37 @@ fn resolve_route_backend(
             http2_only: all_http2,
             host_header,
             preserve_host,
+            keeps_little: true,
             ..Default::default()
         },
         ref_err,
     ))
+}
+
+/// The weight for each address, so that the weight of a Service is spread over them.
+fn weights<'a>(
+    services: &'a [(ResolvedServiceEndpoints, u32)],
+) -> Vec<(&'a ResolvedServiceEndpoints, u32)> {
+    let count = |service: &ResolvedServiceEndpoints| (service.hosts.len() as u64).max(1);
+    let lcm = services
+        .iter()
+        .fold(1, |lcm, (service, _)| lcm_capped(lcm, count(service), 1024));
+    let weight = |(service, weight): &'a (ResolvedServiceEndpoints, u32)| {
+        let of_each = u64::from(*weight).saturating_mul(lcm) / count(service);
+        (service, of_each.clamp(1, 10_000) as u32)
+    };
+    services.iter().map(weight).collect()
+}
+
+fn weighted_hosts(services: &[(&ResolvedServiceEndpoints, u32)]) -> HostList {
+    let hosts = services.iter().flat_map(|(service, weight)| {
+        service.hosts.iter().map(|host| match *weight {
+            1 => host.clone(),
+            weight => HostEntry::Weighted {
+                url: host.url().to_string(),
+                weight,
+            },
+        })
+    });
+    hosts.collect()
 }

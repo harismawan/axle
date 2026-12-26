@@ -9,7 +9,7 @@ pub mod validate;
 use duration as duration_serde;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -111,6 +111,42 @@ pub struct GatewayConfig {
     /// Optional Layer 4 raw TCP and UDP proxy listeners
     #[serde(default)]
     pub l4: L4Config,
+    /// Answer with this status instead of `default_backend`, for a control plane whose default
+    /// backend is known but not available.
+    #[serde(skip)]
+    pub default_status: Option<u16>,
+    /// Set by a control plane whose routes have different owners.
+    #[serde(skip)]
+    pub host_scopes: Option<HostScopes>,
+}
+
+/// Which host patterns may answer together for one request, per listener protocol. `None` is the
+/// pattern of routes without hosts.
+///
+/// Without scopes, a request that no route of the most specific pattern matches goes on to all less
+/// specific ones. With scopes, only those with the same `id` as the most specific one are tried.
+/// Every pattern listed here takes part, even if it has no routes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostScopes {
+    pub http: BTreeMap<Option<String>, HostScope>,
+    pub https: BTreeMap<Option<String>, HostScope>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostScope {
+    pub id: u32,
+    /// Whether `default_backend` answers what no route matches.
+    pub default_backend: bool,
+}
+
+/// Hosts not listed in [`HostScopes`].
+impl Default for HostScope {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            default_backend: true,
+        }
+    }
 }
 
 pub const DEFAULT_L4_MAX_TCP_CONNECTIONS: usize = 4096;
@@ -380,6 +416,11 @@ pub struct ServerConfig {
         with = "duration_serde"
     )]
     pub upstream_http2_keep_alive_interval: Option<Duration>,
+    /// What HTTP/2 backends may send before a client reads it, for each request and for each of their
+    /// connections, instead of 2 and 5 MiB. For control planes whose users have both the backends and the
+    /// clients.
+    #[serde(skip)]
+    pub upstream_http2_windows: Option<[u32; 2]>,
     /// Timeout waiting for upstream HTTP/2 PING keep-alive acknowledgement (default: 10s)
     #[serde(
         default = "default_upstream_h2_keep_alive_timeout",
@@ -496,6 +537,7 @@ impl Default for ServerConfig {
             connect_timeout: None,
             upstream_tcp_keepalive: default_upstream_tcp_keepalive(),
             upstream_http2_keep_alive_interval: default_upstream_h2_keep_alive_interval(),
+            upstream_http2_windows: None,
             upstream_http2_keep_alive_timeout: default_upstream_h2_keep_alive_timeout(),
             max_body_bytes: default_max_body_bytes(),
             pool_max_idle_per_host: default_pool_max_idle_per_host(),
@@ -1674,18 +1716,12 @@ pub struct EndpointConfig {
     /// Static headers appended to outbound upstream requests for this endpoint (Gateway API `RequestHeaderModifier.add`)
     #[serde(default)]
     pub add_request_headers: HashMap<String, String>,
-    /// Multi-valued headers appended to outbound upstream requests (preserves duplicate names such as `Cookie`/`X-*` from Gateway API `RequestHeaderModifier.add`)
-    #[serde(skip)]
-    pub extra_add_request_headers: Vec<(String, String)>,
     /// Incoming client headers stripped before forwarding upstream for this endpoint (merged with global `remove_request_headers`)
     #[serde(default)]
     pub remove_request_headers: Vec<String>,
     /// Static headers appended to every response from this endpoint (merged over global `response_headers`)
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
-    /// Multi-valued headers appended to every response (preserves duplicate names such as multiple `Set-Cookie` headers from Gateway API `ResponseHeaderModifier.add`)
-    #[serde(skip)]
-    pub extra_response_headers: Vec<(String, String)>,
     /// Static headers set/overwritten on every response from this endpoint (merged over global `set_response_headers`)
     #[serde(default)]
     pub set_response_headers: HashMap<String, String>,
@@ -1704,6 +1740,10 @@ pub struct EndpointConfig {
     /// Per-endpoint rate limit override (set `disabled: true` to disable global rate limit)
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
+    /// Endpoints of the same group, such as a namespace, share a limit for the entries that their rate
+    /// limiters keep for clients.
+    #[serde(skip)]
+    pub rate_limit_group: Option<Arc<str>>,
     /// Per-endpoint auth override (set `disabled: true` to disable global auth)
     #[serde(default)]
     pub auth: Option<AuthConfig>,
@@ -1736,6 +1776,32 @@ pub struct EndpointConfig {
     /// Not part of response cache fingerprints, so not for endpoints with `cache_ttl`.
     #[serde(skip)]
     pub precompiled: compiled::PrecompiledParts,
+    /// The same, but compiled with the gateway, once for all endpoints that share them.
+    #[serde(skip)]
+    pub shared: Option<Arc<SharedSettings>>,
+}
+
+/// Settings that a control plane gives to many endpoints, such as those for all matches of a route.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SharedSettings {
+    pub request_headers: HashMap<String, String>,
+    /// These can have several entries with the same name, such as `Set-Cookie`.
+    pub add_request_headers: Vec<(String, String)>,
+    pub remove_request_headers: Vec<String>,
+    pub set_response_headers: HashMap<String, String>,
+    pub add_response_headers: Vec<(String, String)>,
+    pub remove_response_headers: Vec<String>,
+    pub cors: Option<CorsConfig>,
+}
+
+impl SharedSettings {
+    /// The same for equal settings.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        // By a map with an order.
+        let json = serde_json::to_value(self).unwrap_or_default();
+        Sha256::digest(json.to_string().as_bytes()).into()
+    }
 }
 
 fn default_method() -> String {
@@ -1762,16 +1828,15 @@ impl Default for EndpointConfig {
             input_query_strings: None,
             request_headers: HashMap::new(),
             add_request_headers: HashMap::new(),
-            extra_add_request_headers: Vec::new(),
             remove_request_headers: Vec::new(),
             response_headers: HashMap::new(),
-            extra_response_headers: Vec::new(),
             set_response_headers: HashMap::new(),
             remove_response_headers: Vec::new(),
             cache_ttl: None,
             cache_max_bytes: None,
             cache_stale_while_revalidate: None,
             rate_limit: None,
+            rate_limit_group: None,
             auth: None,
             authorization: None,
             redirect: None,
@@ -1782,6 +1847,7 @@ impl Default for EndpointConfig {
             backends: Vec::new(),
             fallback_backends: Vec::new(),
             precompiled: Default::default(),
+            shared: None,
         }
     }
 }
@@ -2203,6 +2269,82 @@ impl HostEntry {
     }
 }
 
+/// Upstream hosts of a backend. Cloning shares the list, so that the routes of a control plane that
+/// use the same upstream do not each hold a copy.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct HostList(Arc<[HostEntry]>);
+
+impl HostList {
+    /// Identity of the shared list, valid while a clone of it is alive.
+    pub(crate) fn shared_id(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    /// The same for equal lists.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for host in self.iter() {
+            hasher.update((host.url().len() as u64).to_be_bytes());
+            hasher.update(host.url());
+            hasher.update(host.weight().to_be_bytes());
+        }
+        hasher.finalize().into()
+    }
+}
+
+impl Default for HostList {
+    fn default() -> Self {
+        Self(Vec::new().into())
+    }
+}
+
+impl std::ops::Deref for HostList {
+    type Target = [HostEntry];
+    #[inline]
+    fn deref(&self) -> &[HostEntry] {
+        &self.0
+    }
+}
+
+impl From<Vec<HostEntry>> for HostList {
+    fn from(hosts: Vec<HostEntry>) -> Self {
+        Self(hosts.into())
+    }
+}
+
+impl FromIterator<HostEntry> for HostList {
+    fn from_iter<I: IntoIterator<Item = HostEntry>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a HostList {
+    type Item = &'a HostEntry;
+    type IntoIter = std::slice::Iter<'a, HostEntry>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl fmt::Debug for HostList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for HostList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for HostList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<HostEntry>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Load balancing algorithm across backend upstream hosts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2221,7 +2363,7 @@ pub enum LbStrategy {
 pub struct BackendConfig {
     /// List of upstream base URLs (plain strings or `{ url, weight }` objects; mutually exclusive with `discovery`)
     #[serde(default)]
-    pub hosts: Vec<HostEntry>,
+    pub hosts: HostList,
     /// Load balancing algorithm across hosts: "round_robin" (default), "least_connections", or "hrw"
     #[serde(default)]
     pub lb_strategy: LbStrategy,
@@ -2242,6 +2384,11 @@ pub struct BackendConfig {
     /// preserving exact `/` and trailing-slash semantics.
     #[serde(skip)]
     pub replace_prefix: Option<(String, String)>,
+    /// For control planes whose users can combine many routes with many hosts, and have many requests that
+    /// wait while they change both. The URI of a fixed `url_pattern` is built for each request, and a
+    /// request does not keep a long list of hosts that was replaced.
+    #[serde(skip)]
+    pub keeps_little: bool,
     /// Optional HTTP method override (defaults to incoming request method)
     #[serde(default)]
     pub method: Option<String>,
@@ -2341,13 +2488,14 @@ fn default_retry_backoff() -> Duration {
 impl Default for BackendConfig {
     fn default() -> Self {
         Self {
-            hosts: Vec::new(),
+            hosts: HostList::default(),
             lb_strategy: LbStrategy::default(),
             discovery: None,
             url_pattern: None,
             strip_prefix: None,
             add_prefix: None,
             replace_prefix: None,
+            keeps_little: false,
             method: None,
             timeout: None,
             group: None,

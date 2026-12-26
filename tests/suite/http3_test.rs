@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-fn make_self_signed_cert(host: &str) -> (String, String, CertificateDer<'static>) {
+pub(crate) fn make_self_signed_cert(host: &str) -> (String, String, CertificateDer<'static>) {
     let ck = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
     let cert_pem = ck.cert.pem();
     let key_pem = ck.signing_key.serialize_pem();
@@ -64,7 +64,7 @@ async fn start_echo_upstream() -> (SocketAddr, oneshot::Sender<()>) {
     (addr, tx)
 }
 
-fn build_h3_client_endpoint(trusted_cert: CertificateDer<'static>) -> quinn::Endpoint {
+pub(crate) fn build_h3_client_endpoint(trusted_cert: CertificateDer<'static>) -> quinn::Endpoint {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(trusted_cert).unwrap();
@@ -82,7 +82,7 @@ fn build_h3_client_endpoint(trusted_cert: CertificateDer<'static>) -> quinn::End
     endpoint
 }
 
-async fn send_h3_request(
+pub(crate) async fn send_h3_request(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
     sni: &str,

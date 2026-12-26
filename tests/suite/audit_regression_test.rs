@@ -244,7 +244,7 @@ fn compression_honors_q_values_weakens_etag_and_skips_no_transform_and_partial_c
 #[test]
 fn metrics_counts_1xx_separately_from_5xx_and_escapes_newlines() {
     let m = Metrics::new();
-    let ep = m.register_endpoint_key("GET /ws\nline");
+    let ep = m.register_endpoint_key(&"GET /ws\nline".into());
     m.record_response(101, 500, Some(&ep));
 
     let prom = m.render_prometheus();
@@ -1363,7 +1363,7 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
     }))
     .unwrap();
     snap.services
-        .insert(ResourceKey::new("tenant", "imds-svc"), svc);
+        .insert(ResourceKey::new("tenant", "imds-svc"), svc.into());
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1380,7 +1380,7 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
     }))
     .unwrap();
     snap.endpoint_slices
-        .insert(ResourceKey::new("tenant", "imds-es"), es);
+        .insert(ResourceKey::new("tenant", "imds-es"), es.into());
 
     let ing: Ingress = serde_json::from_value(serde_json::json!({
         "metadata": { "name": "imds-ing", "namespace": "tenant" },
@@ -1400,7 +1400,7 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
     }))
     .unwrap();
     snap.ingresses
-        .insert(ResourceKey::new("tenant", "imds-ing"), ing);
+        .insert(ResourceKey::new("tenant", "imds-ing"), ing.into());
 
     let ctrl = KubeControllerConfig {
         mode: KubeMode::Ingress,
@@ -1514,7 +1514,7 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     }))
     .unwrap();
     snap.services
-        .insert(ResourceKey::new("tenant", "imds-v6"), svc);
+        .insert(ResourceKey::new("tenant", "imds-v6"), svc.into());
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1538,7 +1538,7 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     }))
     .unwrap();
     snap.endpoint_slices
-        .insert(ResourceKey::new("tenant", "imds-v6-es"), es);
+        .insert(ResourceKey::new("tenant", "imds-v6-es"), es.into());
 
     let ing: Ingress = serde_json::from_value(serde_json::json!({
         "metadata": { "name": "imds-v6-ing", "namespace": "tenant" },
@@ -1558,7 +1558,7 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     }))
     .unwrap();
     snap.ingresses
-        .insert(ResourceKey::new("tenant", "imds-v6-ing"), ing);
+        .insert(ResourceKey::new("tenant", "imds-v6-ing"), ing.into());
 
     let ctrl = KubeControllerConfig {
         mode: KubeMode::Ingress,
@@ -1888,7 +1888,7 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     }))
     .unwrap();
     snap.services
-        .insert(ResourceKey::new("tenant", "v6-lo"), svc);
+        .insert(ResourceKey::new("tenant", "v6-lo"), svc.into());
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1905,7 +1905,7 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     }))
     .unwrap();
     snap.endpoint_slices
-        .insert(ResourceKey::new("tenant", "v6-lo-es"), es);
+        .insert(ResourceKey::new("tenant", "v6-lo-es"), es.into());
 
     let ing: Ingress = serde_json::from_value(serde_json::json!({
         "metadata": { "name": "v6-lo-ing", "namespace": "tenant" },
@@ -1925,7 +1925,7 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     }))
     .unwrap();
     snap.ingresses
-        .insert(ResourceKey::new("tenant", "v6-lo-ing"), ing);
+        .insert(ResourceKey::new("tenant", "v6-lo-ing"), ing.into());
 
     let blocked = translate_snapshot(
         &snap,
@@ -2294,14 +2294,14 @@ endpoints: []
         method: "GET".into(),
         output_encoding: OutputEncoding::NoOp,
         backends: vec![BackendConfig {
-            hosts: vec![HostEntry::Url("http://127.0.0.1:18080".into())],
+            hosts: vec![HostEntry::Url("http://127.0.0.1:18080".into())].into(),
             ..Default::default()
         }],
         mirror: Some(MirrorConfig {
             percentage: 100.0,
             max_body_size: Some(1024),
             backend: BackendConfig {
-                hosts: vec![HostEntry::Url("http://127.0.0.1:18081".into())],
+                hosts: vec![HostEntry::Url("http://127.0.0.1:18081".into())].into(),
                 circuit_breaker: Some(axle::config::CircuitBreakerConfig {
                     max_errors: 3,
                     timeout: Duration::from_secs(10),
@@ -2314,7 +2314,7 @@ endpoints: []
             percentage: 100.0,
             max_body_size: Some(1024),
             backend: BackendConfig {
-                hosts: vec![HostEntry::Url("http://127.0.0.1:18082".into())],
+                hosts: vec![HostEntry::Url("http://127.0.0.1:18082".into())].into(),
                 circuit_breaker: Some(axle::config::CircuitBreakerConfig {
                     max_errors: 3,
                     timeout: Duration::from_secs(10),
@@ -3837,7 +3837,7 @@ endpoints:
     cfg.endpoints[1]
         .fallback_backends
         .push(axle::config::BackendConfig {
-            hosts: vec![axle::config::HostEntry::Url(fallback_up)],
+            hosts: vec![axle::config::HostEntry::Url(fallback_up)].into(),
             ..Default::default()
         });
     let (gw_url, _holder, shutdown) = crate::common::start_gateway_from_config(&cfg).await;

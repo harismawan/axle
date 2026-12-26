@@ -71,7 +71,15 @@ pub(super) fn extract_request_host(parts: &http::request::Parts) -> Option<&str>
 pub(super) fn extract_validated_request_host(
     parts: &http::request::Parts,
 ) -> Result<Option<&str>, &'static str> {
-    let mut host_iter = parts.headers.get_all(HOST).iter();
+    validated_request_host(&parts.headers, &parts.uri)
+}
+
+#[inline]
+pub(super) fn validated_request_host<'a>(
+    headers: &'a HeaderMap,
+    uri: &'a http::Uri,
+) -> Result<Option<&'a str>, &'static str> {
+    let mut host_iter = headers.get_all(HOST).iter();
     let host_bytes = match host_iter.next() {
         Some(hv) => {
             if host_iter.next().is_some() {
@@ -81,7 +89,7 @@ pub(super) fn extract_validated_request_host(
         }
         None => None,
     };
-    let uri_auth = parts.uri.authority().map(|a| a.as_str().as_bytes());
+    let uri_auth = uri.authority().map(|a| a.as_str().as_bytes());
 
     let raw = match (host_bytes, uri_auth) {
         (Some(h), Some(a)) => {

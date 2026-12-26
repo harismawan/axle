@@ -2,7 +2,7 @@ use crate::sharded_map::FastShardedMap;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default latency histogram upper bounds in seconds (1ms .. 1s).
@@ -11,6 +11,12 @@ pub const DEFAULT_LATENCY_BUCKETS_SECS: [f64; 10] =
 
 /// Number of cache-line-aligned shards to eliminate cross-core false sharing on hot counters.
 const NUM_SHARDS: usize = 16;
+
+/// Shards of the counters that every route has, of which there can be many: one for each worker
+/// thread, as a power of two up to [`NUM_SHARDS`].
+fn route_shards(workers: usize) -> usize {
+    workers.next_power_of_two().min(NUM_SHARDS)
+}
 
 static NEXT_SHARD_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -31,6 +37,27 @@ fn bucket_index_us(bounds_us: &[u64], elapsed_us: u64) -> usize {
         }
     }
     bounds_us.len()
+}
+
+/// Label of the endpoint, and which of its backends.
+type BackendKey = (Arc<str>, BackendSlot);
+
+/// Label of a route, router or service, which many series repeat. Of one with an unusual length only the
+/// start with the first hostname and the end with the path are left, and a hash of all of it, so that
+/// different ones stay different.
+pub fn bounded_label(label: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+    const MAX_BYTES: usize = 256;
+    const START_BYTES: usize = 120;
+    const END_BYTES: usize = 80;
+    if label.len() <= MAX_BYTES {
+        return label.into();
+    }
+    let start = &label[..label.floor_char_boundary(START_BYTES)];
+    let end = &label[label.ceil_char_boundary(label.len() - END_BYTES)..];
+    let hash = Sha256::digest(label.as_bytes());
+    let hash = u128::from_be_bytes(hash[..16].try_into().unwrap());
+    format!("{start}...{end} [{hash:032x}]").into()
 }
 
 /// Escape a Prometheus text exposition 0.0.4 label value (`\`, `"`, `\n`); strips `\r`
@@ -135,60 +162,80 @@ impl AlignedBuckets {
     }
 }
 
-#[repr(align(64))]
-struct ShardedSum(AtomicU64);
+/// Counters of one route or backend: per shard a line of [`SUM`] and status classes, and then the
+/// latency buckets, all cache-line aligned so that shards never share a line.
+struct ShardedCounters {
+    lines_per_shard: usize,
+    /// Number of shards, less one.
+    shard_mask: usize,
+    lines: Box<[BucketLine]>,
+}
 
-/// Lock-free, cache-line sharded latency histogram for upstream backend calls.
-/// Uses a single contiguous cache-line-aligned `Box<[BucketLine]>` across all `NUM_SHARDS`
-/// (1 heap allocation instead of `NUM_SHARDS` separate allocations) while preserving full
-/// 64-byte false-sharing isolation between shards.
+/// Position of the latency sum in the first line of a shard, after the five status classes.
+const SUM: usize = 5;
+
+impl ShardedCounters {
+    fn new(num_buckets: usize) -> Self {
+        static SHARDS: OnceLock<usize> = OnceLock::new();
+        let shards = *SHARDS.get_or_init(|| route_shards(crate::server::worker_count()));
+        let lines_per_shard = 1 + num_buckets.div_ceil(8).max(1);
+        Self {
+            lines_per_shard,
+            shard_mask: shards - 1,
+            lines: (0..lines_per_shard * shards)
+                .map(|_| BucketLine::zeroed())
+                .collect(),
+        }
+    }
+
+    /// The lines of the shard for a thread.
+    #[inline]
+    fn shard(&self, thread_shard: usize) -> &[BucketLine] {
+        let start = (thread_shard & self.shard_mask) * self.lines_per_shard;
+        &self.lines[start..][..self.lines_per_shard]
+    }
+
+    /// Totals of the first line, and of each bucket.
+    fn totals(&self, num_buckets: usize) -> ([u64; 8], Vec<u64>) {
+        let mut head = [0u64; 8];
+        let mut buckets = vec![0u64; num_buckets];
+        for shard in self.lines.chunks_exact(self.lines_per_shard) {
+            for (total, counter) in head.iter_mut().zip(&shard[0].0) {
+                *total += counter.load(Ordering::Relaxed);
+            }
+            for (i, total) in buckets.iter_mut().enumerate() {
+                *total += shard[1 + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
+            }
+        }
+        (head, buckets)
+    }
+}
+
+/// Lock-free, sharded latency histogram for upstream backend calls.
 pub struct BackendMetrics {
     bounds_us: Arc<[u64]>,
-    lines_per_shard: usize,
-    sums_us: [ShardedSum; NUM_SHARDS],
-    bucket_lines: Box<[BucketLine]>,
+    counters: ShardedCounters,
 }
 
 impl BackendMetrics {
     fn new(bounds_us: Arc<[u64]>) -> Self {
-        let num_buckets = bounds_us.len() + 1;
-        let lines_per_shard = num_buckets.div_ceil(8).max(1);
-        let total_lines = lines_per_shard * NUM_SHARDS;
-        let mut v = Vec::with_capacity(total_lines);
-        for _ in 0..total_lines {
-            v.push(BucketLine::zeroed());
-        }
         Self {
+            counters: ShardedCounters::new(bounds_us.len() + 1),
             bounds_us,
-            lines_per_shard,
-            sums_us: std::array::from_fn(|_| ShardedSum(AtomicU64::new(0))),
-            bucket_lines: v.into_boxed_slice(),
         }
     }
 
     #[inline]
     pub fn record(&self, elapsed_us: u64) {
-        let shard = current_shard();
-        self.sums_us[shard]
-            .0
-            .fetch_add(elapsed_us, Ordering::Relaxed);
+        let shard = self.counters.shard(current_shard());
+        shard[0].0[SUM].fetch_add(elapsed_us, Ordering::Relaxed);
         let idx = bucket_index_us(&self.bounds_us, elapsed_us);
-        let line_idx = shard * self.lines_per_shard + (idx >> 3);
-        self.bucket_lines[line_idx].0[idx & 7].fetch_add(1, Ordering::Relaxed);
+        shard[1 + (idx >> 3)].0[idx & 7].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> (u64, Vec<u64>) {
-        let num_buckets = self.bounds_us.len() + 1;
-        let mut sum_us = 0u64;
-        let mut counts = vec![0u64; num_buckets];
-        for shard in 0..NUM_SHARDS {
-            sum_us += self.sums_us[shard].0.load(Ordering::Relaxed);
-            let base = shard * self.lines_per_shard;
-            for (i, c) in counts.iter_mut().enumerate() {
-                *c += self.bucket_lines[base + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
-            }
-        }
-        (sum_us, counts)
+        let (head, buckets) = self.counters.totals(self.bounds_us.len() + 1);
+        (head[SUM], buckets)
     }
 }
 
@@ -309,42 +356,17 @@ fn write_prometheus_histogram(
     }
 }
 
-#[repr(align(64))]
-struct EndpointShard {
-    statuses: StatusClassCounters,
-    latency_sum_us: AtomicU64,
-}
-
-impl EndpointShard {
-    fn new() -> Self {
-        Self {
-            statuses: StatusClassCounters::new(),
-            latency_sum_us: AtomicU64::new(0),
-        }
-    }
-}
-
 pub struct EndpointMetrics {
     num_buckets: usize,
-    lines_per_shard: usize,
-    shards: [EndpointShard; NUM_SHARDS],
-    bucket_lines: Box<[BucketLine]>,
+    counters: ShardedCounters,
 }
 
 impl EndpointMetrics {
     pub fn new_with_buckets(num_bounds: usize) -> Self {
         let num_buckets = num_bounds + 1;
-        let lines_per_shard = num_buckets.div_ceil(8).max(1);
-        let total_lines = lines_per_shard * NUM_SHARDS;
-        let mut v = Vec::with_capacity(total_lines);
-        for _ in 0..total_lines {
-            v.push(BucketLine::zeroed());
-        }
         Self {
             num_buckets,
-            lines_per_shard,
-            shards: std::array::from_fn(|_| EndpointShard::new()),
-            bucket_lines: v.into_boxed_slice(),
+            counters: ShardedCounters::new(num_buckets),
         }
     }
 
@@ -360,26 +382,21 @@ impl EndpointMetrics {
         elapsed_us: u64,
         bucket: usize,
     ) {
-        let s = &self.shards[shard_idx];
-        s.statuses.record(status);
-        s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
-        let line_idx = shard_idx * self.lines_per_shard + (bucket >> 3);
-        self.bucket_lines[line_idx].0[bucket & 7].fetch_add(1, Ordering::Relaxed);
+        let shard = self.counters.shard(shard_idx);
+        let class = match status {
+            100..=499 => usize::from(status / 100) - 1,
+            _ => 4,
+        };
+        shard[0].0[class].fetch_add(1, Ordering::Relaxed);
+        shard[0].0[SUM].fetch_add(elapsed_us, Ordering::Relaxed);
+        shard[1 + (bucket >> 3)].0[bucket & 7].fetch_add(1, Ordering::Relaxed);
     }
 
     fn totals(&self) -> ([u64; 5], u64, Vec<u64>) {
-        let mut status_totals = [0u64; 5];
-        let mut lat = 0u64;
-        let mut buckets = vec![0u64; self.num_buckets];
-        for (shard_idx, s) in self.shards.iter().enumerate() {
-            s.statuses.add_into(&mut status_totals);
-            lat += s.latency_sum_us.load(Ordering::Relaxed);
-            let base = shard_idx * self.lines_per_shard;
-            for (i, b) in buckets.iter_mut().enumerate() {
-                *b += self.bucket_lines[base + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
-            }
-        }
-        (status_totals, lat, buckets)
+        let (head, buckets) = self.counters.totals(self.num_buckets);
+        let mut classes = [0u64; 5];
+        classes.copy_from_slice(&head[..SUM]);
+        (classes, head[SUM], buckets)
     }
 }
 
@@ -438,8 +455,8 @@ pub struct Metrics {
     active_connections: CachePadded<AtomicUsize>,
     draining: AtomicBool,
     ready: AtomicBool,
-    per_endpoint: FastShardedMap<String, Arc<EndpointMetrics>>,
-    per_backend: FastShardedMap<(String, BackendSlot), Arc<BackendMetrics>>,
+    per_endpoint: FastShardedMap<Arc<str>, Arc<EndpointMetrics>>,
+    per_backend: FastShardedMap<BackendKey, Arc<BackendMetrics>>,
     cluster_redis_up: AtomicBool,
     cluster_redis_errors: FastShardedMap<&'static str, AtomicU64>,
     cluster_redis_latency: BackendMetrics,
@@ -660,13 +677,13 @@ impl Metrics {
 
     pub fn register_endpoint(&self, method: &str, path: &str) -> Arc<EndpointMetrics> {
         let key = format!("{method} {path}");
-        self.register_endpoint_key(&key)
+        self.register_endpoint_key(&key.into())
     }
 
-    pub fn register_endpoint_key(&self, key: &str) -> Arc<EndpointMetrics> {
+    pub fn register_endpoint_key(&self, key: &Arc<str>) -> Arc<EndpointMetrics> {
         let num_bounds = self.bounds_us.len();
         self.per_endpoint.or_insert_with_and(
-            key.to_string(),
+            Arc::clone(key),
             || Arc::new(EndpointMetrics::new_with_buckets(num_bounds)),
             Arc::clone,
         )
@@ -679,11 +696,15 @@ impl Metrics {
         backend_idx: usize,
     ) -> Arc<BackendMetrics> {
         let key = format!("{method} {path}");
-        self.register_backend_slot(&key, BackendSlot::Primary(backend_idx))
+        self.register_backend_slot(&key.into(), BackendSlot::Primary(backend_idx))
     }
 
-    pub fn register_backend_slot(&self, ep_key: &str, slot: BackendSlot) -> Arc<BackendMetrics> {
-        let key = (ep_key.to_string(), slot);
+    pub fn register_backend_slot(
+        &self,
+        ep_key: &Arc<str>,
+        slot: BackendSlot,
+    ) -> Arc<BackendMetrics> {
+        let key = (Arc::clone(ep_key), slot);
         let bounds_us = Arc::clone(&self.bounds_us);
         self.per_backend.or_insert_with_and(
             key,
@@ -755,8 +776,8 @@ impl Metrics {
     /// Prune per-endpoint and per-backend metric series no longer present after SIGHUP reload.
     pub fn prune_unused(
         &self,
-        active_endpoints: &HashSet<String>,
-        active_backends: &HashSet<(String, BackendSlot)>,
+        active_endpoints: &HashSet<Arc<str>>,
+        active_backends: &HashSet<BackendKey>,
     ) {
         self.per_endpoint
             .retain(|k, _| active_endpoints.contains(k));
@@ -938,8 +959,8 @@ impl Metrics {
         }
     }
 
-    /// Render metrics in Prometheus text exposition format (0.0.4).
-    pub fn render_prometheus(&self) -> String {
+    /// Render the metrics of the whole gateway in Prometheus text exposition format (0.0.4).
+    pub fn render_gateway(&self) -> String {
         let mut out = String::with_capacity(8192);
         let num_bounds = self.bounds_secs.len();
 
@@ -1158,91 +1179,142 @@ impl Metrics {
             sum_sec,
         );
 
-        // Per-endpoint counters, legacy cumulative sum, and proper per-endpoint histograms
-        if !self.per_endpoint.is_empty() {
-            out.push_str(
-                "# HELP axle_endpoint_requests_total Per-endpoint HTTP requests by status class.\n",
-            );
-            out.push_str("# TYPE axle_endpoint_requests_total counter\n");
-            let mut entries: Vec<(String, Arc<EndpointMetrics>)> =
-                Vec::with_capacity(self.per_endpoint.len());
-            self.per_endpoint
-                .for_each(|k, v| entries.push((k.clone(), Arc::clone(v))));
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 
-            let mut ep_snapshots = Vec::with_capacity(entries.len());
-            const CLASSES: [&str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
+    /// The series of all routes, which follow those of [`Self::render_gateway`].
+    pub fn route_series(&self) -> RouteSeries {
+        let mut endpoints = Vec::with_capacity(self.per_endpoint.len());
+        self.per_endpoint
+            .for_each(|k, v| endpoints.push((Arc::clone(k), Arc::clone(v))));
+        endpoints.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut backends = Vec::with_capacity(self.per_backend.len());
+        self.per_backend
+            .for_each(|k, v| backends.push((k.clone(), Arc::clone(v))));
+        backends.sort_by(|a, b| a.0.cmp(&b.0));
+        RouteSeries {
+            bounds_secs: Arc::clone(&self.bounds_secs),
+            endpoints,
+            backends,
+            section: 0,
+            next: 0,
+        }
+    }
 
-            for (ep_key, em) in &entries {
-                let escaped = escape_prom_label(ep_key);
-                let (ep_statuses, lat_us, ep_buckets) = em.totals();
-                for (cls, count) in CLASSES.iter().zip(ep_statuses) {
-                    if count > 0 {
-                        let _ = writeln!(
-                            out,
-                            "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"{cls}\"}} {count}"
-                        );
-                    }
+    /// Render metrics in Prometheus text exposition format (0.0.4).
+    pub fn render_prometheus(&self) -> String {
+        let mut out = self.render_gateway();
+        out.extend(self.route_series());
+        out
+    }
+}
+
+/// Bytes of [`RouteSeries`] that are rendered at a time.
+const SERIES_CHUNK_BYTES: usize = 32 * 1024;
+
+/// The series of all routes as text, in parts. There can be thousands of routes, each with a few
+/// kilobytes of text, which should not be in memory at once.
+pub struct RouteSeries {
+    bounds_secs: Arc<[f64]>,
+    endpoints: Vec<(Arc<str>, Arc<EndpointMetrics>)>,
+    backends: Vec<(BackendKey, Arc<BackendMetrics>)>,
+    /// Position in [`Self::SECTIONS`], and in the list of that section.
+    section: usize,
+    next: usize,
+}
+
+impl RouteSeries {
+    const SECTIONS: [&'static str; 4] = [
+        "# HELP axle_endpoint_requests_total Per-endpoint HTTP requests by status class.\n\
+         # TYPE axle_endpoint_requests_total counter\n",
+        "# HELP axle_endpoint_duration_seconds_sum Per-endpoint cumulative latency in seconds.\n\
+         # TYPE axle_endpoint_duration_seconds_sum counter\n",
+        "# HELP axle_endpoint_request_duration_seconds Per-endpoint gateway request latency histogram.\n\
+         # TYPE axle_endpoint_request_duration_seconds histogram\n",
+        "# HELP axle_backend_request_duration_seconds Per-endpoint and per-backend upstream call latency histogram.\n\
+         # TYPE axle_backend_request_duration_seconds histogram\n",
+    ];
+
+    fn write_endpoint(&self, out: &mut String, key: &str, metrics: &EndpointMetrics) {
+        const CLASSES: [&str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
+        let label = escape_prom_label(key);
+        let (statuses, sum_us, buckets) = metrics.totals();
+        let sum_sec = sum_us as f64 / 1_000_000.0;
+        match self.section {
+            0 => {
+                for (class, count) in CLASSES.iter().zip(statuses).filter(|(_, n)| *n > 0) {
+                    let _ = writeln!(
+                        out,
+                        "axle_endpoint_requests_total{{endpoint=\"{label}\",class=\"{class}\"}} {count}"
+                    );
                 }
-                ep_snapshots.push((escaped, lat_us as f64 / 1_000_000.0, ep_buckets));
             }
-
-            out.push_str("# HELP axle_endpoint_duration_seconds_sum Per-endpoint cumulative latency in seconds.\n");
-            out.push_str("# TYPE axle_endpoint_duration_seconds_sum counter\n");
-            for (escaped, sec, _) in &ep_snapshots {
+            1 => {
                 let _ = writeln!(
                     out,
-                    "axle_endpoint_duration_seconds_sum{{endpoint=\"{escaped}\"}} {sec:.6}"
+                    "axle_endpoint_duration_seconds_sum{{endpoint=\"{label}\"}} {sum_sec:.6}"
                 );
             }
-
-            out.push_str(
-                "# HELP axle_endpoint_request_duration_seconds Per-endpoint gateway request latency histogram.\n",
-            );
-            out.push_str("# TYPE axle_endpoint_request_duration_seconds histogram\n");
-            for (escaped, sec, ep_buckets) in &ep_snapshots {
-                let lbl = format!("endpoint=\"{escaped}\"");
-                write_prometheus_histogram(
-                    &mut out,
-                    "axle_endpoint_request_duration_seconds",
-                    Some(&lbl),
-                    &self.bounds_secs,
-                    ep_buckets,
-                    *sec,
-                );
-            }
+            _ => write_prometheus_histogram(
+                out,
+                "axle_endpoint_request_duration_seconds",
+                Some(&format!("endpoint=\"{label}\"")),
+                &self.bounds_secs,
+                &buckets,
+                sum_sec,
+            ),
         }
+    }
 
-        // Per-endpoint+backend upstream call duration histograms
-        if !self.per_backend.is_empty() {
-            out.push_str(
-                "# HELP axle_backend_request_duration_seconds Per-endpoint and per-backend upstream call latency histogram.\n",
-            );
-            out.push_str("# TYPE axle_backend_request_duration_seconds histogram\n");
-            let mut entries: Vec<((String, BackendSlot), Arc<BackendMetrics>)> =
-                Vec::with_capacity(self.per_backend.len());
-            self.per_backend
-                .for_each(|k, v| entries.push((k.clone(), Arc::clone(v))));
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+    fn write_backend(&self, out: &mut String, key: &BackendKey, m: &BackendMetrics) {
+        let (label, backend) = (escape_prom_label(&key.0), key.1.prom_label());
+        let (sum_us, buckets) = m.snapshot();
+        write_prometheus_histogram(
+            out,
+            "axle_backend_request_duration_seconds",
+            Some(&format!("endpoint=\"{label}\",backend=\"{backend}\"")),
+            &self.bounds_secs,
+            &buckets,
+            sum_us as f64 / 1_000_000.0,
+        );
+    }
+}
 
-            for ((ep_key, slot), bm) in &entries {
-                let escaped = escape_prom_label(ep_key);
-                let b_label = slot.prom_label();
-                let (sum_us, b_buckets) = bm.snapshot();
-                let sec = sum_us as f64 / 1_000_000.0;
-                let lbl = format!("endpoint=\"{escaped}\",backend=\"{b_label}\"");
-                write_prometheus_histogram(
-                    &mut out,
-                    "axle_backend_request_duration_seconds",
-                    Some(&lbl),
-                    &self.bounds_secs,
-                    &b_buckets,
-                    sec,
-                );
+impl Iterator for RouteSeries {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        let mut out = String::new();
+        while out.len() < SERIES_CHUNK_BYTES {
+            let head = Self::SECTIONS.get(self.section)?;
+            let is_backends = self.section == Self::SECTIONS.len() - 1;
+            let len = match is_backends {
+                true => self.backends.len(),
+                false => self.endpoints.len(),
+            };
+            if self.next == len {
+                (self.section, self.next) = (self.section + 1, 0);
+                if self.section == Self::SECTIONS.len() {
+                    break;
+                }
+                continue;
             }
+            if self.next == 0 {
+                out.push_str(head);
+            }
+            match is_backends {
+                true => {
+                    let (key, metrics) = &self.backends[self.next];
+                    self.write_backend(&mut out, key, metrics);
+                }
+                false => {
+                    let (key, metrics) = &self.endpoints[self.next];
+                    self.write_endpoint(&mut out, key, metrics);
+                }
+            }
+            self.next += 1;
         }
-
-        out
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -1588,8 +1660,8 @@ impl TraefikMetrics {
                 if entry.count == 0 {
                     continue;
                 }
-                let r_esc = escape_prom_label(&entry.router);
-                let s_esc = escape_prom_label(&entry.service);
+                let r_esc = escape_prom_label(&bounded_label(&entry.router));
+                let s_esc = escape_prom_label(&bounded_label(&entry.service));
                 let _ = writeln!(
                     out,
                     "traefik_router_requests_total{{code=\"{}\",method=\"{}\",protocol=\"{}\",router=\"{r_esc}\",service=\"{s_esc}\"}} {}",
@@ -1610,7 +1682,7 @@ impl TraefikMetrics {
             out.push_str("# HELP traefik_service_requests_total How many HTTP requests processed on a service, partitioned by status code, protocol, and method.\n");
             out.push_str("# TYPE traefik_service_requests_total counter\n");
             for (code, method, proto, service, count) in svc_entries {
-                let s_esc = escape_prom_label(&service);
+                let s_esc = escape_prom_label(&bounded_label(&service));
                 let _ = writeln!(
                     out,
                     "traefik_service_requests_total{{code=\"{code}\",method=\"{method}\",protocol=\"{proto}\",service=\"{s_esc}\"}} {count}"
@@ -1623,8 +1695,8 @@ impl TraefikMetrics {
             out.push_str("# TYPE traefik_router_request_duration_seconds histogram\n");
             for entry in router_entries {
                 let sum_sec = entry.sum_us as f64 / 1_000_000.0;
-                let r_esc = escape_prom_label(&entry.router);
-                let s_esc = escape_prom_label(&entry.service);
+                let r_esc = escape_prom_label(&bounded_label(&entry.router));
+                let s_esc = escape_prom_label(&bounded_label(&entry.service));
                 let lbl = format!(
                     "code=\"{}\",method=\"{}\",protocol=\"{}\",router=\"{r_esc}\",service=\"{s_esc}\"",
                     entry.code, entry.method, entry.proto
@@ -1691,6 +1763,59 @@ impl TraefikMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routes_have_a_shard_for_each_worker() {
+        let shards = [0, 1, 2, 3, 8, 9, 16, 64].map(route_shards);
+        assert_eq!(shards, [1, 1, 2, 4, 8, 16, 16, 16]);
+    }
+
+    #[test]
+    fn long_labels_are_cut_but_stay_distinct() {
+        let usual = format!("GET {}", "a".repeat(252));
+        assert_eq!(bounded_label(&usual), usual);
+        let long = |end: &str| format!("GET /{}{end}", "\u{e4}".repeat(2000));
+        let labels = [long("a"), long("b")].map(|label| bounded_label(&label).into_owned());
+        assert_ne!(labels[0], labels[1]);
+        for label in labels {
+            assert!((200..=240).contains(&label.len()), "{}", label.len());
+            assert!(label.starts_with("GET /\u{e4}"));
+        }
+        // The path is at the end.
+        let hosts: Vec<String> = (0..50).map(|i| format!("{i}.example.com")).collect();
+        let label = format!("GET {}/api/orders", hosts.join(","));
+        let label = bounded_label(&label);
+        assert!(label.starts_with("GET 0.example.com,1.example.com"));
+        assert!(label.contains("49.example.com/api/orders ["));
+    }
+
+    #[test]
+    fn series_of_many_routes_are_rendered_in_small_parts() {
+        let m = Metrics::new();
+        let long = "x".repeat(4000);
+        let routes = 5000;
+        for i in 0..routes {
+            let host = format!("{i}.{}", &long[..200]);
+            let label = bounded_label(&format!("https:ANY prefix:{host}/{long}/{i}")).into();
+            m.register_endpoint_key(&label);
+            m.register_backend_slot(&label, BackendSlot::Primary(0));
+        }
+        let (mut total, mut lines) = (0, 0);
+        for part in m.route_series() {
+            assert!(part.ends_with('\n') && part.len() < 40 * 1024);
+            total += part.len();
+            lines += part.lines().filter(|line| !line.starts_with('#')).count();
+        }
+        // The sum of the latency, and two histograms with 11 buckets, sum and count.
+        assert_eq!(lines, routes * (1 + 2 * 13));
+        assert!(total < 60 << 20, "{total}");
+        let all = m.render_prometheus();
+        assert_eq!(all.len(), m.render_gateway().len() + total);
+        assert_eq!(
+            all.matches("# TYPE axle_endpoint_requests_total").count(),
+            1
+        );
+    }
 
     #[test]
     fn renders_custom_bucket_endpoint_and_backend_histograms() {
@@ -1903,11 +2028,11 @@ mod tests {
         assert_eq!(BackendSlot::ExtraMirror(1).prom_label(), "mirror-2");
 
         let m = Metrics::new();
-        m.register_backend_slot("GET /x", BackendSlot::Mirror)
+        m.register_backend_slot(&"GET /x".into(), BackendSlot::Mirror)
             .record(100);
-        m.register_backend_slot("GET /x", BackendSlot::ExtraMirror(0))
+        m.register_backend_slot(&"GET /x".into(), BackendSlot::ExtraMirror(0))
             .record(200);
-        m.register_backend_slot("GET /x", BackendSlot::Fallback(0))
+        m.register_backend_slot(&"GET /x".into(), BackendSlot::Fallback(0))
             .record(300);
         let prom = m.render_prometheus();
         assert!(prom.contains("endpoint=\"GET /x\",backend=\"mirror\""));

@@ -608,6 +608,8 @@ pub fn translate_pangolin_configs_with_state(
         default_backend: None,
         endpoints: acc.endpoints,
         l4: Default::default(),
+        default_status: None,
+        host_scopes: None,
     };
 
     let client_ca_files = reg.shared.client_ca_files(&default_tls_options);
