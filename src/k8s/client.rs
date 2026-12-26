@@ -1706,94 +1706,101 @@ mod tests {
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
+    use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
+
+    /// A client for a server that answers with what `handler` returns.
+    async fn client_of<F, B>(
+        handler: impl Fn(Request<Incoming>) -> F + Send + Sync + 'static,
+    ) -> KubeClient
+    where
+        F: Future<Output = http::Response<B>> + Send + 'static,
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                let service = service_fn(move |req| {
+                    let response = handler(req);
+                    async move { Ok::<_, std::convert::Infallible>(response.await) }
+                });
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        KubeClient::from_config(KubeClientConfig {
+            base_url: format!("http://{addr}"),
+            ..Default::default()
+        })
+        .unwrap()
+    }
 
     #[tokio::test]
     async fn watch_loop_wraps_reference_grant_v1beta1_to_v1_upgrade_without_60s_wipe() {
         let upgraded = Arc::new(AtomicBool::new(false));
         let v1_hits = Arc::new(AtomicUsize::new(0));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (upg, hits) = (Arc::clone(&upgraded), Arc::clone(&v1_hits));
+        let client = client_of(move |req| {
+            let (upg, hits) = (Arc::clone(&upg), Arc::clone(&hits));
+            async move {
+                let pq = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str())
+                    .unwrap_or("/");
+                let is_v1 = pq.starts_with("/apis/gateway.networking.k8s.io/v1/");
+                let is_beta = pq.starts_with("/apis/gateway.networking.k8s.io/v1beta1/");
+                let is_watch = pq.contains("watch=true");
+                let is_upgraded = upg.load(Ordering::Acquire);
 
-        let upgraded_srv = Arc::clone(&upgraded);
-        let v1_hits_srv = Arc::clone(&v1_hits);
-        let srv_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let upg = Arc::clone(&upgraded_srv);
-                let hits = Arc::clone(&v1_hits_srv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let upg = Arc::clone(&upg);
-                        let hits = Arc::clone(&hits);
-                        async move {
-                            let pq = req
-                                .uri()
-                                .path_and_query()
-                                .map(|p| p.as_str())
-                                .unwrap_or("/");
-                            let is_v1 = pq.starts_with("/apis/gateway.networking.k8s.io/v1/");
-                            let is_beta =
-                                pq.starts_with("/apis/gateway.networking.k8s.io/v1beta1/");
-                            let is_watch = pq.contains("watch=true");
-                            let is_upgraded = upg.load(Ordering::Acquire);
-
-                            if (is_v1 && !is_upgraded) || (is_beta && is_upgraded) {
-                                return Ok::<_, std::convert::Infallible>(
-                                    http::Response::builder()
-                                        .status(StatusCode::NOT_FOUND)
-                                        .body(Full::new(Bytes::from_static(b"not found")))
-                                        .unwrap(),
-                                );
-                            }
-                            if is_watch {
-                                // Simulate API server ending the v1beta1 watch during CRD upgrade
-                                if is_beta {
-                                    upg.store(true, Ordering::Release);
-                                    return Ok(http::Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap());
-                                }
-                                // Keep v1 watch open briefly until test cancels
-                                tokio::time::sleep(Duration::from_secs(5)).await;
-                                return Ok(http::Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap());
-                            }
-                            if is_v1 {
-                                hits.fetch_add(1, Ordering::AcqRel);
-                            }
-                            let body = serde_json::json!({
-                                "metadata": { "resourceVersion": "1" },
-                                "items": [{
-                                    "metadata": { "name": "grant-1", "namespace": "shared" },
-                                    "spec": { "from": [], "to": [] }
-                                }]
-                            });
-                            Ok(http::Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-type", "application/json")
-                                .body(Full::new(Bytes::from(body.to_string())))
-                                .unwrap())
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                if (is_v1 && !is_upgraded) || (is_beta && is_upgraded) {
+                    return http::Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::new(Bytes::from_static(b"not found")))
+                        .unwrap();
+                }
+                if is_watch {
+                    // Simulate API server ending the v1beta1 watch during CRD upgrade
+                    if is_beta {
+                        upg.store(true, Ordering::Release);
+                        return http::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                    }
+                    // Keep v1 watch open briefly until test cancels
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return http::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap();
+                }
+                if is_v1 {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                }
+                let body = serde_json::json!({
+                    "metadata": { "resourceVersion": "1" },
+                    "items": [{
+                        "metadata": { "name": "grant-1", "namespace": "shared" },
+                        "spec": { "from": [], "to": [] }
+                    }]
                 });
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(body.to_string())))
+                    .unwrap()
             }
-        });
-
-        let client = KubeClient::from_config(KubeClientConfig {
-            base_url: format!("http://{addr}"),
-            ..Default::default()
         })
-        .unwrap();
+        .await;
         let (stop_tx, stop_rx) = watch::channel(false);
         let saw_empty_relist = Arc::new(AtomicBool::new(false));
         let saw_empty_cb = Arc::clone(&saw_empty_relist);
@@ -1854,7 +1861,6 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = watch_task.await;
-        srv_task.abort();
     }
 
     #[test]
@@ -2030,49 +2036,33 @@ mod tests {
     async fn list_server(
         answer: impl Fn(usize, Option<usize>) -> (u16, Option<String>) + Send + Sync + 'static,
     ) -> KubeClient {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let answer = Arc::new(answer);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let answer = Arc::clone(&answer);
-                let service = service_fn(move |req: Request<Incoming>| {
-                    let query = req.uri().query().unwrap_or("").to_string();
-                    let param = |name: &str| {
-                        let value = query.split('&').find_map(|p| p.strip_prefix(name));
-                        value.map(|v| v.parse::<usize>().unwrap())
-                    };
-                    let (status, body) = answer(param("limit=").unwrap(), param("continue="));
-                    let frames = futures_util::stream::unfold(body, |body| async move {
-                        match body {
-                            Some(body) if body.is_empty() => None,
-                            Some(body) => {
-                                let frame = Frame::data(Bytes::from(body));
-                                Some((Ok::<_, std::io::Error>(frame), Some(String::new())))
-                            }
-                            None => std::future::pending().await,
-                        }
-                    });
-                    let body = http_body_util::StreamBody::new(frames);
-                    async move {
-                        if status == 0 {
-                            std::future::pending::<()>().await;
-                        }
-                        http::Response::builder().status(status).body(body)
+        client_of(move |req| {
+            let query = req.uri().query().unwrap_or("").to_string();
+            let param = |name: &str| {
+                let value = query.split('&').find_map(|p| p.strip_prefix(name));
+                value.map(|v| v.parse::<usize>().unwrap())
+            };
+            let (status, body) = answer(param("limit=").unwrap(), param("continue="));
+            let frames = futures_util::stream::unfold(body, |body| async move {
+                match body {
+                    Some(body) if body.is_empty() => None,
+                    Some(body) => {
+                        let frame = Frame::data(Bytes::from(body));
+                        Some((Ok::<_, std::io::Error>(frame), Some(String::new())))
                     }
-                });
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
+                    None => std::future::pending().await,
+                }
+            });
+            let body = http_body_util::StreamBody::new(frames);
+            async move {
+                if status == 0 {
+                    std::future::pending::<()>().await;
+                }
+                let response = http::Response::builder().status(status);
+                response.body(body).unwrap()
             }
-        });
-        KubeClient::from_config(KubeClientConfig {
-            base_url: format!("http://{addr}"),
-            ..Default::default()
         })
-        .unwrap()
+        .await
     }
 
     fn page_of(names: std::ops::Range<usize>, next: Option<usize>) -> Option<String> {
@@ -2113,51 +2103,36 @@ mod tests {
         availability: Availability,
         answers: &'static [(u16, Option<bool>)],
     ) -> (Vec<Vec<String>>, bool) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let count = Arc::clone(&count);
-                let service = service_fn(move |req: Request<Incoming>| {
-                    let answer = |i: usize| answers[i.min(answers.len() - 1)];
-                    let query = req.uri().query().unwrap_or("");
-                    let (status, body) = match req.uri().path() {
-                        "/apis/g/v1" => {
-                            let last = count.load(Ordering::Acquire).saturating_sub(1);
-                            let names = |name: &str| {
-                                let resources = [serde_json::json!({ "name": name })];
-                                serde_json::json!({ "resources": resources }).to_string()
-                            };
-                            match answer(last).1 {
-                                None => (503, String::new()),
-                                Some(true) => (200, names("grants")),
-                                Some(false) => (200, names("grants/status")),
-                            }
-                        }
-                        "/apis/g/v1beta1" => (404, String::new()),
-                        _ if query.contains("watch=true") => (410, String::new()),
-                        "/apis/g/v1/grants" => {
-                            let status = answer(count.fetch_add(1, Ordering::AcqRel)).0;
-                            (status, page_of(0..1, None).unwrap())
-                        }
-                        _ => (404, String::new()),
+        let count = AtomicUsize::new(0);
+        let mut client = client_of(move |req| {
+            let answer = |i: usize| answers[i.min(answers.len() - 1)];
+            let query = req.uri().query().unwrap_or("");
+            let (status, body) = match req.uri().path() {
+                "/apis/g/v1" => {
+                    let last = count.load(Ordering::Acquire).saturating_sub(1);
+                    let names = |name: &str| {
+                        let resources = [serde_json::json!({ "name": name })];
+                        serde_json::json!({ "resources": resources }).to_string()
                     };
-                    let body = Full::new(Bytes::from(body));
-                    async move { http::Response::builder().status(status).body(body) }
-                });
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-        let mut client = KubeClient::from_config(KubeClientConfig {
-            base_url: format!("http://{addr}"),
-            ..Default::default()
+                    match answer(last).1 {
+                        None => (503, String::new()),
+                        Some(true) => (200, names("grants")),
+                        Some(false) => (200, names("grants/status")),
+                    }
+                }
+                "/apis/g/v1beta1" => (404, String::new()),
+                _ if query.contains("watch=true") => (410, String::new()),
+                "/apis/g/v1/grants" => {
+                    let status = answer(count.fetch_add(1, Ordering::AcqRel)).0;
+                    (status, page_of(0..1, None).unwrap())
+                }
+                _ => (404, String::new()),
+            };
+            let response = http::Response::builder().status(status);
+            let response = response.body(Full::new(Bytes::from(body))).unwrap();
+            async move { response }
         })
-        .unwrap();
+        .await;
         client.gone_after = Duration::from_millis(600);
         let paths = match availability {
             Availability::MayNotExist => &["/apis/g/v1/grants", "/apis/g/v1beta1/grants"][..],
