@@ -104,88 +104,55 @@ impl fmt::Debug for TokenSource {
 const MAX_K8S_TOKEN_BYTES: u64 = 1024 * 1024;
 const MAX_KUBECONFIG_BYTES: u64 = 16 * 1024 * 1024;
 
+fn read_token(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let bytes = crate::util::read_bounded_regular_file(
+        path,
+        "k8s bearer token",
+        MAX_K8S_TOKEN_BYTES,
+        true,
+    )?;
+    let invalid = |what| {
+        let message = format!("the token file '{}' {what}", path.display());
+        Error::new(ErrorKind::InvalidData, message)
+    };
+    let token = String::from_utf8(bytes).map_err(|_| invalid("is not valid UTF-8"))?;
+    match token.trim() {
+        "" => Err(invalid("is empty")),
+        token => Ok(token.to_string()),
+    }
+}
+
 impl TokenSource {
     fn from_file(path: PathBuf) -> Result<Self, KubeError> {
-        let raw = crate::util::read_bounded_regular_file(
-            &path,
-            "k8s bearer token",
-            MAX_K8S_TOKEN_BYTES,
-            true,
-        )
-        .map_err(|e| KubeError::Config(e.to_string()))?;
-        let tok = String::from_utf8(raw)
-            .map_err(|e| {
-                KubeError::Config(format!("invalid UTF-8 in token '{}': {e}", path.display()))
-            })?
-            .trim()
-            .to_string();
-        if tok.is_empty() {
-            return Err(KubeError::Config(format!(
-                "the token file '{}' is empty",
-                path.display()
-            )));
-        }
+        let token = read_token(&path).map_err(|e| KubeError::Config(e.to_string()))?;
         Ok(Self::File {
             path,
-            cached: RwLock::new((Instant::now(), tok)),
+            cached: RwLock::new((Instant::now(), token)),
         })
     }
 
     async fn current(&self, force_reload: bool) -> Option<String> {
         match self {
             Self::None => None,
-            Self::Static(s) if !s.is_empty() => Some(s.clone()),
-            Self::Static(_) => None,
+            Self::Static(token) => Some(token.clone()),
             Self::File { path, cached } => {
                 if !force_reload {
                     let guard = cached.read();
-                    if guard.0.elapsed() < TOKEN_REFRESH_INTERVAL && !guard.1.is_empty() {
+                    if guard.0.elapsed() < TOKEN_REFRESH_INTERVAL {
                         return Some(guard.1.clone());
                     }
                 }
-                let path_clone = path.clone();
-                let read_res = tokio::task::spawn_blocking(move || {
-                    let bytes = crate::util::read_bounded_regular_file(
-                        &path_clone,
-                        "k8s bearer token",
-                        MAX_K8S_TOKEN_BYTES,
-                        true,
-                    )?;
-                    String::from_utf8(bytes).map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("invalid UTF-8 in k8s token: {e}"),
-                        )
-                    })
-                })
-                .await;
-                match read_res {
-                    Ok(Ok(raw)) => {
-                        let trimmed = raw.trim().to_string();
-                        *cached.write() = (Instant::now(), trimmed.clone());
-                        if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed)
-                        }
+                let to_read = path.clone();
+                let read = tokio::task::spawn_blocking(move || read_token(&to_read)).await;
+                match read.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                    Ok(token) => {
+                        *cached.write() = (Instant::now(), token.clone());
+                        Some(token)
                     }
-                    Ok(Err(err)) => {
+                    Err(err) => {
                         warn!(path = %path.display(), error = %err, "failed to reload serviceaccount token; reusing cached token");
-                        let guard = cached.read();
-                        if guard.1.is_empty() {
-                            None
-                        } else {
-                            Some(guard.1.clone())
-                        }
-                    }
-                    Err(join_err) => {
-                        warn!(path = %path.display(), error = %join_err, "token reload task failed; reusing cached token");
-                        let guard = cached.read();
-                        if guard.1.is_empty() {
-                            None
-                        } else {
-                            Some(guard.1.clone())
-                        }
+                        Some(cached.read().1.clone())
                     }
                 }
             }
@@ -1992,6 +1959,30 @@ mod tests {
         std::fs::write(dir.0.join("token"), "from-file\n").unwrap();
         let both = "{ name: u, user: { token: t, tokenFile: token } }";
         assert_eq!(token(both).await.as_deref(), Some("from-file"));
+    }
+
+    #[tokio::test]
+    async fn an_unusable_token_file_does_not_replace_the_token() {
+        let dir = KubeconfigDir::new("reload");
+        let path = dir.0.join("token");
+        std::fs::write(&path, "first\n").unwrap();
+        let client = dir.load("{ name: u, user: { tokenFile: token } }").unwrap();
+        for unusable in [&b""[..], b" \n", b"\xff"] {
+            std::fs::write(&path, unusable).unwrap();
+            for is_forced in [true, false] {
+                let request =
+                    client.build_request(Method::GET, "/api", None, Bytes::new(), is_forced);
+                let request = request.await.unwrap();
+                assert_eq!(
+                    request.headers().get(AUTHORIZATION).unwrap(),
+                    "Bearer first",
+                    "{unusable:?}"
+                );
+            }
+        }
+        std::fs::write(&path, "second\n").unwrap();
+        let token = client.token.current(true).await;
+        assert_eq!(token.as_deref(), Some("second"));
     }
 
     #[test]
