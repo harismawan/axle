@@ -1761,19 +1761,21 @@ async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
     let interval = Duration::from_millis(100);
     let tolerance = Duration::from_millis(100);
 
-    // 1. Idle (absent) key with earliest_age = 50ms anchors at now - 50ms -> debt ~ 50ms (not 100ms).
-    let idle_key = store.key("rl", "age-idle", ":127.0.0.1");
-    let r1 = store
-        .gcra_with_age(
-            &idle_key,
+    let with_age = async |key: &str, millis: u64| {
+        let request = axle::cluster::GcraRequest {
+            key: key.into(),
             interval,
             tolerance,
-            1,
-            true,
-            Duration::from_millis(50),
-        )
-        .await
-        .expect("gcra idle with age");
+            count: 1,
+            force: true,
+            earliest_age: Duration::from_millis(millis),
+        };
+        store.gcra_batch(&[request]).await.expect("gcra with age")[0]
+    };
+
+    // 1. Idle (absent) key with earliest_age = 50ms anchors at now - 50ms -> debt ~ 50ms (not 100ms).
+    let idle_key = store.key("rl", "age-idle", ":127.0.0.1");
+    let r1 = with_age(&idle_key, 50).await;
     assert!(r1.allowed);
     assert!(
         r1.debt >= Duration::from_millis(25) && r1.debt <= Duration::from_millis(65),
@@ -1783,17 +1785,7 @@ async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
 
     // 2. Active key (TAT ~50ms in the future) with a large earliest_age (80ms) must NOT rewind
     //    existing TAT backward: new debt must advance from existing TAT (~50ms + 100ms = ~150ms).
-    let r2 = store
-        .gcra_with_age(
-            &idle_key,
-            interval,
-            tolerance,
-            1,
-            true,
-            Duration::from_millis(80),
-        )
-        .await
-        .expect("gcra active with age");
+    let r2 = with_age(&idle_key, 80).await;
     assert!(r2.allowed);
     assert!(
         r2.debt >= Duration::from_millis(120),
@@ -1804,17 +1796,7 @@ async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
     // 3. Very old earliest_age (500ms > count * interval = 100ms) yields new < now:
     //    Lua must clamp debt to 0 and keep PX >= 1000ms (no negative-PX Redis error).
     let old_key = store.key("rl", "age-old", ":127.0.0.1");
-    let r3 = store
-        .gcra_with_age(
-            &old_key,
-            interval,
-            tolerance,
-            1,
-            true,
-            Duration::from_millis(500),
-        )
-        .await
-        .expect("gcra very old age must not error");
+    let r3 = with_age(&old_key, 500).await;
     assert!(r3.allowed);
     assert_eq!(r3.debt, Duration::ZERO);
 }
