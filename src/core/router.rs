@@ -790,6 +790,12 @@ fn insert_matchit_slot(
 }
 
 impl MethodRouter {
+    /// Whether a route for `GET` also answers this method, if there is none for it.
+    #[inline]
+    fn uses_get_for(&self, method: &Method) -> bool {
+        *method == Method::HEAD && !self.exact_methods
+    }
+
     fn is_empty(&self) -> bool {
         self.exact_by_method.is_empty()
             && self.exact_any_method.is_empty()
@@ -915,7 +921,7 @@ impl MethodRouter {
                     head_fallback_to_get: false,
                 });
             }
-            if *method == Method::HEAD && !self.exact_methods {
+            if self.uses_get_for(method) {
                 if let Some(ep) = self
                     .exact_by_method
                     .get(&Method::GET)
@@ -955,7 +961,7 @@ impl MethodRouter {
                     });
                 }
             }
-            if *method == Method::HEAD && !self.exact_methods {
+            if self.uses_get_for(method) {
                 if let Some(router) = self.by_method.get(&Method::GET) {
                     if let Some((ep, params)) = router.find(path, headers, query) {
                         return Some(RouteMatch {
@@ -986,7 +992,7 @@ impl MethodRouter {
                     best_prefix = Some((ep, false, plen));
                 }
             }
-            if *method == Method::HEAD && !self.exact_methods {
+            if self.uses_get_for(method) {
                 if let Some(map) = self.prefix_by_method.get(&Method::GET) {
                     let min_len = best_prefix.map_or(0, |(_, _, bl)| bl);
                     if let Some((plen, ep)) = map.find(path, headers, query, min_len) {
@@ -1055,7 +1061,7 @@ impl MethodRouter {
         {
             return Some(ep);
         }
-        if *method == Method::HEAD && !self.exact_methods {
+        if self.uses_get_for(method) {
             if let Some(ep) = self
                 .exact_by_method
                 .get(&Method::GET)
@@ -1077,7 +1083,7 @@ impl MethodRouter {
         if let Some(ep) = self.by_method.get(method).and_then(|r| r.find_any(path)) {
             return Some(ep);
         }
-        if *method == Method::HEAD && !self.exact_methods {
+        if self.uses_get_for(method) {
             if let Some(ep) = self
                 .by_method
                 .get(&Method::GET)
@@ -1097,7 +1103,7 @@ impl MethodRouter {
                 best = Some(hit);
             }
         }
-        if *method == Method::HEAD && !self.exact_methods {
+        if self.uses_get_for(method) {
             if let Some(map) = self.prefix_by_method.get(&Method::GET) {
                 let min_len = best.map_or(0, |(l, _)| l);
                 if let Some(hit) = map.find_any(path, min_len) {
