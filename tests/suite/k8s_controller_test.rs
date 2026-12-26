@@ -27,6 +27,47 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot, watch};
 
+const GATEWAY_API: &str = "/apis/gateway.networking.k8s.io/v1";
+const GATEWAYS: &str = "/apis/gateway.networking.k8s.io/v1/gateways";
+const HTTP_ROUTES: &str = "/apis/gateway.networking.k8s.io/v1/httproutes";
+
+fn gateway_class() -> Value {
+    json!({
+        "metadata": { "name": "axle", "generation": 1 },
+        "spec": { "controllerName": "axle.io/gateway-controller" }
+    })
+}
+
+fn ingress_class() -> Value {
+    json!({
+        "metadata": { "name": "axle" },
+        "spec": { "controller": "axle.io/ingress-controller" }
+    })
+}
+
+fn tls_secret(ns: &str, name: &str, cert_pem: &str, key_pem: &str) -> Value {
+    json!({
+        "metadata": { "name": name, "namespace": ns },
+        "type": "kubernetes.io/tls",
+        "data": { "tls.crt": B64.encode(cert_pem), "tls.key": B64.encode(key_pem) }
+    })
+}
+
+/// A BackendTLSPolicy for a Service in `infra`, with the ConfigMap `ca`.
+fn tls_policy(service: &str, hostname: &str) -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "metadata": { "name": service, "namespace": "infra" },
+        "spec": {
+            "targetRefs": [{ "group": "", "kind": "Service", "name": service }],
+            "validation": {
+                "hostname": hostname,
+                "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca" }]
+            }
+        }
+    })
+}
+
 fn test_kube_client(base_url: String) -> KubeClient {
     KubeClient::from_config(KubeClientConfig {
         base_url,
@@ -550,10 +591,7 @@ async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
     let api = MockKubeApi::new();
     api.set_list(
         "/apis/networking.k8s.io/v1/ingressclasses",
-        vec![json!({
-            "metadata": { "name": "axle" },
-            "spec": { "controller": "axle.io/ingress-controller" }
-        })],
+        vec![ingress_class()],
         "10",
     );
     api.set_list(
@@ -815,10 +853,7 @@ async fn k8s_gateway_api_httproute_weights_filters_referencegrant_and_410_relist
     let api = MockKubeApi::new();
     api.set_list(
         "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
-        vec![json!({
-            "metadata": { "name": "axle", "generation": 1 },
-            "spec": { "controllerName": "axle.io/gateway-controller" }
-        })],
+        vec![gateway_class()],
         "20",
     );
     api.set_list(
@@ -1144,10 +1179,7 @@ async fn k8s_follower_does_not_write_status_and_kubeconfig_parses() {
     );
     api.set_list(
         "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
-        vec![json!({
-            "metadata": { "name": "axle", "generation": 1 },
-            "spec": { "controllerName": "axle.io/gateway-controller" }
-        })],
+        vec![gateway_class()],
         "1",
     );
     api.set_list("/apis/gateway.networking.k8s.io/v1/gateways", vec![], "1");
@@ -1240,10 +1272,7 @@ async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readin
 
     api.set_list(
         "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
-        vec![json!({
-            "metadata": { "name": "axle", "generation": 1 },
-            "spec": { "controllerName": "axle.io/gateway-controller" }
-        })],
+        vec![gateway_class()],
         "1",
     );
     api.set_list(
@@ -1626,10 +1655,7 @@ async fn k8s_gateway_fase3_header_query_matching_request_mirror_and_grpcroute() 
     let api = MockKubeApi::new();
     api.set_list(
         "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
-        vec![json!({
-            "metadata": { "name": "axle", "generation": 1 },
-            "spec": { "controllerName": "axle.io/gateway-controller" }
-        })],
+        vec![gateway_class()],
         "1",
     );
     api.set_list(
@@ -1973,10 +1999,7 @@ async fn k8s_controller_enforces_custom_server_limits_and_max_body_annotation() 
     api.set_list("/api/v1/secrets", vec![], "1");
     api.set_list(
         "/apis/networking.k8s.io/v1/ingressclasses",
-        vec![json!({
-            "metadata": { "name": "axle" },
-            "spec": { "controller": "axle.io/ingress-controller" }
-        })],
+        vec![ingress_class()],
         "1",
     );
     api.set_list(
@@ -2273,10 +2296,7 @@ async fn start_ingress_controller(
 ) {
     api.set_list(
         "/apis/networking.k8s.io/v1/ingressclasses",
-        vec![json!({
-            "metadata": { "name": "axle" },
-            "spec": { "controller": "axle.io/ingress-controller" }
-        })],
+        vec![ingress_class()],
         "1",
     );
     api.set_list(
@@ -2375,14 +2395,8 @@ async fn large_objects_of_one_namespace_do_not_keep_others_from_syncing() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert = rcgen::generate_simple_self_signed(vec!["good.example.com".into()]).unwrap();
     let cert_pem = cert.cert.pem();
-    let key_b64 = B64.encode(cert.signing_key.serialize_pem().as_bytes());
-    let secret = |ns: &str, name: String, pem: String| {
-        json!({
-            "metadata": { "name": name, "namespace": ns },
-            "type": "kubernetes.io/tls",
-            "data": { "tls.crt": B64.encode(pem), "tls.key": key_b64 }
-        })
-    };
+    let key_pem = cert.signing_key.serialize_pem();
+    let secret = |ns: &str, name: String, pem: String| tls_secret(ns, &name, &pem, &key_pem);
     let filler = "x".repeat(1024 * 1024);
     let mut secrets: Vec<Value> = (0..12)
         .map(|i| secret("evil", format!("big-{i}"), format!("{cert_pem}{filler}")))
@@ -2653,11 +2667,7 @@ async fn http3_and_websocket_requests_keep_only_their_own_route() {
     let pod = spawn_slow_or_websocket_pod(Arc::clone(&arrived), Arc::clone(&release)).await;
 
     let (cert_pem, key_pem, cert) = super::http3_test::make_self_signed_cert(host);
-    let secret = json!({
-        "metadata": { "name": "cert", "namespace": "good" },
-        "type": "kubernetes.io/tls",
-        "data": { "tls.crt": B64.encode(cert_pem), "tls.key": B64.encode(key_pem) }
-    });
+    let secret = tls_secret("good", "cert", &cert_pem, &key_pem);
     let slow = |generation: usize| {
         let mut ing = ingress("good", "slow", host);
         ing["spec"]["tls"] = json!([{ "hosts": [host], "secretName": "cert" }]);
@@ -2748,11 +2758,6 @@ async fn no_status_is_written_from_an_incomplete_snapshot() {
 async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let api = MockKubeApi::new();
-    let gateway_api = "/apis/gateway.networking.k8s.io/v1";
-    let class = json!({
-        "metadata": { "name": "axle", "generation": 1 },
-        "spec": { "controllerName": "axle.io/gateway-controller" }
-    });
     let gateway = json!({
         "metadata": { "name": "gw", "namespace": "infra", "generation": 1 },
         "spec": {
@@ -2770,13 +2775,13 @@ async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
         }] }
     });
     for (kind, items) in [
-        ("gatewayclasses", vec![class]),
+        ("gatewayclasses", vec![gateway_class()]),
         ("gateways", vec![gateway]),
         ("httproutes", vec![route]),
         ("grpcroutes", vec![]),
         ("referencegrants", vec![]),
     ] {
-        api.set_list(&format!("{gateway_api}/{kind}"), items, "1");
+        api.set_list(&format!("{GATEWAY_API}/{kind}"), items, "1");
     }
     api.set_list("/api/v1/services", vec![], "1");
     api.set_list("/api/v1/secrets", vec![], "1");
@@ -2803,7 +2808,7 @@ async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
     assert!(!leader_election || !is_leader.load(std::sync::atomic::Ordering::Acquire));
 
     gate_tx.send(true).unwrap();
-    let path = format!("{gateway_api}/namespaces/infra/httproutes/r/status");
+    let path = format!("{GATEWAY_API}/namespaces/infra/httproutes/r/status");
     eventually("the status of the route", || {
         api.status_patches().iter().any(|(p, _)| *p == path)
     })
@@ -2815,8 +2820,6 @@ async fn check_status_of_an_incomplete_snapshot(leader_election: bool) {
     assert_eq!(!api.leases.lock().is_empty(), leader_election);
     let _ = stop.send(true);
 }
-
-const GATEWAY_API: &str = "/apis/gateway.networking.k8s.io/v1";
 
 /// A Gateway controller for these objects, by the end of their path. Kinds without any do not exist.
 async fn start_gateway_controller(
@@ -2832,11 +2835,11 @@ async fn start_gateway_controller(
         api.set_list(&format!("/api/v1/{core}"), vec![], "1");
     }
     api.set_list("/apis/discovery.k8s.io/v1/endpointslices", vec![], "1");
-    let class = json!({
-        "metadata": { "name": "axle" },
-        "spec": { "controllerName": "axle.io/gateway-controller" }
-    });
-    api.set_list(&format!("{GATEWAY_API}/gatewayclasses"), vec![class], "1");
+    api.set_list(
+        &format!("{GATEWAY_API}/gatewayclasses"),
+        vec![gateway_class()],
+        "1",
+    );
     for kind in ["gateways", "httproutes"] {
         api.set_list(&format!("{GATEWAY_API}/{kind}"), vec![], "1");
     }
@@ -2891,10 +2894,7 @@ fn selecting_gateway() -> Vec<(&'static str, Vec<Value>)> {
             "rules": [{ "filters": [redirect] }]
         }
     });
-    vec![
-        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
-        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
-    ]
+    vec![(GATEWAYS, vec![gateway]), (HTTP_ROUTES, vec![route])]
 }
 
 #[tokio::test]
@@ -3058,19 +3058,6 @@ async fn a_backend_is_verified_by_the_ca_and_name_of_its_policy() {
     let pod = spawn_tls_pod(&ca, "app.internal").await;
     let services = ["good", "name", "plain"].map(|name| service_with_pod("infra", name, pod));
     let list = |at: usize| services.iter().map(|s| s[at].1.clone()).collect::<Vec<_>>();
-    let policy = |service: &str, hostname: &str| {
-        json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "metadata": { "name": service, "namespace": "infra" },
-            "spec": {
-                "targetRefs": [{ "group": "", "kind": "Service", "name": service }],
-                "validation": {
-                    "hostname": hostname,
-                    "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca" }]
-                }
-            }
-        })
-    };
     let rule = |service: &str| {
         let path = json!({ "type": "PathPrefix", "value": format!("/{service}") });
         json!({
@@ -3091,13 +3078,16 @@ async fn a_backend_is_verified_by_the_ca_and_name_of_its_policy() {
             { "name": "web", "port": 80, "protocol": "HTTP" }
         ] }
     });
-    let policies = vec![policy("good", "app.internal"), policy("name", "x.internal")];
+    let policies = vec![
+        tls_policy("good", "app.internal"),
+        tls_policy("name", "x.internal"),
+    ];
     let objects = [
         ("/api/v1/services", list(0)),
         ("/apis/discovery.k8s.io/v1/endpointslices", list(1)),
         ("/api/v1/configmaps", vec![ca.config_map("infra", "ca")]),
-        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
-        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
+        (GATEWAYS, vec![gateway]),
+        (HTTP_ROUTES, vec![route]),
         (
             "/apis/gateway.networking.k8s.io/v1/backendtlspolicies",
             policies,
@@ -3278,14 +3268,12 @@ async fn a_gateway_verifies_clients_by_hostname() {
     });
     let names = ["a.strict.org", "a.b.strict.org", "open.org", "loose.org"];
     let cert = rcgen::generate_simple_self_signed(names.map(String::from)).unwrap();
-    let secret = json!({
-        "metadata": { "name": "cert", "namespace": "infra" },
-        "type": "kubernetes.io/tls",
-        "data": {
-            "tls.crt": B64.encode(cert.cert.pem()),
-            "tls.key": B64.encode(cert.signing_key.serialize_pem())
-        }
-    });
+    let secret = tls_secret(
+        "infra",
+        "cert",
+        &cert.cert.pem(),
+        &cert.signing_key.serialize_pem(),
+    );
     let [service, slice] = service_with_pod("infra", "app", pod);
     let objects = [
         (service.0, vec![service.1]),
@@ -3295,8 +3283,8 @@ async fn a_gateway_verifies_clients_by_hostname() {
             "/api/v1/configmaps",
             vec![ca.config_map("infra", "clients")],
         ),
-        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
-        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
+        (GATEWAYS, vec![gateway]),
+        (HTTP_ROUTES, vec![route]),
     ];
     let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let mut cfg = KubeControllerConfig {
@@ -3417,18 +3405,6 @@ async fn a_slow_upload_keeps_the_client_for_its_backend_when_the_cas_change() {
             }]
         }
     });
-    let policy = |name: &str| {
-        json!({
-            "metadata": { "name": name, "namespace": "infra" },
-            "spec": {
-                "targetRefs": [{ "group": "", "kind": "Service", "name": name }],
-                "validation": {
-                    "hostname": "app.internal",
-                    "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca" }]
-                }
-            }
-        })
-    };
     let [service_a, slice_a] = service_with_pod("infra", "a", pods[0]);
     let [service_b, slice_b] = service_with_pod("infra", "b", pods[1]);
     let objects = [
@@ -3437,10 +3413,13 @@ async fn a_slow_upload_keeps_the_client_for_its_backend_when_the_cas_change() {
         ("/api/v1/configmaps", vec![ca.config_map("infra", "ca")]),
         (
             "/apis/gateway.networking.k8s.io/v1/backendtlspolicies",
-            vec![policy("a"), policy("b")],
+            vec![
+                tls_policy("a", "app.internal"),
+                tls_policy("b", "app.internal"),
+            ],
         ),
-        ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
-        ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
+        (GATEWAYS, vec![gateway]),
+        (HTTP_ROUTES, vec![route]),
     ];
     let api = MockKubeApi::new();
     let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
@@ -3476,9 +3455,6 @@ fn gateway_with_routes(routes: Vec<Value>) -> Vec<(&'static str, Vec<Value>)> {
     });
     vec![(GATEWAYS, vec![gateway]), (HTTP_ROUTES, routes)]
 }
-
-const GATEWAYS: &str = "/apis/gateway.networking.k8s.io/v1/gateways";
-const HTTP_ROUTES: &str = "/apis/gateway.networking.k8s.io/v1/httproutes";
 
 fn route(ns: &str, name: &str, uid: &str) -> Value {
     json!({
@@ -3749,14 +3725,11 @@ async fn an_api_server_that_asks_for_less_gets_less() {
 /// All kinds of objects for a route in `team-a`, which refers to a Secret.
 fn application(certificate_namespace: &str) -> Vec<(&'static str, Vec<Value>)> {
     let certificate = rcgen::generate_simple_self_signed(vec!["a.example.com".into()]).unwrap();
-    let secret = json!({
-        "metadata": { "name": "cert", "namespace": certificate_namespace },
-        "type": "kubernetes.io/tls",
-        "data": {
-            "tls.crt": B64.encode(certificate.cert.pem()),
-            "tls.key": B64.encode(certificate.signing_key.serialize_pem())
-        }
-    });
+    let (cert, key) = (
+        certificate.cert.pem(),
+        certificate.signing_key.serialize_pem(),
+    );
+    let secret = tls_secret(certificate_namespace, "cert", &cert, &key);
     let reference = json!({ "name": "cert", "namespace": certificate_namespace });
     let gateway = json!({
         "metadata": { "name": "gw", "namespace": "team-a" },
@@ -3789,10 +3762,7 @@ fn application(certificate_namespace: &str) -> Vec<(&'static str, Vec<Value>)> {
         ("/apis/discovery.k8s.io/v1/endpointslices", vec![]),
         (
             "/apis/networking.k8s.io/v1/ingressclasses",
-            vec![json!({
-                "metadata": { "name": "axle" },
-                "spec": { "controller": "axle.io/ingress-controller" }
-            })],
+            vec![ingress_class()],
         ),
         (
             "/apis/networking.k8s.io/v1/ingresses",
@@ -3800,10 +3770,7 @@ fn application(certificate_namespace: &str) -> Vec<(&'static str, Vec<Value>)> {
         ),
         (
             "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
-            vec![json!({
-                "metadata": { "name": "axle" },
-                "spec": { "controllerName": "axle.io/gateway-controller" }
-            })],
+            vec![gateway_class()],
         ),
         (GATEWAYS, vec![gateway]),
         (HTTP_ROUTES, vec![route]),
