@@ -120,7 +120,7 @@ spec:
               memory: 128Mi
             limits:
               cpu: "2"
-              memory: 768Mi
+              memory: 512Mi
 ---
 apiVersion: v1
 kind: Service

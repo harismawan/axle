@@ -2386,8 +2386,8 @@ const MOSTLY_BUFFERS: &str = "Secret.data x IngressSpec.tls";
 
 /// For 2 MiB of objects, 1 MiB of settings and 312 routes. At full size it is 16 times as much, and 23 MiB
 /// for the process and 70 MiB for 1000 waiting requests come on top, which is 509 MiB. One namespace may take
-/// 512 MiB of the 768 in the manifest, and the rest is reserve. That this is so was measured for the worst case, which keeps 24 MiB here and had a peak of
-/// 470 MiB at full size.
+/// 512 MiB, the limit in the manifest. That this is so was measured for the worst case, which keeps 24 MiB
+/// here and had a peak of 470 MiB at full size.
 const MAX_KEPT_MIB: f64 = 26.0;
 
 /// Tests with the default limits take gigabytes together, so only one of them runs at a time.
@@ -2400,7 +2400,7 @@ pub(crate) static FULL_SIZE: Semaphore = Semaphore::const_new(1);
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes, see above"]
 async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest() {
-    /// The rest of the 768 MiB is reserve.
+    /// The limit in the manifest.
     const MAX_MIB: f64 = 512.0;
     let _slot = FULL_SIZE.acquire().await.unwrap();
     let idle = measure(DEFAULT, Vec::new(), Traffic::None)

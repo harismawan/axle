@@ -328,7 +328,7 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 | 3 | 850 MiB | 1.0 GiB |
 | 10 | 1.9 GiB | 2.4 GiB |
 
-**One untrusted namespace with 1000 small waiting requests fits into 512 MiB**, whichever of about 300 ways to fill its limits it uses, but this leaves little room. **So the manifest has a limit of 768 MiB, and the other 256 MiB are reserve**, for example for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
+**One untrusted namespace with 1000 small waiting requests fits into 512 MiB, the limit in the manifest**, whichever of about 300 ways to fill its limits it uses. **This leaves only about 40 MiB** for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. So raise the limit to 768 MiB if you do not trust all users, or expect this many slow requests with a namespace that full. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
 
 | Each request | Takes until the answer |
 | --- | --- |
@@ -352,7 +352,7 @@ Bodies for mirrors take 32 MiB for all requests together. Beyond that, requests 
 - With `--http3`, only half of it is left for TCP, and the other half is for HTTP/3.
 - HTTP/2 and HTTP/3 connections can have many requests at once.
 
-There is no memory limit over all namespaces either, so with more that are not trusted, raise it by about 300 MiB for each further one, which is 1.4 GiB for 3 and 3.4 GiB for 10 with the reserve, lower the limits, or set a `ResourceQuota` (`count/secrets`, `count/services`, `count/ingresses.networking.k8s.io`).
+There is no memory limit over all namespaces either, so with more that are not trusted, raise it by about 300 MiB for each further one, which is 1.4 GiB for 3 and 3.4 GiB for 10 with a reserve of 256 MiB, lower the limits, or set a `ResourceQuota` (`count/secrets`, `count/services`, `count/ingresses.networking.k8s.io`).
 
 Changes are applied at once after a quiet time. If a namespace goes on changing its objects, its next changes wait for 0.25 seconds, and twice as long after each further update with changes of it, up to four times as long as the last update took and at most five seconds. After ten quiet seconds this starts again. Changes of other namespaces only wait for the update that is running, up to 0.25 seconds, and their own update. Several namespaces that take turns get around the pauses, also if they belong to the same user, but the 0.25 seconds always stay. A request only keeps its own route in memory while it waits for an answer, not all routes of the configuration it came in with.
 
