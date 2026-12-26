@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-/// The memory limit of the manifest.
+/// What one namespace may take of the memory limit of the manifest, whose rest is reserve.
 const MAX_MIB: f64 = 512.0;
 
 /// Requests that a backend has read completely, and that ask it to `wait` for an answer.

@@ -94,6 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - At startup, Secrets and Services that had not been read yet were logged as missing.
   - **Behavior change:** HTTP/1.1 requests to `axle kube` with 256 KiB of headers or more now get a `431`, and those with up to 128 KiB are always accepted. Before, the limit was about 400 KiB, as it still is for standalone gateways and `axle pangolin`. A request that waits holds its headers twice.
   - Connections of `axle kube` buffer less of what nobody reads: 512 KiB instead of 2 MiB for each answer of an h2c or gRPC backend, 2 instead of 5 MiB for each connection to one, and 2 instead of 8 MiB of uploads for each HTTP/3 connection. There is no flag for these. A single large answer of an HTTP/2 backend with a high latency can be up to 4 times slower for it, about 10 MB/s at 50 ms, and large uploads over HTTP/1.1 are about 5% slower. If backends do not read two large uploads of one HTTP/3 connection, its other requests wait.
+  - The memory limit in the manifest of the controller is now 768 MiB instead of 512, as a reserve. The request did not change.
   - Added `--max-connections <N>` to `axle kube`. Requests that wait for slow backends can use more memory than the manifest allows, see `deploy/k8s/README.md`.
   - Decoding large responses, copying the snapshot and hashing certificates no longer run on the control-plane thread, which also answers probes and renews the lease.
 - **`axle kube`: conformance**:
