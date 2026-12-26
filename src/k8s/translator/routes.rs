@@ -213,31 +213,6 @@ fn stage_route<'a>(
     })
 }
 
-/// Routes in the order of their precedence, the oldest first.
-fn sorted_http_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a HttpRoute> {
-    let mut routes: Vec<&HttpRoute> = ctx
-        .snapshot
-        .http_routes
-        .values()
-        .map(Arc::as_ref)
-        .filter(|r| in_watched_namespace(ctx, &r.metadata))
-        .collect();
-    routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
-    routes
-}
-
-fn sorted_grpc_routes<'a>(ctx: &TranslatorCtx<'a>) -> Vec<&'a GrpcRoute> {
-    let mut routes: Vec<&GrpcRoute> = ctx
-        .snapshot
-        .grpc_routes
-        .values()
-        .map(Arc::as_ref)
-        .filter(|r| in_watched_namespace(ctx, &r.metadata))
-        .collect();
-    routes.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
-    routes
-}
-
 /// The timeout of a rule for a request, and that for its backend.
 fn rule_timeouts(
     ctx: &TranslatorCtx<'_>,
@@ -268,7 +243,7 @@ pub(super) fn stage_http_routes<'a>(
     acc: &mut TranslatorAcc,
     staged: &mut Vec<StagedRoute<'a>>,
 ) {
-    for route in sorted_http_routes(ctx) {
+    for route in sorted_by_age(ctx, &ctx.snapshot.http_routes) {
         let identity = RouteIdentity::new(
             &HTTP_ROUTE_META,
             &route.metadata,
@@ -409,7 +384,7 @@ pub(super) fn stage_grpc_routes<'a>(
     acc: &mut TranslatorAcc,
     staged: &mut Vec<StagedRoute<'a>>,
 ) {
-    for route in sorted_grpc_routes(ctx) {
+    for route in sorted_by_age(ctx, &ctx.snapshot.grpc_routes) {
         let identity = RouteIdentity::new(
             &GRPC_ROUTE_META,
             &route.metadata,

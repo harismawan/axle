@@ -362,20 +362,11 @@ pub(super) fn translate_gateway_api<'a>(
         }
     }
 
-    let mut gateways: Vec<(ResourceKey, &Gateway)> = ctx
-        .snapshot
-        .gateways
-        .values()
-        .map(Arc::as_ref)
-        .filter(|gw| {
-            owned_classes.contains(&gw.spec.gateway_class_name)
-                && in_watched_namespace(ctx, &gw.metadata)
-        })
+    let gateways: Rc<[(ResourceKey, &Gateway)]> = sorted_by_age(ctx, &ctx.snapshot.gateways)
+        .into_iter()
+        .filter(|gw| owned_classes.contains(&gw.spec.gateway_class_name))
         .map(|gw| (ResourceKey::from_meta(&gw.metadata), gw))
         .collect();
-    gateways.sort_by(|(_, a), (_, b)| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
-
-    let gateways: Rc<[(ResourceKey, &Gateway)]> = gateways.into();
     let unknown = namespaces_with_unknown_gateways(ctx);
     let mut listeners = HashMap::new();
     for (key, gw) in gateways.iter() {

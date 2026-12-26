@@ -649,6 +649,19 @@ fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> MetaKey<'_> {
     )
 }
 
+/// The objects in the namespaces that are read, in the order of their precedence.
+fn sorted_by_age<'a, T: KubeObject>(
+    ctx: &TranslatorCtx<'_>,
+    objects: &'a BTreeMap<ResourceKey, Arc<T>>,
+) -> Vec<&'a T> {
+    let objects = objects.values().map(Arc::as_ref);
+    let mut sorted: Vec<&T> = objects
+        .filter(|object| in_watched_namespace(ctx, object.meta()))
+        .collect();
+    sorted.sort_by_key(|object| sort_meta_key(object.meta()));
+    sorted
+}
+
 /// A timeout, or `None` for the default of the controller. `zero` is what zero stands for, if it is allowed.
 fn parse_kube_timeout_value(
     ctx: &TranslatorCtx<'_>,
