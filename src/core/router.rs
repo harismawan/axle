@@ -1786,6 +1786,12 @@ impl Router {
         self.http.has_host_routes || self.https.as_ref().is_some_and(|t| t.has_host_routes)
     }
 
+    /// The host to find a route for, or none if no route has one.
+    #[inline]
+    pub(crate) fn host_to_find<'h>(&self, host: Option<&'h str>) -> Option<&'h str> {
+        host.filter(|_| self.has_host_routes())
+    }
+
     /// Returns `true` when unscoped (hostless) routes or a `default_backend` exist.
     #[inline]
     pub fn has_unscoped_routes(&self) -> bool {

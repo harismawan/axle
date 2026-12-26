@@ -233,6 +233,37 @@ pub(super) struct RequestDispatchCtx<'a> {
     pub tracing_enabled: bool,
 }
 
+impl<'a> RequestDispatchCtx<'a> {
+    /// An error if matching the rules takes too much work, so that the route is unknown.
+    #[inline]
+    fn find_route(
+        &self,
+        parts: &'a http::request::Parts,
+        #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))] regex_budget: &RegexBudget,
+    ) -> Result<Option<RouteMatch<'a>>, RoutingLimit> {
+        let router = self.router;
+        let host = router.host_to_find(self.validated_host);
+        let method = ws::routing_method(&parts.method, self.ws_mode == WsUpgradeMode::Http2Connect);
+        let (path, query) = (parts.uri.path(), parts.uri.query());
+        #[cfg(feature = "pangolin")]
+        if router.has_traefik_routes() {
+            return router.find_traefik_route(
+                &crate::router::TraefikRouteQuery {
+                    is_tls: self.is_tls,
+                    host,
+                    method,
+                    path,
+                    headers: &parts.headers,
+                    query,
+                    client_ip: self.client_ip,
+                },
+                regex_budget,
+            );
+        }
+        Ok(router.find_for_request(self.is_tls, host, method, path, &parts.headers, query))
+    }
+}
+
 /// RAII guard ensuring client-aborted requests (when hyper drops the service future before a
 /// response is produced) still emit a `499` entry in access logs and metrics with the matched
 /// route metadata. Zero overhead when `start.is_none()` (all metrics and access logs disabled).
@@ -737,11 +768,7 @@ async fn handle_request_parts(
     // or no explicit OPTIONS endpoint), so non-CORS OPTIONS requests route normally.
     let regex_budget = RegexBudget::default();
     if parts.method == Method::OPTIONS && parts.headers.contains_key(ORIGIN) {
-        let req_host = if router.has_host_routes() {
-            validated_host
-        } else {
-            None
-        };
+        let req_host = router.host_to_find(validated_host);
         let req_method = parts
             .headers
             .get(ACCESS_CONTROL_REQUEST_METHOD)
@@ -884,48 +911,8 @@ async fn handle_request_parts(
 
     let (mut resp, matched_ep) = if state.config.tracing_enabled {
         // Resolve route once when tracing is enabled and pass into dispatch_request (no double lookup).
-        let req_host = if router.has_host_routes() {
-            validated_host
-        } else {
-            None
-        };
-        let is_h2_websocket = ws_mode == WsUpgradeMode::Http2Connect;
-        let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
-        let pre_matched = {
-            #[cfg(feature = "pangolin")]
-            if router.has_traefik_routes() {
-                router.find_traefik_route(
-                    &crate::router::TraefikRouteQuery {
-                        is_tls,
-                        host: req_host,
-                        method: routing_method,
-                        path,
-                        headers: &parts.headers,
-                        query: parts.uri.query(),
-                        client_ip,
-                    },
-                    &regex_budget,
-                )
-            } else {
-                Ok(router.find_for_request(
-                    is_tls,
-                    req_host,
-                    routing_method,
-                    path,
-                    &parts.headers,
-                    parts.uri.query(),
-                ))
-            }
-            #[cfg(not(feature = "pangolin"))]
-            Ok(router.find_for_request(
-                is_tls,
-                req_host,
-                routing_method,
-                path,
-                &parts.headers,
-                parts.uri.query(),
-            ))
-        };
+        let req_host = router.host_to_find(validated_host);
+        let pre_matched = dispatch_ctx.find_route(&parts, &regex_budget);
         #[cfg(feature = "pangolin")]
         let router_tracing_off = pre_matched
             .as_ref()
@@ -1079,11 +1066,7 @@ async fn handle_request_parts(
     let effective_cors = match &matched_ep {
         Some(ep) => ep.cors.as_ref(),
         None => {
-            let req_host = if router.has_host_routes() {
-                validated_host
-            } else {
-                None
-            };
+            let req_host = router.host_to_find(validated_host);
             #[cfg(feature = "pangolin")]
             let fallback_ep = if router.has_traefik_routes() {
                 // Its rules were tried already, without a result.
@@ -1602,51 +1585,9 @@ async fn dispatch_request<'a>(
 ) -> (Response<ProxyBody>, Option<&'a CompiledEndpoint>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
-    let is_h2_websocket = ctx.ws_mode == WsUpgradeMode::Http2Connect;
-    let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
-        #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))]
-        PreMatch::Unresolved(regex_budget) => {
-            let req_host = if ctx.router.has_host_routes() {
-                ctx.validated_host
-            } else {
-                None
-            };
-            #[cfg(feature = "pangolin")]
-            if ctx.router.has_traefik_routes() {
-                ctx.router.find_traefik_route(
-                    &crate::router::TraefikRouteQuery {
-                        is_tls: ctx.is_tls,
-                        host: req_host,
-                        method: routing_method,
-                        path,
-                        headers: &parts.headers,
-                        query: parts.uri.query(),
-                        client_ip: ctx.client_ip,
-                    },
-                    &regex_budget,
-                )
-            } else {
-                Ok(ctx.router.find_for_request(
-                    ctx.is_tls,
-                    req_host,
-                    routing_method,
-                    path,
-                    &parts.headers,
-                    parts.uri.query(),
-                ))
-            }
-            #[cfg(not(feature = "pangolin"))]
-            Ok(ctx.router.find_for_request(
-                ctx.is_tls,
-                req_host,
-                routing_method,
-                path,
-                &parts.headers,
-                parts.uri.query(),
-            ))
-        }
+        PreMatch::Unresolved(regex_budget) => ctx.find_route(parts, &regex_budget),
     };
     let matched = match matched_opt {
         Ok(Some(m)) => m,
@@ -1655,11 +1596,7 @@ async fn dispatch_request<'a>(
             return (resp, None);
         }
         Ok(None) => {
-            let req_host = if ctx.router.has_host_routes() {
-                ctx.validated_host
-            } else {
-                None
-            };
+            let req_host = ctx.router.host_to_find(ctx.validated_host);
             let allowed = ctx.router.allowed_methods_for_request(
                 ctx.is_tls,
                 req_host,
