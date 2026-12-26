@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### Upgrade notes
+This release changes behavior in many places, mostly in `axle kube`. The entries below marked **Behavior change** have the details. The most important steps:
+
+- **`axle kube`**
+  - Apply the new `rbac.yaml` before the new image. Without permission for `backendtlspolicies`, the controller does not become ready if the cluster has this resource.
+  - `classes.yaml` was split into `ingressclass.yaml` and `gatewayclass.yaml`. With Cilium, also apply `networkpolicy-cilium.yaml`.
+  - If several teams share the cluster, set `--gateway-namespaces`. Whoever may create or edit a Gateway is trusted with all hostnames.
+  - Ingresses for hostnames of a Gateway in another namespace are refused, `defaultBackend` only answers for the hosts of its own Ingress, `*.example.com` in an Ingress stands for one label, and Gateway listeners need a port that leads to Axle.
+  - Services that are missing or have no ready endpoints get their share of the requests, which fail with a `500` or `503`.
+  - The namespaces of a cluster now have limits. Raise `--max-namespace-bytes` and `--max-namespace-routes` before the upgrade if you have very large ones.
+  - This version was not tested in a real cluster, with Cilium, or with the conformance suite of the Gateway API, only against a simulated API server. Try it in a test cluster first.
+- **Cluster mode**: a Redis ACL with single commands must allow `GETRANGE`. Until all nodes have the new version, old ones can go on accepting revoked tokens for too long.
+- **`axle pangolin`**: unknown `headers` keys and `loadBalancer.strategy` values fail closed, `$1abc` in a regex replacement means the group `1abc`, and an intended empty dynamic configuration has to be written as `{}`.
+- **All modes**: in metrics, `endpoint` labels over 256 bytes are shortened, and bodies of mirrored requests share 32 MiB.
+
 ### Added
 - **Traefik parity for `axle pangolin`**:
   - Rules: Traefik v3 `Header(...)` / `HeaderRegexp(...)` matcher names (legacy `Headers` / `HeadersRegexp` stay accepted), per-router `ruleSyntax: v2|v3` for HTTP and TCP routers (v2 compiles gorilla/mux templates such as `HostRegexp(`{sub:[a-z]+}.example.com`)`, `Path(`/users/{id:[0-9]+}`)`, `HostSNIRegexp(`{db}.example.com`)`, `HostHeader`, and multi-pair `Query`), and `--default-rule-syntax` (Traefik `core.defaultRuleSyntax`). Unknown `ruleSyntax` values fail closed (router rejected).
