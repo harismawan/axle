@@ -146,7 +146,7 @@ fn render_prometheus_response(state: &GatewayState) -> Response<ProxyBody> {
         .unwrap()
 }
 
-/// A scrape, of which only a small part is in memory, however many routes there are.
+/// The body of a scrape.
 pub struct MetricsBody {
     head: Option<String>,
     routes: RouteSeries,

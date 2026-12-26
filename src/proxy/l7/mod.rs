@@ -2453,7 +2453,7 @@ async fn dispatch_request<'a>(
         retry_counter: ctx.retry_counter,
     };
 
-    // 8b. Spawn mirror(s), with a slot for each now that the body is there
+    // 8b. Spawn mirror(s)
     if let Some(m_body) = mirror_body {
         for (mirror, cap) in mirror_targets {
             if m_body.len() > cap {

@@ -39,7 +39,6 @@ fn bucket_index_us(bounds_us: &[u64], elapsed_us: u64) -> usize {
     bounds_us.len()
 }
 
-/// Label of the endpoint, and which of its backends.
 type BackendKey = (Arc<str>, BackendSlot);
 
 /// Label of a route, router or service, which many series repeat. Of one with an unusual length only the
@@ -166,7 +165,6 @@ impl AlignedBuckets {
 /// latency buckets, all cache-line aligned so that shards never share a line.
 struct ShardedCounters {
     lines_per_shard: usize,
-    /// Number of shards, less one.
     shard_mask: usize,
     lines: Box<[BucketLine]>,
 }
@@ -188,7 +186,6 @@ impl ShardedCounters {
         }
     }
 
-    /// The lines of the shard for a thread.
     #[inline]
     fn shard(&self, thread_shard: usize) -> &[BucketLine] {
         let start = (thread_shard & self.shard_mask) * self.lines_per_shard;

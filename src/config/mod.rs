@@ -1842,7 +1842,6 @@ impl SplitConfig {
         Sha256::digest(json.to_string().as_bytes()).into()
     }
 
-    /// The configuration of an upstream.
     pub(crate) fn backend(
         &self,
         hosts: &HostList,

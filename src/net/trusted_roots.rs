@@ -1,4 +1,4 @@
-//! Certificate authorities that a control plane read from its objects.
+//! Certificate authorities of a PEM bundle.
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;

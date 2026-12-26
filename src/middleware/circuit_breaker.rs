@@ -60,8 +60,7 @@ const fn next_gen(gen: u32) -> u32 {
 
 /// Lock-free generation-aware atomic circuit breaker (Closed -> Open -> HalfOpen -> Closed).
 ///
-/// Packs the 2-bit state, 2 bits of flags, 20-bit generation counter, and 40-bit payload (consecutive error count
-/// in `CLOSED`, millisecond timestamp in `OPEN` and `HALF_OPEN`) into a single `AtomicU64`.
+/// Packs everything into one `AtomicU64` (layout above).
 /// Every state transition is a single CAS, guaranteeing:
 /// - strictly at most one half-open probe per window,
 /// - stale successes from pre-open permits cannot close an `OPEN` or `HALF_OPEN` breaker,
@@ -955,7 +954,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             cb.acquire().expect("half-open probe").record_failure();
         };
-        // Re-attach to bus2: emits to bus2 and NOT bus1.
         cb.attach_cluster(&bus2, "cb-bus2".to_string());
         fail_probe();
         assert_eq!(
@@ -972,7 +970,6 @@ mod tests {
             "old bus1 must not receive events after re-attach"
         );
 
-        // Detach: stops emitting to either bus.
         cb.detach_cluster();
         fail_probe();
         assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));

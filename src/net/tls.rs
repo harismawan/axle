@@ -1156,9 +1156,7 @@ pub(crate) fn client_auth_for_config(cfg: &Arc<rustls::ServerConfig>) -> ClientA
         .map_or(ClientAuth::None, |(.., client_auth)| client_auth.clone())
 }
 
-/// Look up the Pangolin `tls.options.default.clientAuth` policy hash recorded for `cfg` when it
-/// was built (used by HTTP/3 connections to match `PerHostTlsConfig::default_policy_hash()` and
-/// trigger `421 Misdirected Request` across live default-CA rotations).
+/// The policy hash recorded for `cfg` for hosts without a policy of their own.
 #[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub fn default_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> u64 {
     let Some(table) = TLS_POLICY_HASHES.get() else {
@@ -1359,7 +1357,6 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCertVerifier 
     }
 }
 
-/// Per-SNI-host TLS `ServerConfig` selector for dynamic per-resource mTLS (Pangolin `tls.options`).
 /// Policy hash sentinel for `default_config` (no per-host mTLS verification).
 #[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub const DEFAULT_MTLS_POLICY_HASH: u64 = 0;
@@ -1560,7 +1557,7 @@ pub struct PerHostTlsConfig {
     default: HostTls,
     exact_mtls: HashMap<String, HostTls>,
     wildcard_mtls: HashMap<String, HostTls>,
-    /// Wildcards that also stand for more than one label, if there are any.
+    /// Wildcards that also stand for more than one label.
     wide_wildcards: Option<HashMap<String, HostTls>>,
     /// Policy of handshakes over HTTP/3, where hosts have none of their own.
     quic_policy_hash: u64,
