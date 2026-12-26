@@ -1450,7 +1450,6 @@ fn a_match_that_is_refused_is_logged_with_its_reason() {
     }
 }
 
-/// A certificate in PEM.
 fn ca_pem(name: &str) -> String {
     crate::tls::ensure_crypto_provider();
     let ca = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();

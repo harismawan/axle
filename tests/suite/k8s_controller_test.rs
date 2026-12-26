@@ -3055,7 +3055,7 @@ impl Ca {
         (vec![cert.der().clone()], key.into())
     }
 
-    /// The data of a Secret or ConfigMap with it.
+    /// A ConfigMap with it.
     fn config_map(&self, ns: &str, name: &str) -> Value {
         json!({ "metadata": { "name": name, "namespace": ns }, "data": { "ca.crt": self.pem } })
     }

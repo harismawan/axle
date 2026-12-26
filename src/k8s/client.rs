@@ -2111,9 +2111,9 @@ mod tests {
         }
     }
 
-    /// Run a watch loop against a server that answers LISTs and questions about resources of the version
-    /// `v1` as `answers` tells, one after another and then as the last one. Returns the LISTs that the sink
-    /// got in 2.5 seconds, and whether reading fails at the end. Each WATCH ends at once, so that a new LIST is needed.
+    /// Watch for 2.5 seconds, where each LIST and the discovery of `v1` after it get the next of `answers`,
+    /// and the last one from then on. Returns the LISTs of the sink, and whether reading fails at the end.
+    /// Each WATCH ends at once.
     async fn lists_of(
         availability: Availability,
         answers: &'static [(u16, Option<bool>)],

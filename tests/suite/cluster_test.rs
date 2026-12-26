@@ -1292,7 +1292,6 @@ fn cluster_config(url: String, timeout: Duration) -> axle::config::ClusterConfig
 
 #[tokio::test]
 async fn no_request_waits_longer_than_the_timeout_for_a_connection() {
-    // Accepts connections, but never says anything.
     let addr = spawn_fake_redis(|_| None).await;
     let config = cluster_config(format!("redis://{addr}"), Duration::from_millis(50));
     // Without a handle, so that no background task finds out before.
@@ -4216,7 +4215,6 @@ async fn breaker_close_propagates() {
         "A's half-open probe must succeed against recovered upstream"
     );
 
-    // B must receive CbClose and serve 200.
     let close_deadline = std::time::Instant::now() + Duration::from_millis(400);
     while cb_b.is_open() && std::time::Instant::now() < close_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;

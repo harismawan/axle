@@ -89,7 +89,7 @@ impl Cluster {
         self
     }
 
-    /// An HTTPRoute with one prefix path to the Service of its own namespace.
+    /// An HTTPRoute with one prefix path to the Service of its own namespace, created at second 50.
     pub(super) fn route(
         mut self,
         ns: &str,
@@ -113,6 +113,7 @@ impl Cluster {
         self
     }
 
+    /// Created at second 60.
     pub(super) fn ingress(mut self, ns: &str, name: &str, spec: Value) -> Self {
         let mut spec = spec;
         spec["ingressClassName"] = json!("axle");
@@ -567,7 +568,6 @@ fn a_listener_hostname_decides_on_both_protocols_who_may_serve_it() {
 
 #[test]
 fn a_newer_gateway_does_not_take_the_routes_of_an_older_one() {
-    // The route is created at second 50.
     let build = |age| {
         Cluster::new()
             .services(&["a", "b"])
@@ -663,7 +663,6 @@ fn a_wildcard_or_rejected_route_takes_no_hosts_of_an_ingress() {
 
 #[test]
 fn between_a_route_and_an_ingress_of_other_namespaces_the_older_one_keeps_the_host() {
-    // Routes are created at second 50, and Ingresses at 60.
     let cluster = Cluster::new()
         .services(&["infra", "a", "b"])
         .gateway("infra", 1, json!([listener("web", "HTTP", "", "All")]))

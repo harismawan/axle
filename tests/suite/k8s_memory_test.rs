@@ -2,7 +2,7 @@
 //! limits of a namespace, and the memory of a real process is measured while it loads the objects,
 //! replaces its configuration, and reads all objects again.
 //!
-//! Estimates were wrong too often: what is short in an object can be repeated for each path, address or
+//! Measured and not estimated, as what is short in an object can be repeated for each path, address or
 //! listener.
 
 use axle::k8s::limits::{DEFAULT_NAMESPACE_BYTES, DEFAULT_NAMESPACE_ROUTES, MAX_OBJECT_ENTRIES};
@@ -224,12 +224,11 @@ fn ca_certificate(i: usize) -> &'static str {
     &known[i]
 }
 
-/// This many different certificates.
 fn ca_bundle(count: usize) -> String {
     ca_bundle_from(0, count)
 }
 
-/// The same from another one on.
+/// `count` of the 300 certificates, from number `first` on.
 pub(crate) fn ca_bundle_from(first: usize, count: usize) -> String {
     (first..first + count)
         .map(|i| ca_certificate(i % 300))
@@ -280,7 +279,6 @@ fn fill(limits: Limits, kind: Kind, make: impl Fn(usize) -> Value) -> Objects {
 type Make = Box<dyn Fn(Limits) -> Objects + Send + Sync>;
 
 struct Case {
-    /// The fields it is about.
     fields: Vec<&'static str>,
     name: String,
     make: Make,
@@ -1782,7 +1780,6 @@ struct Api {
     watches: Mutex<Vec<(String, mpsc::UnboundedSender<String>)>>,
     /// Generation in the last status of the object that shows when a configuration is in use.
     observed: AtomicU64,
-    /// How often a status of an Ingress was written.
     ingress_statuses: AtomicU64,
 }
 
