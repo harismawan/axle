@@ -1155,8 +1155,9 @@ fn gateways(c: &mut Cases) {
                 ca["data"]["ca.crt"] = json!(ca_certificate(i));
                 objects.push((Kind::ConfigMap, text_of(&ca)));
             }
-            // A listener counts like each of its routes.
-            for i in 0..limits.routes / 130 {
+            // A listener counts like each of its routes, and with 8 KiB of the settings. The routes come last
+            // and need the rest of them.
+            for i in 0..limits.routes / 150 {
                 let mut gateway = Gateway.object(i, 60);
                 each(&mut gateway, LISTENERS, |j, l| {
                     let ca = format!("o{}", (i * 60 + j) % 300);

@@ -320,7 +320,7 @@ Routes of Gateways count first, then Ingresses, the oldest ones first. A route t
 
 Rate limits of Ingresses remember up to 100,000 clients for all routes of a namespace together, which takes up to 8 MiB. They are forgotten once their limit has recovered completely, or was changed. Further clients share one limit until then, ten times as high.
 
-Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 small requests wait for an answer, and two clients read the metrics. This was before `BackendTLSPolicy`, client certificates and `Selector` were added, which count for the limits by what they take:
+Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB without any objects. The namespaces fill their limits, all objects are read again while the old configuration is still in use, 1000 small requests wait for an answer, and two clients read the metrics. The row for one namespace includes the fields for `BackendTLSPolicy`, client certificates and `Selector`. The other two were measured before these were added:
 
 | Untrusted namespaces | Filled with the worst single field | Filled with the worst combination found |
 | --- | --- | --- |
@@ -328,7 +328,7 @@ Highest memory use of `axle kube`, measured on x86-64, where it takes 23 MiB wit
 | 3 | 850 MiB | 1.0 GiB |
 | 10 | 1.9 GiB | 2.4 GiB |
 
-**One untrusted namespace with 1000 small waiting requests is meant to fit into 512 MiB**, also with the fields that were added since. This is calculated from the measurements above, and leaves no room. **So the manifest has a limit of 768 MiB, and the other 256 MiB are reserve**, for example for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
+**One untrusted namespace with 1000 small waiting requests fits into 512 MiB**, whichever of about 300 ways to fill its limits it uses, but this leaves little room. **So the manifest has a limit of 768 MiB, and the other 256 MiB are reserve**, for example for the buffers of the kernel, or more requests: 2000 of them took 550 MiB. Anyone who has a slow backend can cause them, and others that take more, as there is no limit of waiting requests for each namespace:
 
 | Each request | Takes until the answer |
 | --- | --- |
