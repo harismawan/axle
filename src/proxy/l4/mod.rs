@@ -455,12 +455,7 @@ impl L4Manager {
         limits: L4Limits,
         runtime: L4RuntimeContext,
     ) -> Self {
-        let available = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .max(1);
-        let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
-        let num_workers = crate::server::resolve_worker_count(env_workers.as_deref(), available);
+        let num_workers = crate::server::worker_count();
         Self::with_workers_limits_and_context(bind_ip, num_workers, limits, runtime)
     }
 

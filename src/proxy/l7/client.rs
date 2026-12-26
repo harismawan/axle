@@ -339,11 +339,7 @@ fn current_worker_shard_idx() -> usize {
 /// Resolve the default upstream HTTP/2 client shard count (matching the server worker count,
 /// clamped to `1..=64`).
 pub(crate) fn default_h2_shard_count() -> usize {
-    let available = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
-    crate::server::resolve_worker_count(env_workers.as_deref(), available).clamp(1, 64)
+    crate::server::worker_count().min(64)
 }
 
 /// Sharded `UpstreamClient` pool for HTTP/2 (`http2_only`) upstreams.

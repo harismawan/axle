@@ -2774,7 +2774,7 @@ pub(crate) fn worker_count() -> usize {
     resolve_worker_count(env_workers.as_deref(), available)
 }
 
-pub(crate) fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
+fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
     const MAX_WORKERS: usize = 1024;
     if let Some(raw) = env_val {
         if let Ok(n) = raw.trim().parse::<usize>() {
