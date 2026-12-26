@@ -20,6 +20,8 @@
 | Raw TCP & UDP Resources | Dynamic L4 TCP/UDP listener manager (hot-binds/unbinds ports without restart): `HostSNI`/`HostSNIRegexp`/`ClientIP`, TLS passthrough & termination (with per-route `tls.options`), TCP `ipAllowList`/`inFlightConn`, TCP/UDP `weighted` services, TCP `serversTransport` (`dialTimeout`, `dialKeepAlive`, `terminationDelay`, `tls` with `serverName`/`rootCAs`/`certificates`/`insecureSkipVerify` for `servers[].tls: true`), outbound HAProxy PROXY protocol v1/v2 (`pp-transport-v1`/`v2`), `--l4-bind-ip`, custom `--tcp-entrypoint`/`--udp-entrypoint` |
 | Traefik API, Health & Metrics | Read-only Traefik v3 REST API (`--traefik-api`, `--traefik-api-listen`, secret-redacted), `--ping-on-web` (`/ping`), Traefik-compatible Prometheus metrics (`--traefik-metrics` + `axle_traefik_metrics_overflow_total`), push exporters for the same metrics (`--metrics-statsd-*`, `--metrics-datadog-*`, `--metrics-influxdb2-*`, `--metrics-otlp-*` over OTLP/HTTP JSON, `--metrics-push-interval`), access log format/filters/fields (`--access-log-format`, `--access-log-status-codes`, `--access-log-min-duration`, `--access-log-retry-attempts`, `--access-log-field*`, `--access-log-header*`; credential headers are always redacted), per-router `observability` (`accessLogs`, `metrics`, `tracing`), and OpenTelemetry OTLP tracing (`--tracing-enabled`, `--tracing-endpoint`, `--tracing-protocol`, `--tracing-service-name`, `--tracing-sample-ratio`, `--tracing-trust-incoming`) |
 
+Run `axle pangolin --help` for all flags with their defaults and environment variables.
+
 ## Reusing Traefik's Static Config
 
 `--traefik-config=/etc/traefik/traefik_config.yml` translates Traefik's static file into the equivalent `axle pangolin` flags at startup. It covers `entryPoints` (addresses, middlewares, HTTP to HTTPS redirect, HTTP/3, trusted IPs, PROXY protocol, idle/write timeouts), `providers.http`/`file`, `certificatesResolvers`, `api`, `ping`, `log`, `accessLog`, `metrics`, `tracing`, `serversTransport`, and `core.defaultRuleSyntax`.
@@ -47,6 +49,8 @@
 - **Durations:** values over 64 characters are invalid.
 - **Middlewares (all routers):** a router's middleware list may expand to at most 1024 entries through `chain`; beyond that the router fails closed. TCP routers may list at most 1024 middlewares; a router with more stays bound to its ports and rejects every connection.
 - **Weighted TCP/UDP services:** at most 1024 distinct servers.
+- **`mirroring`:** requests with a body over `maxBodySize`, or over 1 MiB, are not mirrored. Nor are uploads without a `Content-Length`, unless `--max-body-bytes` is not above that size. The bodies of all mirrored requests may take 32 MiB together until the mirrors answer, and 256 requests are mirrored at once. Beyond that, requests are answered as usual but not mirrored.
+- **Metrics:** of a router or service name over 256 bytes, the labels of the Prometheus metrics contain only the first 120 and the last 80 bytes, with a hash of the whole.
 
 Limits on single settings (all routers):
 
