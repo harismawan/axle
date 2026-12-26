@@ -27,8 +27,8 @@ use crate::k8s::types::{
     BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GatewayListener, GrpcRoute,
     GrpcRouteFilter, HttpHeaderFilter, HttpHeaderMatch, HttpIngressPath, HttpPathModifier,
     HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress,
-    IngressBackend, IngressClass, IntOrString, Namespace, ParentReference, ReferenceGrant,
-    ResourceKey, Secret, Service,
+    IngressBackend, IngressClass, IntOrString, KubeObject, Namespace, ParentReference,
+    ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use crate::net::tls::ClientPolicies;

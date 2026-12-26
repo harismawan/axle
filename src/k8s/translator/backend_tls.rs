@@ -8,8 +8,6 @@ use super::*;
 use crate::config::BackendTlsConfig;
 use crate::k8s::types::{ConfigMap, PolicyTargetReference, SecretObjectReference};
 
-const POLICIES: &str = "backendtlspolicies";
-
 /// Status reason and message of a condition that is false.
 type Problem = (&'static str, String);
 
@@ -52,7 +50,7 @@ pub(super) fn resolve_ca_ref<'a>(
         "Secret" => super::endpoints::secret(ctx, ns, name).and_then(Secret::ca),
         _ => match ctx.snapshot.config_maps.get(&key).map(Arc::as_ref) {
             Some(config_map) => ConfigMap::ca(config_map),
-            None if ctx.snapshot.unreadable.contains("configmaps") => {
+            None if ctx.snapshot.unreadable.contains(ConfigMap::PLURAL) => {
                 Err("cannot be read, as Axle has no permission to list and watch ConfigMaps")
             }
             None => Err("does not exist or has no ca.crt"),
@@ -261,7 +259,7 @@ pub(super) type UsedService = Target;
 
 impl<'a> BackendTlsPolicies<'a> {
     pub(super) fn load(&mut self, ctx: &TranslatorCtx<'a>) {
-        let refused = ctx.snapshot.incomplete.get(POLICIES);
+        let refused = ctx.snapshot.incomplete.get(BackendTlsPolicy::PLURAL);
         self.incomplete
             .extend(refused.into_iter().flatten().cloned());
         let mut sorted: Vec<(&ResourceKey, &BackendTlsPolicy)> = ctx
@@ -478,9 +476,10 @@ impl<'a> BackendTlsPolicies<'a> {
         };
         let ns = percent_encode_component(&checked.key.namespace);
         let name = percent_encode_component(&checked.key.name);
+        let plural = BackendTlsPolicy::PLURAL;
         patches.push(StatusPatch::new(
             format!(
-                "/apis/gateway.networking.k8s.io/{version}/namespaces/{ns}/{POLICIES}/{name}/status"
+                "/apis/gateway.networking.k8s.io/{version}/namespaces/{ns}/{plural}/{name}/status"
             ),
             &checked.policy.metadata.uid,
             &serde_json::json!({ "status": { "ancestors": entries } }),

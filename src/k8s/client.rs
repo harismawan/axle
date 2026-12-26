@@ -949,7 +949,6 @@ impl KubeClient {
     /// like `ReferenceGrant` v1/v1beta1, idle stream timeout, and clean shutdown cancellation).
     pub async fn watch_loop<T, S>(
         &self,
-        resource_label: &'static str,
         resource_paths: Vec<String>,
         availability: Availability,
         mut sink: S,
@@ -1040,7 +1039,7 @@ impl KubeClient {
                             _ => "not ready until it can be read",
                         };
                         warn!(
-                            resource = resource_label,
+                            resource = T::PLURAL,
                             path = %resource_path,
                             status = status.as_u16(),
                             exists = ?is_absent.map(|is_absent| !is_absent),
@@ -1062,13 +1061,13 @@ impl KubeClient {
                             == (StatusCode::FORBIDDEN, Availability::MayBeForbidden)
                         {
                             warn!(
-                                resource = resource_label,
+                                resource = T::PLURAL,
                                 path = %resource_path,
                                 "no permission to list a Kubernetes resource (403); what refers to it is not used"
                             );
                         } else {
                             info!(
-                                resource = resource_label,
+                                resource = T::PLURAL,
                                 path = %resource_path,
                                 "optional Kubernetes CRD not installed in cluster; will re-probe periodically"
                             );
@@ -1105,7 +1104,7 @@ impl KubeClient {
                     missing_since = None;
                     sink.set_failing(true);
                     warn!(
-                        resource = resource_label,
+                        resource = T::PLURAL,
                         error = %err,
                         backoff_ms = backoff.as_millis() as u64,
                         "k8s LIST failed; retrying"
@@ -1150,7 +1149,7 @@ impl KubeClient {
                     Ok(r) => r,
                     Err(err) => {
                         warn!(
-                            resource = resource_label,
+                            resource = T::PLURAL,
                             error = %err,
                             "k8s WATCH connect failed; retrying"
                         );
@@ -1167,7 +1166,7 @@ impl KubeClient {
                 let status = resp.status();
                 if status == StatusCode::GONE {
                     debug!(
-                        resource = resource_label,
+                        resource = T::PLURAL,
                         "k8s WATCH returned 410 Gone; relisting"
                     );
                     if watch_started.elapsed() < FAST_WATCH_CLOSE_THRESHOLD {
@@ -1189,7 +1188,7 @@ impl KubeClient {
                     .await
                     .unwrap_or_default();
                     warn!(
-                        resource = resource_label,
+                        resource = T::PLURAL,
                         status = status.as_u16(),
                         message = %extract_api_error_msg(&body),
                         "k8s WATCH rejected; relisting"
@@ -1220,7 +1219,7 @@ impl KubeClient {
                         Ok(Some(Ok(frame))) => frame,
                         Ok(Some(Err(err))) => {
                             debug!(
-                                resource = resource_label,
+                                resource = T::PLURAL,
                                 error = %err,
                                 "k8s WATCH stream interrupted; reconnecting"
                             );
@@ -1229,7 +1228,7 @@ impl KubeClient {
                         }
                         Ok(None) => {
                             debug!(
-                                resource = resource_label,
+                                resource = T::PLURAL,
                                 "k8s WATCH stream closed cleanly; resuming"
                             );
                             ended = true;
@@ -1237,7 +1236,7 @@ impl KubeClient {
                         }
                         Err(_) => {
                             warn!(
-                                resource = resource_label,
+                                resource = T::PLURAL,
                                 "k8s WATCH stream idle timeout exceeded; reconnecting"
                             );
                             stream_err = true;
@@ -1277,7 +1276,7 @@ impl KubeClient {
                                 if let Some(reason) = reason {
                                     let name = object_name(&meta);
                                     if skipped.insert(name.clone()) {
-                                        warn!(resource = resource_label, object = %name, reason, "ignoring a Kubernetes object that cannot be read");
+                                        warn!(resource = T::PLURAL, object = %name, reason, "ignoring a Kubernetes object that cannot be read");
                                     }
                                     left = unreadable(meta).map(WatchAction::Apply);
                                 }
@@ -1289,14 +1288,14 @@ impl KubeClient {
                             }
                             WatchEvent::Expired => {
                                 debug!(
-                                    resource = resource_label,
+                                    resource = T::PLURAL,
                                     "k8s WATCH stream expired (410); relisting"
                                 );
                                 need_relist = true;
                             }
                             WatchEvent::Error(st) => {
                                 warn!(
-                                    resource = resource_label,
+                                    resource = T::PLURAL,
                                     code = ?st.code,
                                     reason = ?st.reason,
                                     message = ?st.message,
@@ -1307,14 +1306,14 @@ impl KubeClient {
                             }
                             WatchEvent::Unknown(kind) => {
                                 debug!(
-                                    resource = resource_label,
+                                    resource = T::PLURAL,
                                     event_type = %kind,
                                     "ignoring unknown k8s watch event type"
                                 );
                             }
                             WatchEvent::Malformed(reason) => {
                                 warn!(
-                                    resource = resource_label,
+                                    resource = T::PLURAL,
                                     reason,
                                     "malformed JSON in k8s WATCH stream; backing off before relist"
                                 );
@@ -1836,7 +1835,6 @@ mod tests {
         let watch_task = tokio::spawn(async move {
             client
                 .watch_loop::<ReferenceGrant, _>(
-                    "referencegrants",
                     vec![
                         "/apis/gateway.networking.k8s.io/v1/referencegrants".to_string(),
                         "/apis/gateway.networking.k8s.io/v1beta1/referencegrants".to_string(),
@@ -2182,13 +2180,7 @@ mod tests {
         let paths = paths.iter().map(|path| path.to_string()).collect();
         let mut sink = Collected::default();
         let (_stop, stop_rx) = watch::channel(false);
-        let run = client.watch_loop::<ReferenceGrant, _>(
-            "grants",
-            paths,
-            availability,
-            &mut sink,
-            stop_rx,
-        );
+        let run = client.watch_loop::<ReferenceGrant, _>(paths, availability, &mut sink, stop_rx);
         let _ = tokio::time::timeout(Duration::from_millis(2500), run).await;
         (sink.done, sink.is_failing.unwrap())
     }

@@ -120,8 +120,7 @@ pub fn spawn_kube_reconciler(
     let is_leader = Arc::new(AtomicBool::new(!cfg.leader_election));
     let (leader_tx, leader_rx) = watch::channel(!cfg.leader_election);
 
-    // Track initial LIST completion across required watchers before flipping `/__ready` to 200
-    let required_syncs = Arc::new(AtomicUsize::new(3)); // services, endpointslices, secrets
+    let required_syncs = Arc::new(AtomicUsize::new(0));
 
     // Set once all of them are part of the served configuration. Before, a status would tell of missing
     // Gateways and Secrets, so this replica should not become the leader either.
@@ -169,7 +168,7 @@ pub fn spawn_kube_reconciler(
     let watcher_ctx = WatcherCtx {
         budget: NamespaceBudget::new(cfg.max_namespace_bytes),
         client: client.clone(),
-        initial_sync_counter: Some(Arc::clone(&required_syncs)),
+        unread: Some(Arc::clone(&required_syncs)),
         snapshot: Arc::clone(&snapshot),
         changes: Arc::clone(&changes),
         controller_name: cfg.controller_name.as_str().into(),
@@ -180,14 +179,12 @@ pub fn spawn_kube_reconciler(
     // Core resources: Service, EndpointSlice, Secret
     spawn_typed_watcher::<Service, _>(
         &watcher_ctx,
-        "services",
         vec![format!("/api/v1{ns_prefix}/services")],
         Availability::Required,
         |s| &mut s.services,
     );
     spawn_typed_watcher::<EndpointSlice, _>(
         &watcher_ctx,
-        "endpointslices",
         vec![format!(
             "/apis/discovery.k8s.io/v1{ns_prefix}/endpointslices"
         )],
@@ -201,7 +198,6 @@ pub fn spawn_kube_reconciler(
     match &cfg.tls_secret_namespaces {
         None => spawn_typed_watcher::<Secret, _>(
             &watcher_ctx,
-            "secrets",
             secrets(&ns_prefix),
             Availability::Required,
             |s| &mut s.secrets,
@@ -209,12 +205,11 @@ pub fn spawn_kube_reconciler(
         Some(namespaces) => {
             // Whoever owns a namespace may be able to take the permission away, which must not keep Axle
             // from starting for the others. But if there is none at all, it has no certificates.
-            required_syncs.fetch_add(namespaces.len(), Ordering::AcqRel);
+            required_syncs.fetch_add(1, Ordering::AcqRel);
             let is_first = Arc::new(AtomicBool::new(true));
             for ns in namespaces {
                 spawn_watcher_in::<Secret, _>(
                     &watcher_ctx,
-                    "secrets",
                     Some((ns.clone(), Arc::clone(&is_first))),
                     secrets(&format!("/namespaces/{}", percent_encode_component(ns))),
                     Availability::MayBeForbidden,
@@ -226,17 +221,14 @@ pub fn spawn_kube_reconciler(
 
     // Ingress resources (`networking.k8s.io/v1`)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Ingress) {
-        required_syncs.fetch_add(2, Ordering::AcqRel);
         spawn_typed_watcher::<IngressClass, _>(
             &watcher_ctx,
-            "ingressclasses",
             vec!["/apis/networking.k8s.io/v1/ingressclasses".to_string()],
             Availability::Required,
             |s| &mut s.ingress_classes,
         );
         spawn_typed_watcher::<Ingress, _>(
             &watcher_ctx,
-            "ingresses",
             vec![format!("/apis/networking.k8s.io/v1{ns_prefix}/ingresses")],
             Availability::Required,
             |s| &mut s.ingresses,
@@ -249,20 +241,14 @@ pub fn spawn_kube_reconciler(
             KubeMode::Auto => Availability::MayNotExist,
             _ => Availability::Required,
         };
-        // Wait for initial LIST (or confirmed 404 for optional CRDs) across all Gateway API
-        // resources including GRPCRoute and ReferenceGrant so cross-namespace refs are never
-        // temporarily denied before ReferenceGrant finishes syncing.
-        required_syncs.fetch_add(8, Ordering::AcqRel);
         spawn_typed_watcher::<GatewayClass, _>(
             &watcher_ctx,
-            "gatewayclasses",
             vec!["/apis/gateway.networking.k8s.io/v1/gatewayclasses".to_string()],
             optional,
             |s| &mut s.gateway_classes,
         );
         spawn_typed_watcher::<Gateway, _>(
             &watcher_ctx,
-            "gateways",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/gateways"
             )],
@@ -271,7 +257,6 @@ pub fn spawn_kube_reconciler(
         );
         spawn_typed_watcher::<HttpRoute, _>(
             &watcher_ctx,
-            "httproutes",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/httproutes"
             )],
@@ -281,7 +266,6 @@ pub fn spawn_kube_reconciler(
         // Optional GRPCRoute CRD (`gateway.networking.k8s.io/v1`) with periodic 404 re-probing
         spawn_typed_watcher::<GrpcRoute, _>(
             &watcher_ctx,
-            "grpcroutes",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/grpcroutes"
             )],
@@ -298,7 +282,6 @@ pub fn spawn_kube_reconciler(
         };
         spawn_typed_watcher::<Namespace, _>(
             &watcher_ctx,
-            "namespaces",
             vec![namespaces],
             Availability::MayBeForbidden,
             |s| &mut s.namespaces,
@@ -306,7 +289,6 @@ pub fn spawn_kube_reconciler(
         // Certificate authorities, for clients of Gateways and for backends.
         spawn_typed_watcher::<ConfigMap, _>(
             &watcher_ctx,
-            "configmaps",
             vec![format!("/api/v1{ns_prefix}/configmaps")],
             Availability::MayBeForbidden,
             |s| &mut s.config_maps,
@@ -314,7 +296,6 @@ pub fn spawn_kube_reconciler(
         // Without permission it cannot be told which backends need TLS, so this is not optional then.
         spawn_typed_watcher::<BackendTlsPolicy, _>(
             &watcher_ctx,
-            "backendtlspolicies",
             vec![
                 format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/backendtlspolicies"),
                 format!("/apis/gateway.networking.k8s.io/v1alpha3{ns_prefix}/backendtlspolicies"),
@@ -325,7 +306,6 @@ pub fn spawn_kube_reconciler(
         // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(
             &watcher_ctx,
-            "referencegrants",
             vec![
                 format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/referencegrants"),
                 format!("/apis/gateway.networking.k8s.io/v1beta1{ns_prefix}/referencegrants"),
@@ -689,7 +669,9 @@ impl ReconcilePace {
 struct WatcherCtx {
     budget: Arc<NamespaceBudget>,
     client: KubeClient,
-    initial_sync_counter: Option<Arc<AtomicUsize>>,
+    /// How many watchers have not read their resource yet, whether it exists or not. Before all have,
+    /// references to other namespaces would be refused for lack of their ReferenceGrant, for example.
+    unread: Option<Arc<AtomicUsize>>,
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
@@ -699,7 +681,6 @@ struct WatcherCtx {
 
 fn spawn_typed_watcher<T, FMap>(
     ctx: &WatcherCtx,
-    label: &'static str,
     paths: Vec<String>,
     availability: Availability,
     map_selector: FMap,
@@ -707,13 +688,12 @@ fn spawn_typed_watcher<T, FMap>(
     T: KubeObject,
     FMap: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>> + Send + 'static,
 {
-    spawn_watcher_in(ctx, label, None, paths, availability, map_selector);
+    spawn_watcher_in(ctx, None, paths, availability, map_selector);
 }
 
 /// Watch the objects in one namespace next to those that other watchers read, or all of them.
 fn spawn_watcher_in<T, FMap>(
     ctx: &WatcherCtx,
-    label: &'static str,
     namespace: Option<(String, Arc<AtomicBool>)>,
     paths: Vec<String>,
     availability: Availability,
@@ -724,24 +704,26 @@ fn spawn_watcher_in<T, FMap>(
 {
     let client = ctx.client.clone();
     let shutdown = ctx.shutdown.clone();
-    let mut sink = SnapshotSink::new(ctx, label, map_selector);
+    let mut sink = SnapshotSink::new(ctx, map_selector);
+    if let Some(counter) = &ctx.unread {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
     if let Some((namespace, is_first)) = namespace {
         sink.namespace = Some(namespace);
-        let counter = ctx.initial_sync_counter.clone();
+        let counter = ctx.unread.clone();
         sink.first_of_namespaces = counter.map(|counter| (is_first, counter));
     }
     // Until it was read for the first time.
     sink.set_failing(true);
     tokio::spawn(async move {
         client
-            .watch_loop::<T, _>(label, paths, availability, sink, shutdown)
+            .watch_loop::<T, _>(paths, availability, sink, shutdown)
             .await;
     });
 }
 
 /// Writes one kind of object into the snapshot, as far as the budget of each namespace allows.
 struct SnapshotSink<T, F> {
-    kind: &'static str,
     /// If only the objects of this one are read.
     namespace: Option<String>,
     /// Counts down once one of several namespaces can be read.
@@ -750,8 +732,8 @@ struct SnapshotSink<T, F> {
     changes: Arc<Changes>,
     controller_name: Arc<str>,
     metrics: Arc<Metrics>,
-    /// Taken by the first complete LIST.
-    initial_sync_counter: Option<Arc<AtomicUsize>>,
+    /// Counted down and taken by the first complete LIST.
+    unread: Option<Arc<AtomicUsize>>,
     select: F,
     admission: Admission,
     pending: Option<(BTreeMap<ResourceKey, Arc<T>>, Admission)>,
@@ -763,18 +745,17 @@ where
     T: KubeObject,
     F: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, Arc<T>>,
 {
-    fn new(ctx: &WatcherCtx, kind: &'static str, select: F) -> Self {
+    fn new(ctx: &WatcherCtx, select: F) -> Self {
         Self {
-            kind,
             namespace: None,
             first_of_namespaces: None,
             snapshot: Arc::clone(&ctx.snapshot),
             changes: Arc::clone(&ctx.changes),
             controller_name: Arc::clone(&ctx.controller_name),
             metrics: Arc::clone(&ctx.metrics),
-            initial_sync_counter: ctx.initial_sync_counter.clone(),
+            unread: ctx.unread.clone(),
             select,
-            admission: Admission::new(kind, Arc::clone(&ctx.budget)),
+            admission: Admission::new(T::PLURAL, Arc::clone(&ctx.budget)),
             pending: None,
             warned_namespaces: HashSet::new(),
         }
@@ -802,7 +783,7 @@ where
         } else if !self.warned_namespaces.contains(namespace) {
             warn!(
                 namespace,
-                kind = self.kind,
+                kind = T::PLURAL,
                 first = names.join(", "),
                 "namespace exceeds --max-namespace-bytes; ignoring its objects that do not fit"
             );
@@ -897,7 +878,7 @@ where
             if T::PROTECTS {
                 let namespaces = refused.iter().filter(|ns| self.is_incomplete(ns));
                 let namespaces = namespaces.cloned().collect();
-                snapshot.incomplete.insert(self.kind, namespaces);
+                snapshot.incomplete.insert(T::PLURAL, namespaces);
             }
             let known = (self.select)(&mut snapshot);
             match &self.namespace {
@@ -911,7 +892,7 @@ where
         for namespace in &refused {
             self.warn_refused(namespace);
         }
-        if let Some(counter) = self.initial_sync_counter.take() {
+        if let Some(counter) = self.unread.take() {
             counter.fetch_sub(1, Ordering::AcqRel);
         }
         self.changes.add("");
@@ -960,7 +941,7 @@ where
         let before = {
             let mut snapshot = self.snapshot.write();
             if T::PROTECTS {
-                let incomplete = snapshot.incomplete.entry(self.kind).or_default();
+                let incomplete = snapshot.incomplete.entry(T::PLURAL).or_default();
                 was_incomplete = Some(match is_incomplete {
                     true => !incomplete.insert(namespace.clone()),
                     false => incomplete.remove(&namespace),
@@ -982,7 +963,7 @@ where
     fn set_failing(&mut self, is_failing: bool) {
         let namespace = self.namespace.as_deref();
         self.metrics
-            .set_controller_resource_failing(self.kind, namespace, is_failing);
+            .set_controller_resource_failing(T::PLURAL, namespace, is_failing);
         if is_failing {
             return;
         }
@@ -1001,8 +982,8 @@ where
     fn set_readable(&mut self, is_readable: bool) {
         let mut snapshot = self.snapshot.write();
         match (&self.namespace, is_readable) {
-            (None, true) => snapshot.unreadable.remove(self.kind),
-            (None, false) => snapshot.unreadable.insert(self.kind),
+            (None, true) => snapshot.unreadable.remove(T::PLURAL),
+            (None, false) => snapshot.unreadable.insert(T::PLURAL),
             (Some(ns), true) => snapshot.unreadable_secrets.remove(ns),
             (Some(ns), false) => snapshot.unreadable_secrets.insert(ns.clone()),
         };
@@ -1387,7 +1368,7 @@ endpoints:
                 bearer_token_file: None,
             })
             .unwrap(),
-            initial_sync_counter: None,
+            unread: None,
             snapshot: Arc::default(),
             changes: Arc::default(),
             controller_name: "axle".into(),
@@ -1415,7 +1396,7 @@ endpoints:
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(5 * 1024, shutdown);
         let snapshot = Arc::clone(&ctx.snapshot);
-        let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
         let names = || -> Vec<String> {
             let snapshot = snapshot.read();
             let used = snapshot.ingresses.iter();
@@ -1475,7 +1456,7 @@ endpoints:
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(5 * 1024, shutdown);
         let mut sinks = ["a", "b"].map(|namespace| {
-            let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+            let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
             sink.namespace = Some(namespace.into());
             sink
         });
@@ -1507,7 +1488,7 @@ endpoints:
     fn sink_reports_only_changes_that_matter() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(5 * 1024, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
         let mut is_dirty = |action| {
             sink.event(action);
             !take_changes(&ctx).is_empty()
@@ -1530,7 +1511,7 @@ endpoints:
     fn gateways_that_are_not_kept_at_all_are_noticed() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(4 * 1024, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "gateways", |s| &mut s.gateways);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.gateways);
         let gateway = |name: String, padding: usize| {
             let listener = |i| {
                 serde_json::json!({
@@ -1569,7 +1550,7 @@ endpoints:
     fn what_axle_writes_into_a_status_is_no_change() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(1024 * 1024, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "httproutes", |s| &mut s.http_routes);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.http_routes);
         let mut apply = |parents: &[&str]| {
             let count = parents.len();
             let parents = parents.iter();
@@ -1600,7 +1581,7 @@ endpoints:
     fn refused_objects_occupy_little_in_any_order() {
         let (_stop, shutdown) = watch::channel(false);
         let ctx = watcher_ctx(4096, shutdown);
-        let mut sink = SnapshotSink::new(&ctx, "ingresses", |s| &mut s.ingresses);
+        let mut sink = SnapshotSink::new(&ctx, |s| &mut s.ingresses);
         let large = "x".repeat(200 * 1024);
         let mut apply = |name: usize, class: &str| {
             let mut decoded = ingress("a", &format!("{name:05}"), 5000);

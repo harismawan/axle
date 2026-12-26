@@ -26,7 +26,7 @@ pub(super) struct RouteKindMeta {
 
 pub(super) const HTTP_ROUTE_META: RouteKindMeta = RouteKindMeta {
     kind: "HTTPRoute",
-    plural: "httproutes",
+    plural: HttpRoute::PLURAL,
     accepted_msg: "Route accepted by Axle",
     rejected_msg: "Route did not attach to listener",
     invalid_rules_msg:
@@ -35,7 +35,7 @@ pub(super) const HTTP_ROUTE_META: RouteKindMeta = RouteKindMeta {
 
 pub(super) const GRPC_ROUTE_META: RouteKindMeta = RouteKindMeta {
     kind: "GRPCRoute",
-    plural: "grpcroutes",
+    plural: GrpcRoute::PLURAL,
     accepted_msg: "GRPCRoute accepted by Axle",
     rejected_msg: "GRPCRoute did not attach to listener",
     invalid_rules_msg:

@@ -1355,6 +1355,9 @@ pub struct LeaseSpec {
 pub trait KubeObject:
     Serialize + serde::de::DeserializeOwned + Default + Retained + Send + Sync + 'static
 {
+    /// The name of the resource in paths of the API.
+    const PLURAL: &'static str;
+
     /// Counted against the budget of a namespace on top of the memory of the object, for what is worked
     /// out from its content, such as its status.
     fn derived_bytes(&self) -> usize {
@@ -1415,8 +1418,10 @@ pub trait KubeObject:
 const STATUS_ENTRY_BYTES: usize = 2048;
 
 macro_rules! kube_object {
-    ($ty:ty { $($methods:tt)* }) => {
+    ($ty:ident, $plural:literal, { $($methods:tt)* }) => {
         impl KubeObject for $ty {
+            const PLURAL: &'static str = $plural;
+
             #[inline]
             fn meta(&self) -> &ObjectMeta {
                 &self.metadata
@@ -1430,7 +1435,7 @@ macro_rules! kube_object {
     };
 }
 
-kube_object!(Service {
+kube_object!(Service, "services", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let ports = self.spec.as_ref().map_or(0, |spec| spec.ports.len());
         (ports > MAX_SERVICE_PORTS).then_some("has more than 1000 ports")
@@ -1440,7 +1445,7 @@ kube_object!(Service {
     }
 });
 
-kube_object!(Secret {
+kube_object!(Secret, "secrets", {
     fn clear(&mut self) {
         self.clear_data();
         self.tls = OnceLock::from(Err(DOES_NOT_FIT));
@@ -1459,9 +1464,10 @@ kube_object!(Secret {
 
 const DOES_NOT_FIT: &str = "does not fit into the limits for objects";
 
-kube_object!(ConfigMap {
+kube_object!(ConfigMap, "configmaps", {
     fn is_needed(&self) -> bool {
-        self.data.contains_key(CA_FILE) || !matches!(self.ca.get(), None | Some(Err("has no ca.crt")))
+        self.data.contains_key(CA_FILE)
+            || !matches!(self.ca.get(), None | Some(Err("has no ca.crt")))
     }
     fn clear(&mut self) {
         self.data = BTreeMap::new();
@@ -1473,7 +1479,7 @@ kube_object!(ConfigMap {
     }
 });
 
-kube_object!(BackendTlsPolicy {
+kube_object!(BackendTlsPolicy, "backendtlspolicies", {
     const PROTECTS: bool = true;
 
     fn exceeded_cap(&self) -> Option<&'static str> {
@@ -1504,7 +1510,7 @@ kube_object!(BackendTlsPolicy {
     }
 });
 
-kube_object!(EndpointSlice {
+kube_object!(EndpointSlice, "endpointslices", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         (self.endpoints.len() > MAX_SLICE_ENDPOINTS || self.ports.len() > MAX_SLICE_PORTS)
             .then_some("has more than 1000 endpoints or ports")
@@ -1515,15 +1521,15 @@ kube_object!(EndpointSlice {
     }
 });
 
-kube_object!(IngressClass {
+kube_object!(IngressClass, "ingressclasses", {
     fn clear(&mut self) {}
 });
 
-kube_object!(GatewayClass {
+kube_object!(GatewayClass, "gatewayclasses", {
     fn clear(&mut self) {}
 });
 
-kube_object!(Ingress {
+kube_object!(Ingress, "ingresses", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = self.spec.as_ref()?;
         let paths = |r: &IngressRule| r.http.as_ref().map_or(1, |h| h.paths.len().max(1));
@@ -1545,7 +1551,7 @@ kube_object!(Ingress {
     }
 });
 
-kube_object!(Gateway {
+kube_object!(Gateway, "gateways", {
     const PROTECTS: bool = true;
     const PROTECTS_WHEN_CLEARED: bool = true;
 
@@ -1561,11 +1567,19 @@ kube_object!(Gateway {
         let refs = |l: &GatewayListener| l.tls.as_ref().map_or(0, |t| t.certificate_refs.len());
         if listeners.len() > MAX_GATEWAY_LISTENERS {
             Some("has more than 64 listeners")
-        } else if listeners.iter().any(|l| refs(l) > MAX_LISTENER_CERTIFICATE_REFS) {
+        } else if listeners
+            .iter()
+            .any(|l| refs(l) > MAX_LISTENER_CERTIFICATE_REFS)
+        {
             Some("has a listener with more than 64 certificateRefs")
-        } else if client_validations(&self.spec).any(|v| v.ca_certificate_refs.len() > MAX_CA_CERTIFICATE_REFS) {
+        } else if client_validations(&self.spec)
+            .any(|v| v.ca_certificate_refs.len() > MAX_CA_CERTIFICATE_REFS)
+        {
             Some("has more than 16 caCertificateRefs for clients of one port")
-        } else if listeners.iter().any(|l| selector_terms(l) > MAX_SELECTOR_TERMS) {
+        } else if listeners
+            .iter()
+            .any(|l| selector_terms(l) > MAX_SELECTOR_TERMS)
+        {
             Some("has a listener that selects namespaces by more than 1000 labels and values")
         } else {
             None
@@ -1658,14 +1672,14 @@ fn selector_terms(listener: &GatewayListener) -> usize {
     selector.map_or(0, LabelSelector::terms)
 }
 
-kube_object!(Namespace {
+kube_object!(Namespace, "namespaces", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         (self.metadata.labels.len() > MAX_NAMESPACE_LABELS).then_some("has more than 1000 labels")
     }
     fn clear(&mut self) {}
 });
 
-kube_object!(HttpRoute {
+kube_object!(HttpRoute, "httproutes", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
@@ -1689,7 +1703,7 @@ kube_object!(HttpRoute {
     }
 });
 
-kube_object!(GrpcRoute {
+kube_object!(GrpcRoute, "grpcroutes", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         let spec = &self.spec;
         let matches = spec.rules.iter().map(|r| r.matches.len());
@@ -1713,7 +1727,7 @@ kube_object!(GrpcRoute {
     }
 });
 
-kube_object!(ReferenceGrant {
+kube_object!(ReferenceGrant, "referencegrants", {
     fn exceeded_cap(&self) -> Option<&'static str> {
         (self.spec.from.len() > MAX_GRANT_ENTRIES || self.spec.to.len() > MAX_GRANT_ENTRIES)
             .then_some("has more than 64 from or to entries")

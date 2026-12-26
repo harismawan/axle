@@ -528,7 +528,7 @@ fn keeps_hostname(
 
 /// Namespaces with Gateways of which it is not known what they protect.
 fn namespaces_with_unknown_gateways<'a>(ctx: &TranslatorCtx<'a>) -> HashSet<&'a str> {
-    let unkept = ctx.snapshot.incomplete.get("gateways");
+    let unkept = ctx.snapshot.incomplete.get(Gateway::PLURAL);
     let unkept = unkept.into_iter().flatten().map(String::as_str);
     let gateways = ctx.snapshot.gateways.iter();
     let unknown = gateways.filter(|(_, gw)| gw.is_unknown());
@@ -1545,7 +1545,7 @@ impl SelectedNamespaces {
         let Some(selector) = allowed_namespaces(listener).1 else {
             return Some("allowedRoutes.namespaces has no selector, or one beyond a limit".into());
         };
-        if ctx.snapshot.unreadable.contains("namespaces") {
+        if ctx.snapshot.unreadable.contains(Namespace::PLURAL) {
             let reason = "allowedRoutes.namespaces.selector needs the labels of namespaces, which \
                           Axle has no permission to list and watch";
             return Some(reason.into());
