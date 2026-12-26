@@ -1,3 +1,4 @@
+use crate::config::compiled::CompiledBackend;
 use crate::proxy::l7::aggregate::BackendCallError;
 use base64::Engine as _;
 use http::header::{HeaderMap, CONNECTION, UPGRADE};
@@ -125,6 +126,19 @@ pub enum WsUpgradeMode {
     Http1,
     /// HTTP/2 `CONNECT` + `:protocol = websocket` (RFC 8441 Extended CONNECT).
     Http2Connect,
+}
+
+impl WsUpgradeMode {
+    /// Whether a request with an upgrade is a WebSocket that `backend` only takes over HTTP/1.1.
+    #[inline]
+    pub(crate) fn needs_http1(self, backend: &CompiledBackend, headers: &HeaderMap) -> bool {
+        !backend.http2_only
+            && match self {
+                Self::Http2Connect => true,
+                Self::Http1 => is_websocket_upgrade(headers),
+                Self::None => false,
+            }
+    }
 }
 
 #[inline]

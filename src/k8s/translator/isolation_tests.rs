@@ -677,11 +677,7 @@ fn between_a_route_and_an_ingress_of_other_namespaces_the_older_one_keeps_the_ho
         "a"
     );
 
-    let mut cluster = cluster;
-    let key = ResourceKey::new("b", "i");
-    let mut older = (*cluster.snap.ingresses[&key]).clone();
-    older.metadata.creation_timestamp = Some(time(40));
-    cluster.snap.ingresses.insert(key, older.into());
+    let cluster = cluster.created("b", "i", 40);
     let out = cluster.translate();
     assert_eq!(out.target("http", "shop.example.com", "/x"), "b");
     assert_eq!(out.target("http", "shop.example.com", "/"), "404");
@@ -784,12 +780,10 @@ fn a_newer_path_on_a_host_does_not_change_its_certificate_or_its_other_paths() {
                 "rules": rules(&[("shop.example.com", "/b"), ("x.org", "/b")])
             }),
         );
-    let mut cluster = cluster;
-    let (key, wildcard) = object(json!({
-        "metadata": { "name": "wild", "namespace": "infra", "creationTimestamp": time(1) },
-        "spec": { "ingressClassName": "axle", "tls": tls(&["*.example.com"], "wild") }
-    }));
-    cluster.snap.ingresses.insert(key, wildcard);
+    let wildcard = json!({ "tls": tls(&["*.example.com"], "wild") });
+    let cluster = cluster
+        .ingress("infra", "wild", wildcard)
+        .created("infra", "wild", 1);
     let out = cluster.translate();
     assert_eq!(out.target("https", "shop.example.com", "/b"), "b");
     assert_eq!(out.cert("shop.example.com").as_deref(), Some("infra/wild"));
@@ -838,19 +832,10 @@ fn a_path_on_a_gateway_hostname_does_not_change_its_certificate() {
 
 #[test]
 fn of_several_wildcard_certificates_a_host_keeps_the_oldest() {
-    let wildcard = |second: u32, ns: &str| {
-        let (key, ingress) = object(json!({
-            "metadata": { "name": "wild", "namespace": ns, "creationTimestamp": time(second) },
-            "spec": {
-                "ingressClassName": "axle",
-                "tls": [{ "hosts": ["*.example.com"], "secretName": "wild" }]
-            }
-        }));
-        (key, ingress)
-    };
+    let wildcard = json!({ "tls": [{ "hosts": ["*.example.com"], "secretName": "wild" }] });
     // The host is from second 60, and both older and newer certificates come after each other.
     for (first, second) in [(20, 30), (61, 62), (30, 62)] {
-        let mut cluster = Cluster::new()
+        let cluster = Cluster::new()
             .services(&["app"])
             .secret("a", "wild", &["*.example.com"])
             .secret("b", "wild", &["*.example.com"])
@@ -858,11 +843,14 @@ fn of_several_wildcard_certificates_a_host_keeps_the_oldest() {
                 "app",
                 "i",
                 json!({ "rules": rules(&[("shop.example.com", "/")]) }),
-            );
-        cluster.snap.ingresses.extend([wildcard(first, "a")]);
+            )
+            .ingress("a", "wild", wildcard.clone())
+            .created("a", "wild", first);
         let cert = cluster.translate().cert("shop.example.com");
         assert_eq!(cert.as_deref(), Some("a/wild"));
-        cluster.snap.ingresses.extend([wildcard(second, "b")]);
+        let cluster = cluster
+            .ingress("b", "wild", wildcard.clone())
+            .created("b", "wild", second);
         assert_eq!(cluster.translate().cert("shop.example.com"), cert);
     }
 }
@@ -1625,11 +1613,7 @@ fn of_identical_matches_the_oldest_wins_whatever_the_kind() {
             json!({ "rules": rules(&[("h.example.com", "/")]) }),
         )
         .route("evil", "r", parent("infra"), &[], "/");
-    let mut cluster = cluster;
-    let key = ResourceKey::new("infra", "i");
-    let mut older = (*cluster.snap.ingresses[&key]).clone();
-    older.metadata.creation_timestamp = Some(time(40));
-    cluster.snap.ingresses.insert(key, older.into());
+    let cluster = cluster.created("infra", "i", 40);
     let out = cluster.translate();
     assert_eq!(out.target("http", "h.example.com", "/"), "infra");
 }

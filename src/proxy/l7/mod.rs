@@ -233,6 +233,37 @@ pub(super) struct RequestDispatchCtx<'a> {
     pub tracing_enabled: bool,
 }
 
+impl<'a> RequestDispatchCtx<'a> {
+    /// An error if matching the rules takes too much work, so that the route is unknown.
+    #[inline]
+    fn find_route(
+        &self,
+        parts: &'a http::request::Parts,
+        #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))] regex_budget: &RegexBudget,
+    ) -> Result<Option<RouteMatch<'a>>, RoutingLimit> {
+        let router = self.router;
+        let host = router.host_to_find(self.validated_host);
+        let method = ws::routing_method(&parts.method, self.ws_mode == WsUpgradeMode::Http2Connect);
+        let (path, query) = (parts.uri.path(), parts.uri.query());
+        #[cfg(feature = "pangolin")]
+        if router.has_traefik_routes() {
+            return router.find_traefik_route(
+                &crate::router::TraefikRouteQuery {
+                    is_tls: self.is_tls,
+                    host,
+                    method,
+                    path,
+                    headers: &parts.headers,
+                    query,
+                    client_ip: self.client_ip,
+                },
+                regex_budget,
+            );
+        }
+        Ok(router.find_for_request(self.is_tls, host, method, path, &parts.headers, query))
+    }
+}
+
 /// RAII guard ensuring client-aborted requests (when hyper drops the service future before a
 /// response is produced) still emit a `499` entry in access logs and metrics with the matched
 /// route metadata. Zero overhead when `start.is_none()` (all metrics and access logs disabled).
@@ -737,11 +768,7 @@ async fn handle_request_parts(
     // or no explicit OPTIONS endpoint), so non-CORS OPTIONS requests route normally.
     let regex_budget = RegexBudget::default();
     if parts.method == Method::OPTIONS && parts.headers.contains_key(ORIGIN) {
-        let req_host = if router.has_host_routes() {
-            validated_host
-        } else {
-            None
-        };
+        let req_host = router.host_to_find(validated_host);
         let req_method = parts
             .headers
             .get(ACCESS_CONTROL_REQUEST_METHOD)
@@ -884,48 +911,8 @@ async fn handle_request_parts(
 
     let (mut resp, matched_ep) = if state.config.tracing_enabled {
         // Resolve route once when tracing is enabled and pass into dispatch_request (no double lookup).
-        let req_host = if router.has_host_routes() {
-            validated_host
-        } else {
-            None
-        };
-        let is_h2_websocket = ws_mode == WsUpgradeMode::Http2Connect;
-        let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
-        let pre_matched = {
-            #[cfg(feature = "pangolin")]
-            if router.has_traefik_routes() {
-                router.find_traefik_route(
-                    &crate::router::TraefikRouteQuery {
-                        is_tls,
-                        host: req_host,
-                        method: routing_method,
-                        path,
-                        headers: &parts.headers,
-                        query: parts.uri.query(),
-                        client_ip,
-                    },
-                    &regex_budget,
-                )
-            } else {
-                Ok(router.find_for_request(
-                    is_tls,
-                    req_host,
-                    routing_method,
-                    path,
-                    &parts.headers,
-                    parts.uri.query(),
-                ))
-            }
-            #[cfg(not(feature = "pangolin"))]
-            Ok(router.find_for_request(
-                is_tls,
-                req_host,
-                routing_method,
-                path,
-                &parts.headers,
-                parts.uri.query(),
-            ))
-        };
+        let req_host = router.host_to_find(validated_host);
+        let pre_matched = dispatch_ctx.find_route(&parts, &regex_budget);
         #[cfg(feature = "pangolin")]
         let router_tracing_off = pre_matched
             .as_ref()
@@ -1079,11 +1066,7 @@ async fn handle_request_parts(
     let effective_cors = match &matched_ep {
         Some(ep) => ep.cors.as_ref(),
         None => {
-            let req_host = if router.has_host_routes() {
-                validated_host
-            } else {
-                None
-            };
+            let req_host = router.host_to_find(validated_host);
             #[cfg(feature = "pangolin")]
             let fallback_ep = if router.has_traefik_routes() {
                 // Its rules were tried already, without a result.
@@ -1249,6 +1232,32 @@ async fn enforce_pre_auth_rate_limit(
     } else {
         None
     }
+}
+
+/// The same for a caller whose key is known.
+#[inline]
+async fn enforce_identity_rate_limit(
+    rl: &EffectiveRateLimiter,
+    key: IdentityBucketKey,
+    metrics: &Metrics,
+    deadline: (&mut Option<tokio::time::Instant>, Option<Instant>, Duration),
+) -> Option<Response<ProxyBody>> {
+    let decision = match rl {
+        EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
+        EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
+            Some(d) => d,
+            None => {
+                let (slot, req_start, timeout) = deadline;
+                let deadline = ensure_endpoint_deadline(slot, req_start, timeout);
+                Box::pin(c.check_exact_identity(key, Some(deadline))).await
+            }
+        },
+    };
+    if decision.allowed {
+        return None;
+    }
+    metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+    Some(rate_limit_response(decision))
 }
 
 #[inline]
@@ -1418,23 +1427,12 @@ async fn execute_failover_passthrough(
             break;
         };
         let is_ws_req = pending_upgrade.is_some();
-        let is_h1_ws_upstream = is_ws_req
-            && !candidate.http2_only
-            && (opts.ws_mode == WsUpgradeMode::Http2Connect
-                || (opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers)));
-        let upstream_client = if is_h1_ws_upstream {
+        let upstream_client = if is_ws_req && opts.ws_mode.needs_http1(candidate, up_req.headers) {
             candidate.select_ws_client(&state.h1_client)
         } else {
             candidate.select_client(&state.client, &state.h2_client)
         };
-        let rt = UpstreamRuntime {
-            client: &state.client,
-            h2_client: &state.h2_client,
-            fast_pool: Some(&state.fast_pool),
-            fast_http2_pool: Some(&state.fast_http2_pool),
-            metrics: &state.metrics,
-            metrics_enabled: state.config.server.metrics_enabled,
-        };
+        let rt = state.upstream_runtime();
         let attempt_upgrade = pending_upgrade.take();
         let res = execute_passthrough_backend(
             upstream_client,
@@ -1542,10 +1540,7 @@ async fn execute_split_passthrough(
         });
     };
     let needs_http1 = |backend: &CompiledBackend| {
-        opts.client_upgrade.is_some()
-            && !backend.http2_only
-            && (opts.ws_mode == WsUpgradeMode::Http2Connect
-                || opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers))
+        opts.client_upgrade.is_some() && opts.ws_mode.needs_http1(backend, up_req.headers)
     };
     let chosen = match chosen {
         Some(chosen) => *chosen,
@@ -1574,14 +1569,7 @@ async fn execute_split_passthrough(
         None => backend.select_client(&state.client, &state.h2_client),
     };
     let metrics_enabled = state.config.server.metrics_enabled;
-    let rt = UpstreamRuntime {
-        client: &state.client,
-        h2_client: &state.h2_client,
-        fast_pool: Some(&state.fast_pool),
-        fast_http2_pool: Some(&state.fast_http2_pool),
-        metrics: &state.metrics,
-        metrics_enabled,
-    };
+    let rt = state.upstream_runtime();
     let start = metrics_enabled.then(Instant::now);
     let response =
         execute_passthrough_backend(client, &rt, backend, false, up_req, req_body, opts).await;
@@ -1602,51 +1590,9 @@ async fn dispatch_request<'a>(
 ) -> (Response<ProxyBody>, Option<&'a CompiledEndpoint>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
-    let is_h2_websocket = ctx.ws_mode == WsUpgradeMode::Http2Connect;
-    let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
-        #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))]
-        PreMatch::Unresolved(regex_budget) => {
-            let req_host = if ctx.router.has_host_routes() {
-                ctx.validated_host
-            } else {
-                None
-            };
-            #[cfg(feature = "pangolin")]
-            if ctx.router.has_traefik_routes() {
-                ctx.router.find_traefik_route(
-                    &crate::router::TraefikRouteQuery {
-                        is_tls: ctx.is_tls,
-                        host: req_host,
-                        method: routing_method,
-                        path,
-                        headers: &parts.headers,
-                        query: parts.uri.query(),
-                        client_ip: ctx.client_ip,
-                    },
-                    &regex_budget,
-                )
-            } else {
-                Ok(ctx.router.find_for_request(
-                    ctx.is_tls,
-                    req_host,
-                    routing_method,
-                    path,
-                    &parts.headers,
-                    parts.uri.query(),
-                ))
-            }
-            #[cfg(not(feature = "pangolin"))]
-            Ok(ctx.router.find_for_request(
-                ctx.is_tls,
-                req_host,
-                routing_method,
-                path,
-                &parts.headers,
-                parts.uri.query(),
-            ))
-        }
+        PreMatch::Unresolved(regex_budget) => ctx.find_route(parts, &regex_budget),
     };
     let matched = match matched_opt {
         Ok(Some(m)) => m,
@@ -1655,11 +1601,7 @@ async fn dispatch_request<'a>(
             return (resp, None);
         }
         Ok(None) => {
-            let req_host = if ctx.router.has_host_routes() {
-                ctx.validated_host
-            } else {
-                None
-            };
+            let req_host = ctx.router.host_to_find(ctx.validated_host);
             let allowed = ctx.router.allowed_methods_for_request(
                 ctx.is_tls,
                 req_host,
@@ -1805,26 +1747,13 @@ async fn dispatch_request<'a>(
                         })
                     })
                     .unwrap_or_else(|| IdentityBucketKey::from_identity_bytes(b""));
-                let decision = match rl {
-                    EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
-                    EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
-                        Some(d) => d,
-                        None => {
-                            ensure_endpoint_deadline(
-                                &mut endpoint_deadline,
-                                ctx.req_start,
-                                endpoint.timeout,
-                            );
-                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
-                        }
-                    },
-                };
-                if !decision.allowed {
-                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                    Some(rate_limit_response(decision))
-                } else {
-                    None
-                }
+                enforce_identity_rate_limit(
+                    rl,
+                    key,
+                    &state.metrics,
+                    (&mut endpoint_deadline, ctx.req_start, endpoint.timeout),
+                )
+                .await
             } else {
                 enforce_pre_auth_rate_limit(
                     rl,
@@ -1906,23 +1835,15 @@ async fn dispatch_request<'a>(
                         .unwrap_or_else(|| IdentityBucketKey::from_ip(ctx.client_ip)),
                     _ => IdentityBucketKey::from_ip(ctx.client_ip),
                 };
-                let decision = match rl {
-                    EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
-                    EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
-                        Some(d) => d,
-                        None => {
-                            ensure_endpoint_deadline(
-                                &mut endpoint_deadline,
-                                ctx.req_start,
-                                endpoint.timeout,
-                            );
-                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
-                        }
-                    },
-                };
-                if !decision.allowed {
-                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                    return (rate_limit_response(decision), matched_ep);
+                let rl_resp = enforce_identity_rate_limit(
+                    rl,
+                    key,
+                    &state.metrics,
+                    (&mut endpoint_deadline, ctx.req_start, endpoint.timeout),
+                )
+                .await;
+                if let Some(resp) = rl_resp {
+                    return (resp, matched_ep);
                 }
             }
         }
@@ -2284,13 +2205,8 @@ async fn dispatch_request<'a>(
         }
     }
 
-    let endpoint_deadline = endpoint_deadline.unwrap_or_else(|| {
-        let base = ctx
-            .req_start
-            .map(tokio::time::Instant::from_std)
-            .unwrap_or_else(tokio::time::Instant::now);
-        upstream::deadline_after(base, endpoint.timeout)
-    });
+    let endpoint_deadline =
+        ensure_endpoint_deadline(&mut endpoint_deadline, ctx.req_start, endpoint.timeout);
 
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
@@ -2498,24 +2414,16 @@ async fn dispatch_request<'a>(
                 };
                 let res = if endpoint.fallback_backends.is_empty() {
                     if let Some(first_backend) = endpoint.backends.first() {
-                        let is_h1_ws_upstream = pt_opts.client_upgrade.is_some()
-                            && !first_backend.http2_only
-                            && (ctx.ws_mode == WsUpgradeMode::Http2Connect
-                                || (ctx.ws_mode == WsUpgradeMode::Http1
-                                    && is_websocket_upgrade(effective_req_headers)));
-                        let upstream_client = if is_h1_ws_upstream {
+                        let upstream_client = if pt_opts.client_upgrade.is_some()
+                            && ctx
+                                .ws_mode
+                                .needs_http1(first_backend, effective_req_headers)
+                        {
                             first_backend.select_ws_client(&state.h1_client)
                         } else {
                             first_backend.select_client(&state.client, &state.h2_client)
                         };
-                        let rt = UpstreamRuntime {
-                            client: &state.client,
-                            h2_client: &state.h2_client,
-                            fast_pool: Some(&state.fast_pool),
-                            fast_http2_pool: Some(&state.fast_http2_pool),
-                            metrics: &state.metrics,
-                            metrics_enabled: state.config.server.metrics_enabled,
-                        };
+                        let rt = state.upstream_runtime();
                         execute_passthrough(upstream_client, &rt, &up_req, req_body, pt_opts)
                             .await?
                     } else {
@@ -2559,12 +2467,8 @@ async fn dispatch_request<'a>(
             }
             PreparedReqBody::Buffered(req_body) => {
                 let rt = UpstreamRuntime {
-                    client: &state.client,
-                    h2_client: &state.h2_client,
-                    fast_pool: Some(&state.fast_pool),
                     fast_http2_pool: None,
-                    metrics: &state.metrics,
-                    metrics_enabled: state.config.server.metrics_enabled,
+                    ..state.upstream_runtime()
                 };
                 let res = execute_aggregate(&rt, &up_req, &req_body, ctx.req_id_header).await?;
                 let cap = endpoint

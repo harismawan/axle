@@ -1,6 +1,7 @@
 use super::ingress::IngressBackendSettings;
 use super::*;
 use crate::config::BackendTlsConfig;
+use std::net::SocketAddr;
 
 pub(super) fn tls_secret<'a>(
     ctx: &TranslatorCtx<'a>,
@@ -327,7 +328,15 @@ fn lookup_service_endpoints(
     }
     let (scheme, http2_only) = (scheme.name(), scheme.http2_only);
 
-    let svc_port_name = svc_port.name.as_deref().unwrap_or("");
+    let url_of = |ip: IpAddr, port: i32| {
+        let port = u16::try_from(port).ok().filter(|port| *port > 0)?;
+        if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
+            let reason = format!("address {ip} is not allowed (SSRF protection)");
+            ctx.issue(&object(), reason);
+            return None;
+        }
+        Some(format!("{scheme}://{}", SocketAddr::new(ip, port)))
+    };
     let numeric_target_port: Option<i32> = match &svc_port.target_port {
         Some(IntOrString::Int(n)) => Some(*n),
         Some(IntOrString::String(_)) => None,
@@ -349,10 +358,10 @@ fn lookup_service_endpoints(
             // to pods in an EndpointSlice that explicitly omitted the named port).
             let ep_port = tcp_slice_ports
                 .iter()
-                .find(|p| p.name.as_deref().unwrap_or("") == svc_port_name)
+                .find(|p| p.name.as_deref().unwrap_or("") == port_name)
                 .and_then(|p| p.port)
                 .or_else(|| {
-                    if tcp_slice_ports.len() == 1 && svc_port_name.is_empty() {
+                    if tcp_slice_ports.len() == 1 && port_name.is_empty() {
                         tcp_slice_ports[0].port
                     } else if slice.ports.is_empty() {
                         numeric_target_port
@@ -361,7 +370,7 @@ fn lookup_service_endpoints(
                     }
                 });
 
-            let Some(port) = ep_port.filter(|&p| (1..=65535).contains(&p)) else {
+            let Some(port) = ep_port else {
                 continue;
             };
 
@@ -373,22 +382,8 @@ fn lookup_service_endpoints(
                 if ready == Some(false) || (ready.is_none() && terminating) {
                     continue;
                 }
-                for addr in &ep.addresses {
-                    if let Ok(ip) = addr.parse::<IpAddr>() {
-                        if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
-                            ctx.issue(
-                                &format!("Service {ns}/{svc_name}"),
-                                format!("address {ip} is not allowed (SSRF protection)"),
-                            );
-                            continue;
-                        }
-                        let url = match ip {
-                            IpAddr::V4(v4) => format!("{scheme}://{v4}:{port}"),
-                            IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{port}"),
-                        };
-                        urls.push(url);
-                    }
-                }
+                let ips = ep.addresses.iter().filter_map(|addr| addr.parse().ok());
+                urls.extend(ips.filter_map(|ip| url_of(ip, port)));
             }
         }
     }
@@ -406,24 +401,9 @@ fn lookup_service_endpoints(
     }
 
     // Only fall back to Service ClusterIP when no EndpointSlice objects exist yet
-    if let Some(cip) = svc_spec.cluster_ip.as_deref() {
-        if cip != "None" && (1..=65535).contains(&svc_port.port) {
-            if let Ok(ip) = cip.parse::<IpAddr>() {
-                if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
-                    ctx.issue(
-                        &format!("Service {ns}/{svc_name}"),
-                        format!("address {ip} is not allowed (SSRF protection)"),
-                    );
-                    return Err(BackendResolveErr::NoReadyEndpoints);
-                }
-                let url = match ip {
-                    IpAddr::V4(v4) => format!("{scheme}://{v4}:{}", svc_port.port),
-                    IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{}", svc_port.port),
-                };
-                urls.push(url);
-                return Ok(ResolvedServiceEndpoints::new(urls, http2_only, tls));
-            }
-        }
+    let ip = svc_spec.cluster_ip.as_ref().and_then(|ip| ip.parse().ok());
+    if let Some(url) = ip.and_then(|ip| url_of(ip, svc_port.port)) {
+        return Ok(ResolvedServiceEndpoints::new(vec![url], http2_only, tls));
     }
 
     Err(BackendResolveErr::NoReadyEndpoints)

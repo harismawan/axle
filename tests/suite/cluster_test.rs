@@ -1,4 +1,4 @@
-use crate::common::spawn_mock_server;
+use crate::common::{spawn_mock_server, TestCa};
 use arc_swap::ArcSwap;
 use axle::cluster::store::RedisStore;
 use axle::config::{ClusterRedisConfig, GatewayConfig};
@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -1207,21 +1207,26 @@ async fn spawn_fake_redis(
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let answer = Arc::clone(&answer);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stream);
-                while let Some(command) = read_resp_args(&mut reader).await {
-                    let Some(answer) = answer(&command) else {
-                        std::future::pending().await
-                    };
-                    let written = reader.get_mut().write_all(answer.as_bytes());
-                    if written.await.is_err() {
-                        return;
-                    }
-                }
-            });
+            tokio::spawn(async move { answer_commands(stream, &*answer).await });
         }
     });
     addr
+}
+
+async fn answer_commands(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    answer: impl Fn(&[String]) -> Option<String>,
+) {
+    let mut reader = BufReader::new(stream);
+    while let Some(command) = read_resp_args(&mut reader).await {
+        let Some(answer) = answer(&command) else {
+            std::future::pending().await
+        };
+        let written = reader.get_mut().write_all(answer.as_bytes());
+        if written.await.is_err() {
+            return;
+        }
+    }
 }
 
 const RESP_OK: &str = "+OK\r\n";
@@ -1245,14 +1250,11 @@ async fn a_failed_settle_does_not_discard_the_other_keys() {
     })
     .await;
     let rl_cfg = axle::config::RateLimitConfig {
-        disabled: false,
         per_second: 10.0,
         burst: Some(5),
         strategy: axle::config::RateLimitStrategy::Ip,
-        header: None,
-        claim: None,
         overflow_multiplier: 10,
-        cluster_mode: None,
+        ..Default::default()
     };
     let url = format!("redis://{addr}");
     let interval = Duration::from_millis(40);
@@ -1435,21 +1437,10 @@ async fn only_values_of_an_allowed_size_are_read() {
 
 #[tokio::test]
 async fn redis_can_have_a_certificate_of_a_private_ca() {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let ca = || {
-        let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec![]).unwrap();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let pem = params.self_signed(&key).unwrap().pem();
-        (pem, Issuer::new(params, key))
-    };
-    let (ca_pem, issuer) = ca();
-    let (other_pem, _) = ca();
-    let key = KeyPair::generate().unwrap();
-    let certificate = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
-    let certificate = certificate.signed_by(&key, &issuer).unwrap();
+    // With the same name, so that only the key tells them apart.
+    let (ca, other) = (TestCa::generate("ca"), TestCa::generate("ca"));
+    let (certificate, key) = ca.sign_leaf(None, vec!["127.0.0.1".into()]);
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
     let server = rustls::ServerConfig::builder().with_no_client_auth();
     let server = server.with_single_cert(vec![certificate.der().clone()], key);
@@ -1460,14 +1451,8 @@ async fn redis_can_have_a_certificate_of_a_private_ca() {
         while let Ok((stream, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let Ok(stream) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut reader = BufReader::new(stream);
-                while read_resp_args(&mut reader).await.is_some() {
-                    if reader.get_mut().write_all(b"$2\r\nok\r\n").await.is_err() {
-                        return;
-                    }
+                if let Ok(stream) = acceptor.accept(stream).await {
+                    answer_commands(stream, |_| Some("$2\r\nok\r\n".into())).await;
                 }
             });
         }
@@ -1502,7 +1487,7 @@ endpoints:
     let url = format!("rediss://127.0.0.1:{port}");
     let config = load(&url).unwrap();
     assert!(GatewayState::from_config_for_check(&config).is_err());
-    write_ca(&ca_pem);
+    write_ca(&ca.cert.pem());
     assert!(GatewayState::from_config_for_check(&config).is_ok());
     let holder = Arc::new(ArcSwap::from_pointee(
         GatewayState::from_config(&config).unwrap(),
@@ -1515,7 +1500,7 @@ endpoints:
     assert!(Arc::ptr_eq(&first, &handle()));
 
     // The file can change while its path stays the same.
-    write_ca(&other_pem);
+    write_ca(&other.cert.pem());
     reload_state_from_config(&holder, &config).unwrap();
     assert!(!Arc::ptr_eq(&first, &handle()));
     assert!(handle().store.get("k").await.is_err());
@@ -1761,19 +1746,21 @@ async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
     let interval = Duration::from_millis(100);
     let tolerance = Duration::from_millis(100);
 
-    // 1. Idle (absent) key with earliest_age = 50ms anchors at now - 50ms -> debt ~ 50ms (not 100ms).
-    let idle_key = store.key("rl", "age-idle", ":127.0.0.1");
-    let r1 = store
-        .gcra_with_age(
-            &idle_key,
+    let with_age = async |key: &str, millis: u64| {
+        let request = axle::cluster::GcraRequest {
+            key: key.into(),
             interval,
             tolerance,
-            1,
-            true,
-            Duration::from_millis(50),
-        )
-        .await
-        .expect("gcra idle with age");
+            count: 1,
+            force: true,
+            earliest_age: Duration::from_millis(millis),
+        };
+        store.gcra_batch(&[request]).await.expect("gcra with age")[0]
+    };
+
+    // 1. Idle (absent) key with earliest_age = 50ms anchors at now - 50ms -> debt ~ 50ms (not 100ms).
+    let idle_key = store.key("rl", "age-idle", ":127.0.0.1");
+    let r1 = with_age(&idle_key, 50).await;
     assert!(r1.allowed);
     assert!(
         r1.debt >= Duration::from_millis(25) && r1.debt <= Duration::from_millis(65),
@@ -1783,17 +1770,7 @@ async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
 
     // 2. Active key (TAT ~50ms in the future) with a large earliest_age (80ms) must NOT rewind
     //    existing TAT backward: new debt must advance from existing TAT (~50ms + 100ms = ~150ms).
-    let r2 = store
-        .gcra_with_age(
-            &idle_key,
-            interval,
-            tolerance,
-            1,
-            true,
-            Duration::from_millis(80),
-        )
-        .await
-        .expect("gcra active with age");
+    let r2 = with_age(&idle_key, 80).await;
     assert!(r2.allowed);
     assert!(
         r2.debt >= Duration::from_millis(120),
@@ -1804,17 +1781,7 @@ async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
     // 3. Very old earliest_age (500ms > count * interval = 100ms) yields new < now:
     //    Lua must clamp debt to 0 and keep PX >= 1000ms (no negative-PX Redis error).
     let old_key = store.key("rl", "age-old", ":127.0.0.1");
-    let r3 = store
-        .gcra_with_age(
-            &old_key,
-            interval,
-            tolerance,
-            1,
-            true,
-            Duration::from_millis(500),
-        )
-        .await
-        .expect("gcra very old age must not error");
+    let r3 = with_age(&old_key, 500).await;
     assert!(r3.allowed);
     assert_eq!(r3.debt, Duration::ZERO);
 }

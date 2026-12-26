@@ -114,6 +114,27 @@ pub struct GcraReply {
     pub debt: Duration,
 }
 
+impl From<(i64, i64)> for GcraReply {
+    fn from((allowed, debt_ns): (i64, i64)) -> Self {
+        Self {
+            allowed: allowed != 0,
+            debt: Duration::from_nanos(debt_ns.max(0) as u64),
+        }
+    }
+}
+
+/// What the script takes after its key.
+fn gcra_args(
+    interval: Duration,
+    tolerance: Duration,
+    count: u32,
+    force: bool,
+    earliest_age: Duration,
+) -> (u64, u64, u32, bool, u64) {
+    let [interval, tolerance, earliest_age] = [interval, tolerance, earliest_age].map(nanos);
+    (interval, tolerance, count, force, earliest_age)
+}
+
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 struct TrackerState {
@@ -593,51 +614,21 @@ impl RedisStore {
         force: bool,
         until: Option<tokio::time::Instant>,
     ) -> Result<GcraReply, Unavailable> {
-        let force_arg = if force { "1" } else { "0" };
         let script = &self.gcra_script;
         let patience = Patience::Request { until };
 
-        let (allowed, debt_ns): (i64, i64) = self
+        let raw: (i64, i64) = self
             .main
             .run(patience, "gcra", |mut conn| async move {
                 script
                     .key(key)
-                    .arg(nanos(interval))
-                    .arg(nanos(tolerance))
-                    .arg(count)
-                    .arg(force_arg)
-                    .arg(0)
+                    .arg(gcra_args(interval, tolerance, count, force, Duration::ZERO))
                     .invoke_async(&mut conn)
                     .await
             })
             .await?;
 
-        Ok(GcraReply {
-            allowed: allowed != 0,
-            debt: Duration::from_nanos(debt_ns.max(0) as u64),
-        })
-    }
-
-    /// The same, anchoring an idle Redis key at `now - earliest_age` (never earlier than its existing TAT).
-    pub async fn gcra_with_age(
-        &self,
-        key: &str,
-        interval: Duration,
-        tolerance: Duration,
-        count: u32,
-        force: bool,
-        earliest_age: Duration,
-    ) -> Result<GcraReply, Unavailable> {
-        let request = GcraRequest {
-            key: key.to_string(),
-            interval,
-            tolerance,
-            count,
-            force,
-            earliest_age,
-        };
-        let mut replies = self.gcra_batch(&[request]).await?;
-        replies.pop().ok_or(Unavailable)
+        Ok(GcraReply::from(raw))
     }
 
     /// Execute multiple Lua GCRA evaluations in a single Redis pipeline round-trip.
@@ -679,16 +670,17 @@ impl RedisStore {
                 .unwrap_or(Duration::ZERO);
             let mut pipe = redis::pipe();
             for req in requests {
-                let force_arg = if req.force { "1" } else { "0" };
                 pipe.cmd("EVALSHA")
                     .arg(&hash)
                     .arg(1)
                     .arg(&req.key)
-                    .arg(nanos(req.interval))
-                    .arg(nanos(req.tolerance))
-                    .arg(req.count)
-                    .arg(force_arg)
-                    .arg(nanos(req.earliest_age.saturating_add(extra_age)));
+                    .arg(gcra_args(
+                        req.interval,
+                        req.tolerance,
+                        req.count,
+                        req.force,
+                        req.earliest_age.saturating_add(extra_age),
+                    ));
             }
             pipe
         };
@@ -714,13 +706,7 @@ impl RedisStore {
             })
             .await?;
 
-        let replies = raw
-            .into_iter()
-            .map(|(allowed, debt_ns)| GcraReply {
-                allowed: allowed != 0,
-                debt: Duration::from_nanos(debt_ns.max(0) as u64),
-            })
-            .collect();
+        let replies = raw.into_iter().map(GcraReply::from).collect();
         Ok((replies, send_time))
     }
 
@@ -911,33 +897,24 @@ impl RedisStore {
         .await;
         self.metrics.observe_cluster_redis_latency(start.elapsed());
 
-        match res {
+        let reason = match res {
             Ok(Ok(pubsub)) => {
                 guard.record_success();
                 let (sink, stream) = pubsub.split();
                 let mapped = stream
                     .map(|msg| Bytes::copy_from_slice(msg.get_payload_bytes()))
                     .boxed();
-                Ok((sink, mapped))
+                return Ok((sink, mapped));
             }
-            Ok(Err(re)) => {
-                self.main
-                    .log_error("subscribe", &format!("pubsub error: {:?}", re.kind()));
-                self.metrics.inc_cluster_redis_error("subscribe");
-                if guard.record_failure() {
-                    self.main.clear();
-                }
-                Err(Unavailable)
-            }
-            Err(_) => {
-                self.main.log_error("subscribe", "pubsub connect timed out");
-                self.metrics.inc_cluster_redis_error("subscribe");
-                if guard.record_failure() {
-                    self.main.clear();
-                }
-                Err(Unavailable)
-            }
+            Ok(Err(re)) => format!("pubsub error: {:?}", re.kind()),
+            Err(_) => "pubsub connect timed out".to_string(),
+        };
+        self.main.log_error("subscribe", &reason);
+        self.metrics.inc_cluster_redis_error("subscribe");
+        if guard.record_failure() {
+            self.main.clear();
         }
+        Err(Unavailable)
     }
 
     #[inline]
@@ -983,8 +960,7 @@ fn read_ca(cfg: &ClusterRedisConfig) -> Result<Option<(TrustedRoots, Vec<u8>)>, 
         return Ok(None);
     };
     let label = "cluster.redis.ca_file";
-    let max_bytes = crate::tls::MAX_TLS_FILE_BYTES as u64;
-    let pem = crate::util::read_bounded_regular_file(path.as_ref(), label, max_bytes, true);
+    let pem = crate::tls::read_bounded_tls_file(path, label, crate::tls::MAX_TLS_FILE_BYTES);
     let pem = pem.map_err(|e| ConfigError::Compile(e.to_string()))?;
     let roots = TrustedRoots::from_pem(&pem)
         .map_err(|reason| ConfigError::Compile(format!("{label} '{path}' {reason}")))?;

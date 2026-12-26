@@ -2064,12 +2064,8 @@ endpoints:
         let client = |base_url: &str| {
             KubeClient::from_config(KubeClientConfig {
                 base_url: base_url.into(),
-                ca_pem: None,
-                client_cert_pem: None,
-                client_key_pem: None,
-                insecure_skip_tls_verify: false,
                 bearer_token: Some("SECRET".into()),
-                bearer_token_file: None,
+                ..Default::default()
             })
         };
         for (url, reason) in [

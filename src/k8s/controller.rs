@@ -1059,30 +1059,23 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
     let has_default_endpoint = default_endpoint.is_some();
     let endpoints = || endpoints.iter().chain(default_endpoint.as_deref());
     let not_serialized = format!("{has_default_endpoint} {host_scopes:?}");
-    for part in [&global[..], not_serialized.as_bytes()] {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part);
-    }
-    for endpoint in endpoints() {
-        let bytes = serde_json::to_vec(&serde_json::to_value(endpoint).ok()?).ok()?;
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(&bytes);
-    }
-    // Fields with `#[serde(skip)]` are not in the JSON above, but have to trigger a reload too.
-    let update_str = |h: &mut Sha256, s: &str| {
-        h.update((s.len() as u64).to_be_bytes());
-        h.update(s.as_bytes());
-    };
-    let update_json = |h: &mut Sha256, bytes: &[u8]| {
+    let update = |h: &mut Sha256, bytes: &[u8]| {
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(bytes);
     };
+    update(&mut hasher, &global);
+    update(&mut hasher, not_serialized.as_bytes());
+    for endpoint in endpoints() {
+        let bytes = serde_json::to_vec(&serde_json::to_value(endpoint).ok()?).ok()?;
+        update(&mut hasher, &bytes);
+    }
+    // Fields with `#[serde(skip)]` are not in the JSON above, but have to trigger a reload too.
     let update_skipped = |h: &mut Sha256, backend: &crate::config::BackendConfig| {
         match &backend.replace_prefix {
             Some((from, to)) => {
                 h.update([1u8]);
-                update_str(h, from);
-                update_str(h, to);
+                update(h, from.as_bytes());
+                update(h, to.as_bytes());
             }
             None => h.update([0u8]),
         }
@@ -1117,7 +1110,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         // hash both their full serialized contents and their `replace_prefix` fields.
         let fb_val = serde_json::to_value(&ep.fallback_backends).ok()?;
         let fb_bytes = serde_json::to_vec(&fb_val).ok()?;
-        update_json(&mut hasher, &fb_bytes);
+        update(&mut hasher, &fb_bytes);
         update_backends(&mut hasher, &ep.fallback_backends);
         match &ep.mirror {
             Some(m) => {
@@ -1128,7 +1121,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         }
         let em_val = serde_json::to_value(&ep.extra_mirrors).ok()?;
         let em_bytes = serde_json::to_vec(&em_val).ok()?;
-        update_json(&mut hasher, &em_bytes);
+        update(&mut hasher, &em_bytes);
         hasher.update((ep.extra_mirrors.len() as u64).to_be_bytes());
         for m in &ep.extra_mirrors {
             update_skipped(&mut hasher, &m.backend);
@@ -1348,12 +1341,7 @@ endpoints:
             budget: NamespaceBudget::new(max_bytes),
             client: KubeClient::from_config(crate::k8s::client::KubeClientConfig {
                 base_url: "http://127.0.0.1:1".into(),
-                ca_pem: None,
-                client_cert_pem: None,
-                client_key_pem: None,
-                insecure_skip_tls_verify: false,
-                bearer_token: None,
-                bearer_token_file: None,
+                ..Default::default()
             })
             .unwrap(),
             unread: None,

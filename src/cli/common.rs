@@ -29,6 +29,19 @@ pub(super) fn strip_ascii_prefix(arg: &OsStr, prefix: &str) -> Option<PathBuf> {
     }
 }
 
+/// The value of a flag, which follows after `=` or as the next argument.
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+pub(super) fn flag_value(
+    name: &str,
+    inline: &Option<OsString>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<OsString, i32> {
+    inline.clone().or_else(|| args.next()).ok_or_else(|| {
+        eprintln!("error: a value is required for '{name}'");
+        2
+    })
+}
+
 #[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub(super) fn split_os_flag(arg: &OsStr) -> (String, Option<OsString>) {
     #[cfg(unix)]

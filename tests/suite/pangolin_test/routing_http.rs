@@ -1170,10 +1170,7 @@ async fn test_self_redirect_loop_returns_508_instead_of_panicking() {
     // `scheme: https` (and empty backends) hit with effective scheme `https` (e.g. behind
     // a trusted proxy sending `X-Forwarded-Proto: https`) must return 508 Loop Detected
     // rather than falling through to `endpoint.backends[0]` and panicking.
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = free_port();
     let yaml = format!(
         r#"
 version: 1
@@ -1550,10 +1547,7 @@ tls:
     });
 
     // Spin up Axle in Pangolin mode with `redirect-to-root` + HTTPS upstream (`insecure_skip_verify: true`)
-    let gw_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let gw_port = free_port();
     let e2e_yaml = format!(
         r#"
 http:
@@ -1770,16 +1764,8 @@ async fn test_pangolin_acme_http01_served_over_https_for_cloudflare_full_and_red
     std::fs::write(&cert_path, ck.cert.pem()).unwrap();
     std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
 
-    let tls_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let http_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let tls_port = free_port();
+    let http_port = free_port();
     let (ctrl_stop_tx, ctrl_stop_rx) = tokio::sync::watch::channel(false);
     let handles = spawn_pangolin_reconciler(
         PangolinControllerConfig {

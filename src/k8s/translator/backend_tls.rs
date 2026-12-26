@@ -470,19 +470,17 @@ impl<'a> BackendTlsPolicies<'a> {
                 ]
             }));
         }
-        let version = match checked.policy.api_version.as_deref() {
-            Some("gateway.networking.k8s.io/v1alpha3") => "v1alpha3",
-            _ => "v1",
+        let api = match checked.policy.api_version.as_deref() {
+            Some(api @ "gateway.networking.k8s.io/v1alpha3") => api,
+            _ => GATEWAY_API_V1,
         };
-        let ns = percent_encode_component(&checked.key.namespace);
-        let name = percent_encode_component(&checked.key.name);
-        let plural = BackendTlsPolicy::PLURAL;
         patches.push(StatusPatch::new(
-            format!(
-                "/apis/gateway.networking.k8s.io/{version}/namespaces/{ns}/{plural}/{name}/status"
-            ),
+            api,
+            BackendTlsPolicy::PLURAL,
+            Some(&checked.key.namespace),
+            &checked.key.name,
             &checked.policy.metadata.uid,
-            &serde_json::json!({ "status": { "ancestors": entries } }),
+            serde_json::json!({ "ancestors": entries }),
         ));
     }
 }

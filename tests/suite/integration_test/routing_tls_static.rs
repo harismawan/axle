@@ -1987,10 +1987,7 @@ async fn test_http2_extended_connect_websocket_rfc8441_h1_and_h2_upstreams() {
 
     // 3. Start Axle gateway with `/ws` (HTTP/1.1 upstream), `/bad-accept` (HTTP/1.1 upstream),
     //    and `/ws-h2` (`http2_only: true` H2 RFC 8441 upstream)
-    let gw_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let gw_port = crate::common::free_port();
     let yaml = format!(
         r#"
 version: 1
@@ -2267,11 +2264,7 @@ async fn static_files_spa_server_end_to_end() {
         std::os::unix::fs::symlink(root.join(".env"), root.join("leak_env.txt")).unwrap();
     }
 
-    let gw_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let gw_port = crate::common::free_port();
     let yaml = format!(
         r#"
 version: 1

@@ -6,6 +6,7 @@ use crate::middleware::rate_limit::{
 };
 use http::header::HeaderMap;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -151,10 +152,6 @@ impl ClusterRateLimiter {
         self.mode
     }
 
-    fn key_for_ip(&self, client_ip: IpAddr) -> String {
-        self.key_for_identity(IdentityBucketKey::from_ip(client_ip))
-    }
-
     fn key_for_identity(&self, key: IdentityBucketKey) -> String {
         let suffix = key.redis_suffix();
         self.store.key("rl", &self.scope_id, &suffix)
@@ -280,6 +277,27 @@ impl ClusterRateLimiter {
             .allowed
     }
 
+    /// The key in Redis and its limit. Clients without room of their own share `overflow_key`.
+    #[inline]
+    fn exact_params(
+        &self,
+        id_key: impl FnOnce() -> IdentityBucketKey,
+    ) -> (Cow<'_, str>, Duration, Duration) {
+        if self.strategy == RateLimitStrategy::Global {
+            return ((&self.global_key).into(), self.interval, self.tolerance);
+        }
+        let id_key = id_key();
+        if self.local.admit_exact_identity(id_key) {
+            let key = self.key_for_identity(id_key);
+            return (key.into(), self.interval, self.tolerance);
+        }
+        (
+            (&self.overflow_key).into(),
+            self.overflow_interval,
+            self.overflow_tolerance,
+        )
+    }
+
     async fn check_exact_key(
         &self,
         key: &str,
@@ -311,36 +329,9 @@ impl ClusterRateLimiter {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_pre_auth(client_ip, headers);
         }
-        let dyn_key;
-        let (key, interval, tolerance): (&str, Duration, Duration) = match self.strategy {
-            RateLimitStrategy::Global => (&self.global_key, self.interval, self.tolerance),
-            RateLimitStrategy::Ip => {
-                if self.local.admit_exact_ip(client_ip) {
-                    dyn_key = self.key_for_ip(client_ip);
-                    (&dyn_key, self.interval, self.tolerance)
-                } else {
-                    (
-                        &self.overflow_key,
-                        self.overflow_interval,
-                        self.overflow_tolerance,
-                    )
-                }
-            }
-            RateLimitStrategy::Header | RateLimitStrategy::ApiKey | RateLimitStrategy::JwtClaim => {
-                let id_key = self.local.pre_auth_identity_key(client_ip, headers);
-                if self.local.admit_exact_identity(id_key) {
-                    dyn_key = self.key_for_identity(id_key);
-                    (&dyn_key, self.interval, self.tolerance)
-                } else {
-                    (
-                        &self.overflow_key,
-                        self.overflow_interval,
-                        self.overflow_tolerance,
-                    )
-                }
-            }
-        };
-        self.check_exact_key(key, interval, tolerance, deadline, || {
+        let id_key = || self.local.pre_auth_identity_key(client_ip, headers);
+        let (key, interval, tolerance) = self.exact_params(id_key);
+        self.check_exact_key(&key, interval, tolerance, deadline, || {
             self.local.check_pre_auth(client_ip, headers)
         })
         .await
@@ -357,23 +348,8 @@ impl ClusterRateLimiter {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_with_identity(id_key);
         }
-        let dyn_key;
-        let (key, interval, tolerance): (&str, Duration, Duration) = match self.strategy {
-            RateLimitStrategy::Global => (&self.global_key, self.interval, self.tolerance),
-            _ => {
-                if self.local.admit_exact_identity(id_key) {
-                    dyn_key = self.key_for_identity(id_key);
-                    (&dyn_key, self.interval, self.tolerance)
-                } else {
-                    (
-                        &self.overflow_key,
-                        self.overflow_interval,
-                        self.overflow_tolerance,
-                    )
-                }
-            }
-        };
-        self.check_exact_key(key, interval, tolerance, deadline, || {
+        let (key, interval, tolerance) = self.exact_params(|| id_key);
+        self.check_exact_key(&key, interval, tolerance, deadline, || {
             self.local.check_with_identity(id_key)
         })
         .await
@@ -595,18 +571,16 @@ mod tests {
 
         let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
         let mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x6407));
-        assert_eq!(limiter.key_for_ip(v4), "p:rl:{deadbeef}:198.51.100.7");
-        assert_eq!(limiter.key_for_ip(mapped), "p:rl:{deadbeef}:198.51.100.7");
+        let key_for_ip = |ip| limiter.key_for_identity(IdentityBucketKey::from_ip(ip));
+        assert_eq!(key_for_ip(v4), "p:rl:{deadbeef}:198.51.100.7");
+        assert_eq!(key_for_ip(mapped), "p:rl:{deadbeef}:198.51.100.7");
 
         let v6_a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
         let v6_b: IpAddr = "2001:db8:abcd:1:ffff:ffff:ffff:ffff".parse().unwrap();
         let v6_other: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
-        assert_eq!(limiter.key_for_ip(v6_a), limiter.key_for_ip(v6_b));
-        assert_eq!(
-            limiter.key_for_ip(v6_a),
-            "p:rl:{deadbeef}:2001:db8:abcd:1::/64"
-        );
-        assert_ne!(limiter.key_for_ip(v6_a), limiter.key_for_ip(v6_other));
+        assert_eq!(key_for_ip(v6_a), key_for_ip(v6_b));
+        assert_eq!(key_for_ip(v6_a), "p:rl:{deadbeef}:2001:db8:abcd:1::/64");
+        assert_ne!(key_for_ip(v6_a), key_for_ip(v6_other));
     }
 
     #[test]

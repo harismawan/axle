@@ -2140,10 +2140,7 @@ async fn serve_stream_with_optional_tls<S>(
             let (sni, peeked) = match peek_res {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let st = ctx.holder.load();
-                    if st.config.server.metrics_enabled {
-                        st.metrics.record_tls_handshake(false);
-                    }
+                    record_tls_handshake(&ctx.holder, false);
                     debug!(peer = %ctx.peer_addr, error = %err, "HTTPS listener SNI peek failed");
                     return;
                 }
@@ -2206,6 +2203,13 @@ async fn serve_stream_with_optional_tls<S>(
     serve_stream_with_tls_inner(stream, ctx, conn_shutdown).await;
 }
 
+pub(crate) fn record_tls_handshake(holder: &ArcSwap<GatewayState>, has_succeeded: bool) {
+    let state = holder.load();
+    if state.config.server.metrics_enabled {
+        state.metrics.record_tls_handshake(has_succeeded);
+    }
+}
+
 async fn accept_plain_tls<S>(
     stream: S,
     tls: &TlsAcceptor,
@@ -2221,25 +2225,16 @@ where
         _ = conn_shutdown.changed() => None,
         res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
             Ok(Ok(s)) => {
-                let st = holder.load();
-                if st.config.server.metrics_enabled {
-                    st.metrics.record_tls_handshake(true);
-                }
+                record_tls_handshake(holder, true);
                 Some(s)
             }
             Ok(Err(err)) => {
-                let st = holder.load();
-                if st.config.server.metrics_enabled {
-                    st.metrics.record_tls_handshake(false);
-                }
+                record_tls_handshake(holder, false);
                 debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
                 None
             }
             Err(_) => {
-                let st = holder.load();
-                if st.config.server.metrics_enabled {
-                    st.metrics.record_tls_handshake(false);
-                }
+                record_tls_handshake(holder, false);
                 debug!(peer = %peer_addr, "TLS handshake timed out");
                 None
             }
@@ -2359,10 +2354,7 @@ async fn serve_stream_with_tls_inner<S>(
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
                         Ok(Ok(Some((s, policy_hash, client_auth)))) => {
-                            let st = holder.load();
-                            if st.config.server.metrics_enabled {
-                                st.metrics.record_tls_handshake(true);
-                            }
+                            record_tls_handshake(&holder, true);
                             handshake_mtls_policy = policy_hash;
                             if let Some(client_auth) = client_auth {
                                 asks_for_certificate = client_auth.asks_for_certificate();
@@ -2375,18 +2367,12 @@ async fn serve_stream_with_tls_inner<S>(
                         }
                         Ok(Ok(None)) => return,
                         Ok(Err(err)) => {
-                            let st = holder.load();
-                            if st.config.server.metrics_enabled {
-                                st.metrics.record_tls_handshake(false);
-                            }
+                            record_tls_handshake(&holder, false);
                             debug!(peer = %peer_addr, error = %err, "per-host/ACME TLS handshake failed");
                             return;
                         }
                         Err(_) => {
-                            let st = holder.load();
-                            if st.config.server.metrics_enabled {
-                                st.metrics.record_tls_handshake(false);
-                            }
+                            record_tls_handshake(&holder, false);
                             debug!(peer = %peer_addr, "per-host/ACME TLS handshake timed out");
                             return;
                         }
@@ -2668,12 +2654,27 @@ async fn serve_listener_inner(
             None
         };
 
+        let mut ctx = TlsStreamServeCtx {
+            #[cfg(feature = "k8s")]
+            separate_routes,
+            holder,
+            peer_addr,
+            local_addr: conn_local_addr,
+            acceptor,
+            #[cfg(feature = "pangolin")]
+            passthrough_routes,
+            tls_handshake_timeout,
+            allow_l7_proxy_trust: true,
+            mode,
+            conn_timeouts,
+        };
         active_tasks.spawn(async move {
             let _permit = permit;
             let _conn_metric_guard = conn_metric_guard;
             if proxy_protocol {
                 let mut conn_shutdown = conn_shutdown;
-                if !holder
+                if !ctx
+                    .holder
                     .load()
                     .config
                     .proxy_protocol_trusted_proxies
@@ -2706,49 +2707,13 @@ async fn serve_listener_inner(
                         }
                     }
                 };
-                let (effective_peer, allow_l7_proxy_trust) = match hdr {
+                (ctx.peer_addr, ctx.allow_l7_proxy_trust) = match hdr {
                     ProxyHeader::Proxied { src } => (src, true),
                     ProxyHeader::Local => (peer_addr, false),
                 };
-                serve_stream_with_optional_tls(
-                    prefixed,
-                    TlsStreamServeCtx {
-                        #[cfg(feature = "k8s")]
-                        separate_routes,
-                        holder,
-                        peer_addr: effective_peer,
-                        local_addr: conn_local_addr,
-                        acceptor,
-                        #[cfg(feature = "pangolin")]
-                        passthrough_routes,
-                        tls_handshake_timeout,
-                        allow_l7_proxy_trust,
-                        mode,
-                        conn_timeouts,
-                    },
-                    conn_shutdown,
-                )
-                .await;
+                serve_stream_with_optional_tls(prefixed, ctx, conn_shutdown).await;
             } else {
-                serve_stream_with_optional_tls(
-                    stream,
-                    TlsStreamServeCtx {
-                        #[cfg(feature = "k8s")]
-                        separate_routes,
-                        holder,
-                        peer_addr,
-                        local_addr: conn_local_addr,
-                        acceptor,
-                        #[cfg(feature = "pangolin")]
-                        passthrough_routes,
-                        tls_handshake_timeout,
-                        allow_l7_proxy_trust: true,
-                        mode,
-                        conn_timeouts,
-                    },
-                    conn_shutdown,
-                )
-                .await;
+                serve_stream_with_optional_tls(stream, ctx, conn_shutdown).await;
             }
         });
     }

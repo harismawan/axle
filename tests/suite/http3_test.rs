@@ -1,3 +1,4 @@
+use crate::common::free_port;
 use arc_swap::ArcSwap;
 use axle::config::GatewayConfig;
 use axle::proxy::l7::GatewayState;
@@ -143,20 +144,7 @@ async fn test_http3_end_to_end_get_post_alt_svc_and_live_cert_rotation() {
     std::fs::write(&cert1_path, &cert1_pem).unwrap();
     std::fs::write(&key1_path, &key1_pem).unwrap();
 
-    // Bind UDP first on port 0, check TCP can also bind the same port, then drop both cleanly.
-    let listen_addr: SocketAddr = {
-        let mut chosen = None;
-        for _ in 0..16 {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let addr = udp.local_addr().unwrap();
-            if TcpListener::bind(addr).await.is_ok() {
-                drop(udp);
-                chosen = Some(addr);
-                break;
-            }
-        }
-        chosen.expect("find free TCP+UDP port")
-    };
+    let listen_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let port = listen_addr.port();
 
     let yaml = format!(
@@ -345,19 +333,7 @@ async fn test_http3_idle_timeout_header_limit_and_graceful_shutdown() {
     std::fs::write(&cert_path, &cert_pem).unwrap();
     std::fs::write(&key_path, &key_pem).unwrap();
 
-    let listen_addr: SocketAddr = {
-        let mut chosen = None;
-        for _ in 0..16 {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let addr = udp.local_addr().unwrap();
-            if TcpListener::bind(addr).await.is_ok() {
-                drop(udp);
-                chosen = Some(addr);
-                break;
-            }
-        }
-        chosen.expect("find free TCP+UDP port")
-    };
+    let listen_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let yaml = format!(
         r#"
@@ -518,16 +494,13 @@ async fn test_http3_inline_small_body_multichunk_and_content_length_mismatch() {
     std::fs::write(&cert_path, &cert_pem).unwrap();
     std::fs::write(&key_path, &key_pem).unwrap();
 
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let listen_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let listen_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let yaml = format!(
         r#"
 version: 1
 server:
-  listen: "127.0.0.1:{port}"
+  listen: "{listen_addr}"
   tls:
     cert_path: "{}"
     key_path: "{}"
@@ -655,19 +628,7 @@ async fn test_http3_disabled_with_proxy_protocol_and_empty_data_frame_flood_reje
     std::fs::write(&cert_path, &cert_pem).unwrap();
     std::fs::write(&key_path, &key_pem).unwrap();
 
-    let pp_addr: SocketAddr = {
-        let mut chosen = None;
-        for _ in 0..16 {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let addr = udp.local_addr().unwrap();
-            if TcpListener::bind(addr).await.is_ok() {
-                drop(udp);
-                chosen = Some(addr);
-                break;
-            }
-        }
-        chosen.expect("find free TCP+UDP port for proxy_protocol test")
-    };
+    let pp_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let pp_yaml = format!(
         r#"
 version: 1
@@ -725,19 +686,7 @@ endpoints:
     // 2. Empty DATA frame DoS cap on streaming HTTP/3 request body (no Content-Length)
     let (up_addr, _up_stop) = start_echo_upstream().await;
 
-    let listen_addr: SocketAddr = {
-        let mut chosen = None;
-        for _ in 0..16 {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let addr = udp.local_addr().unwrap();
-            if TcpListener::bind(addr).await.is_ok() {
-                drop(udp);
-                chosen = Some(addr);
-                break;
-            }
-        }
-        chosen.expect("find free TCP+UDP port")
-    };
+    let listen_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let yaml = format!(
         r#"

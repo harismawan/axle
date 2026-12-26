@@ -913,23 +913,23 @@ pub struct HttpRouteStatus {
     pub parents: Vec<serde_json::Value>,
 }
 
-impl HttpRouteStatus {
-    fn take_own(this: &mut Option<Self>, controller_name: &str) -> bool {
-        let Some(status) = this else {
-            return false;
-        };
-        let has_own = take_own_entries(&mut status.parents, controller_name);
-        if status.parents.is_empty() {
-            *this = None;
-        }
-        has_own
-    }
-}
-
-fn take_own_entries(entries: &mut Vec<serde_json::Value>, controller_name: &str) -> bool {
+/// Remove the entries of this controller from a list in a status, and the status if there are no others.
+/// Returns whether there were any.
+fn take_own_entries<S>(
+    status: &mut Option<S>,
+    entries: impl FnOnce(&mut S) -> &mut Vec<serde_json::Value>,
+    controller_name: &str,
+) -> bool {
+    let Some(entries) = status.as_mut().map(entries) else {
+        return false;
+    };
     let before = entries.len();
     entries.retain(|entry| entry["controllerName"].as_str() != Some(controller_name));
-    entries.len() < before
+    let has_own = entries.len() < before;
+    if entries.is_empty() {
+        *status = None;
+    }
+    has_own
 }
 
 fn own_parent_mark(controller_name: &str) -> serde_json::Value {
@@ -1497,14 +1497,7 @@ kube_object!(BackendTlsPolicy, "backendtlspolicies", {
         self.spec = BackendTlsPolicySpec::default();
     }
     fn take_own_status(&mut self, controller_name: &str) -> bool {
-        let Some(status) = &mut self.status else {
-            return false;
-        };
-        let has_own = take_own_entries(&mut status.ancestors, controller_name);
-        if status.ancestors.is_empty() {
-            self.status = None;
-        }
-        has_own
+        take_own_entries(&mut self.status, |s| &mut s.ancestors, controller_name)
     }
     fn mark_own_status(&mut self, controller_name: &str) {
         let status = self.status.get_or_insert_default();
@@ -1681,53 +1674,36 @@ kube_object!(Namespace, "namespaces", {
     fn clear(&mut self) {}
 });
 
-kube_object!(HttpRoute, "httproutes", {
-    fn exceeded_cap(&self) -> Option<&'static str> {
-        let spec = &self.spec;
-        let matches = spec.rules.iter().map(|r| r.matches.len());
-        let refs = spec.rules.iter().map(|r| r.backend_refs.len());
-        route_over_limit(&spec.parent_refs, &spec.hostnames, matches, refs)
-    }
-    fn clear(&mut self) {
-        self.spec.rules = Vec::new();
-        self.spec.hostnames = Vec::new();
-        self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
-    }
-    fn derived_bytes(&self) -> usize {
-        self.spec.parent_refs.len() * STATUS_ENTRY_BYTES
-    }
-    fn take_own_status(&mut self, controller_name: &str) -> bool {
-        HttpRouteStatus::take_own(&mut self.status, controller_name)
-    }
-    fn mark_own_status(&mut self, controller_name: &str) {
-        let status = self.status.get_or_insert_default();
-        status.parents.push(own_parent_mark(controller_name));
-    }
-});
+macro_rules! route_object {
+    ($ty:ident, $plural:literal) => {
+        kube_object!($ty, $plural, {
+            fn exceeded_cap(&self) -> Option<&'static str> {
+                let spec = &self.spec;
+                let matches = spec.rules.iter().map(|r| r.matches.len());
+                let refs = spec.rules.iter().map(|r| r.backend_refs.len());
+                route_over_limit(&spec.parent_refs, &spec.hostnames, matches, refs)
+            }
+            fn clear(&mut self) {
+                self.spec.rules = Vec::new();
+                self.spec.hostnames = Vec::new();
+                self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
+            }
+            fn derived_bytes(&self) -> usize {
+                self.spec.parent_refs.len() * STATUS_ENTRY_BYTES
+            }
+            fn take_own_status(&mut self, controller_name: &str) -> bool {
+                take_own_entries(&mut self.status, |s| &mut s.parents, controller_name)
+            }
+            fn mark_own_status(&mut self, controller_name: &str) {
+                let status = self.status.get_or_insert_default();
+                status.parents.push(own_parent_mark(controller_name));
+            }
+        });
+    };
+}
 
-kube_object!(GrpcRoute, "grpcroutes", {
-    fn exceeded_cap(&self) -> Option<&'static str> {
-        let spec = &self.spec;
-        let matches = spec.rules.iter().map(|r| r.matches.len());
-        let refs = spec.rules.iter().map(|r| r.backend_refs.len());
-        route_over_limit(&spec.parent_refs, &spec.hostnames, matches, refs)
-    }
-    fn clear(&mut self) {
-        self.spec.rules = Vec::new();
-        self.spec.hostnames = Vec::new();
-        self.spec.parent_refs.truncate(MAX_ROUTE_PARENT_REFS);
-    }
-    fn derived_bytes(&self) -> usize {
-        self.spec.parent_refs.len() * STATUS_ENTRY_BYTES
-    }
-    fn take_own_status(&mut self, controller_name: &str) -> bool {
-        HttpRouteStatus::take_own(&mut self.status, controller_name)
-    }
-    fn mark_own_status(&mut self, controller_name: &str) {
-        let status = self.status.get_or_insert_default();
-        status.parents.push(own_parent_mark(controller_name));
-    }
-});
+route_object!(HttpRoute, "httproutes");
+route_object!(GrpcRoute, "grpcroutes");
 
 kube_object!(ReferenceGrant, "referencegrants", {
     fn exceeded_cap(&self) -> Option<&'static str> {

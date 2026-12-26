@@ -1,6 +1,6 @@
 use super::common::{
-    extend_csv, parse_nonzero_port, parse_positive_duration, parse_socket_addr_cli, split_os_flag,
-    CommonServerFlags,
+    extend_csv, flag_value, parse_nonzero_port, parse_positive_duration, parse_socket_addr_cli,
+    split_os_flag, CommonServerFlags,
 };
 use axle::pangolin::access_log_options::{AccessLogFormat, AccessLogOptions, FieldMode};
 use axle::pangolin::metrics_export::{
@@ -758,18 +758,7 @@ pub(super) fn parse_pangolin_flags(
 
         let (flag_owned, inline_os_val) = split_os_flag(&arg);
         let flag = flag_owned.as_str();
-        let mut next_os_val = |name: &str| -> Result<OsString, i32> {
-            if let Some(v) = inline_os_val.clone() {
-                return Ok(v);
-            }
-            match args.next() {
-                Some(v) => Ok(v),
-                None => {
-                    eprintln!("error: a value is required for '{name}'");
-                    Err(2)
-                }
-            }
-        };
+        let mut next_os_val = |name: &str| flag_value(name, &inline_os_val, &mut args);
         let mut next_val = |name: &str| -> Result<String, i32> {
             next_os_val(name).map(|v| v.to_string_lossy().into_owned())
         };

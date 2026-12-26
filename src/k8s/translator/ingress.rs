@@ -441,14 +441,11 @@ impl IngressSettings<'_> {
             timeout: self.timeout,
             max_body_bytes: self.max_body_bytes,
             shared: self.shared.clone(),
-            output_encoding: OutputEncoding::NoOp,
-            input_headers: Some(vec!["*".to_string()]),
-            input_query_strings: Some(vec!["*".to_string()]),
             rate_limit: self.rate_limit.clone(),
             rate_limit_group: Some(Arc::clone(&self.rate_limit_group)),
             static_status: backends.is_empty().then_some(503),
             backends,
-            ..Default::default()
+            ..passthrough_endpoint()
         }
     }
 }
@@ -521,12 +518,13 @@ fn emit_ingress_status(
         }
         IngressUse::Served => serde_json::json!([{ "hostname": address }]),
     };
-    let enc_ns = percent_encode_component(ns);
-    let enc_name = percent_encode_component(name);
     acc.status_patches.push(StatusPatch::new(
-        format!("/apis/networking.k8s.io/v1/namespaces/{enc_ns}/ingresses/{enc_name}/status"),
+        "networking.k8s.io/v1",
+        Ingress::PLURAL,
+        Some(ns),
+        name,
         &ing.metadata.uid,
-        &serde_json::json!({ "status": { "loadBalancer": { "ingress": ingress } } }),
+        serde_json::json!({ "loadBalancer": { "ingress": ingress } }),
     ));
 }
 

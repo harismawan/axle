@@ -215,7 +215,7 @@ async fn try_acquire_or_renew(
     };
     let now_rfc3339 = format_rfc3339_utc(SystemTime::now());
 
-    match client
+    let (written, transitions) = match client
         .get_json_with_timeout::<Lease>(item_path, remaining()?)
         .await
     {
@@ -229,29 +229,8 @@ async fn try_acquire_or_renew(
                 .unwrap_or(LEASE_DURATION_SECS)
                 .max(1) as u64;
 
-            if cur_holder == holder_identity {
-                spec.renew_time = Some(now_rfc3339.clone());
-                spec.lease_duration_seconds = Some(LEASE_DURATION_SECS);
-                match client
-                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, remaining()?)
-                    .await
-                {
-                    Ok(_) => {
-                        *observed = Some((
-                            holder_identity.to_string(),
-                            now_rfc3339,
-                            cur_transitions,
-                            Instant::now(),
-                        ));
-                        Ok(true)
-                    }
-                    Err(KubeError::Api {
-                        status: StatusCode::CONFLICT,
-                        ..
-                    }) => Ok(false),
-                    Err(e) => Err(e),
-                }
-            } else {
+            let mut transitions = cur_transitions;
+            if cur_holder != holder_identity {
                 let expired = if cur_holder.is_empty() {
                     true
                 } else {
@@ -279,32 +258,17 @@ async fn try_acquire_or_renew(
                     return Ok(false);
                 }
 
-                let next_transitions = cur_transitions.saturating_add(1);
+                transitions = cur_transitions.saturating_add(1);
                 spec.holder_identity = Some(holder_identity.to_string());
-                spec.lease_duration_seconds = Some(LEASE_DURATION_SECS);
                 spec.acquire_time = Some(now_rfc3339.clone());
-                spec.renew_time = Some(now_rfc3339.clone());
-                spec.lease_transitions = Some(next_transitions);
-                match client
-                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, remaining()?)
-                    .await
-                {
-                    Ok(_) => {
-                        *observed = Some((
-                            holder_identity.to_string(),
-                            now_rfc3339,
-                            next_transitions,
-                            Instant::now(),
-                        ));
-                        Ok(true)
-                    }
-                    Err(KubeError::Api {
-                        status: StatusCode::CONFLICT,
-                        ..
-                    }) => Ok(false),
-                    Err(e) => Err(e),
-                }
+                spec.lease_transitions = Some(transitions);
             }
+            spec.renew_time = Some(now_rfc3339.clone());
+            spec.lease_duration_seconds = Some(LEASE_DURATION_SECS);
+            let written = client
+                .put_json_with_timeout::<Lease, Lease>(item_path, &lease, remaining()?)
+                .await;
+            (written, transitions)
         }
         Err(KubeError::Api {
             status: StatusCode::NOT_FOUND,
@@ -327,21 +291,24 @@ async fn try_acquire_or_renew(
                     ..Default::default()
                 }),
             };
-            match client
+            let written = client
                 .post_json_with_timeout::<Lease, Lease>(collection_path, &new_lease, remaining()?)
-                .await
-            {
-                Ok(_) => {
-                    *observed = Some((holder_identity.to_string(), now_rfc3339, 0, Instant::now()));
-                    Ok(true)
-                }
-                Err(KubeError::Api {
-                    status: StatusCode::CONFLICT,
-                    ..
-                }) => Ok(false),
-                Err(e) => Err(e),
-            }
+                .await;
+            (written, 0)
         }
+        Err(e) => return Err(e),
+    };
+    match written {
+        Ok(_) => {
+            let holder = holder_identity.to_string();
+            *observed = Some((holder, now_rfc3339, transitions, Instant::now()));
+            Ok(true)
+        }
+        // Another replica was faster.
+        Err(KubeError::Api {
+            status: StatusCode::CONFLICT,
+            ..
+        }) => Ok(false),
         Err(e) => Err(e),
     }
 }

@@ -101,7 +101,7 @@ impl Gateway {
         for path in [&http_ca, &tcp_ca] {
             std::fs::write(path, &ca.pem).unwrap();
         }
-        let tcp_port = find_free_tcp_port();
+        let tcp_port = free_port();
         let option = |ca: &PathBuf| {
             serde_json::json!({ "clientAuth": {
                 "clientAuthType": "RequireAndVerifyClientCert",
@@ -306,21 +306,6 @@ fn replace_file(path: &Path, contents: &str) {
     std::fs::rename(&new, path).unwrap();
 }
 
-/// Wait until `check` returns true.
-macro_rules! eventually {
-    ($check:expr, $what:expr) => {{
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while !$check {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out: {}",
-                $what
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }};
-}
-
 #[tokio::test]
 async fn rotated_client_ca_files_revoke_open_and_new_connections() {
     let (old_ca, new_ca) = (ClientCa::new(), ClientCa::new());
@@ -460,7 +445,7 @@ async fn tcp_tunnels_survive_while_an_upstream_ca_file_is_missing() {
 
     let mut dynamic: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&gw.dynamic_config).unwrap()).unwrap();
-    let port = find_free_tcp_port();
+    let port = free_port();
     let router = |service: &str, priority: i64| {
         serde_json::json!({
             "rule": "HostSNI(`*`)",
@@ -958,7 +943,7 @@ async fn in_flight_limits_count_across_reloads() {
         std::future::pending(),
     ));
 
-    let ports = [find_free_tcp_port(), find_free_tcp_port()];
+    let ports = [free_port(), free_port()];
     // `generation` changes the second TCP route, but not the first one.
     let reload = async |tcp_amount: usize, http_amount: usize, generation: usize| {
         let tcp_router = |port: u16, priority: usize| {

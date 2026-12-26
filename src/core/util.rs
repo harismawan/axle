@@ -34,11 +34,25 @@ thread_local! {
 }
 
 /// Drop guard that scrubs secret bytes in memory using volatile writes.
+#[derive(Default)]
 pub struct ZeroizingBytes(Vec<u8>);
 
 impl ZeroizingBytes {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self(bytes)
+    }
+
+    /// Append, and scrub the bytes that were there if they move to a larger allocation.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn extend(&mut self, bytes: &[u8]) {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut larger = Vec::with_capacity(needed.max(self.0.capacity() * 2));
+            larger.extend_from_slice(&self.0);
+            zeroize_bytes(&mut self.0);
+            self.0 = larger;
+        }
+        self.0.extend_from_slice(bytes);
     }
 
     /// Decode standard base64. What was decoded of invalid text is cleared as well.

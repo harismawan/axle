@@ -78,12 +78,25 @@ pub struct StatusPatch {
     pub body: Box<str>,
 }
 
+const GATEWAY_API_V1: &str = "gateway.networking.k8s.io/v1";
+
 impl StatusPatch {
-    fn new(status_path: String, uid: &Option<String>, body: &serde_json::Value) -> Self {
+    /// `api` is the group and version. There is no `namespace` for a cluster-scoped object.
+    fn new(
+        api: &str,
+        plural: &str,
+        namespace: Option<&str>,
+        name: &str,
+        uid: &Option<String>,
+        status: serde_json::Value,
+    ) -> Self {
+        let namespace = namespace.map(percent_encode_component);
+        let namespace = namespace.map_or(String::new(), |ns| format!("namespaces/{ns}/"));
+        let name = percent_encode_component(name);
         Self {
-            status_path,
+            status_path: format!("/apis/{api}/{namespace}{plural}/{name}/status"),
             uid: uid.clone(),
-            body: body.to_string().into(),
+            body: serde_json::json!({ "status": status }).to_string().into(),
         }
     }
 
@@ -647,6 +660,29 @@ fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> MetaKey<'_> {
         meta.namespace.as_deref().unwrap_or(""),
         meta.name.as_deref().unwrap_or(""),
     )
+}
+
+/// Sends requests and answers on as they are, with all headers and query parameters.
+fn passthrough_endpoint() -> EndpointConfig {
+    EndpointConfig {
+        output_encoding: OutputEncoding::NoOp,
+        input_headers: Some(vec!["*".to_string()]),
+        input_query_strings: Some(vec!["*".to_string()]),
+        ..Default::default()
+    }
+}
+
+/// The objects in the namespaces that are read, in the order of their precedence.
+fn sorted_by_age<'a, T: KubeObject>(
+    ctx: &TranslatorCtx<'_>,
+    objects: &'a BTreeMap<ResourceKey, Arc<T>>,
+) -> Vec<&'a T> {
+    let objects = objects.values().map(Arc::as_ref);
+    let mut sorted: Vec<&T> = objects
+        .filter(|object| in_watched_namespace(ctx, object.meta()))
+        .collect();
+    sorted.sort_by_key(|object| sort_meta_key(object.meta()));
+    sorted
 }
 
 /// A timeout, or `None` for the default of the controller. `zero` is what zero stands for, if it is allowed.

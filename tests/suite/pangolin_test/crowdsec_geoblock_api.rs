@@ -138,10 +138,7 @@ async fn test_pangolin_crowdsec_stream_mode_deltas_whitelist_and_fail_closed() {
         }
     });
 
-    let gw_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let gw_port = free_port();
     let file_yaml = format!(
         r#"
 http:
@@ -622,10 +619,7 @@ async fn test_pangolin_crowdsec_captcha_flow_custom_tls_and_fail_closed() {
     )
     .unwrap();
 
-    let gw_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let gw_port = free_port();
 
     let file_yaml = format!(
         r#"
@@ -930,10 +924,7 @@ async fn test_pangolin_geoblock_mmdb_allowlist_blacklist_headers_and_isolation()
         }
     });
 
-    let gw_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let gw_port = free_port();
 
     let file_yaml = format!(
         r#"
@@ -1469,8 +1460,8 @@ async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
 #[tokio::test]
 async fn test_pangolin_traefik_v3_rest_api_endpoints_filtering_pagination_and_secret_redaction() {
     let (app_addr, _stop_app) = spawn_echo_backend("api-app").await;
-    let tcp_port = find_free_tcp_port();
-    let udp_port = find_free_udp_port();
+    let tcp_port = free_port();
+    let udp_port = free_port();
 
     // Static @file config with CrowdSec LAPI key + secret headers
     let tmp_dir = std::env::temp_dir().join(format!(
