@@ -8,6 +8,7 @@ use crate::proxy::l7::client::{
 use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastHttp1Attempt};
 use crate::proxy::l7::fast_http2::FastHttp2SendOutcome;
 use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx, UpstreamRequestCtx, UpstreamRuntime};
+pub(crate) use crate::proxy::l7::ws::routing_method;
 use crate::proxy::l7::ws::{
     compute_websocket_accept, generate_websocket_key, spawn_websocket_tunnel,
 };

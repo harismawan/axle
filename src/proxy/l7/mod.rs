@@ -899,11 +899,8 @@ async fn handle_request_parts(
         } else {
             None
         };
-        let routing_method = if ws_mode == WsUpgradeMode::Http2Connect {
-            &Method::GET
-        } else {
-            &parts.method
-        };
+        let is_h2_websocket = ws_mode == WsUpgradeMode::Http2Connect;
+        let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
         let pre_matched = {
             #[cfg(feature = "pangolin")]
             if router.has_traefik_routes() {
@@ -1615,11 +1612,8 @@ async fn dispatch_request<'a>(
 ) -> (Response<ProxyBody>, Option<&'a CompiledEndpoint>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
-    let routing_method = if ctx.ws_mode == WsUpgradeMode::Http2Connect {
-        &Method::GET
-    } else {
-        &parts.method
-    };
+    let is_h2_websocket = ctx.ws_mode == WsUpgradeMode::Http2Connect;
+    let routing_method = ws::routing_method(&parts.method, is_h2_websocket);
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
         #[cfg_attr(not(feature = "pangolin"), allow(unused_variables))]

@@ -140,6 +140,15 @@ pub fn is_h2_websocket_connect(
             .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
 }
 
+/// The method to find the route with. A WebSocket over HTTP/2 needs a route for `GET`, as over HTTP/1.1.
+#[inline]
+pub(crate) fn routing_method(method: &Method, is_h2_websocket: bool) -> &Method {
+    match is_h2_websocket {
+        true => &Method::GET,
+        false => method,
+    }
+}
+
 /// Generate a fresh RFC 6455 16-byte CSPRNG `Sec-WebSocket-Key` (base64-encoded).
 pub(crate) fn generate_websocket_key() -> Result<String, BackendCallError> {
     static FALLBACK_RNG: std::sync::OnceLock<&'static dyn rustls::crypto::SecureRandom> =

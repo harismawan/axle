@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -3599,6 +3599,59 @@ fn route(ns: &str, name: &str, uid: &str) -> Value {
             "rules": [{}]
         }
     })
+}
+
+#[tokio::test]
+async fn only_a_websocket_connect_gets_the_route_for_get() {
+    let redirect = |method: Option<&str>, hostname: &str| {
+        let mut rule = json!({
+            "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+            "filters": [{
+                "type": "RequestRedirect",
+                "requestRedirect": { "hostname": hostname }
+            }]
+        });
+        if let Some(method) = method {
+            rule["matches"][0]["method"] = json!(method);
+        }
+        rule
+    };
+    let mut route = route("team", "r", "1");
+    route["spec"]["rules"] = json!([redirect(Some("GET"), "get.org"), redirect(None, "any.org")]);
+    let api = MockKubeApi::new();
+    let objects = gateway_with_routes(vec![route]);
+    let (handles, _stop) = start_gateway_controller(&api, &objects, Default::default()).await;
+    eventually("the route", || !served_hosts(&handles).is_empty()).await;
+    let (address, _server) = spawn_http_gw_listener(&handles.state_holder).await;
+
+    let stream = TokioIo::new(TcpStream::connect(address).await.unwrap());
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), stream)
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let mut location = async |method: Method, protocol: Option<&'static str>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri("http://r.team.example.com/x")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        if let Some(protocol) = protocol {
+            let protocol = hyper::ext::Protocol::from_static(protocol);
+            request.extensions_mut().insert(protocol);
+        }
+        let response = sender.send_request(request).await.unwrap();
+        let location = response.headers().get("location");
+        let location = location.map(|l| l.to_str().unwrap().to_string());
+        (response.status().as_u16(), location.unwrap_or_default())
+    };
+    let get = (302, "http://get.org/x".to_string());
+    let any = (302, "http://any.org/x".to_string());
+    // Also waits for the settings of the server, which allow a protocol.
+    assert_eq!(location(Method::GET, None).await, get);
+    assert_eq!(location(Method::POST, None).await, any);
+    assert_eq!(location(Method::CONNECT, Some("websocket")).await, get);
+    assert_eq!(location(Method::CONNECT, Some("connect-udp")).await, any);
 }
 
 fn accepted_at(route: &Value) -> Option<&str> {

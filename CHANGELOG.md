@@ -114,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Axle's own buffers of LIST and WATCH responses are cleared from memory after use (not those of the HTTP and TLS libraries), Secret values are cleared once parsed, and `Debug` output of a Secret no longer contains its annotations.
   - Routes without hostnames are now served for all listeners they attach to, also if only one of these has no hostname.
   - An empty token file, such as one that was read while it was replaced, made the next requests to the API server go out without credentials. The previous token now stays in use, with a warning, until the file has one again.
+  - A `CONNECT` request that is no WebSocket over HTTP/2 got a `404` if a match for `GET` came before the one that takes it. It now goes to the route that matches its method.
   - A `Service` without EndpointSlices was never reached through its `clusterIP`, as documented, because the field was not read.
   - A Gateway with some invalid listeners reports `Accepted: True` with reason `ListenersNotValid`, and an Ingress whose hosts are all refused no longer publishes an address. A listener with a supported and an unsupported entry in `allowedRoutes.kinds` stays programmed.
   - Problems of Kubernetes objects are logged once instead of with every reconcile, and without quoting whole annotations.
