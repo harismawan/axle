@@ -372,7 +372,7 @@ async fn tls_echo(addr: SocketAddr, cert: &str, sni: &str) -> Option<String> {
 
 #[tokio::test]
 async fn no_other_tcp_router_is_used_after_the_limit() {
-    let port = find_free_tcp_port();
+    let port = free_port();
     let (config, cert, _key, _stop_backend) = tcp_routers(&format!("tcp-{port}")).await;
     let tr = translate(ServerConfig::default(), config);
     let metrics = Arc::new(axle::metrics::Metrics::new());

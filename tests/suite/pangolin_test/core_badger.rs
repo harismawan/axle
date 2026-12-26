@@ -450,8 +450,8 @@ async fn test_pangolin_raw_tcp_with_proxy_protocol_v2_and_udp_proxy() {
         }
     });
 
-    let tcp_port = find_free_tcp_port();
-    let udp_port = find_free_udp_port();
+    let tcp_port = free_port();
+    let udp_port = free_port();
 
     let pangolin_json = serde_json::json!({
         "tcp": {

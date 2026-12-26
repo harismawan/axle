@@ -5,6 +5,7 @@
 //! Measured and not estimated, as what is short in an object can be repeated for each path, address or
 //! listener.
 
+use crate::common::free_port;
 use axle::k8s::limits::{DEFAULT_NAMESPACE_BYTES, DEFAULT_NAMESPACE_ROUTES, MAX_OBJECT_ENTRIES};
 use axle::k8s::retained::OBJECT_FIELDS;
 use axle::k8s::types::USED_ANNOTATIONS;
@@ -1940,18 +1941,6 @@ struct Measured {
     kept: f64,
     log: String,
     routes: usize,
-}
-
-/// None that the system gives to connections, as there are thousands of them meanwhile.
-pub(crate) fn free_port() -> u16 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let start = u64::from(std::process::id()) * 7;
-    let mut ports = std::iter::repeat_with(|| {
-        let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
-        port as u16
-    });
-    let is_free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
-    ports.find(is_free).unwrap()
 }
 
 /// Closed connections must not stay in TIME_WAIT, or so many of them use up the ports of the machine.

@@ -170,7 +170,7 @@ async fn test_tcp_weighted_service_dials_tls_upstreams() {
     ));
     std::fs::write(&ca_path, &cert).unwrap();
 
-    let port = find_free_tcp_port();
+    let port = free_port();
     let yaml = format!(
         r#"
 tcp:

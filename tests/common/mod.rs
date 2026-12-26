@@ -19,10 +19,28 @@ use rcgen::{
 };
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
+
+/// A port of 127.0.0.1 that nobody uses for TCP or UDP. It is none of those that the system gives to
+/// connections and sockets without a port of their own, as one of another test could get it before the
+/// caller binds it.
+pub fn free_port() -> u16 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let start = u64::from(std::process::id()) * 7;
+    let mut ports = std::iter::repeat_with(|| {
+        let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
+        port as u16
+    });
+    let is_free = |port: &u16| {
+        let address = ("127.0.0.1", *port);
+        std::net::TcpListener::bind(address).is_ok() && std::net::UdpSocket::bind(address).is_ok()
+    };
+    ports.find(is_free).unwrap()
+}
 
 /// Spawn a lightweight mock HTTP/1.1+HTTP/2 upstream server bound to an ephemeral loopback port
 /// and return its `SocketAddr`.

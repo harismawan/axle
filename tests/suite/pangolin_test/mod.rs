@@ -1,3 +1,4 @@
+use crate::common::free_port;
 use arc_swap::ArcSwap;
 use axle::acme::manager::AcmeManagerConfig;
 use axle::config::ServerConfig;
@@ -84,16 +85,6 @@ async fn spawn_echo_backend(tag: &'static str) -> (SocketAddr, watch::Sender<boo
             .unwrap()
     })
     .await
-}
-
-fn find_free_tcp_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-fn find_free_udp_port() -> u16 {
-    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    s.local_addr().unwrap().port()
 }
 
 fn generate_self_signed_pem_pair(host: &str) -> (String, String) {

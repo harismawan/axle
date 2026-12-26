@@ -128,7 +128,7 @@ async fn test_multi_sni_tcp_passthrough_and_fallback_on_single_port() {
     let (up2_addr, _stop2) = spawn_tls_echo_backend(&cert2, &key2, "db2").await;
     let (fallback_addr, _stop_fb) = spawn_plain_tcp_echo_backend("plain-fb").await;
 
-    let shared_port = find_free_tcp_port();
+    let shared_port = free_port();
     let cfg_json = serde_json::json!({
         "tcp": {
             "routers": {
@@ -380,7 +380,7 @@ async fn test_tcp_tls_termination_decrypts_to_plaintext_backend() {
     std::fs::write(&cert_path, &cert_pem).unwrap();
     std::fs::write(&key_path, &key_pem).unwrap();
 
-    let tcp_port = find_free_tcp_port();
+    let tcp_port = free_port();
     let pangolin_json = serde_json::json!({
         "tcp": {
             "routers": {
@@ -519,11 +519,11 @@ async fn test_tcp_middlewares_ip_allow_list_inflight_conn_and_unknown_fail_close
         }
     });
 
-    let port_allow = find_free_tcp_port();
-    let port_deny = find_free_tcp_port();
-    let port_empty_cidr = find_free_tcp_port();
-    let port_inflight = find_free_tcp_port();
-    let port_unknown = find_free_tcp_port();
+    let port_allow = free_port();
+    let port_deny = free_port();
+    let port_empty_cidr = free_port();
+    let port_inflight = free_port();
+    let port_unknown = free_port();
 
     let cfg_json = serde_json::json!({
         "tcp": {
@@ -707,8 +707,8 @@ async fn test_custom_tcp_udp_entrypoints_and_l4_access_logs() {
         }
     });
 
-    let tcp_port = find_free_tcp_port();
-    let udp_port = find_free_udp_port();
+    let tcp_port = free_port();
+    let udp_port = free_port();
     let tmp_dir = std::env::temp_dir().join(format!(
         "axle-l4-access-log-{}",
         std::time::SystemTime::now()
@@ -965,11 +965,11 @@ async fn test_tcp_tls_termination_per_route_mtls_fail_closed_and_l7_isolation() 
     std::fs::write(&cert_path, &server_cert_pem).unwrap();
     std::fs::write(&key_path, &server_key_pem).unwrap();
 
-    let port_wild_mtls = find_free_tcp_port();
-    let port_unknown_opt = find_free_tcp_port();
-    let port_remote_path = find_free_tcp_port();
-    let port_or_ip_mtls = find_free_tcp_port();
-    let port_shared_l4 = find_free_tcp_port();
+    let port_wild_mtls = free_port();
+    let port_unknown_opt = free_port();
+    let port_remote_path = free_port();
+    let port_or_ip_mtls = free_port();
+    let port_shared_l4 = free_port();
 
     let pangolin_json = serde_json::json!({
         "tls": {

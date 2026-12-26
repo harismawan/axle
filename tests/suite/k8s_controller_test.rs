@@ -1,4 +1,4 @@
-use crate::common::{build_insecure_tls_connector, spawn_mock_server_addr as spawn_pod};
+use crate::common::{build_insecure_tls_connector, free_port, spawn_mock_server_addr as spawn_pod};
 use arc_swap::ArcSwap;
 use axle::k8s::client::{KubeClient, KubeClientConfig};
 use axle::k8s::controller::spawn_kube_reconciler;
@@ -2686,16 +2686,6 @@ async fn spawn_slow_or_websocket_pod(
     addr
 }
 
-async fn free_tcp_and_udp_port() -> SocketAddr {
-    loop {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = udp.local_addr().unwrap();
-        if TcpListener::bind(addr).await.is_ok() {
-            break addr;
-        }
-    }
-}
-
 #[tokio::test]
 async fn http3_and_websocket_requests_keep_only_their_own_route() {
     let host = "slow.example.com";
@@ -2718,7 +2708,7 @@ async fn http3_and_websocket_requests_keep_only_their_own_route() {
         });
         ing
     };
-    let listen = free_tcp_and_udp_port().await;
+    let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let api = MockKubeApi::new();
     let mut cfg = KubeControllerConfig {
         allow_loopback_endpoints: true,
@@ -3378,7 +3368,7 @@ async fn a_gateway_verifies_clients_by_hostname() {
         ("/apis/gateway.networking.k8s.io/v1/gateways", vec![gateway]),
         ("/apis/gateway.networking.k8s.io/v1/httproutes", vec![route]),
     ];
-    let address = free_tcp_and_udp_port().await;
+    let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let mut cfg = KubeControllerConfig {
         tls_enabled: true,
         gateway_https_ports: vec![443, 8443, 9443],

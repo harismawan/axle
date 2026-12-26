@@ -1,8 +1,8 @@
 //! What requests can make `axle kube` occupy, when a user of one namespace has the routes, the backends
 //! and the clients. The namespace has the default limits.
 
-use crate::common::build_insecure_tls_connector;
-use crate::k8s_memory_test::{annotate, ca_bundle_from, certificate, each, free_port, marker};
+use crate::common::{build_insecure_tls_connector, free_port};
+use crate::k8s_memory_test::{annotate, ca_bundle_from, certificate, each, marker};
 use crate::k8s_memory_test::{service, slice, text_of, Axle, Kind, Objects, DEFAULT, FULL_SIZE};
 use bytes::Bytes;
 use http_body_util::Full;
