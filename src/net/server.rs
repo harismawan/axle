@@ -2654,12 +2654,27 @@ async fn serve_listener_inner(
             None
         };
 
+        let mut ctx = TlsStreamServeCtx {
+            #[cfg(feature = "k8s")]
+            separate_routes,
+            holder,
+            peer_addr,
+            local_addr: conn_local_addr,
+            acceptor,
+            #[cfg(feature = "pangolin")]
+            passthrough_routes,
+            tls_handshake_timeout,
+            allow_l7_proxy_trust: true,
+            mode,
+            conn_timeouts,
+        };
         active_tasks.spawn(async move {
             let _permit = permit;
             let _conn_metric_guard = conn_metric_guard;
             if proxy_protocol {
                 let mut conn_shutdown = conn_shutdown;
-                if !holder
+                if !ctx
+                    .holder
                     .load()
                     .config
                     .proxy_protocol_trusted_proxies
@@ -2692,49 +2707,13 @@ async fn serve_listener_inner(
                         }
                     }
                 };
-                let (effective_peer, allow_l7_proxy_trust) = match hdr {
-                    ProxyHeader::Proxied { src } => (src, true),
-                    ProxyHeader::Local => (peer_addr, false),
-                };
-                serve_stream_with_optional_tls(
-                    prefixed,
-                    TlsStreamServeCtx {
-                        #[cfg(feature = "k8s")]
-                        separate_routes,
-                        holder,
-                        peer_addr: effective_peer,
-                        local_addr: conn_local_addr,
-                        acceptor,
-                        #[cfg(feature = "pangolin")]
-                        passthrough_routes,
-                        tls_handshake_timeout,
-                        allow_l7_proxy_trust,
-                        mode,
-                        conn_timeouts,
-                    },
-                    conn_shutdown,
-                )
-                .await;
+                match hdr {
+                    ProxyHeader::Proxied { src } => ctx.peer_addr = src,
+                    ProxyHeader::Local => ctx.allow_l7_proxy_trust = false,
+                }
+                serve_stream_with_optional_tls(prefixed, ctx, conn_shutdown).await;
             } else {
-                serve_stream_with_optional_tls(
-                    stream,
-                    TlsStreamServeCtx {
-                        #[cfg(feature = "k8s")]
-                        separate_routes,
-                        holder,
-                        peer_addr,
-                        local_addr: conn_local_addr,
-                        acceptor,
-                        #[cfg(feature = "pangolin")]
-                        passthrough_routes,
-                        tls_handshake_timeout,
-                        allow_l7_proxy_trust: true,
-                        mode,
-                        conn_timeouts,
-                    },
-                    conn_shutdown,
-                )
-                .await;
+                serve_stream_with_optional_tls(stream, ctx, conn_shutdown).await;
             }
         });
     }
