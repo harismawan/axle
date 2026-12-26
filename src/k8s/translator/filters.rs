@@ -8,13 +8,16 @@ fn is_forbidden_modifier_header(lower_name: &str) -> bool {
 }
 
 fn validate_header_kv(name: &str, value: &str) -> Option<(String, String)> {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() || is_forbidden_modifier_header(&lower) {
-        return None;
-    }
-    HeaderName::from_bytes(lower.as_bytes()).ok()?;
+    let lower = validate_header_name_only(name)?;
     HeaderValue::from_str(value).ok()?;
     Some((lower, value.to_string()))
+}
+
+/// A hostname to replace that of a request.
+fn exact_hostname(raw: &str) -> Result<String, &'static str> {
+    let host = normalize_route_host(raw).ok();
+    let host = host.filter(|host| !host.starts_with("*."));
+    host.ok_or("UnsupportedValue")
 }
 
 fn validate_header_name_only(name: &str) -> Option<String> {
@@ -300,16 +303,7 @@ pub(super) fn parse_http_route_filters(
                     Some(s) if s.eq_ignore_ascii_case("https") => Some("https".to_string()),
                     Some(_) => return Err("UnsupportedValue"),
                 };
-                let hostname = match rr.hostname.as_deref() {
-                    None => None,
-                    Some(h) => {
-                        let norm = normalize_route_host(h).map_err(|_| "UnsupportedValue")?;
-                        if norm.starts_with("*.") {
-                            return Err("UnsupportedValue");
-                        }
-                        Some(norm)
-                    }
-                };
+                let hostname = rr.hostname.as_deref().map(exact_hostname).transpose()?;
                 if rr.port == Some(0) {
                     return Err("UnsupportedValue");
                 }
@@ -339,13 +333,7 @@ pub(super) fn parse_http_route_filters(
                 let Some(rw) = &f.url_rewrite else {
                     return Err("UnsupportedValue");
                 };
-                if let Some(h) = &rw.hostname {
-                    let norm = normalize_route_host(h).map_err(|_| "UnsupportedValue")?;
-                    if norm.starts_with("*.") || HeaderValue::from_str(&norm).is_err() {
-                        return Err("UnsupportedValue");
-                    }
-                    out.rewrite_hostname = Some(norm);
-                }
+                out.rewrite_hostname = rw.hostname.as_deref().map(exact_hostname).transpose()?;
                 if let Some(p) = &rw.path {
                     let (full, prefix) = parse_path_modifier(p)?;
                     out.rewrite_replace_full = full;

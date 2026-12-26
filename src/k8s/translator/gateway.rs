@@ -313,7 +313,7 @@ impl<'a> RouteIdentity<'a> {
 fn listener_protocol(listener: &GatewayListener) -> Option<ListenerProtocol> {
     if listener.protocol.eq_ignore_ascii_case("HTTP") {
         Some(ListenerProtocol::Http)
-    } else if listener.protocol.eq_ignore_ascii_case("HTTPS") {
+    } else if listener.is_https() {
         Some(ListenerProtocol::Https)
     } else {
         None
@@ -415,7 +415,7 @@ pub(super) fn translate_gateway_api<'a>(
         for listener in &gw.spec.listeners {
             let state = &gw_state.listeners[&(key.clone(), listener.name.clone())];
             let host = listener_host(listener).ok().flatten();
-            let is_https = listener_protocol(listener) == Some(ListenerProtocol::Https);
+            let is_https = listener.is_https();
             if state.accepted && is_https {
                 let clients = &state.clients.clients;
                 acc.clients.add(&key.namespace, host.clone(), clients);
@@ -455,7 +455,7 @@ fn reject_other_clients(
     for (key, gw) in gateways {
         for listener in &gw.spec.listeners {
             let state = listeners.get_mut(&(key.clone(), listener.name.clone()));
-            let is_https = listener_protocol(listener) == Some(ListenerProtocol::Https);
+            let is_https = listener.is_https();
             let (Some(state), Ok(host)) = (state, listener_host(listener)) else {
                 continue;
             };
