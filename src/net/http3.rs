@@ -990,7 +990,7 @@ async fn handle_h3_stream_inner<S: RequestState>(
         rx
     };
 
-    // `load_full()` for the reason given in `serve_connection`.
+    // `load_full()` for the reason given in `serve_connection` of `server.rs`.
     let state = S::KEEP_WHILE_READING.then(|| ctx.state_holder.load_full());
     const INLINE_H3_BODY_LIMIT: usize = 64 * 1024;
     let max_body_bytes = match &state {

@@ -4,7 +4,7 @@ use crate::k8s::decode::{
     LineSplitter, WatchEvent,
 };
 use crate::k8s::types::{KubeObject, KubeStatusObj, ResourceKey};
-use crate::util::ZeroizingBytes;
+use crate::util::{LogThrottle, ZeroizingBytes};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
@@ -119,6 +119,9 @@ fn read_token(path: &Path) -> std::io::Result<String> {
     let token = String::from_utf8(bytes).map_err(|_| invalid("is not valid UTF-8"))?;
     match token.trim() {
         "" => Err(invalid("is empty")),
+        token if http::HeaderValue::from_str(token).is_err() => {
+            Err(invalid("has invalid characters"))
+        }
         token => Ok(token.to_string()),
     }
 }
@@ -151,7 +154,10 @@ impl TokenSource {
                         Some(token)
                     }
                     Err(err) => {
-                        warn!(path = %path.display(), error = %err, "failed to reload serviceaccount token; reusing cached token");
+                        static WARN_THROTTLE: LogThrottle = LogThrottle::new(60);
+                        if let Some(suppressed) = WARN_THROTTLE.should_log() {
+                            warn!(path = %path.display(), error = %err, suppressed, "failed to reload serviceaccount token; reusing cached token");
+                        }
                         Some(cached.read().1.clone())
                     }
                 }
@@ -1961,7 +1967,7 @@ mod tests {
         let path = dir.0.join("token");
         std::fs::write(&path, "first\n").unwrap();
         let client = dir.load("{ name: u, user: { tokenFile: token } }").unwrap();
-        for unusable in [&b""[..], b" \n", b"\xff"] {
+        for unusable in [&b""[..], b" \n", b"\xff", b"\0\0", b"a\nb"] {
             std::fs::write(&path, unusable).unwrap();
             for is_forced in [true, false] {
                 let request =
