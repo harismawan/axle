@@ -2291,10 +2291,14 @@ async fn check_all(
     attempts: usize,
     is_allowed: impl Fn(&Measured) -> bool,
 ) {
-    let empty = measure(limits, Vec::new(), traffic).await.unwrap();
-    println!("nothing: {:.1} kept", empty.kept);
+    // What the allocator does not give back only adds to it, by as much as some cases take in total.
+    let mut empty = f64::MAX;
+    for _ in 0..5 {
+        empty = empty.min(measure(limits, Vec::new(), traffic).await.unwrap().kept);
+    }
+    println!("nothing: {empty:.1} kept");
     // Otherwise nothing was measured, for example because a limit refuses all objects.
-    let min_kept = empty.kept + 10.0 * (limits.bytes as f64 / DEFAULT.bytes as f64);
+    let min_kept = empty + 6.0 * (limits.bytes as f64 / DEFAULT.bytes as f64);
     let is_allowed = |case: &Case, measured: &Measured| {
         let is_used = match case.is_served {
             true => measured.routes >= MIN_ROUTES,
