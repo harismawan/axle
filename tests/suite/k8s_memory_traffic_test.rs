@@ -387,8 +387,9 @@ async fn waiting_over_cas(services: usize) -> f64 {
 /// Small enough to run always.
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_requests_keep_only_the_cas_that_they_use() {
-    // With all clients of the 64 Services it would be 3800 KiB.
-    const MAX_KIB: f64 = 300.0;
+    // With all clients of the 64 Services it is over 3000 KiB. It takes about 150, but up to 500 were measured
+    // on a busy machine.
+    const MAX_KIB: f64 = 1000.0;
     for services in [1, 64] {
         let mut each = f64::MAX;
         for _ in 0..3 {
