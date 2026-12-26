@@ -1234,6 +1234,32 @@ async fn enforce_pre_auth_rate_limit(
     }
 }
 
+/// The same for a caller whose key is known.
+#[inline]
+async fn enforce_identity_rate_limit(
+    rl: &EffectiveRateLimiter,
+    key: IdentityBucketKey,
+    metrics: &Metrics,
+    deadline: (&mut Option<tokio::time::Instant>, Option<Instant>, Duration),
+) -> Option<Response<ProxyBody>> {
+    let decision = match rl {
+        EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
+        EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
+            Some(d) => d,
+            None => {
+                let (slot, req_start, timeout) = deadline;
+                let deadline = ensure_endpoint_deadline(slot, req_start, timeout);
+                Box::pin(c.check_exact_identity(key, Some(deadline))).await
+            }
+        },
+    };
+    if decision.allowed {
+        return None;
+    }
+    metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+    Some(rate_limit_response(decision))
+}
+
 #[inline]
 fn auth_error_response(metrics: &Metrics, err: AuthError) -> Response<ProxyBody> {
     metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
@@ -1721,26 +1747,13 @@ async fn dispatch_request<'a>(
                         })
                     })
                     .unwrap_or_else(|| IdentityBucketKey::from_identity_bytes(b""));
-                let decision = match rl {
-                    EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
-                    EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
-                        Some(d) => d,
-                        None => {
-                            ensure_endpoint_deadline(
-                                &mut endpoint_deadline,
-                                ctx.req_start,
-                                endpoint.timeout,
-                            );
-                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
-                        }
-                    },
-                };
-                if !decision.allowed {
-                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                    Some(rate_limit_response(decision))
-                } else {
-                    None
-                }
+                enforce_identity_rate_limit(
+                    rl,
+                    key,
+                    &state.metrics,
+                    (&mut endpoint_deadline, ctx.req_start, endpoint.timeout),
+                )
+                .await
             } else {
                 enforce_pre_auth_rate_limit(
                     rl,
@@ -1822,23 +1835,15 @@ async fn dispatch_request<'a>(
                         .unwrap_or_else(|| IdentityBucketKey::from_ip(ctx.client_ip)),
                     _ => IdentityBucketKey::from_ip(ctx.client_ip),
                 };
-                let decision = match rl {
-                    EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
-                    EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
-                        Some(d) => d,
-                        None => {
-                            ensure_endpoint_deadline(
-                                &mut endpoint_deadline,
-                                ctx.req_start,
-                                endpoint.timeout,
-                            );
-                            Box::pin(c.check_exact_identity(key, endpoint_deadline)).await
-                        }
-                    },
-                };
-                if !decision.allowed {
-                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                    return (rate_limit_response(decision), matched_ep);
+                let rl_resp = enforce_identity_rate_limit(
+                    rl,
+                    key,
+                    &state.metrics,
+                    (&mut endpoint_deadline, ctx.req_start, endpoint.timeout),
+                )
+                .await;
+                if let Some(resp) = rl_resp {
+                    return (resp, matched_ep);
                 }
             }
         }
@@ -2200,13 +2205,8 @@ async fn dispatch_request<'a>(
         }
     }
 
-    let endpoint_deadline = endpoint_deadline.unwrap_or_else(|| {
-        let base = ctx
-            .req_start
-            .map(tokio::time::Instant::from_std)
-            .unwrap_or_else(tokio::time::Instant::now);
-        upstream::deadline_after(base, endpoint.timeout)
-    });
+    let endpoint_deadline =
+        ensure_endpoint_deadline(&mut endpoint_deadline, ctx.req_start, endpoint.timeout);
 
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
