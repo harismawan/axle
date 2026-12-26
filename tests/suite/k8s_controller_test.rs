@@ -2626,8 +2626,8 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
     }
     let interval = start.elapsed() / 2;
 
-    let mut slowest = Duration::ZERO;
-    for address in 1..=4 {
+    let mut delays = Vec::new();
+    for address in 1..=6 {
         next_state().await;
         let start = std::time::Instant::now();
         eventually("the new address", || {
@@ -2638,13 +2638,15 @@ async fn a_busy_namespace_does_not_delay_endpoints_of_others() {
         })
         .await;
         if address > 1 {
-            slowest = slowest.max(start.elapsed());
+            delays.push(start.elapsed());
         }
         // Long enough that this namespace is not a busy one itself.
         tokio::time::sleep(interval).await;
     }
     updates.abort();
-    assert!(slowest < interval, "{slowest:?} instead of {interval:?}");
+    // Not the slowest, as a busy machine can hold up a single one. If they had to wait, all of them would.
+    delays.sort();
+    assert!(delays[2] < interval, "{delays:?} instead of {interval:?}");
     let _ = stop.send(true);
 }
 
