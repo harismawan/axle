@@ -236,52 +236,12 @@ impl BackendMetrics {
     }
 }
 
-struct StatusClassCounters {
-    s1xx: AtomicU64,
-    s2xx: AtomicU64,
-    s3xx: AtomicU64,
-    s4xx: AtomicU64,
-    s5xx: AtomicU64,
-}
-
-impl StatusClassCounters {
-    fn new() -> Self {
-        Self {
-            s1xx: AtomicU64::new(0),
-            s2xx: AtomicU64::new(0),
-            s3xx: AtomicU64::new(0),
-            s4xx: AtomicU64::new(0),
-            s5xx: AtomicU64::new(0),
-        }
-    }
-
-    #[inline]
-    fn record(&self, status: u16) {
-        match status {
-            100..=199 => {
-                self.s1xx.fetch_add(1, Ordering::Relaxed);
-            }
-            200..=299 => {
-                self.s2xx.fetch_add(1, Ordering::Relaxed);
-            }
-            300..=399 => {
-                self.s3xx.fetch_add(1, Ordering::Relaxed);
-            }
-            400..=499 => {
-                self.s4xx.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                self.s5xx.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn add_into(&self, acc: &mut [u64; 5]) {
-        acc[0] += self.s1xx.load(Ordering::Relaxed);
-        acc[1] += self.s2xx.load(Ordering::Relaxed);
-        acc[2] += self.s3xx.load(Ordering::Relaxed);
-        acc[3] += self.s4xx.load(Ordering::Relaxed);
-        acc[4] += self.s5xx.load(Ordering::Relaxed);
+/// Position of a status among those of `1xx` to `5xx`. Any other one counts as an error.
+#[inline]
+fn status_class(status: u16) -> usize {
+    match status {
+        100..=499 => usize::from(status / 100) - 1,
+        _ => 4,
     }
 }
 
@@ -380,11 +340,7 @@ impl EndpointMetrics {
         bucket: usize,
     ) {
         let shard = self.counters.shard(shard_idx);
-        let class = match status {
-            100..=499 => usize::from(status / 100) - 1,
-            _ => 4,
-        };
-        shard[0].0[class].fetch_add(1, Ordering::Relaxed);
+        shard[0].0[status_class(status)].fetch_add(1, Ordering::Relaxed);
         shard[0].0[SUM].fetch_add(elapsed_us, Ordering::Relaxed);
         shard[1 + (bucket >> 3)].0[bucket & 7].fetch_add(1, Ordering::Relaxed);
     }
@@ -407,7 +363,8 @@ impl Default for EndpointMetrics {
 struct HotMetricsShard {
     requests_total: AtomicU64,
     in_flight: AtomicI64,
-    statuses: StatusClassCounters,
+    /// By [`status_class`].
+    statuses: [AtomicU64; 5],
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cache_stale: AtomicU64,
@@ -422,7 +379,7 @@ impl HotMetricsShard {
         Self {
             requests_total: AtomicU64::new(0),
             in_flight: AtomicI64::new(0),
-            statuses: StatusClassCounters::new(),
+            statuses: Default::default(),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cache_stale: AtomicU64::new(0),
@@ -748,7 +705,7 @@ impl Metrics {
     ) {
         let shard_idx = current_shard();
         let s = &self.shards[shard_idx];
-        s.statuses.record(status);
+        s.statuses[status_class(status)].fetch_add(1, Ordering::Relaxed);
 
         s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
         let idx = bucket_index_us(&self.bounds_us, elapsed_us);
@@ -1004,7 +961,9 @@ impl Metrics {
         for s in &self.shards {
             total += s.requests_total.load(Ordering::Relaxed);
             in_flight += s.in_flight.load(Ordering::Relaxed);
-            s.statuses.add_into(&mut status_totals);
+            for (total, status) in status_totals.iter_mut().zip(&s.statuses) {
+                *total += status.load(Ordering::Relaxed);
+            }
             ch += s.cache_hits.load(Ordering::Relaxed);
             cm += s.cache_misses.load(Ordering::Relaxed);
             cs += s.cache_stale.load(Ordering::Relaxed);
