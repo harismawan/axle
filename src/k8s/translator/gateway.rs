@@ -341,22 +341,15 @@ pub(super) fn translate_gateway_api<'a>(
             if let Some(name) = &gc.metadata.name {
                 owned_classes.insert(name.clone());
                 let gen = gc.metadata.generation.unwrap_or(1);
-                let enc_name = percent_encode_component(name);
+                let message = "GatewayClass is accepted by Axle";
+                let accepted = condition("Accepted", true, gen, "Accepted", message);
                 acc.status_patches.push(StatusPatch::new(
-                    format!("/apis/gateway.networking.k8s.io/v1/gatewayclasses/{enc_name}/status"),
+                    GATEWAY_API_V1,
+                    GatewayClass::PLURAL,
+                    None,
+                    name,
                     &gc.metadata.uid,
-                    &serde_json::json!({
-                        "status": {
-                            "conditions": [{
-                                "type": "Accepted",
-                                "status": "True",
-                                "observedGeneration": gen,
-                                "reason": "Accepted",
-                                "message": "GatewayClass is accepted by Axle",
-                                "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
-                            }]
-                        }
-                    }),
+                    serde_json::json!({ "conditions": [accepted] }),
                 ));
             }
         }
@@ -981,19 +974,16 @@ fn emit_gateway_status(
         let kind = "InsecureFrontendValidationMode";
         conditions.push(condition(kind, true, gen, "ConfigurationChanged", message));
     }
-    let enc_ns = percent_encode_component(&gw_key.namespace);
-    let enc_name = percent_encode_component(&gw_key.name);
     acc.status_patches.push(StatusPatch::new(
-        format!(
-            "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/gateways/{enc_name}/status"
-        ),
+        GATEWAY_API_V1,
+        Gateway::PLURAL,
+        Some(&gw_key.namespace),
+        &gw_key.name,
         &gw.metadata.uid,
-        &serde_json::json!({
-            "status": {
-                "addresses": addresses,
-                "conditions": conditions,
-                "listeners": listeners
-            }
+        serde_json::json!({
+            "addresses": addresses,
+            "conditions": conditions,
+            "listeners": listeners
         }),
     ));
 }
@@ -1348,44 +1338,33 @@ pub(super) fn emit_detached_route_status_cleanup(
     controller_name: &str,
     status_patches: &mut Vec<StatusPatch>,
 ) {
-    let RouteIdentity {
-        meta,
-        ns: route_ns,
-        name: route_name,
-        uid,
-        existing_parents,
-        ..
-    } = *route;
-    if route_name.is_empty() {
+    let mut parents = route.existing_parents.unwrap_or_default().iter();
+    if parents.any(|parent| parent["controllerName"] == controller_name) {
+        push_route_status(route, controller_name, Vec::new(), status_patches);
+    }
+}
+
+/// Set the entries of this controller in the status of a route. Those of others are only there so that a
+/// change of theirs has ours compared again at once. `status_to_write` takes theirs from the live object.
+fn push_route_status(
+    route: &RouteIdentity<'_>,
+    controller_name: &str,
+    own: Vec<serde_json::Value>,
+    status_patches: &mut Vec<StatusPatch>,
+) {
+    if route.name.is_empty() {
         return;
     }
-    let Some(parents) = existing_parents else {
-        return;
-    };
-    let has_stale_owned = parents
-        .iter()
-        .any(|p| p.get("controllerName").and_then(|v| v.as_str()) == Some(controller_name));
-    if !has_stale_owned {
-        return;
-    }
-    let remaining: Vec<serde_json::Value> = parents
-        .iter()
-        .filter(|p| p.get("controllerName").and_then(|v| v.as_str()) != Some(controller_name))
-        .cloned()
-        .collect();
-    let enc_ns = percent_encode_component(route_ns);
-    let enc_name = percent_encode_component(route_name);
+    let known = route.existing_parents.unwrap_or_default().iter();
+    let others = known.filter(|parent| parent["controllerName"] != controller_name);
+    let parents: Vec<_> = others.cloned().chain(own).collect();
     status_patches.push(StatusPatch::new(
-        format!(
-            "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
-            meta.plural
-        ),
-        uid,
-        &serde_json::json!({
-            "status": {
-                "parents": remaining
-            }
-        }),
+        GATEWAY_API_V1,
+        route.meta.plural,
+        Some(route.ns),
+        route.name,
+        route.uid,
+        serde_json::json!({ "parents": parents }),
     ));
 }
 
@@ -1398,10 +1377,7 @@ fn emit_route_status(
 ) {
     let RouteIdentity {
         meta,
-        ns: route_ns,
-        name: route_name,
         generation: route_gen,
-        existing_parents,
         over_limit,
         ..
     } = *route;
@@ -1447,48 +1423,28 @@ fn emit_route_status(
                     &dropped_rules(failed_rules.keys()),
                 ));
             }
-            conds.push(serde_json::json!({
-                "type": "ResolvedRefs",
-                "status": if all_refs_resolved { "True" } else { "False" },
-                "observedGeneration": route_gen,
-                "reason": ref_error_reason,
-                "message": if all_refs_resolved { "All backend references resolved" } else { "One or more backend references failed to resolve" },
-                "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
-            }));
+            let message = match all_refs_resolved {
+                true => "All backend references resolved",
+                false => "One or more backend references failed to resolve",
+            };
+            conds.push(condition(
+                "ResolvedRefs",
+                all_refs_resolved,
+                route_gen,
+                ref_error_reason,
+                message,
+            ));
         }
     }
 
-    if !route_name.is_empty() && !parent_statuses.is_empty() {
-        // Only so that a change of theirs has ours compared again at once. `status_to_write` takes theirs from
-        // the live object.
-        let mut merged_parents: Vec<serde_json::Value> = existing_parents
-            .map(|parents| {
-                parents
-                    .iter()
-                    .filter(|p| {
-                        p.get("controllerName").and_then(|v| v.as_str())
-                            != Some(ctx.ctrl.controller_name.as_str())
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        merged_parents.extend(parent_statuses);
-
-        let enc_ns = percent_encode_component(route_ns);
-        let enc_name = percent_encode_component(route_name);
-        acc.status_patches.push(StatusPatch::new(
-            format!(
-                "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
-                meta.plural
-            ),
-            route.uid,
-            &serde_json::json!({
-                "status": {
-                    "parents": merged_parents
-                }
-            }),
-        ));
+    if !parent_statuses.is_empty() {
+        let controller_name = &ctx.ctrl.controller_name;
+        push_route_status(
+            route,
+            controller_name,
+            parent_statuses,
+            &mut acc.status_patches,
+        );
     }
 }
 
