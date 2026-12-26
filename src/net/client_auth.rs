@@ -19,10 +19,16 @@ pub(crate) enum ClientAuth {
     None,
     /// To be accepted by this verifier, which also knows whether there must be one.
     Verify(Arc<dyn ClientCertVerifier>),
+    /// Any certificate is accepted, but only one that this verifier accepts tells who the client is.
+    #[cfg(feature = "k8s")]
+    Unverified(Arc<dyn ClientCertVerifier>),
     /// The CAs cannot be loaded, or the options are invalid. Handshakes are rejected, but that says
     /// nothing about certificates that were accepted before.
     #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
     Unavailable,
+    /// Nobody may connect or stay.
+    #[cfg(feature = "k8s")]
+    Nobody,
 }
 
 impl ClientAuth {
@@ -30,11 +36,29 @@ impl ClientAuth {
         !matches!(self, Self::None)
     }
 
+    /// Whether the certificate in `chain` tells who the client is, after a handshake that accepted it.
+    #[cfg(feature = "k8s")]
+    pub(crate) fn identifies(&self, chain: &[CertificateDer<'static>]) -> bool {
+        match (self, chain) {
+            (Self::Unverified(verifier), [leaf, intermediates @ ..]) => {
+                let now = UnixTime::now();
+                verifier
+                    .verify_client_cert(leaf, intermediates, now)
+                    .is_ok()
+            }
+            _ => true,
+        }
+    }
+
     /// Whether a client that presented `chain` when it connected `at` this time may stay. A
     /// certificate that has expired since then does not matter, as for any open connection.
     fn accepts(&self, chain: &[CertificateDer<'static>], at: UnixTime) -> bool {
         match (self, chain) {
             (Self::None | Self::Unavailable, _) => true,
+            #[cfg(feature = "k8s")]
+            (Self::Unverified(_), _) => true,
+            #[cfg(feature = "k8s")]
+            (Self::Nobody, _) => false,
             (Self::Verify(verifier), []) => !verifier.client_auth_mandatory(),
             (Self::Verify(verifier), [leaf, intermediates @ ..]) => {
                 verifier.verify_client_cert(leaf, intermediates, at).is_ok()
@@ -305,6 +329,8 @@ mod tests {
     use super::*;
     use futures_util::FutureExt as _;
     use rustls::server::WebPkiClientVerifier;
+    #[cfg(feature = "k8s")]
+    use std::time::Duration;
     use tokio::io::AsyncReadExt as _;
 
     struct Ca {
@@ -345,6 +371,24 @@ mod tests {
             let params = rcgen::CertificateParams::new(vec!["c.local".into()]).unwrap();
             Client::with_chain([self.issue(params).0].into()).await
         }
+    }
+
+    #[cfg(feature = "k8s")]
+    #[tokio::test]
+    async fn nobody_stays_if_nobody_may_connect() {
+        let (ca, connections) = (Ca::new(), Arc::new(ClientConnections::default()));
+        let verifier = ca.verifier();
+        connections.set_policies(move |_| (1, verifier.clone()));
+        let Client(client, handle, mut stream) = ca.client().await;
+        let _guard = connections.add(client, Ok(handle)).await.unwrap();
+        connections.set_policies(|_| (2, ClientAuth::Unavailable));
+        let mut byte = [0];
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, stream.read(&mut byte))
+            .await
+            .is_err());
+        connections.set_policies(|_| (3, ClientAuth::Nobody));
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
     }
 
     /// A client accepted by policy 1, and its end of the connection.

@@ -70,6 +70,9 @@ pub(super) fn spawn_mirror_request(
 ) {
     let endpoint = req.endpoint;
     let backend = &mirror.backend;
+    let Ok(own_client) = backend.client_of_config(false) else {
+        return;
+    };
     let start_idx = backend.start_index_for_client(req.client_ip);
     let Ok((target_uri, host_slot, host_in_flight)) =
         backend.resolve_uri_with_slot(start_idx, 0, req.path, req.params, req.filtered_query, None)
@@ -120,9 +123,8 @@ pub(super) fn spawn_mirror_request(
         upstream_req.headers_mut().remove("tracestate");
     }
 
-    let client = backend
-        .select_client(&state.client, &state.h2_client)
-        .clone();
+    let common_client = || backend.select_client(&state.client, &state.h2_client);
+    let client = own_client.unwrap_or_else(|| common_client().clone());
     let timeout = backend.timeout;
     let mirror_backend = Arc::clone(&mirror.backend);
     let metrics_enabled = state.config.server.metrics_enabled;

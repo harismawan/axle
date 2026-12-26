@@ -1,4 +1,6 @@
+mod backend_tls;
 mod certs;
+mod clients;
 mod endpoints;
 mod filters;
 mod gateway;
@@ -17,17 +19,20 @@ use crate::config::validate::{canonical_route_protocols, is_valid_path_prefix, R
 use crate::config::{
     normalize_route_host, BackendConfig, CorsConfig, EndpointConfig, GatewayConfig, HeaderMatch,
     HostEntry, HostList, ListenerProtocol, MirrorConfig, OutputEncoding, PathType, QueryParamMatch,
-    RateLimitConfig, RateLimitStrategy, RedirectConfig, SharedSettings,
+    RateLimitConfig, RateLimitStrategy, RedirectConfig, RouteMatching, SharedSettings,
 };
 use crate::k8s::client::percent_encode_component;
 use crate::k8s::tls_secret::{normalize_sni_host, TlsCert};
 use crate::k8s::types::{
-    EndpointSlice, Gateway, GatewayClass, GrpcRoute, GrpcRouteFilter, HttpHeaderFilter,
-    HttpHeaderMatch, HttpIngressPath, HttpPathModifier, HttpQueryParamMatch,
-    HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress, IngressBackend, IngressClass,
-    IntOrString, ParentReference, ReferenceGrant, ResourceKey, Secret, Service,
+    BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GatewayListener, GrpcRoute,
+    GrpcRouteFilter, HttpHeaderFilter, HttpHeaderMatch, HttpIngressPath, HttpPathModifier,
+    HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress,
+    IngressBackend, IngressClass, IntOrString, Namespace, ParentReference, ReferenceGrant,
+    ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
+use crate::net::tls::ClientPolicies;
+use crate::net::trusted_roots::TrustedRoots;
 use certs::CertTable;
 use hosts::{HostOwners, IngressHosts, Protocols};
 use http::header::{HeaderName, HeaderValue};
@@ -52,6 +57,13 @@ pub struct KubeSnapshot {
     pub http_routes: BTreeMap<ResourceKey, Arc<HttpRoute>>,
     pub grpc_routes: BTreeMap<ResourceKey, Arc<GrpcRoute>>,
     pub reference_grants: BTreeMap<ResourceKey, Arc<ReferenceGrant>>,
+    pub namespaces: BTreeMap<ResourceKey, Arc<Namespace>>,
+    pub config_maps: BTreeMap<ResourceKey, Arc<ConfigMap>>,
+    pub backend_tls_policies: BTreeMap<ResourceKey, Arc<BackendTlsPolicy>>,
+    /// Resources that the cluster does not have, or that may not be read.
+    pub unreadable: BTreeSet<&'static str>,
+    /// Namespaces with objects that did not fit, for resources that protect something.
+    pub incomplete: HashMap<&'static str, BTreeSet<String>>,
 }
 
 /// Status merge-patch queued for the leader replica to push back to the Kubernetes API server.
@@ -90,6 +102,7 @@ pub struct Issue {
 pub struct TranslatedState {
     pub config: GatewayConfig,
     pub tls_certs: Vec<SniCert>,
+    pub client_policies: ClientPolicies,
     pub status_patches: Vec<StatusPatch>,
     pub issues: BTreeSet<Issue>,
 }
@@ -104,6 +117,9 @@ const MAX_INGRESS_RETRIES: u32 = 10;
 const MAX_ISSUES_PER_OBJECT: usize = 20;
 /// Characters kept of an issue, which can quote values of any length.
 const MAX_ISSUE_CHARS: usize = 256;
+/// Hosts of a backend that a waiting request may keep of a replaced configuration, for all of its backends
+/// together.
+const MAX_KEPT_HOSTS: usize = 1000;
 /// Names of certificates that count as one route.
 const ROUTE_NAMES: usize = 16;
 
@@ -120,6 +136,11 @@ pub(super) struct TranslatorCtx<'a> {
     used: RefCell<HashMap<String, Cost>>,
     /// Hosts kept of Ingresses beyond the limit, by namespace.
     refused_hosts: RefCell<HashMap<String, usize>>,
+    /// What listeners select by labels, by the address of the listener.
+    selected: RefCell<HashMap<*const GatewayListener, Rc<gateway::SelectedNamespaces>>>,
+    /// Lists of several CA bundles, by the digests of these.
+    merged_roots: RefCell<HashMap<Vec<[u8; 32]>, TrustedRoots>>,
+    backend_policies: backend_tls::BackendTlsPolicies<'a>,
     issues: RefCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
@@ -275,6 +296,7 @@ pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
         path_type: _,
         listener_protocol: _,
         method: _,
+        matching: _,
         timeout: _,
         max_body_bytes: _,
         access_log: _,
@@ -287,6 +309,8 @@ pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
         // Counted for all endpoints that share them, and with the hostnames of the route.
         shared: _,
         hosts: _,
+        split: _,
+        extra_mirrors: _,
         // Not used for routes of Kubernetes.
         compression: _,
         cors: _,
@@ -302,7 +326,6 @@ pub(super) fn endpoint_bytes(ep: &EndpointConfig) -> usize {
         auth: _,
         authorization: _,
         static_files: _,
-        extra_mirrors: _,
         fallback_backends: _,
         precompiled: _,
     } = ep;
@@ -347,10 +370,12 @@ fn backend_bytes(backend: &BackendConfig) -> usize {
         add_prefix,
         replace_prefix,
         host_header,
+        // Its CA is counted with the object that has it.
+        tls,
         hosts: _,
         // Without memory of their own.
         lb_strategy: _,
-        keeps_little: _,
+        max_kept_hosts: _,
         timeout: _,
         is_collection: _,
         on_error: _,
@@ -379,14 +404,16 @@ fn backend_bytes(backend: &BackendConfig) -> usize {
         retry_on_status: _,
         retry_budget: _,
         circuit_breaker: _,
-        tls: _,
         health_check: _,
         outlier_detection: _,
     } = backend;
     let replaced = replace_prefix
         .iter()
         .map(|(from, to)| pair_bytes((from, to)));
-    optional_bytes([url_pattern, strip_prefix, add_prefix, host_header]) + replaced.sum::<usize>()
+    let server_name = tls.iter().map(|tls| &tls.server_name);
+    optional_bytes([url_pattern, strip_prefix, add_prefix, host_header])
+        + optional_bytes(server_name)
+        + replaced.sum::<usize>()
 }
 
 /// What settings take that several endpoints share.
@@ -415,9 +442,9 @@ pub(super) fn shared_bytes(shared: &SharedSettings) -> usize {
 #[derive(Default)]
 pub(super) struct TranslatorAcc<'a> {
     matches: Vec<routes::StagedMatch<'a>>,
-    pub(super) default_backend: Option<BackendConfig>,
-    pub(super) default_status: Option<u16>,
+    pub(super) default_endpoint: Option<Box<EndpointConfig>>,
     certs: CertTable<'a>,
+    clients: clients::ClientsByListener,
     pub(super) status_patches: Vec<StatusPatch>,
     owners: HostOwners,
     ingress_hosts: IngressHosts,
@@ -455,7 +482,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         }
     }
 
-    let ctx = TranslatorCtx {
+    let mut ctx = TranslatorCtx {
         snapshot,
         ctrl,
         slices_by_svc,
@@ -463,8 +490,14 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         address_bytes: RefCell::default(),
         used: RefCell::default(),
         refused_hosts: RefCell::default(),
+        selected: RefCell::default(),
+        merged_roots: RefCell::default(),
+        backend_policies: Default::default(),
         issues: RefCell::default(),
     };
+    let mut backend_policies = backend_tls::BackendTlsPolicies::default();
+    backend_policies.load(&ctx);
+    ctx.backend_policies = backend_policies;
     let mut acc = TranslatorAcc::default();
 
     let select_ingresses = |ctx: &TranslatorCtx<'_>| match ctrl.mode {
@@ -477,8 +510,11 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         }
         KubeMode::Ingress => select_ingresses(&ctx),
     };
+    ctx.backend_policies
+        .emit_status(&ctx, &mut acc.status_patches);
     ingress::translate_ingresses(&ctx, &mut acc, ingresses);
     let host_scopes = acc.owners.scopes(&acc.ingress_hosts);
+    let client_policies = acc.clients.policies(&acc.owners, &host_scopes);
     let hosts = acc.ingress_hosts.https_hosts();
     let hosts = hosts.chain(acc.owners.gateway_hosts());
     let servers = acc.owners.https_servers(&acc.ingress_hosts);
@@ -502,16 +538,17 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         response_headers: HashMap::new(),
         set_response_headers: HashMap::new(),
         remove_response_headers: Vec::new(),
-        default_backend: acc.default_backend,
+        default_backend: None,
         endpoints: routes::select_matches(&ctx, acc.matches),
         l4: Default::default(),
-        default_status: acc.default_status,
+        default_endpoint: acc.default_endpoint,
         host_scopes: Some(host_scopes),
     };
 
     TranslatedState {
         config,
         tls_certs,
+        client_policies,
         status_patches: acc.status_patches,
         issues: ctx
             .issues
@@ -601,20 +638,17 @@ fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> MetaKey<'_> {
     )
 }
 
-fn lcm_capped(a: u64, b: u64, cap: u64) -> u64 {
-    let g = crate::util::gcd_u128(u128::from(a), u128::from(b)) as u64;
-    (a / g).saturating_mul(b).clamp(1, cap)
-}
-
-/// A timeout, or `None` for the default of the controller.
+/// A timeout, or `None` for the default of the controller. `zero` is what zero stands for, if it is allowed.
 fn parse_kube_timeout_value(
     ctx: &TranslatorCtx<'_>,
     object: &str,
     raw: Option<&str>,
     field: &str,
+    zero: Option<Duration>,
 ) -> Option<Duration> {
     let raw = raw?;
     let reason = match crate::config::duration::parse_duration(raw.trim()) {
+        Ok(d) if d.is_zero() && zero.is_some() => return zero,
         Ok(d) if d.is_zero() => "must be greater than 0".to_string(),
         Ok(d) if d <= crate::config::duration::MAX_SAFE_DURATION => return Some(d),
         Ok(_) => "is longer than 365 days".to_string(),

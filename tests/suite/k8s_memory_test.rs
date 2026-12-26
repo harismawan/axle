@@ -60,6 +60,8 @@ pub(crate) enum Kind {
     EndpointSlice,
     Secret,
     ReferenceGrant,
+    ConfigMap,
+    BackendTlsPolicy,
 }
 
 impl Kind {
@@ -73,6 +75,8 @@ impl Kind {
             Kind::EndpointSlice => "/apis/discovery.k8s.io/v1/endpointslices".into(),
             Kind::Secret => "/api/v1/secrets".into(),
             Kind::ReferenceGrant => format!("{GATEWAY_API}/referencegrants"),
+            Kind::ConfigMap => "/api/v1/configmaps".into(),
+            Kind::BackendTlsPolicy => format!("{GATEWAY_API}/backendtlspolicies"),
         }
     }
 
@@ -138,6 +142,17 @@ impl Kind {
                 secret["type"] = json!("kubernetes.io/tls");
                 secret
             }
+            Kind::ConfigMap => json!({ "data": { "ca.crt": ca_bundle(1) } }),
+            Kind::BackendTlsPolicy => {
+                let target =
+                    |j| json!({ "group": "", "kind": "Service", "name": format!("s{i}x{j}") });
+                let targets: Vec<Value> = (0..entries.min(16)).map(target).collect();
+                let validation = json!({
+                    "hostname": "a.org",
+                    "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca" }]
+                });
+                json!({ "spec": { "targetRefs": targets, "validation": validation } })
+            }
             Kind::ReferenceGrant => {
                 let entry = json!({ "group": "", "kind": "Service", "namespace": "infra" });
                 let to = json!({ "group": "", "kind": "Service" });
@@ -181,6 +196,31 @@ pub(crate) fn certificate(names: &[String], chain: usize) -> Value {
     } });
     known.lock().insert(key, secret.clone());
     secret
+}
+
+/// One of 300 different certificates.
+fn ca_certificate(i: usize) -> &'static str {
+    static KNOWN: OnceLock<Vec<String>> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| {
+        let make = |i| {
+            let names = vec![format!("ca{i}.org")];
+            rcgen::generate_simple_self_signed(names).unwrap()
+        };
+        (0..300).map(make).map(|ca| ca.cert.pem()).collect()
+    });
+    &known[i]
+}
+
+/// This many different certificates.
+fn ca_bundle(count: usize) -> String {
+    ca_bundle_from(0, count)
+}
+
+/// The same from another one on.
+pub(crate) fn ca_bundle_from(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|i| ca_certificate(i % 300))
+        .collect()
 }
 
 /// A Secret with a private key of the largest size that is accepted.
@@ -358,6 +398,9 @@ fn cases() -> Cases {
             "ObjectMeta.over_limit",
             "Secret.secret_type",
             "Secret.tls",
+            "Secret.ca",
+            "ConfigMap.ca",
+            "BackendTlsPolicy.api_version",
         ],
     );
     c.fixed(
@@ -369,6 +412,7 @@ fn cases() -> Cases {
             "GatewayClass.metadata",
             "GatewayClass.spec",
             "GatewayClassSpec.controller_name",
+            "Namespace.metadata",
         ],
     );
     c.fixed(
@@ -387,6 +431,8 @@ fn cases() -> Cases {
             "GatewayListener.port",
             "GatewayListener.protocol",
             "GatewayTlsConfig.mode",
+            "GatewayTls.backend",
+            "FrontendTlsPort.port",
             "RouteNamespaces.from",
             "ParentReference.port",
             "HttpHeaderMatch.match_type",
@@ -405,6 +451,7 @@ fn cases() -> Cases {
             "HttpPathModifier.modifier_type",
             "HttpBackendRef.port",
             "GrpcMethodMatch.match_type",
+            "BackendTlsPolicySpec.options",
             "GrpcRouteFilter.filter_type",
         ],
     );
@@ -426,14 +473,25 @@ fn cases() -> Cases {
             "GrpcRoute.spec",
             "GrpcRoute.status",
             "ReferenceGrant.metadata",
+            "ConfigMap.metadata",
+            "BackendTlsPolicy.metadata",
+            "BackendTlsPolicy.spec",
+            "BackendTlsPolicy.status",
+            "BackendTlsPolicySpec.validation",
             "ReferenceGrant.spec",
             "IngressRule.http",
             "HttpIngressPath.backend",
             "IngressBackend.service",
             "IngressServiceBackend.port",
             "GatewayListener.tls",
+            "GatewaySpec.tls",
+            "GatewayTls.frontend",
+            "FrontendTls.default",
+            "FrontendTlsPort.tls",
+            "FrontendTlsConfig.validation",
             "GatewayListener.allowed_routes",
             "AllowedRoutes.namespaces",
+            "RouteNamespaces.selector",
             "HttpRouteMatch.path",
             "HttpRouteFilter.request_header_modifier",
             "HttpRouteFilter.response_header_modifier",
@@ -460,6 +518,8 @@ fn cases() -> Cases {
         EndpointSlice,
         Secret,
         ReferenceGrant,
+        ConfigMap,
+        BackendTlsPolicy,
     ] {
         c.field("ObjectMeta.name", kind, &[253], |o, size| {
             let name = o["metadata"]["name"].as_str().unwrap()[1..].parse();
@@ -475,6 +535,7 @@ fn cases() -> Cases {
     services(&mut c);
     gateways(&mut c);
     routes(&mut c);
+    policies(&mut c);
     pairs(&mut c);
     c.not_served(
         "of another class, or unsupported as a whole",
@@ -709,6 +770,208 @@ fn services(c: &mut Cases) {
     });
 }
 
+fn policies(c: &mut Cases) {
+    use Kind::{BackendTlsPolicy, ConfigMap, HttpRoute, Ingress, Secret, Service};
+    c.field("ConfigMap.data", ConfigMap, &[1, 100, 300], |o, size| {
+        o["data"]["ca.crt"] = json!(ca_bundle(size));
+    });
+    c.field("Secret.data", Secret, &[300], |o, size| {
+        let ca = base64::engine::general_purpose::STANDARD.encode(ca_bundle(size));
+        o["data"]["ca.crt"] = json!(ca);
+    });
+    c.field(
+        "BackendTlsPolicySpec.target_refs",
+        BackendTlsPolicy,
+        &[1],
+        |o, _| {
+            each(o, "/spec/targetRefs", |_, t| *t = json!({}));
+        },
+    );
+    c.field(
+        "PolicyTargetReference.name",
+        BackendTlsPolicy,
+        &[253],
+        |o, size| {
+            each(o, "/spec/targetRefs", |i, t| {
+                t["name"] = json!(text(i, size))
+            });
+        },
+    );
+    c.field(
+        "PolicyTargetReference.section_name",
+        BackendTlsPolicy,
+        &[253],
+        |o, size| {
+            each(o, "/spec/targetRefs", |i, t| {
+                t["sectionName"] = json!(text(i, size))
+            });
+        },
+    );
+    c.fixed(
+        "like the name",
+        &["PolicyTargetReference.group", "PolicyTargetReference.kind"],
+    );
+    c.field(
+        "BackendTlsValidation.hostname",
+        BackendTlsPolicy,
+        &[250],
+        |o, size| {
+            o["spec"]["validation"]["hostname"] = json!(hostname(1, size));
+        },
+    );
+    c.field(
+        "BackendTlsValidation.well_known_ca_certificates",
+        BackendTlsPolicy,
+        &[250],
+        |o, size| {
+            o["spec"]["validation"]["wellKnownCACertificates"] = json!(text(1, size));
+        },
+    );
+    c.field(
+        "BackendTlsValidation.subject_alt_names",
+        BackendTlsPolicy,
+        &[1000],
+        |o, size| {
+            o["spec"]["validation"]["subjectAltNames"] = json!(vec![json!({}); size]);
+        },
+    );
+    c.field(
+        "PolicyStatus.ancestors",
+        BackendTlsPolicy,
+        &[16],
+        |o, size| {
+            let condition = json!({ "type": "Accepted", "status": "True", "reason": "Accepted",
+            "message": "", "lastTransitionTime": "2026-01-01T00:00:00Z", "observedGeneration": 1 });
+            let ancestor = json!({ "ancestorRef": { "name": "a" }, "controllerName": "other.io/a",
+            "conditions": vec![condition; 8] });
+            o["status"] = json!({ "ancestors": vec![ancestor; size] });
+        },
+    );
+
+    /// A Service for each route, with its own policy.
+    fn verified(limits: Limits, scheme: &'static str, ca: impl Fn(usize) -> Value) -> Objects {
+        let mut config_map = ConfigMap.object(0, 1);
+        config_map["metadata"]["name"] = json!("ca");
+        let mut objects: Objects = vec![(ConfigMap, text_of(&config_map))];
+        for i in 0..limits.routes {
+            let mut service = Service.object(i, 1);
+            service["spec"]["ports"][0]["appProtocol"] = json!(scheme);
+            service["spec"]["clusterIP"] = json!(address(1, i));
+            let mut policy = BackendTlsPolicy.object(i, 1);
+            policy["spec"]["targetRefs"][0]["name"] = json!(format!("o{i}"));
+            policy["spec"]["validation"]["hostname"] = json!(format!("h{i}.org"));
+            policy["spec"]["validation"]
+                .as_object_mut()
+                .unwrap()
+                .extend(ca(i).as_object().unwrap().clone());
+            let mut route = HttpRoute.object(i, 1);
+            let backend = json!({ "name": format!("o{i}"), "port": 1 });
+            route["spec"]["rules"][0]["backendRefs"] = json!([backend]);
+            objects.extend([
+                (Service, text_of(&service)),
+                (BackendTlsPolicy, text_of(&policy)),
+                (HttpRoute, text_of(&route)),
+            ]);
+        }
+        objects
+    }
+    let public = json!({ "caCertificateRefs": [], "wellKnownCACertificates": "System" });
+    c.together(
+        &[
+            "BackendTlsValidation.ca_certificate_refs",
+            "BackendTlsValidation.hostname",
+        ],
+        |limits| verified(limits, "http", |_| json!({})),
+    );
+    c.together(
+        &["ServicePort.app_protocol", "BackendTlsValidation.hostname"],
+        |limits| verified(limits, "h2c", |_| json!({})),
+    );
+    c.together(
+        &[
+            "BackendTlsValidation.well_known_ca_certificates",
+            "BackendTlsValidation.hostname",
+        ],
+        move |limits| verified(limits, "http", |_| public.clone()),
+    );
+    // Lists of several bundles are copied for each policy.
+    c.together(
+        &["ConfigMap.data", "BackendTlsValidation.ca_certificate_refs"],
+        |limits| {
+            let bundle = |i: usize| {
+                let mut bundle = ConfigMap.object(i, 1);
+                // As many as one backend may have together.
+                bundle["data"]["ca.crt"] = json!(ca_bundle(10 + i));
+                (ConfigMap, text_of(&bundle))
+            };
+            let mut objects: Objects = (0..32).map(bundle).collect();
+            // A different combination for each policy.
+            let references = |i: usize| {
+                let bundles = (0..16).map(|j| (i + j * (1 + 2 * (i / 32))) % 32);
+                let reference =
+                    |b| json!({ "group": "", "kind": "ConfigMap", "name": format!("o{b}") });
+                json!({ "caCertificateRefs": bundles.map(reference).collect::<Vec<_>>() })
+            };
+            objects.extend(verified(limits, "http", references));
+            objects
+        },
+    );
+    // Many Services for a rule, which rewrites long prefixes for each of its matches.
+    for (is_deep, is_verified) in [(false, false), (true, false), (false, true)] {
+        c.together(
+            &[
+                "HttpRouteRule.backend_refs",
+                "HttpPathModifier.replace_prefix_match",
+                "HttpPathMatch.value",
+            ],
+            move |limits| {
+                let mut objects = Objects::new();
+                // The Services of a rule take about 100 KiB for each match.
+                let matches = if is_deep { limits.bytes / (240 * 1024) } else { 1 };
+                let count = if is_verified { (limits.routes / 10).min(64) } else { 64 };
+                if is_verified {
+                    let services = Limits { routes: count, ..limits };
+                    let verified = verified(services, "http", |_| json!({}));
+                    objects.extend(verified.into_iter().filter(|(kind, _)| *kind != HttpRoute));
+                } else {
+                    for i in 0..count {
+                        let mut service = Service.object(i, 1);
+                        service["spec"]["clusterIP"] = json!(address(1, i));
+                        objects.push((Service, text_of(&service)));
+                    }
+                }
+                objects.extend(fill(limits, HttpRoute, |i| {
+                    let mut route = HttpRoute.object(i, matches);
+                    let path = json!({
+                        "type": "ReplacePrefixMatch", "replacePrefixMatch": format!("/{}", text(i, 1000))
+                    });
+                    filter(&mut route, "URLRewrite", "urlRewrite", json!({ "path": path }));
+                    each(&mut route, MATCHES, |j, m| {
+                        m["path"]["value"] = json!(format!("/{}", text(j, 1000)));
+                    });
+                    let to = |j| json!({ "name": format!("o{j}"), "port": 1 });
+                    let backends: Vec<Value> = (0..count).map(to).collect();
+                    route["spec"]["rules"][0]["backendRefs"] = json!(backends);
+                    route
+                }));
+                objects
+            },
+        );
+    }
+    for (field, count) in [
+        ("axle.io/backend-ca-secret", 1),
+        ("axle.io/backend-server-name", 1),
+    ] {
+        c.field(field, Ingress, &[count], move |o, _| {
+            let i = o["metadata"]["name"].as_str().unwrap()[1..].to_string();
+            annotate(o, "axle.io/backend-server-name", format!("h{i}.org"));
+            if field == "axle.io/backend-ca-secret" {
+                annotate(o, field, "ca".into());
+            }
+        });
+    }
+}
+
 fn gateways(c: &mut Cases) {
     use Kind::Gateway;
     const LISTENERS: &str = "/spec/listeners";
@@ -798,6 +1061,124 @@ fn gateways(c: &mut Cases) {
         });
     });
     c.fixed("like its group", &["RouteGroupKind.kind"]);
+    let select = |o: &mut Value, selector: Value| {
+        each(o, LISTENERS, |_, l| {
+            let namespaces = json!({ "from": "Selector", "selector": selector });
+            l["allowedRoutes"] = json!({ "namespaces": namespaces });
+        });
+    };
+    c.field(
+        "LabelSelector.match_labels",
+        Gateway,
+        &[250],
+        move |o, size| {
+            let labels = (0..size).map(|i| (i.to_string(), json!("")));
+            let labels: serde_json::Map<String, Value> = labels.collect();
+            select(o, json!({ "matchLabels": labels }));
+        },
+    );
+    c.field(
+        "LabelSelector.match_expressions",
+        Gateway,
+        &[250],
+        move |o, size| {
+            let expressions = vec![json!({ "key": "", "operator": "Exists" }); size];
+            select(o, json!({ "matchExpressions": expressions }));
+        },
+    );
+    c.field(
+        "LabelSelectorRequirement.values",
+        Gateway,
+        &[250],
+        move |o, size| {
+            let expression = json!({ "key": "a", "operator": "In", "values": vec!["a"; size] });
+            select(o, json!({ "matchExpressions": [expression] }));
+        },
+    );
+    c.field(
+        "LabelSelectorRequirement.key",
+        Gateway,
+        &[316],
+        move |o, size| {
+            let expression = |i| json!({ "key": text(i, size), "operator": "Exists" });
+            let expressions: Vec<Value> = (0..16).map(expression).collect();
+            select(o, json!({ "matchExpressions": expressions }));
+        },
+    );
+    c.fixed("like the key", &["LabelSelectorRequirement.operator"]);
+
+    let references = |size: usize| {
+        let reference = |i| json!({ "group": "", "kind": "ConfigMap", "name": text(i, 253) });
+        json!((0..size).map(reference).collect::<Vec<_>>())
+    };
+    c.field(
+        "FrontendTls.per_port",
+        Gateway,
+        &[1, 1000],
+        move |o, size| {
+            let port = |i| json!({ "port": i + 1, "tls": {} });
+            let ports: Vec<Value> = (0..size).map(port).collect();
+            o["spec"]["tls"] = json!({ "frontend": { "default": {}, "perPort": ports } });
+        },
+    );
+    c.field("FrontendValidation.ca_certificate_refs", Gateway, &[16], move |o, size| {
+        let port = |i| json!({
+            "port": i + 1, "tls": { "validation": { "caCertificateRefs": references(size) } }
+        });
+        let ports: Vec<Value> = (0..64).map(port).collect();
+        o["spec"]["tls"] = json!({ "frontend": { "default": {}, "perPort": ports } });
+    });
+    c.field("FrontendValidation.mode", Gateway, &[4000], |o, size| {
+        let validation = json!({ "caCertificateRefs": [], "mode": text(1, size) });
+        o["spec"]["tls"] = json!({ "frontend": { "default": { "validation": validation } } });
+    });
+    c.field(
+        "GatewayTlsConfig.frontend_validation",
+        Gateway,
+        &[16],
+        move |o, size| {
+            each(o, LISTENERS, |_, l| {
+                l["tls"] =
+                    json!({ "frontendValidation": { "caCertificateRefs": references(size) } });
+            });
+        },
+    );
+    // Each hostname has a CA of its own, and routes.
+    c.together(
+        &["ConfigMap.data", "GatewayTlsConfig.frontend_validation"],
+        |limits| {
+            let mut secret = Kind::Secret.object(0, 1);
+            secret["metadata"]["name"] = json!("cert");
+            let mut objects = vec![(Kind::Secret, text_of(&secret))];
+            for i in 0..limits.routes.min(300) {
+                let mut ca = Kind::ConfigMap.object(i, 1);
+                ca["data"]["ca.crt"] = json!(ca_certificate(i));
+                objects.push((Kind::ConfigMap, text_of(&ca)));
+            }
+            // A listener counts like each of its routes.
+            for i in 0..limits.routes / 130 {
+                let mut gateway = Gateway.object(i, 60);
+                each(&mut gateway, LISTENERS, |j, l| {
+                    let ca = format!("o{}", (i * 60 + j) % 300);
+                    let reference = json!({ "group": "", "kind": "ConfigMap", "name": ca });
+                    l["protocol"] = json!("HTTPS");
+                    l["port"] = json!(443);
+                    l["tls"] = json!({
+                        "certificateRefs": [{ "name": "cert" }],
+                        "frontendValidation": { "caCertificateRefs": [reference] }
+                    });
+                });
+                let mut route = Kind::HttpRoute.object(i, 1);
+                route["spec"]["parentRefs"] = json!([{ "name": format!("o{i}") }]);
+                route["spec"]["hostnames"] = json!([]);
+                objects.extend([
+                    (Gateway, text_of(&gateway)),
+                    (Kind::HttpRoute, text_of(&route)),
+                ]);
+            }
+            objects
+        },
+    );
 }
 
 /// A filter of the first rule, which applies to all of its matches.
@@ -1230,6 +1611,50 @@ fn pairs(c: &mut Cases) {
             objects
         },
     );
+    // Different Services share requests for each match, as the replacement depends on its path.
+    c.together(
+        &[
+            "HttpPathModifier.replace_prefix_match",
+            "HttpRouteRule.backend_refs",
+        ],
+        |limits| {
+            let mut objects: Objects = (0..64).map(|s| service(&format!("many{s}"), 1)).collect();
+            objects.extend((0..64).map(|s| addresses(&format!("many{s}"), 1)));
+            objects.extend(fill(limits, HttpRoute, |i| {
+                let mut route = HttpRoute.object(i, 2);
+                let backend = |s: usize| json!({ "name": format!("many{s}"), "port": 1 });
+                let backends: Vec<Value> = (0..16).map(|s| backend(s + i % 48)).collect();
+                route["spec"]["rules"][0]["backendRefs"] = json!(backends);
+                let path = json!({ "type": "ReplacePrefixMatch", "replacePrefixMatch": "" });
+                filter(
+                    &mut route,
+                    "URLRewrite",
+                    "urlRewrite",
+                    json!({ "path": path }),
+                );
+                route
+            }));
+            objects
+        },
+    );
+    for (count, shape) in [(16, "many"), (2, "few")] {
+        let make = move |limits: Limits| {
+            fill(limits, HttpRoute, |i| {
+                let mut route = HttpRoute.object(i, 1);
+                for _ in 0..count {
+                    let mirror = json!({ "backendRef": { "name": "app", "port": 80 } });
+                    filter(&mut route, "RequestMirror", "requestMirror", mirror);
+                }
+                route
+            })
+        };
+        c.cases.push(Case {
+            fields: Vec::new(),
+            name: format!("HttpRouteRule.filters x HttpRouteFilter.request_mirror {shape}"),
+            make: Box::new(make),
+            is_served: true,
+        });
+    }
     // Every parentRef matches all listeners, and each of them all hostnames.
     for shape in ["shared", "own"] {
         let make = move |limits: Limits| {
@@ -1615,6 +2040,8 @@ impl Axle {
             Kind::GrpcRoute,
             Kind::Secret,
             Kind::ReferenceGrant,
+            Kind::ConfigMap,
+            Kind::BackendTlsPolicy,
         ] {
             lists.insert(kind.path(), Vec::new());
         }
@@ -1665,7 +2092,7 @@ impl Axle {
         Ok(axle)
     }
 
-    fn memory(&self, field: &str) -> Result<f64, String> {
+    pub(crate) fn memory(&self, field: &str) -> Result<f64, String> {
         let status = format!("/proc/{}/status", self.child.0.id());
         let status = std::fs::read_to_string(&status).map_err(|_| "the process ended")?;
         let line = status.lines().find_map(|l| l.strip_prefix(field));
@@ -1862,7 +2289,8 @@ async fn check_all(
     let filter = std::env::var("AXLE_MEMORY_FILTER").unwrap_or_default();
     let mut cases = cases().cases;
     cases.retain(|case| {
-        case.name.contains(&filter) && (traffic != Traffic::None || case.name != MOSTLY_BUFFERS)
+        filter.split(',').any(|part| case.name.contains(part))
+            && (traffic != Traffic::None || case.name != MOSTLY_BUFFERS)
     });
     for attempt in 0..attempts {
         let slots = if attempt == 0 { slots } else { 4 };
@@ -1930,26 +2358,31 @@ async fn every_field_takes_about_what_it_is_charged_for() {
     let max = idle + MAX_KEPT_MIB;
     // No more, as other tests that run meanwhile depend on time.
     let slots = cores().min(8);
-    check_all(limits, Traffic::None, slots, 6, |m| m.kept <= max).await;
+    check_all(limits, Traffic::None, slots, 12, |m| m.kept <= max).await;
 }
 
 /// Only measured at full size. Large certificates leave between 13 and 37 MiB of free memory with the
 /// allocator for the same objects, which says nothing with small limits. Each of the fields has a case.
 const MOSTLY_BUFFERS: &str = "Secret.data x IngressSpec.tls";
 
-/// For 2 MiB of objects, 1 MiB of settings and 312 routes.
-const MAX_KEPT_MIB: f64 = 29.0;
+/// For 2 MiB of objects, 1 MiB of settings and 312 routes. At full size it is 16 times as much, and 23 MiB
+/// for the process and 70 MiB for 1000 waiting requests come on top, which is 509 MiB. One namespace may take
+/// 512 MiB of the 768 in the manifest, and the rest is reserve. That this is so was measured for the worst case, which keeps 24 MiB here and had a peak of
+/// 470 MiB at full size.
+const MAX_KEPT_MIB: f64 = 26.0;
 
 /// Tests with the default limits take gigabytes together, so only one of them runs at a time.
 pub(crate) static FULL_SIZE: Semaphore = Semaphore::const_new(1);
 
 /// Takes about 15 minutes, besides the build. For the numbers in `deploy/k8s/README.md`:
 /// `cargo test --profile ci-release --locked --test suite k8s_memory -- --ignored --nocapture`,
-/// best with a memory limit, such as with `systemd-run --user --scope -p MemoryMax=4G`.
+/// best with a memory limit, such as with `systemd-run --user --scope -p MemoryMax=4G`. Cases whose names
+/// contain one of the texts in `AXLE_MEMORY_FILTER`, with commas between them, can be run alone.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes, see above"]
 async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest() {
-    const MANIFEST_MIB: f64 = 512.0;
+    /// The rest of the 768 MiB is reserve.
+    const MAX_MIB: f64 = 512.0;
     let _slot = FULL_SIZE.acquire().await.unwrap();
     let idle = measure(DEFAULT, Vec::new(), Traffic::None)
         .await
@@ -1957,7 +2390,7 @@ async fn a_namespace_at_the_default_limits_fits_into_the_memory_of_the_manifest(
         .peaks[2];
     println!("idle {idle:.0} MiB");
     let traffic = Traffic::WaitingAndScrapes(1000);
-    check_all(DEFAULT, traffic, 1, 1, |m| m.peaks[2] <= MANIFEST_MIB).await;
+    check_all(DEFAULT, traffic, 1, 1, |m| m.peaks[2] <= MAX_MIB).await;
 }
 
 /// Objects as they are usual, of which a large namespace has many.

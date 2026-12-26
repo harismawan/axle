@@ -9,6 +9,8 @@ use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
 };
 use crate::net::client_auth::ClientConnections;
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+use crate::net::tls::PerHostTlsConfig;
 use crate::router::Router;
 use http::header::HeaderValue;
 use std::sync::Arc;
@@ -47,6 +49,65 @@ impl Drop for SwrLifecycle {
     }
 }
 
+/// Where a state has the TLS policies of hostnames.
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+#[derive(Clone)]
+pub enum HostTlsTable {
+    /// Replaced independently of states.
+    #[cfg(feature = "pangolin")]
+    Shared(Arc<arc_swap::ArcSwap<Option<Arc<PerHostTlsConfig>>>>),
+    /// Part of a state, so that routes are never served with the policies of others.
+    #[cfg(feature = "k8s")]
+    Own(Arc<PerHostTlsConfig>),
+    /// Of the state that a request came in with. It does not keep the table, which has the certificate
+    /// authorities of all hostnames.
+    #[cfg(feature = "k8s")]
+    OfState(std::sync::Weak<PerHostTlsConfig>),
+}
+
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+impl HostTlsTable {
+    /// Ask the table something, if there is one. `replaced` is the answer if its state was replaced.
+    #[inline]
+    pub(crate) fn ask<T>(
+        &self,
+        #[cfg_attr(not(feature = "k8s"), allow(unused_variables))] replaced: T,
+        question: impl FnOnce(&PerHostTlsConfig) -> T,
+    ) -> Option<T> {
+        match self {
+            #[cfg(feature = "pangolin")]
+            Self::Shared(table) => table.load().as_ref().as_ref().map(|table| question(table)),
+            #[cfg(feature = "k8s")]
+            Self::Own(table) => Some(question(table)),
+            #[cfg(feature = "k8s")]
+            Self::OfState(table) => {
+                Some(table.upgrade().map_or(replaced, |table| question(&table)))
+            }
+        }
+    }
+
+    /// The table for a handshake, if any hostname has a policy.
+    pub(crate) fn load(&self) -> Option<Arc<PerHostTlsConfig>> {
+        let has_policies = |table: &&Arc<PerHostTlsConfig>| table.has_mtls_hosts();
+        match self {
+            #[cfg(feature = "pangolin")]
+            Self::Shared(table) => table.load().as_ref().as_ref().filter(has_policies).cloned(),
+            #[cfg(feature = "k8s")]
+            Self::Own(table) => Some(table).filter(has_policies).cloned(),
+            #[cfg(feature = "k8s")]
+            Self::OfState(table) => table.upgrade().filter(|table| has_policies(&table)),
+        }
+    }
+
+    #[cfg(feature = "k8s")]
+    pub(crate) fn without_keeping_it(&self) -> Self {
+        match self {
+            Self::Own(table) => Self::OfState(Arc::downgrade(table)),
+            other => other.clone(),
+        }
+    }
+}
+
 pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
@@ -69,8 +130,8 @@ pub struct GatewayState {
     pub bound_http3_alt_svc: Arc<arc_swap::ArcSwap<Option<HeaderValue>>>,
     #[cfg(feature = "pangolin")]
     pub acme_challenges: Option<Arc<crate::acme::challenge::AcmeChallengeStore>>,
-    #[cfg(feature = "pangolin")]
-    pub per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
+    pub per_host_tls: Option<HostTlsTable>,
     #[cfg(feature = "pangolin")]
     pub pangolin_access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
     #[cfg(feature = "pangolin")]
@@ -308,8 +369,11 @@ impl GatewayState {
             bound_http3_alt_svc: Arc::clone(&self.bound_http3_alt_svc),
             #[cfg(feature = "pangolin")]
             acme_challenges: self.acme_challenges.clone(),
-            #[cfg(feature = "pangolin")]
-            per_host_tls: self.per_host_tls.clone(),
+            #[cfg(any(feature = "k8s", feature = "pangolin"))]
+            per_host_tls: self
+                .per_host_tls
+                .as_ref()
+                .map(HostTlsTable::without_keeping_it),
             #[cfg(feature = "pangolin")]
             pangolin_access_log: self.pangolin_access_log.clone(),
             #[cfg(feature = "pangolin")]
@@ -546,7 +610,8 @@ impl GatewayState {
                         let key = key.clone();
                         move |idx| (key.clone(), crate::metrics::BackendSlot::ExtraMirror(idx))
                     });
-                    (0..ep.backends.len())
+                    // All upstreams of a split count as the first backend.
+                    (0..ep.backends.len().max(usize::from(ep.split.is_some())))
                         .map(move |idx| (key.clone(), crate::metrics::BackendSlot::Primary(idx)))
                         .chain(fb_keys)
                         .chain(mirror_key)
@@ -674,7 +739,7 @@ impl GatewayState {
                 .unwrap_or_else(|| Arc::new(arc_swap::ArcSwap::from_pointee(None))),
             #[cfg(feature = "pangolin")]
             acme_challenges: prev.and_then(|p| p.acme_challenges.clone()),
-            #[cfg(feature = "pangolin")]
+            #[cfg(any(feature = "k8s", feature = "pangolin"))]
             per_host_tls: prev.and_then(|p| p.per_host_tls.clone()),
             #[cfg(feature = "pangolin")]
             pangolin_access_log: prev.and_then(|p| p.pangolin_access_log.clone()),
@@ -707,7 +772,7 @@ impl GatewayState {
         )>,
         prev: Option<&GatewayState>,
         acme_challenges: Option<Arc<crate::acme::challenge::AcmeChallengeStore>>,
-        per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
+        per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<PerHostTlsConfig>>>>>,
     ) -> Result<Self, ConfigError> {
         let metrics = match prev {
             Some(p) => Arc::clone(&p.metrics),
@@ -732,7 +797,7 @@ impl GatewayState {
         }
         state.router = Router::build_traefik(traefik_routes);
         state.acme_challenges = acme_challenges;
-        state.per_host_tls = per_host_tls;
+        state.per_host_tls = per_host_tls.map(HostTlsTable::Shared);
         Ok(state)
     }
 }
@@ -935,7 +1000,7 @@ mod tests {
                 output_encoding: crate::config::OutputEncoding::NoOp,
                 backends: vec![BackendConfig {
                     hosts: hosts.collect(),
-                    keeps_little: true,
+                    max_kept_hosts: Some(1000),
                     ..Default::default()
                 }],
                 shared: Some(Arc::new(SharedSettings {

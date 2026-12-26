@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub const MAX_TLS_CERT_PEM_BYTES: usize = 128 * 1024;
 /// PEM bytes of `tls.key`.
 pub const MAX_TLS_KEY_PEM_BYTES: usize = 32 * 1024;
+/// PEM bytes of `ca.crt`. A bundle of all public authorities has about 250 KiB.
+pub const MAX_CA_PEM_BYTES: usize = 512 * 1024;
 /// Distinct DNS names of one certificate.
 pub const MAX_CERT_DNS_NAMES: usize = 1000;
 /// `spec.tls` entries of one Ingress, and hosts over all of them.
@@ -24,6 +26,14 @@ pub const MAX_ROUTE_PARENT_REFS: usize = 32;
 pub const MAX_RULE_BACKEND_REFS: usize = 64;
 pub const MAX_GATEWAY_LISTENERS: usize = 64;
 pub const MAX_LISTENER_CERTIFICATE_REFS: usize = 64;
+/// Labels, expressions and values by which one listener selects namespaces.
+pub const MAX_SELECTOR_TERMS: usize = 1000;
+/// Of a listener whose Gateway is beyond a limit, as all of these have little room together.
+pub const MAX_KEPT_SELECTOR_TERMS: usize = 16;
+pub const MAX_NAMESPACE_LABELS: usize = 1000;
+pub const MAX_POLICY_TARGETS: usize = 16;
+/// References to certificate authorities in one policy, or for one port of a Gateway.
+pub const MAX_CA_CERTIFICATE_REFS: usize = 16;
 pub const MAX_SERVICE_PORTS: usize = 1000;
 pub const MAX_SLICE_ENDPOINTS: usize = 1000;
 pub const MAX_SLICE_PORTS: usize = 1000;
@@ -320,6 +330,17 @@ impl Admission {
         refused
             .into_iter()
             .flat_map(|r| r.known.keys().map(String::as_str))
+    }
+
+    /// Whether there are such objects, known or not.
+    pub fn has_refused_in(&self, namespace: &str) -> bool {
+        self.refused.contains_key(namespace)
+    }
+
+    /// Whether some of them are not even kept without content.
+    pub fn has_unkept_in(&self, namespace: &str) -> bool {
+        let refused = self.refused.get(namespace);
+        refused.is_some_and(|r| r.has_more || r.known.len() > r.stubs.len())
     }
 
     pub fn refused_namespaces(&self) -> impl Iterator<Item = &str> {

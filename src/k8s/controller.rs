@@ -1,18 +1,24 @@
-use crate::config::GatewayConfig;
-use crate::k8s::client::{percent_encode_component, Decoded, KubeClient, WatchAction, WatchSink};
+use crate::config::{ConfigError, GatewayConfig};
+use crate::k8s::client::{
+    percent_encode_component, Availability, Decoded, KubeClient, WatchAction, WatchSink,
+};
 use crate::k8s::leader::{format_rfc3339_utc, run_leader_election};
 use crate::k8s::limits::{content_hash, Admission, Admitted, Footprint, NamespaceBudget};
 use crate::k8s::translator::{
     translate_snapshot, Issue, KubeSnapshot, SniCert, StatusPatch, TRANSITION_TIME_PLACEHOLDER,
 };
 use crate::k8s::types::{
-    EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute, Ingress, IngressClass, KubeObject,
-    ReferenceGrant, ResourceKey, Secret, Service,
+    BackendTlsPolicy, ConfigMap, EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute,
+    Ingress, IngressClass, KubeObject, Namespace, ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
-use crate::proxy::l7::GatewayState;
+use crate::metrics::Metrics;
+use crate::proxy::l7::{GatewayState, HostTlsTable};
 use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
-use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
+use crate::tls::{
+    build_tls_acceptor_with_resolver, ClientPolicies, DynamicSniCertResolver, PerHostTlsConfig,
+    SniCertResolver,
+};
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -168,6 +174,7 @@ pub fn spawn_kube_reconciler(
         snapshot: Arc::clone(&snapshot),
         changes: Arc::clone(&changes),
         controller_name: cfg.controller_name.as_str().into(),
+        metrics: Arc::clone(&state_holder.load().metrics),
         shutdown: shutdown.clone(),
     };
 
@@ -176,7 +183,7 @@ pub fn spawn_kube_reconciler(
         &watcher_ctx,
         "services",
         vec![format!("/api/v1{ns_prefix}/services")],
-        false,
+        Availability::Required,
         |s| &mut s.services,
     );
     spawn_typed_watcher::<EndpointSlice, _>(
@@ -185,7 +192,7 @@ pub fn spawn_kube_reconciler(
         vec![format!(
             "/apis/discovery.k8s.io/v1{ns_prefix}/endpointslices"
         )],
-        false,
+        Availability::Required,
         |s| &mut s.endpoint_slices,
     );
     spawn_typed_watcher::<Secret, _>(
@@ -194,7 +201,7 @@ pub fn spawn_kube_reconciler(
         vec![format!(
             "/api/v1{ns_prefix}/secrets?fieldSelector=type%3Dkubernetes.io%2Ftls"
         )],
-        false,
+        Availability::Required,
         |s| &mut s.secrets,
     );
 
@@ -205,25 +212,28 @@ pub fn spawn_kube_reconciler(
             &watcher_ctx,
             "ingressclasses",
             vec!["/apis/networking.k8s.io/v1/ingressclasses".to_string()],
-            false,
+            Availability::Required,
             |s| &mut s.ingress_classes,
         );
         spawn_typed_watcher::<Ingress, _>(
             &watcher_ctx,
             "ingresses",
             vec![format!("/apis/networking.k8s.io/v1{ns_prefix}/ingresses")],
-            false,
+            Availability::Required,
             |s| &mut s.ingresses,
         );
     }
 
     // Gateway API resources (`gateway.networking.k8s.io/v1` + `v1`/`v1beta1` ReferenceGrant)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Gateway) {
-        let optional = cfg.mode == KubeMode::Auto;
+        let optional = match cfg.mode {
+            KubeMode::Auto => Availability::MayNotExist,
+            _ => Availability::Required,
+        };
         // Wait for initial LIST (or confirmed 404 for optional CRDs) across all Gateway API
         // resources including GRPCRoute and ReferenceGrant so cross-namespace refs are never
         // temporarily denied before ReferenceGrant finishes syncing.
-        required_syncs.fetch_add(5, Ordering::AcqRel);
+        required_syncs.fetch_add(8, Ordering::AcqRel);
         spawn_typed_watcher::<GatewayClass, _>(
             &watcher_ctx,
             "gatewayclasses",
@@ -256,8 +266,42 @@ pub fn spawn_kube_reconciler(
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/grpcroutes"
             )],
-            true,
+            Availability::MayNotExist,
             |s| &mut s.grpc_routes,
+        );
+        // For listeners that select namespaces by their labels.
+        let namespaces = match &cfg.namespace {
+            Some(ns) => {
+                let ns = percent_encode_component(ns);
+                format!("/api/v1/namespaces?fieldSelector=metadata.name%3D{ns}")
+            }
+            None => "/api/v1/namespaces".to_string(),
+        };
+        spawn_typed_watcher::<Namespace, _>(
+            &watcher_ctx,
+            "namespaces",
+            vec![namespaces],
+            Availability::MayBeForbidden,
+            |s| &mut s.namespaces,
+        );
+        // Certificate authorities, for clients of Gateways and for backends.
+        spawn_typed_watcher::<ConfigMap, _>(
+            &watcher_ctx,
+            "configmaps",
+            vec![format!("/api/v1{ns_prefix}/configmaps")],
+            Availability::MayBeForbidden,
+            |s| &mut s.config_maps,
+        );
+        // Without permission it cannot be told which backends need TLS, so this is not optional then.
+        spawn_typed_watcher::<BackendTlsPolicy, _>(
+            &watcher_ctx,
+            "backendtlspolicies",
+            vec![
+                format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/backendtlspolicies"),
+                format!("/apis/gateway.networking.k8s.io/v1alpha3{ns_prefix}/backendtlspolicies"),
+            ],
+            Availability::MayNotExist,
+            |s| &mut s.backend_tls_policies,
         );
         // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(
@@ -267,7 +311,7 @@ pub fn spawn_kube_reconciler(
                 format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/referencegrants"),
                 format!("/apis/gateway.networking.k8s.io/v1beta1{ns_prefix}/referencegrants"),
             ],
-            true,
+            Availability::MayNotExist,
             |s| &mut s.reference_grants,
         );
     }
@@ -307,6 +351,10 @@ pub fn spawn_kube_reconciler(
     tokio::spawn(async move {
         let mut last_cert_fingerprint: Vec<u8> = cert_fingerprint(&[]);
         let mut last_config_fingerprint: Option<Vec<u8>> = None;
+        // Hostnames whose clients are verified have TLS configurations that outlive certificates.
+        let certificates = Arc::new(ArcSwap::from_pointee(SniCertResolver::empty()));
+        let mut client_policies = ClientPolicies::default();
+        let mut host_tls: Option<Arc<PerHostTlsConfig>> = None;
         let mut marked_ready = false;
         let mut known_issues = HashSet::new();
         let hasher = RandomState::new();
@@ -357,6 +405,7 @@ pub fn spawn_kube_reconciler(
             if tls_mode && cert_fp != last_cert_fingerprint {
                 let tls_certs = translated.tls_certs;
                 let client_auth_cfg = cfg.server.tls.as_ref().and_then(|t| t.client_auth.clone());
+                let certificates = Arc::clone(&certificates);
                 let build_res = tokio::task::spawn_blocking(move || {
                     let resolver = if tls_certs.is_empty() {
                         SniCertResolver::empty()
@@ -367,7 +416,13 @@ pub fn spawn_kube_reconciler(
                             .collect();
                         SniCertResolver::from_certified_keys(&entries)?
                     };
-                    build_tls_acceptor_with_resolver(Arc::new(resolver), client_auth_cfg.as_ref())
+                    let resolver = Arc::new(resolver);
+                    let acceptor = build_tls_acceptor_with_resolver(
+                        Arc::clone(&resolver),
+                        client_auth_cfg.as_ref(),
+                    )?;
+                    certificates.store(resolver);
+                    Ok::<_, std::io::Error>(acceptor)
                 })
                 .await;
                 match build_res {
@@ -395,21 +450,47 @@ pub fn spawn_kube_reconciler(
 
             // 2. Compile and atomically swap GatewayState ONLY when translated config changed
             let mut compile_ok = true;
+            let new_policies = translated.client_policies;
+            let has_new_policies = new_policies != client_policies;
             let should_compile = match (&last_config_fingerprint, &cfg_fp) {
-                (Some(prev), Some(curr)) => prev != curr,
+                (Some(prev), Some(curr)) => prev != curr || has_new_policies,
                 _ => true,
             };
             if should_compile {
                 let current = rec_state.load_full();
                 let new_cfg = translated.config;
+                let known_host_tls = host_tls.clone().filter(|_| !has_new_policies);
+                let resolver = DynamicSniCertResolver(Arc::clone(&certificates));
+                let policies = new_policies.clone();
                 let compile_res = tokio::task::spawn_blocking(move || {
+                    let host_tls = match known_host_tls {
+                        None if !policies.is_empty() => {
+                            let built =
+                                PerHostTlsConfig::for_patterns(Arc::new(resolver), &policies);
+                            let failed = |e: std::io::Error| ConfigError::Compile(e.to_string());
+                            Some(Arc::new(built.map_err(failed)?))
+                        }
+                        known => known,
+                    };
                     let mut state = GatewayState::from_config_reloading(&new_cfg, &current)?;
+                    state.per_host_tls = host_tls.clone().map(HostTlsTable::Own);
                     state.separate_routes();
-                    Ok::<_, crate::config::ConfigError>(state)
+                    Ok::<_, ConfigError>((state, host_tls))
                 })
                 .await;
                 match compile_res {
-                    Ok(Ok(new_state)) => {
+                    Ok(Ok((new_state, new_host_tls))) => {
+                        if has_new_policies {
+                            // First, as handshakes of the new state must find its policies.
+                            let connections = Arc::clone(&new_state.client_connections);
+                            let policies = new_host_tls.clone();
+                            connections.set_policies(move |name| match &policies {
+                                Some(policies) => policies.client_auth_policy(name),
+                                None => Default::default(),
+                            });
+                            client_policies = new_policies;
+                        }
+                        host_tls = new_host_tls;
                         let ep_count = new_state.config.endpoints.len();
                         let has_default = new_state.config.default_backend.is_some();
                         rec_state.store(Arc::new(new_state));
@@ -703,7 +784,8 @@ fn stamp_transition_times_inner(
                         if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
                             return Some(format!("name={name}"));
                         }
-                        if let Some(pref) = obj.get("parentRef").and_then(|v| v.as_object()) {
+                        let parent = obj.get("parentRef").or_else(|| obj.get("ancestorRef"));
+                        if let Some(pref) = parent.and_then(|v| v.as_object()) {
                             let ns = pref.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
                             let name = pref.get("name").and_then(|v| v.as_str()).unwrap_or("");
                             let sec = pref
@@ -848,6 +930,7 @@ struct WatcherCtx {
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
+    metrics: Arc<Metrics>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -855,7 +938,7 @@ fn spawn_typed_watcher<T, FMap>(
     ctx: &WatcherCtx,
     label: &'static str,
     paths: Vec<String>,
-    optional_crd: bool,
+    availability: Availability,
     map_selector: FMap,
 ) where
     T: KubeObject,
@@ -864,9 +947,11 @@ fn spawn_typed_watcher<T, FMap>(
     let client = ctx.client.clone();
     let shutdown = ctx.shutdown.clone();
     let sink = SnapshotSink::new(ctx, label, map_selector);
+    // Until it was read for the first time.
+    ctx.metrics.set_controller_resource_failing(label, true);
     tokio::spawn(async move {
         client
-            .watch_loop::<T, _>(label, paths, optional_crd, sink, shutdown)
+            .watch_loop::<T, _>(label, paths, availability, sink, shutdown)
             .await;
     });
 }
@@ -877,6 +962,7 @@ struct SnapshotSink<T, F> {
     snapshot: Arc<RwLock<KubeSnapshot>>,
     changes: Arc<Changes>,
     controller_name: Arc<str>,
+    metrics: Arc<Metrics>,
     /// Taken by the first complete LIST.
     initial_sync_counter: Option<Arc<AtomicUsize>>,
     select: F,
@@ -896,12 +982,22 @@ where
             snapshot: Arc::clone(&ctx.snapshot),
             changes: Arc::clone(&ctx.changes),
             controller_name: Arc::clone(&ctx.controller_name),
+            metrics: Arc::clone(&ctx.metrics),
             initial_sync_counter: ctx.initial_sync_counter.clone(),
             select,
             admission: Admission::new(kind, Arc::clone(&ctx.budget)),
             pending: None,
             warned_namespaces: HashSet::new(),
         }
+    }
+
+    /// Whether it is not known what all objects of a namespace protect.
+    fn is_incomplete(&self, namespace: &str) -> bool {
+        T::PROTECTS
+            && match T::PROTECTS_WHEN_CLEARED {
+                true => self.admission.has_unkept_in(namespace),
+                false => self.admission.has_refused_in(namespace),
+            }
     }
 
     /// Tell once that a namespace has objects that do not fit, as long as this lasts.
@@ -960,6 +1056,9 @@ where
             return;
         };
         for mut decoded in items {
+            if !decoded.item.is_needed() {
+                continue;
+            }
             ignore_own_status(&mut decoded, &self.controller_name);
             let key = ResourceKey::from_meta(decoded.item.meta());
             let item = match admission.admit_listed(&key, decoded.footprint) {
@@ -983,13 +1082,21 @@ where
             }
         }
         self.admission = admission;
-        let previous = std::mem::replace((self.select)(&mut self.snapshot.write()), objects);
-        tokio::task::spawn_blocking(move || drop(previous));
         let refused: BTreeSet<String> = self
             .admission
             .refused_namespaces()
             .map(str::to_string)
             .collect();
+        let previous = {
+            let mut snapshot = self.snapshot.write();
+            if T::PROTECTS {
+                let namespaces = refused.iter().filter(|ns| self.is_incomplete(ns));
+                let namespaces = namespaces.cloned().collect();
+                snapshot.incomplete.insert(self.kind, namespaces);
+            }
+            std::mem::replace((self.select)(&mut snapshot), objects)
+        };
+        tokio::task::spawn_blocking(move || drop(previous));
         self.warned_namespaces
             .retain(|namespace| refused.contains(namespace));
         for namespace in &refused {
@@ -1002,6 +1109,12 @@ where
     }
 
     fn event(&mut self, action: WatchAction<T>) {
+        let action = match action {
+            WatchAction::Apply(decoded) if !decoded.item.is_needed() => {
+                WatchAction::Remove(ResourceKey::from_meta(decoded.item.meta()))
+            }
+            action => action,
+        };
         let (key, item) = match action {
             WatchAction::Apply(mut decoded) => {
                 let has_own_status = ignore_own_status(&mut decoded, &self.controller_name);
@@ -1033,8 +1146,17 @@ where
         }
         let now = is_used(item.as_ref());
         let namespace = key.namespace.clone();
+        let mut was_incomplete = None;
+        let is_incomplete = self.is_incomplete(&namespace);
         let before = {
             let mut snapshot = self.snapshot.write();
+            if T::PROTECTS {
+                let incomplete = snapshot.incomplete.entry(self.kind).or_default();
+                was_incomplete = Some(match is_incomplete {
+                    true => !incomplete.insert(namespace.clone()),
+                    false => incomplete.remove(&namespace),
+                });
+            }
             let objects = (self.select)(&mut snapshot);
             match item {
                 Some(item) => objects.insert(key, item),
@@ -1042,13 +1164,29 @@ where
             }
         };
         self.warn_refused(&namespace);
-        if now == Some(true) || now != is_used(before.as_ref()) {
+        let changed_others = was_incomplete.is_some_and(|was| was != is_incomplete);
+        if now == Some(true) || now != is_used(before.as_ref()) || changed_others {
             self.changes.add(&namespace);
         }
     }
 
+    fn set_failing(&mut self, is_failing: bool) {
+        let metrics = &self.metrics;
+        metrics.set_controller_resource_failing(self.kind, is_failing);
+    }
+
     fn wants_relist(&self) -> bool {
         self.admission.has_room_for_refused()
+    }
+
+    fn set_readable(&mut self, is_readable: bool) {
+        let mut snapshot = self.snapshot.write();
+        match is_readable {
+            true => snapshot.unreadable.remove(self.kind),
+            false => snapshot.unreadable.insert(self.kind),
+        };
+        drop(snapshot);
+        self.changes.add("");
     }
 }
 
@@ -1101,7 +1239,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         default_backend,
         endpoints,
         l4,
-        default_status,
+        default_endpoint,
         host_scopes,
     } = cfg;
     let global = serde_json::json!([
@@ -1126,19 +1264,21 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         l4,
     ]);
     let global = serde_json::to_vec(&global).ok()?;
-    let not_serialized = format!("{default_status:?} {host_scopes:?}");
+    let has_default_endpoint = default_endpoint.is_some();
+    let endpoints = || endpoints.iter().chain(default_endpoint.as_deref());
+    let not_serialized = format!("{has_default_endpoint} {host_scopes:?}");
     for part in [&global[..], not_serialized.as_bytes()] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    for endpoint in endpoints {
+    for endpoint in endpoints() {
         let bytes = serde_json::to_vec(&serde_json::to_value(endpoint).ok()?).ok()?;
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(&bytes);
     }
     // Explicitly hash `#[serde(skip)]` fields populated by `k8s/translator.rs` so Gateway API
-    // `RequestHeaderModifier.add`, `ResponseHeaderModifier.add`, and `URLRewrite.ReplacePrefixMatch`
-    // changes always trigger live hot-reload.
+    // `RequestHeaderModifier.add`, `ResponseHeaderModifier.add`, `URLRewrite.ReplacePrefixMatch`, and
+    // the CA certificates of backends always trigger live hot-reload.
     let update_str = |h: &mut Sha256, s: &str| {
         h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());
@@ -1147,26 +1287,40 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(bytes);
     };
-    let update_replace_prefix = |h: &mut Sha256, rp: &Option<(String, String)>| match rp {
-        Some((from, to)) => {
-            h.update([1u8]);
-            update_str(h, from);
-            update_str(h, to);
+    let update_skipped = |h: &mut Sha256, backend: &crate::config::BackendConfig| {
+        match &backend.replace_prefix {
+            Some((from, to)) => {
+                h.update([1u8]);
+                update_str(h, from);
+                update_str(h, to);
+            }
+            None => h.update([0u8]),
         }
-        None => h.update([0u8]),
+        match backend.tls.as_ref().and_then(|tls| tls.roots.as_ref()) {
+            Some(roots) => {
+                h.update([1u8]);
+                h.update(roots.digest());
+            }
+            None => h.update([0u8]),
+        }
     };
     let update_backends = |h: &mut Sha256, backends: &[crate::config::BackendConfig]| {
         h.update((backends.len() as u64).to_be_bytes());
         for b in backends {
-            update_replace_prefix(h, &b.replace_prefix);
+            update_skipped(h, b);
         }
     };
-    hasher.update((cfg.endpoints.len() as u64).to_be_bytes());
+    hasher.update((endpoints().count() as u64).to_be_bytes());
     let mut shared_digests = HashMap::new();
-    for ep in &cfg.endpoints {
+    let mut split_digests = HashMap::new();
+    for ep in endpoints() {
         if let Some(shared) = &ep.shared {
             let digest = shared_digests.entry(Arc::as_ptr(shared));
             hasher.update(digest.or_insert_with(|| shared.digest()));
+        }
+        if let Some(split) = &ep.split {
+            let digest = split_digests.entry(Arc::as_ptr(split));
+            hasher.update(digest.or_insert_with(|| split.digest()));
         }
         update_backends(&mut hasher, &ep.backends);
         // `fallback_backends` and `extra_mirrors` are `#[serde(skip)]` on `EndpointConfig`, so
@@ -1178,7 +1332,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         match &ep.mirror {
             Some(m) => {
                 hasher.update([1u8]);
-                update_replace_prefix(&mut hasher, &m.backend.replace_prefix);
+                update_skipped(&mut hasher, &m.backend);
             }
             None => hasher.update([0u8]),
         }
@@ -1187,7 +1341,7 @@ pub(crate) fn config_fingerprint(cfg: &GatewayConfig) -> Option<Vec<u8>> {
         update_json(&mut hasher, &em_bytes);
         hasher.update((ep.extra_mirrors.len() as u64).to_be_bytes());
         for m in &ep.extra_mirrors {
-            update_replace_prefix(&mut hasher, &m.backend.replace_prefix);
+            update_skipped(&mut hasher, &m.backend);
         }
     }
     if let Some(def) = &cfg.default_backend {
@@ -1330,6 +1484,44 @@ endpoints:
             "backend replace_prefix must affect config_fingerprint"
         );
 
+        let roots = |name: &str| {
+            crate::tls::ensure_crypto_provider();
+            let ca = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+            crate::net::trusted_roots::TrustedRoots::from_pem(ca.cert.pem().as_bytes()).unwrap()
+        };
+        let with_ca = |name: &str| {
+            let mut config = base.clone();
+            config.endpoints[0].backends[0].tls = Some(crate::config::BackendTlsConfig {
+                roots: Some(roots(name)),
+                ..Default::default()
+            });
+            config
+        };
+        let [first, second] = ["a", "b"].map(|name| config_fingerprint(&with_ca(name)).unwrap());
+        assert_ne!(
+            first, second,
+            "the CA of a backend must affect config_fingerprint"
+        );
+        let split = |name: &str| {
+            let mut config = with_ca(name);
+            let backend = config.endpoints[0].backends.remove(0);
+            let target = crate::config::SplitTarget::Hosts {
+                hosts: backend.hosts.clone(),
+                http2_only: false,
+                tls: backend.tls.clone().map(Box::new),
+            };
+            config.endpoints[0].split = Some(Arc::new(crate::config::SplitConfig {
+                base: Default::default(),
+                parts: vec![(1, target), (1, crate::config::SplitTarget::Status(500))],
+            }));
+            config
+        };
+        let [first, second] = ["a", "b"].map(|name| config_fingerprint(&split(name)).unwrap());
+        assert_ne!(
+            first, second,
+            "the CA in a split must affect config_fingerprint"
+        );
+
         let mut with_mirror_rp = base.clone();
         with_mirror_rp.endpoints[0].mirror = Some(crate::config::MirrorConfig {
             backend: crate::config::BackendConfig {
@@ -1409,6 +1601,7 @@ endpoints:
             snapshot: Arc::default(),
             changes: Arc::default(),
             controller_name: "axle".into(),
+            metrics: Arc::new(Metrics::new()),
             shutdown,
         }
     }
@@ -1508,6 +1701,45 @@ endpoints:
         let snapshot = ctx.snapshot.read();
         let big = &snapshot.ingresses[&ResourceKey::new("a", "big")];
         assert_eq!(big.metadata.over_limit, Some(REFUSED));
+    }
+
+    #[test]
+    fn gateways_that_are_not_kept_at_all_are_noticed() {
+        let (_stop, shutdown) = watch::channel(false);
+        let ctx = watcher_ctx(4 * 1024, shutdown);
+        let mut sink = SnapshotSink::new(&ctx, "gateways", |s| &mut s.gateways);
+        let gateway = |name: String, padding: usize| {
+            let listener = |i| {
+                serde_json::json!({
+                    "name": format!("l{i}"), "port": 443, "protocol": "HTTPS",
+                    "hostname": format!("{}.org", "a".repeat(padding)),
+                    "tls": { "frontendValidation": { "caCertificateRefs": [{ "name": "ca" }] } }
+                })
+            };
+            WatchAction::Apply(serde_json::from_value(serde_json::json!({
+                "metadata": { "name": name, "namespace": "a" },
+                "spec": { "gatewayClassName": "axle", "listeners": (0..10).map(listener).collect::<Vec<_>>() }
+            })).unwrap())
+        };
+        let is_incomplete = || ctx.snapshot.read().incomplete["gateways"].contains("a");
+        sink.event(gateway("big".into(), 200));
+        assert!(!is_incomplete());
+        {
+            let snapshot = ctx.snapshot.read();
+            let kept = &snapshot.gateways[&ResourceKey::new("a", "big")];
+            assert_eq!(kept.metadata.over_limit, Some(REFUSED));
+            // The hostnames that nobody else may serve.
+            assert_eq!(kept.spec.listeners.len(), 10);
+        }
+        for i in 0..crate::k8s::limits::MAX_STUBS {
+            sink.event(gateway(format!("g{i}"), 200));
+        }
+        assert!(is_incomplete());
+        for i in 0..crate::k8s::limits::MAX_STUBS {
+            let key = ResourceKey::new("a", format!("g{i}"));
+            sink.event(WatchAction::Remove(key));
+        }
+        assert!(!is_incomplete());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::config::{normalize_route_host, ClientAuthMode, TlsConfig};
 use crate::net::client_auth::ClientAuth;
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 use crate::net::client_auth::ClientAuthPolicy;
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::{self, PemObject};
@@ -1159,7 +1159,7 @@ pub(crate) fn client_auth_for_config(cfg: &Arc<rustls::ServerConfig>) -> ClientA
 /// Look up the Pangolin `tls.options.default.clientAuth` policy hash recorded for `cfg` when it
 /// was built (used by HTTP/3 connections to match `PerHostTlsConfig::default_policy_hash()` and
 /// trigger `421 Misdirected Request` across live default-CA rotations).
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub fn default_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> u64 {
     let Some(table) = TLS_POLICY_HASHES.get() else {
         return DEFAULT_MTLS_POLICY_HASH;
@@ -1361,11 +1361,11 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCertVerifier 
 
 /// Per-SNI-host TLS `ServerConfig` selector for dynamic per-resource mTLS (Pangolin `tls.options`).
 /// Policy hash sentinel for `default_config` (no per-host mTLS verification).
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub const DEFAULT_MTLS_POLICY_HASH: u64 = 0;
 
 /// Policy hash sentinel for `RejectAllClientCertVerifier` (fail-closed broken/missing CA).
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub(crate) const REJECT_ALL_MTLS_POLICY_HASH: u64 = 1;
 
 #[cfg(feature = "pangolin")]
@@ -1555,15 +1555,20 @@ fn compute_per_host_options_policy_hash(opts: &TlsServerOptions, mtls_hash: Opti
 /// Each entry also stores a deterministic `u64` policy fingerprint so persistent keep-alive / H2
 /// connections are forced to re-handshake (`421`) if a host's TLS policy changes live,
 /// while surviving unrelated ACME server-certificate renewals.
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub struct PerHostTlsConfig {
     default: HostTls,
     exact_mtls: HashMap<String, HostTls>,
     wildcard_mtls: HashMap<String, HostTls>,
+    /// Wildcards that also stand for more than one label, if there are any.
+    wide_wildcards: Option<HashMap<String, HostTls>>,
+    /// Policy of handshakes over HTTP/3, where hosts have none of their own.
+    quic_policy_hash: u64,
 }
 
 /// TLS configuration of a host.
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+#[derive(Clone)]
 pub(crate) struct HostTls {
     pub(crate) config: Arc<rustls::ServerConfig>,
     pub(crate) policy_hash: u64,
@@ -1822,16 +1827,35 @@ impl PerHostTlsConfig {
         }
 
         Self {
+            quic_policy_hash: default.policy_hash,
             default,
             exact_mtls,
             wildcard_mtls,
+            wide_wildcards: None,
         }
     }
+}
 
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+impl PerHostTlsConfig {
     #[inline]
     fn lookup_lower_ref(&self, lower: &str) -> &HostTls {
         lookup_exact_or_wildcard(&self.exact_mtls, &self.wildcard_mtls, lower)
+            .or_else(|| self.lookup_wide(lower))
             .unwrap_or(&self.default)
+    }
+
+    fn lookup_wide(&self, lower: &str) -> Option<&HostTls> {
+        let wildcards = self.wide_wildcards.as_ref()?;
+        // Those for one label are looked up before.
+        let (_, mut rest) = lower.split_once('.')?;
+        while let Some((_, suffix)) = rest.split_once('.') {
+            if let Some(found) = wildcards.get(suffix) {
+                return Some(found);
+            }
+            rest = suffix;
+        }
+        None
     }
 
     /// The configuration for a TLS handshake or request for this host.
@@ -1873,6 +1897,12 @@ impl PerHostTlsConfig {
         self.default.policy_hash
     }
 
+    /// Whether a host can be served over HTTP/3, which has one policy for all of them.
+    #[inline]
+    pub(crate) fn allows_quic(&self, host: Option<&str>) -> bool {
+        self.policy_hash_for_host(host) == self.quic_policy_hash
+    }
+
     /// Returns `true` if `negotiated_sni` and HTTP `req_host` resolve to the exact same TLS
     /// `ServerConfig` (prevents SNI/Host domain-fronting and cross-tenant mTLS CA bypasses).
     #[inline]
@@ -1899,17 +1929,219 @@ impl PerHostTlsConfig {
     pub fn has_mtls_hosts(&self) -> bool {
         !self.exact_mtls.is_empty()
             || !self.wildcard_mtls.is_empty()
+            || self.wide_wildcards.is_some()
             || self.default.policy_hash != DEFAULT_MTLS_POLICY_HASH
+    }
+}
+
+/// The certificates that clients of a hostname are verified with, for a control plane.
+#[cfg(feature = "k8s")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClientValidation {
+    pub roots: crate::net::trusted_roots::TrustedRoots,
+    /// Whether clients without a valid certificate are refused. Otherwise they are served like clients
+    /// without one.
+    pub is_required: bool,
+}
+
+/// Who may connect to a hostname.
+#[cfg(feature = "k8s")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum HostClients {
+    #[default]
+    Any,
+    Verified(ClientValidation),
+    /// Nobody, as they should be verified, but it is not known how.
+    Refused,
+}
+
+/// What [`PerHostTlsConfig::for_patterns`] is made of.
+#[cfg(feature = "k8s")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientPolicies {
+    /// For all other names.
+    pub default: HostClients,
+    /// By hostname, which can be a wildcard. The flag is for one that only stands for one label.
+    pub hosts: std::collections::BTreeMap<String, (HostClients, bool)>,
+}
+
+#[cfg(feature = "k8s")]
+impl ClientPolicies {
+    /// Whether everybody may connect to all hostnames, and no certificate is asked for.
+    pub fn is_empty(&self) -> bool {
+        self.default == HostClients::Any && self.hosts.is_empty()
+    }
+}
+
+/// Accepts all certificates. Whoever uses the identity in one has to verify it again.
+#[cfg(feature = "k8s")]
+#[derive(Debug)]
+struct AcceptAnyClientCert(Arc<dyn rustls::server::danger::ClientCertVerifier>);
+
+#[cfg(feature = "k8s")]
+impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.0.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        /// They stay in memory as long as the connection.
+        const MAX_BYTES: usize = 16 * 1024;
+        let intermediates: usize = intermediates.iter().map(|cert| cert.len()).sum();
+        if end_entity.len() + intermediates > MAX_BYTES {
+            let reason = "client certificates of more than 16 KiB";
+            return Err(rustls::Error::General(reason.into()));
+        }
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+#[cfg(feature = "k8s")]
+impl HostTls {
+    fn for_clients(
+        resolver: &Arc<dyn ResolvesServerCert>,
+        clients: &HostClients,
+    ) -> io::Result<Self> {
+        let options = TlsServerOptions::default();
+        let builder = build_server_config_builder(&options)?;
+        let without_verifier = |resolver: Arc<dyn ResolvesServerCert>, policy_hash, client_auth| {
+            let mut config = builder
+                .clone()
+                .with_no_client_auth()
+                .with_cert_resolver(resolver);
+            config.alpn_protocols = effective_alpn_protocols(&options);
+            Self {
+                config: Arc::new(config),
+                policy_hash,
+                client_auth,
+            }
+        };
+        let ClientValidation { roots, is_required } = match clients {
+            HostClients::Verified(validation) => validation,
+            HostClients::Any => {
+                let resolver = Arc::clone(resolver);
+                let (hash, auth) = (DEFAULT_MTLS_POLICY_HASH, ClientAuth::None);
+                return Ok(without_verifier(resolver, hash, auth));
+            }
+            HostClients::Refused => {
+                let resolver = Arc::new(RejectAllCertResolver);
+                let (hash, auth) = (REJECT_ALL_MTLS_POLICY_HASH, ClientAuth::Nobody);
+                return Ok(without_verifier(resolver, hash, auth));
+            }
+        };
+        /// Of the names of all CAs together, which TLS limits to 64 KiB.
+        const MAX_HINT_BYTES: usize = 16 * 1024;
+        let names = roots.store().roots.iter().map(|root| root.subject.len());
+        let mut verifier = rustls::server::WebPkiClientVerifier::builder(Arc::clone(roots.store()));
+        if names.sum::<usize>() > MAX_HINT_BYTES {
+            verifier = verifier.clear_root_hint_subjects();
+        }
+        let verifier = verifier.build().map_err(|e| {
+            let reason = format!("failed to build client certificate verifier: {e}");
+            io::Error::new(io::ErrorKind::InvalidInput, reason)
+        })?;
+        let (used, client_auth): (Arc<dyn rustls::server::danger::ClientCertVerifier>, _) =
+            match is_required {
+                true => (Arc::clone(&verifier), ClientAuth::Verify(verifier)),
+                false => (
+                    Arc::new(AcceptAnyClientCert(Arc::clone(&verifier))),
+                    ClientAuth::Unverified(verifier),
+                ),
+            };
+        let mut config = builder
+            .with_client_cert_verifier(used)
+            .with_cert_resolver(Arc::clone(resolver));
+        config.alpn_protocols = effective_alpn_protocols(&options);
+        // Sessions would hold the certificates of clients, for each of many configurations.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        let mut digest = *roots.digest();
+        digest[0] ^= u8::from(*is_required);
+        Ok(Self {
+            config: Arc::new(config),
+            policy_hash: sha256_prefix_u64(&digest).max(REJECT_ALL_MTLS_POLICY_HASH + 1),
+            client_auth,
+        })
+    }
+}
+
+#[cfg(feature = "k8s")]
+impl PerHostTlsConfig {
+    /// Hostnames with the same clients share a configuration, so that a connection for one of them can be
+    /// used for the others.
+    pub fn for_patterns(
+        resolver: Arc<dyn ResolvesServerCert>,
+        policies: &ClientPolicies,
+    ) -> io::Result<Self> {
+        let mut known: HashMap<&HostClients, HostTls> = HashMap::new();
+        let clients = policies.hosts.values().map(|(clients, _)| clients);
+        for clients in clients.chain([&policies.default]) {
+            if !known.contains_key(clients) {
+                known.insert(clients, HostTls::for_clients(&resolver, clients)?);
+            }
+        }
+        let default = known[&policies.default].clone();
+        let (mut exact, mut wildcards) = (HashMap::new(), HashMap::new());
+        let mut wide = HashMap::new();
+        for (pattern, (clients, is_one_label)) in &policies.hosts {
+            let tls = known[clients].clone();
+            let Some(suffix) = pattern.strip_prefix("*.") else {
+                exact.insert(pattern.clone(), tls);
+                continue;
+            };
+            if !is_one_label {
+                wide.insert(suffix.to_string(), tls.clone());
+            }
+            wildcards.insert(suffix.to_string(), tls);
+        }
+        Ok(Self {
+            default,
+            exact_mtls: exact,
+            wildcard_mtls: wildcards,
+            wide_wildcards: Some(wide),
+            quic_policy_hash: DEFAULT_MTLS_POLICY_HASH,
+        })
     }
 }
 
 /// Live-swappable SNI certificate resolver for per-route raw TCP TLS termination so ACME cert
 /// renewals and static cert reloads propagate immediately without rebuilding per-route acceptors.
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 #[derive(Debug)]
 pub struct DynamicSniCertResolver(pub Arc<arc_swap::ArcSwap<SniCertResolver>>);
 
-#[cfg(feature = "pangolin")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 impl ResolvesServerCert for DynamicSniCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.0.load().resolve_name(client_hello.server_name())
@@ -2213,6 +2445,24 @@ mod tests {
             ck.cert.pem().into_bytes(),
             ck.signing_key.serialize_pem().into_bytes(),
         )
+    }
+
+    #[cfg(feature = "k8s")]
+    #[test]
+    fn clients_without_a_valid_certificate_cannot_bring_large_ones() {
+        use rustls::server::danger::ClientCertVerifier as _;
+        ensure_crypto_provider();
+        let ca = rcgen::generate_simple_self_signed(vec!["ca".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots));
+        let any = AcceptAnyClientCert(verifier.build().unwrap());
+        let cert = |bytes: usize| CertificateDer::from(vec![0; bytes]);
+        let now = rustls::pki_types::UnixTime::now();
+        let accepts = |own, others: &[_]| any.verify_client_cert(&cert(own), others, now).is_ok();
+        assert!(accepts(1000, &[cert(4000), cert(4000)]));
+        assert!(!accepts(1000, &[cert(16 * 1024)]));
+        assert!(!accepts(17 * 1024, &[]));
     }
 
     #[test]

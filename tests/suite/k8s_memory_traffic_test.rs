@@ -2,8 +2,8 @@
 //! and the clients. The namespace has the default limits.
 
 use crate::common::build_insecure_tls_connector;
-use crate::k8s_memory_test::{annotate, certificate, each, free_port, service, slice, text_of};
-use crate::k8s_memory_test::{Axle, Kind, Objects, DEFAULT, FULL_SIZE};
+use crate::k8s_memory_test::{annotate, ca_bundle_from, certificate, each, free_port, marker};
+use crate::k8s_memory_test::{service, slice, text_of, Axle, Kind, Objects, DEFAULT, FULL_SIZE};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::client::conn::http2;
@@ -19,8 +19,8 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-/// The memory limit of the manifest.
-const MANIFEST_MIB: f64 = 512.0;
+/// What one namespace may take of the memory limit of the manifest, whose rest is reserve.
+const MAX_MIB: f64 = 512.0;
 
 /// Requests that a backend has read completely, and that ask it to `wait` for an answer.
 #[derive(Clone, Default)]
@@ -289,6 +289,120 @@ async fn waiting_over_versions(
     each
 }
 
+/// A CA for all Services of a route changes, while a request to each version waits for a backend that does
+/// not answer. Returns what each version takes, in KiB.
+async fn waiting_over_cas(services: usize) -> f64 {
+    const VERSIONS: usize = 24;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Waiting::default();
+    let count = accepted.clone();
+    let mut servers = JoinSet::new();
+    servers.spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_zero_linger();
+            open.push(stream);
+            count.0.fetch_add(1, Ordering::AcqRel);
+        }
+    });
+
+    let object = |kind: Kind, name: String| {
+        let mut object = kind.object(0, 1);
+        object["metadata"]["name"] = json!(name);
+        object
+    };
+    let changing = |version: usize| {
+        let mut ca = object(Kind::ConfigMap, "changing".into());
+        ca["data"]["ca.crt"] = json!(ca_bundle_from(version, 100));
+        ca
+    };
+    let mut objects = vec![(Kind::ConfigMap, text_of(&changing(0)))];
+    let mut backends = Vec::new();
+    for i in 0..services {
+        let name = format!("s{i}");
+        let mut ca = object(Kind::ConfigMap, name.clone());
+        ca["data"]["ca.crt"] = json!(ca_bundle_from(3 * i, 100));
+        let mut policy = object(Kind::BackendTlsPolicy, name.clone());
+        policy["spec"]["targetRefs"][0]["name"] = json!(name);
+        // Another list for each Service.
+        let reference = |name: &str| json!({ "group": "", "kind": "ConfigMap", "name": name });
+        policy["spec"]["validation"]["caCertificateRefs"] =
+            json!([reference("changing"), reference(&name)]);
+        let addresses = slice("evil", &name, &["127.0.0.1".into()], port);
+        objects.extend([
+            (Kind::ConfigMap, text_of(&ca)),
+            (Kind::BackendTlsPolicy, text_of(&policy)),
+            (Kind::Service, text_of(&service("evil", &name))),
+            (Kind::EndpointSlice, text_of(&addresses)),
+        ]);
+        backends.push(json!({ "name": name, "port": 80 }));
+    }
+    let mut route = object(Kind::HttpRoute, "route".into());
+    let rule = &mut route["spec"]["rules"][0];
+    rule["backendRefs"] = json!(backends);
+    rule["timeouts"] = json!({ "request": "0s", "backendRequest": "0s" });
+    objects.push((Kind::HttpRoute, text_of(&route)));
+
+    let axle = Axle::start(DEFAULT, objects, |command| {
+        command
+            .env("MIMALLOC_PURGE_DELAY", "0")
+            .env("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+            .env("MIMALLOC_ABANDONED_PAGE_PURGE", "1")
+            .env("TOKIO_WORKER_THREADS", "2");
+    });
+    let axle = axle.await.unwrap();
+    let mut open = Vec::new();
+    let mut before = 0.0;
+    for version in 1..=VERSIONS {
+        axle.apply(Kind::ConfigMap, &changing(version));
+        // The kinds are read independently, so the one that shows the version has to be later.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        axle.apply(Kind::HttpRoute, &marker(version as u64 + 1));
+        axle.observe(version as u64 + 1).await.unwrap();
+        let path = "GET /0 HTTP/1.1\r\nhost: r0.org\r\n\r\n";
+        open.push(axle.send(path.as_bytes()).await.unwrap());
+        accepted.reach(version).await.unwrap();
+        if version == 4 || version == VERSIONS {
+            // Until the allocator has given back what is free.
+            let mut now = f64::MAX;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let last = std::mem::replace(&mut now, axle.memory("RssAnon:").unwrap());
+                if now > last - 0.2 {
+                    break;
+                }
+            }
+            if version == VERSIONS {
+                let each = (now - before) * 1024.0 / (VERSIONS - 4) as f64;
+                println!("{each:.0} KiB each  {services} Services");
+                return each;
+            }
+            before = now;
+        }
+    }
+    unreachable!()
+}
+
+/// Small enough to run always.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_requests_keep_only_the_cas_that_they_use() {
+    // With all clients of the 64 Services it is over 3000 KiB. It takes about 150, but up to 500 were measured
+    // on a busy machine.
+    const MAX_KIB: f64 = 1000.0;
+    for services in [1, 64] {
+        let mut each = f64::MAX;
+        for _ in 0..3 {
+            // What the allocator does not give back on a busy machine only adds to it.
+            each = each.min(waiting_over_cas(services).await);
+            if each <= MAX_KIB {
+                break;
+            }
+        }
+        assert!(each <= MAX_KIB, "{services} Services: {each}");
+    }
+}
+
 /// About as many as one Ingress may have.
 fn origins(version: usize) -> String {
     let origins = (0..700).map(|i| format!("{i:03}"));
@@ -431,7 +545,7 @@ async fn each_takes(
         }
     };
     let [before, peak] = run(name, len, |_| objects, 1, traffic).await;
-    assert!(peak <= MANIFEST_MIB, "{name}: {peak:.0} MiB");
+    assert!(peak <= MAX_MIB, "{name}: {peak:.0} MiB");
     let each = (peak - before) * 1024.0 / count as f64;
     println!("{each:.0} KiB each  {name}");
     each

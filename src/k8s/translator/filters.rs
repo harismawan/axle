@@ -26,6 +26,7 @@ fn validate_header_name_only(name: &str) -> Option<String> {
     Some(lower)
 }
 
+/// Of several matches for the same header, only the first one counts.
 pub(super) fn parse_header_matches(
     raw: &[HttpHeaderMatch],
 ) -> Result<Vec<HeaderMatch>, &'static str> {
@@ -46,9 +47,8 @@ pub(super) fn parse_header_matches(
         {
             return Err("UnsupportedValue");
         }
-        let lower = hm.name.to_ascii_lowercase();
-        if !seen_names.insert(lower) {
-            return Err("UnsupportedValue");
+        if !seen_names.insert(hm.name.to_ascii_lowercase()) {
+            continue;
         }
         out.push(HeaderMatch {
             name: hm.name.clone(),
@@ -79,7 +79,7 @@ pub(super) fn parse_query_param_matches(
             return Err("UnsupportedValue");
         }
         if !seen_names.insert(qm.name.as_str()) {
-            return Err("UnsupportedValue");
+            continue;
         }
         out.push(QueryParamMatch {
             name: qm.name.clone(),
@@ -96,8 +96,11 @@ pub(super) struct ParsedRouteFilters {
     pub(super) rewrite_hostname: Option<String>,
     pub(super) rewrite_replace_full: Option<String>,
     pub(super) rewrite_replace_prefix: Option<String>,
-    pub(super) mirror: Option<(HttpRequestMirrorFilter, f64)>,
+    pub(super) mirrors: Vec<(HttpRequestMirrorFilter, f64)>,
 }
+
+/// As many as a rule can have filters.
+const MAX_RULE_MIRRORS: usize = 16;
 
 fn parse_mirror_percentage(m: &HttpRequestMirrorFilter) -> Result<f64, &'static str> {
     if m.percent.is_some() && m.fraction.is_some() {
@@ -148,12 +151,15 @@ fn apply_header_modifier(
 }
 
 fn parse_request_mirror_filter(
-    mirror_slot: &mut Option<(HttpRequestMirrorFilter, f64)>,
+    mirrors: &mut Vec<(HttpRequestMirrorFilter, f64)>,
     raw: Option<&HttpRequestMirrorFilter>,
     forbid_with_redirect: bool,
 ) -> Result<(), &'static str> {
-    if forbid_with_redirect || mirror_slot.is_some() {
+    if forbid_with_redirect {
         return Err("IncompatibleFilters");
+    }
+    if mirrors.len() == MAX_RULE_MIRRORS {
+        return Err("UnsupportedValue");
     }
     let Some(rm) = raw else {
         return Err("UnsupportedValue");
@@ -162,7 +168,7 @@ fn parse_request_mirror_filter(
         return Err("UnsupportedValue");
     }
     let pct = parse_mirror_percentage(rm)?;
-    *mirror_slot = Some((rm.clone(), pct));
+    mirrors.push((rm.clone(), pct));
     Ok(())
 }
 
@@ -180,6 +186,7 @@ fn parse_path_modifier(
         let val = modifier
             .replace_prefix_match
             .as_deref()
+            .map(|prefix| if prefix.is_empty() { "/" } else { prefix })
             .filter(|s| kube_path_error(s).is_none())
             .ok_or("UnsupportedValue")?;
         Ok((None, Some(val.to_string())))
@@ -235,7 +242,7 @@ fn apply_common_route_filter(
             Ok(true)
         }
         "RequestMirror" => {
-            parse_request_mirror_filter(&mut out.mirror, filter.req_mirror, state.saw_redirect)?;
+            parse_request_mirror_filter(&mut out.mirrors, filter.req_mirror, state.saw_redirect)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -349,7 +356,7 @@ pub(super) fn parse_http_route_filters(
             _ => return Err("UnsupportedValue"),
         }
     }
-    if state.saw_redirect && out.mirror.is_some() {
+    if state.saw_redirect && !out.mirrors.is_empty() {
         return Err("IncompatibleFilters");
     }
     Ok(out)

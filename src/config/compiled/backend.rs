@@ -51,18 +51,20 @@ impl CompiledHosts {
 }
 
 impl KeptHosts {
-    /// Shorter lists may stay with requests.
-    const MANY: usize = 1000;
-
-    pub(super) fn compile(hosts: &crate::config::HostList) -> Self {
-        if hosts.len() <= Self::MANY {
+    /// Lists of up to `max_kept` hosts may stay with requests.
+    pub(super) fn compile(hosts: &crate::config::HostList, max_kept: usize) -> Self {
+        if hosts.len() <= max_kept {
             return Self {
                 list: CompiledHosts::compile(hosts),
                 _all: None,
             };
         }
         let (hosts, schedule) = compile_hosts(hosts);
-        let some = hosts.iter().step_by(hosts.len() / 32).cloned().collect();
+        let some = hosts
+            .iter()
+            .step_by((hosts.len() / 32).max(1))
+            .cloned()
+            .collect();
         let all = Arc::new(AllHosts { hosts, schedule });
         let many = ManyHosts {
             all: Arc::downgrade(&all),
@@ -116,6 +118,8 @@ pub struct CompiledBackend {
     pub ws_client: Option<Arc<ShardedUpstreamClient>>,
     /// HTTP/2-only client for gRPC health probes when `client` could negotiate HTTP/1.1.
     pub grpc_probe_client: Option<Arc<ShardedUpstreamClient>>,
+    /// In place of `client` and `ws_client`, if requests must not keep them.
+    clients_of_config: Option<Box<ClientsOfConfig>>,
     pub host_override: HostOverride,
     /// Optional dynamic/health-aware host pool (present when health_check, outlier_detection, or discovery is set).
     /// None on default static-host configs for zero hot-path overhead.
@@ -127,6 +131,51 @@ pub struct CompiledBackend {
     pub(super) cluster_cb_id: Option<String>,
     /// Per-endpoint+backend sharded upstream call latency histogram.
     pub metrics: Arc<BackendMetrics>,
+}
+
+/// Clients that belong to the configuration alone. An endpoint with many upstreams or mirrors has one for
+/// each of them, with its own list of authorities, and requests that wait would keep those of all replaced
+/// configurations.
+struct ClientsOfConfig {
+    client: std::sync::Weak<ShardedUpstreamClient>,
+    ws_client: Option<std::sync::Weak<ShardedUpstreamClient>>,
+}
+
+/// The configuration was replaced, and the client with it.
+#[derive(Debug)]
+pub struct ClientReplaced;
+
+/// How requests are changed for a backend, without what depends on its hosts.
+#[derive(Clone)]
+pub(super) struct Rewrites {
+    url_template: CompiledUrlTemplate,
+    host_override: HostOverride,
+}
+
+impl Rewrites {
+    pub(super) fn compile(cfg: &BackendConfig) -> Result<Self, ConfigError> {
+        let replace_prefix = cfg.replace_prefix.as_ref();
+        let url_template = CompiledUrlTemplate::compile_with_rewrites_and_replace_prefix(
+            cfg.url_pattern.as_deref(),
+            cfg.strip_prefix.as_deref(),
+            cfg.add_prefix.as_deref(),
+            replace_prefix.map(|(m, r)| (m.as_str(), r.as_str())),
+        );
+        let host_override = if let Some(hh) = &cfg.host_header {
+            let hv = HeaderValue::from_str(hh).map_err(|e| {
+                ConfigError::Compile(format!("invalid backend host_header '{hh}': {e}"))
+            })?;
+            HostOverride::Fixed(hv)
+        } else if cfg.preserve_host {
+            HostOverride::Preserve
+        } else {
+            HostOverride::Default
+        };
+        Ok(Self {
+            url_template,
+            host_override,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -147,6 +196,9 @@ pub struct BackendCompileCtx<'a> {
     pub ep_add_req_headers: &'a Arc<[(HeaderName, HeaderValue)]>,
     pub ep_remove_req_headers: &'a Arc<[HeaderName]>,
     pub registry: &'a Metrics,
+    /// For one of the upstreams of a split, with what all of them have in common. Its latency is not
+    /// measured here, as it belongs to several endpoints.
+    pub(super) split: Option<&'a Rewrites>,
     pub cluster: Option<&'a Arc<ClusterHandle>>,
 }
 
@@ -185,6 +237,22 @@ impl CompiledBackend {
         h1_only: &'a UpstreamClient,
     ) -> &'a UpstreamClient {
         self.ws_client.as_deref().map_or(h1_only, |c| c.first())
+    }
+
+    /// The client for one request that must not keep those of others, or `None` if it is the one for all
+    /// backends that [`Self::select_client`] and [`Self::select_ws_client`] tell.
+    pub(crate) fn client_of_config(
+        &self,
+        is_ws: bool,
+    ) -> Result<Option<UpstreamClient>, ClientReplaced> {
+        let Some(clients) = &self.clients_of_config else {
+            return Ok(None);
+        };
+        let ws_client = clients.ws_client.as_ref().filter(|_| is_ws);
+        let client = ws_client.unwrap_or(&clients.client).upgrade();
+        client
+            .map(|client| Some(client.get().clone()))
+            .ok_or(ClientReplaced)
     }
 
     pub fn compile(
@@ -309,15 +377,14 @@ impl CompiledBackend {
             }
         }
 
-        let url_template = CompiledUrlTemplate::compile_with_rewrites_and_replace_prefix(
-            cfg.url_pattern.as_deref(),
-            cfg.strip_prefix.as_deref(),
-            cfg.add_prefix.as_deref(),
-            cfg.replace_prefix
-                .as_ref()
-                .map(|(m, r)| (m.as_str(), r.as_str())),
-        );
-        let static_uris = if !url_template.has_params() && !cfg.keeps_little {
+        let Rewrites {
+            url_template,
+            host_override,
+        } = match ctx.split {
+            Some(rewrites) => rewrites.clone(),
+            None => Rewrites::compile(cfg)?,
+        };
+        let static_uris = if !url_template.has_params() && cfg.max_kept_hosts.is_none() {
             let mut uris = Vec::with_capacity(hosts.len());
             for h in hosts.iter() {
                 let rendered = url_template.render(h, &[], None);
@@ -488,15 +555,21 @@ impl CompiledBackend {
             (None, None, None)
         };
 
-        let host_override = if let Some(hh) = &cfg.host_header {
-            let hv = HeaderValue::from_str(hh).map_err(|e| {
-                ConfigError::Compile(format!("invalid backend host_header '{hh}': {e}"))
-            })?;
-            HostOverride::Fixed(hv)
-        } else if cfg.preserve_host {
-            HostOverride::Preserve
-        } else {
-            HostOverride::Default
+        let is_one_of_many = ctx.split.is_some()
+            || matches!(
+                backend_slot,
+                crate::metrics::BackendSlot::Mirror | crate::metrics::BackendSlot::ExtraMirror(_)
+            );
+        let (client, ws_client, clients_of_config) = match client {
+            // The configuration keeps them to carry them over.
+            Some(client) if is_one_of_many && cfg.max_kept_hosts.is_some() => {
+                let clients = ClientsOfConfig {
+                    client: Arc::downgrade(&client),
+                    ws_client: ws_client.as_ref().map(Arc::downgrade),
+                };
+                (None, None, Some(Box::new(clients)))
+            }
+            client => (client, ws_client, None),
         };
 
         let (health_pool, cluster_health_pool_id) = if cfg.health_check.is_some()
@@ -629,12 +702,16 @@ impl CompiledBackend {
             client,
             ws_client,
             grpc_probe_client,
+            clients_of_config,
             host_override,
             health_pool,
             discovery: cfg.discovery.clone(),
             cluster_health_pool_id,
             cluster_cb_id,
-            metrics: registry.register_backend_slot(ep_metrics_key, backend_slot),
+            metrics: match ctx.split {
+                Some(_) => registry.unlisted_backend(),
+                None => registry.register_backend_slot(ep_metrics_key, backend_slot),
+            },
         })
     }
 

@@ -1,7 +1,11 @@
-use super::endpoints::{resolve_ingress_backend, tls_secret, BackendResolveErr};
+use super::backend_tls::{backend_server_name, check_backend_cas};
+use super::endpoints::{
+    known_scheme, resolve_ingress_backend, tls_secret, BackendResolveErr, Scheme,
+};
 use super::hosts::Server;
 use super::routes::StagedMatch;
 use super::*;
+use crate::config::BackendTlsConfig;
 use crate::k8s::types::{IngressSpec, IngressTls};
 
 /// An Ingress that fits into the limits, before it is known which of its hosts it may serve.
@@ -282,7 +286,8 @@ struct IngressSettings<'a> {
     object: Rc<str>,
     age: MetaKey<'a>,
     ns: &'a str,
-    annotations: &'a BTreeMap<String, String>,
+    /// `None` if they cannot be used, so that all paths answer with a `503`.
+    backend: Option<IngressBackendSettings>,
     timeout: Option<Duration>,
     max_body_bytes: Option<usize>,
     rate_limit: Option<RateLimitConfig>,
@@ -303,19 +308,27 @@ impl<'a> IngressSettings<'a> {
             ctx.issue(&ing.object, reason);
             None
         });
+        let backend = parse_backend_settings(ctx, &ing.object, ing.ns, annotations);
+        let rate_limit = parse_ingress_rate_limit(annotations);
+        let refused = [backend.as_ref().err(), rate_limit.as_ref().err()];
+        for reason in refused.into_iter().flatten() {
+            let reason = format!("{reason}, so its paths answer with a 503");
+            ctx.issue(&ing.object, reason);
+        }
         Self {
             object: ing.object.as_str().into(),
             age: ing.age,
             ns: ing.ns,
-            annotations,
             timeout: parse_kube_timeout_value(
                 ctx,
                 &ing.object,
                 annotations.get("axle.io/timeout").map(String::as_str),
                 "axle.io/timeout",
+                None,
             ),
             max_body_bytes,
-            rate_limit: parse_ingress_rate_limit(annotations),
+            backend: backend.ok().filter(|_| rate_limit.is_ok()),
+            rate_limit: rate_limit.ok().flatten(),
             rate_limit_group: ing.ns.into(),
             shared: ingress_shared_settings(annotations).map(Arc::new),
         }
@@ -347,10 +360,8 @@ fn translate_ingress<'a>(
     if let Some(backend) = default_backend.filter(|_| is_global_default) {
         served = true;
         acc.ingress_hosts.default_backend = Some(ns.to_string());
-        match resolve_ingress_backend(ctx, ns, backend, settings.annotations) {
-            Ok(backend) => acc.default_backend = Some(backend),
-            Err(_) => acc.default_status = Some(503),
-        }
+        let endpoint = settings.endpoint(ctx, "/", PathType::Prefix, backend);
+        acc.default_endpoint = Some(Box::new(endpoint));
     }
 
     let mut hosts_with_default = BTreeMap::new();
@@ -403,6 +414,46 @@ fn translate_ingress<'a>(
     }
 }
 
+impl IngressSettings<'_> {
+    /// The endpoint for a path, without hosts and protocol.
+    fn endpoint(
+        &self,
+        ctx: &TranslatorCtx<'_>,
+        path: &str,
+        path_type: PathType,
+        backend: &IngressBackend,
+    ) -> EndpointConfig {
+        let resolved = self
+            .backend
+            .as_ref()
+            .map(|settings| resolve_ingress_backend(ctx, self.ns, backend, settings));
+        if let Some(Err(BackendResolveErr::OverLimit(limit))) = &resolved {
+            ctx.issue(&self.object, format!("a Service of it {limit}"));
+        }
+        let backends: Vec<BackendConfig> = resolved.and_then(Result::ok).into_iter().collect();
+        EndpointConfig {
+            path: path.to_string(),
+            path_type,
+            method: "ANY".to_string(),
+            matching: RouteMatching {
+                one_label_wildcards: true,
+                exact_methods: false,
+            },
+            timeout: self.timeout,
+            max_body_bytes: self.max_body_bytes,
+            shared: self.shared.clone(),
+            output_encoding: OutputEncoding::NoOp,
+            input_headers: Some(vec!["*".to_string()]),
+            input_query_strings: Some(vec!["*".to_string()]),
+            rate_limit: self.rate_limit.clone(),
+            rate_limit_group: Some(Arc::clone(&self.rate_limit_group)),
+            static_status: backends.is_empty().then_some(503),
+            backends,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PathRoutes<'a> {
     Rule(&'a [HttpIngressPath]),
@@ -422,13 +473,6 @@ fn add_routes<'a>(
         Protocols { http: true, .. } => Some(ListenerProtocol::Http),
         _ => Some(ListenerProtocol::Https),
     };
-    let IngressSettings {
-        object,
-        age,
-        ns,
-        annotations,
-        ..
-    } = settings;
     let paths: Vec<(&str, PathType, &IngressBackend)> = match routes {
         PathRoutes::Rule(paths) => paths
             .iter()
@@ -444,40 +488,18 @@ fn add_routes<'a>(
     };
     for (raw_path, path_type, backend) in paths {
         if let Some(reason) = kube_path_error(raw_path) {
-            ctx.issue(object, reason);
+            ctx.issue(&settings.object, reason);
             continue;
         }
-        let resolved = resolve_ingress_backend(ctx, ns, backend, annotations);
-        if let Err(BackendResolveErr::OverLimit(limit)) = &resolved {
-            ctx.issue(object, format!("a Service of it {limit}"));
-        }
-        let (backends, static_status) = match resolved {
-            Ok(b) => (vec![b], None),
-            Err(_) => (Vec::new(), Some(503)),
-        };
-        let endpoint = EndpointConfig {
-            hosts: host.iter().cloned().collect(),
-            path: raw_path.to_string(),
-            path_type,
-            listener_protocol,
-            method: "ANY".to_string(),
-            timeout: settings.timeout,
-            max_body_bytes: settings.max_body_bytes,
-            shared: settings.shared.clone(),
-            output_encoding: OutputEncoding::NoOp,
-            input_headers: Some(vec!["*".to_string()]),
-            input_query_strings: Some(vec!["*".to_string()]),
-            rate_limit: settings.rate_limit.clone(),
-            rate_limit_group: Some(Arc::clone(&settings.rate_limit_group)),
-            static_status,
-            backends,
-            ..Default::default()
-        };
         acc.matches.push(StagedMatch {
-            age: *age,
-            object: Rc::clone(object),
+            age: settings.age,
+            object: Rc::clone(&settings.object),
             is_default: matches!(routes, PathRoutes::DefaultBackend(_)),
-            endpoint,
+            endpoint: EndpointConfig {
+                hosts: host.iter().cloned().collect(),
+                listener_protocol,
+                ..settings.endpoint(ctx, raw_path, path_type, backend)
+            },
         });
     }
 }
@@ -508,31 +530,166 @@ fn emit_ingress_status(
     ));
 }
 
-fn parse_ingress_rate_limit(ann: &BTreeMap<String, String>) -> Option<RateLimitConfig> {
-    let rps: f64 = ann
-        .get("axle.io/rate-limit-rps")?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|v: &f64| v.is_finite() && *v > 0.0)?;
-    let burst = ann
-        .get("axle.io/rate-limit-burst")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&b| b >= 1);
-    let strategy = match ann
-        .get("axle.io/rate-limit-strategy")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("global") => RateLimitStrategy::Global,
-        _ => RateLimitStrategy::Ip,
+/// How an Ingress wants its backends to be reached.
+pub(super) struct IngressBackendSettings {
+    /// Instead of what `appProtocol` of the Service says.
+    pub(super) scheme: Option<Scheme>,
+    pub(super) preserve_host: bool,
+    pub(super) retries: u32,
+    pub(super) strip_prefix: Option<String>,
+    pub(super) add_prefix: Option<String>,
+    /// How to verify the backends, if the annotations tell it.
+    tls: Option<IngressBackendTls>,
+}
+
+struct IngressBackendTls {
+    /// `None` for public authorities.
+    roots: Option<TrustedRoots>,
+    /// `None` for the name of the Service in the cluster.
+    server_name: Option<String>,
+}
+
+impl IngressBackendSettings {
+    /// How to verify a Service in the namespace of the Ingress.
+    pub(super) fn tls(&self, service: &str, ns: &str) -> Option<BackendTlsConfig> {
+        let IngressBackendTls { roots, server_name } = self.tls.as_ref()?;
+        let of_service = || format!("{service}.{ns}.svc");
+        Some(BackendTlsConfig {
+            roots: roots.clone(),
+            server_name: Some(server_name.clone().unwrap_or_else(of_service)),
+            ..Default::default()
+        })
+    }
+}
+
+/// `None` without annotations for it.
+fn parse_backend_tls(
+    ctx: &TranslatorCtx<'_>,
+    ns: &str,
+    annotations: &BTreeMap<String, String>,
+    scheme: Option<Scheme>,
+) -> Result<Option<IngressBackendTls>, String> {
+    const CA_SECRET: &str = "axle.io/backend-ca-secret";
+    const SERVER_NAME: &str = "axle.io/backend-server-name";
+    let value = |key: &str| annotations.get(key).map(|value| value.trim());
+    if value(CA_SECRET).or(value(SERVER_NAME)).is_none() {
+        return Ok(None);
+    }
+    if scheme.is_some_and(|scheme| !scheme.is_tls) {
+        let reason = "axle.io/backend-protocol is one without TLS";
+        return Err(format!("{CA_SECRET} or {SERVER_NAME} is set, but {reason}"));
+    }
+    let server_name = value(SERVER_NAME)
+        .map(|name| backend_server_name(name).map_err(|reason| format!("{SERVER_NAME} {reason}")));
+    let roots = value(CA_SECRET).map(|name| {
+        let secret = ctx.snapshot.secrets.get(&ResourceKey::new(ns, name));
+        let ca = match secret {
+            Some(secret) => secret.ca(),
+            None => Err("does not exist or is not of type kubernetes.io/tls"),
+        };
+        let ca = ca.and_then(|roots| check_backend_cas(roots).map(|()| roots));
+        ca.map_err(|reason| format!("{CA_SECRET}: Secret {ns}/{name} {reason}"))
+    });
+    Ok(Some(IngressBackendTls {
+        roots: roots.transpose()?.cloned(),
+        server_name: server_name.transpose()?,
+    }))
+}
+
+/// An error keeps the Ingress from being served, for settings whose absence could expose something.
+/// Others are left out, which is reported.
+fn parse_backend_settings(
+    ctx: &TranslatorCtx<'_>,
+    object: &str,
+    ns: &str,
+    annotations: &BTreeMap<String, String>,
+) -> Result<IngressBackendSettings, String> {
+    let value = |key: &str| annotations.get(key).map(|value| value.trim());
+    let unused = |key: &str, value: &str| {
+        ctx.issue(
+            object,
+            format!("{key} is not used: invalid value {value:?}"),
+        );
     };
-    Some(RateLimitConfig {
-        per_second: rps,
+    let scheme = match value("axle.io/backend-protocol") {
+        None => None,
+        Some(protocol) => {
+            let known = known_scheme(protocol);
+            Some(known.ok_or_else(|| {
+                format!("axle.io/backend-protocol has the unknown value {protocol:?}")
+            })?)
+        }
+    };
+    let preserve_host = value("axle.io/preserve-host").map(|raw| {
+        let parsed = raw.to_ascii_lowercase().parse::<bool>();
+        parsed.unwrap_or_else(|_| {
+            unused("axle.io/preserve-host", raw);
+            true
+        })
+    });
+    let retries = value("axle.io/retries").map(|raw| {
+        raw.parse::<u32>().unwrap_or_else(|_| {
+            unused("axle.io/retries", raw);
+            0
+        })
+    });
+    let prefix = |key: &str| {
+        let prefix = annotations.get(key)?;
+        if let Some(reason) = kube_path_error(prefix) {
+            ctx.issue(object, format!("{key} is not used: {reason}"));
+            return None;
+        }
+        Some(prefix.clone())
+    };
+    Ok(IngressBackendSettings {
+        scheme,
+        preserve_host: preserve_host.unwrap_or(true),
+        retries: retries.unwrap_or(0).min(MAX_INGRESS_RETRIES),
+        strip_prefix: prefix("axle.io/strip-prefix"),
+        add_prefix: prefix("axle.io/add-prefix"),
+        tls: parse_backend_tls(ctx, ns, annotations, scheme)?,
+    })
+}
+
+/// Fails if a limit is meant that cannot be read, as there would be none then.
+fn parse_ingress_rate_limit(
+    annotations: &BTreeMap<String, String>,
+) -> Result<Option<RateLimitConfig>, String> {
+    let value = |key: &str| annotations.get(key).map(|value| value.trim());
+    let invalid = |key: &str, value: &str| format!("{key} has the invalid value {value:?}");
+
+    const RPS: &str = "axle.io/rate-limit-rps";
+    const BURST: &str = "axle.io/rate-limit-burst";
+    const STRATEGY: &str = "axle.io/rate-limit-strategy";
+    let burst = match value(BURST) {
+        None => None,
+        Some(raw) => {
+            let burst = raw.parse::<u32>().ok().filter(|burst| *burst > 0);
+            Some(burst.ok_or_else(|| invalid(BURST, raw))?)
+        }
+    };
+    let strategy = match value(STRATEGY).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("ip") => RateLimitStrategy::Ip,
+        Some("global") => RateLimitStrategy::Global,
+        Some(raw) => return Err(invalid(STRATEGY, raw)),
+    };
+    let Some(raw) = value(RPS) else {
+        return match value(BURST).or(value(STRATEGY)) {
+            Some(_) => Err(format!("{BURST} and {STRATEGY} need {RPS}")),
+            None => Ok(None),
+        };
+    };
+    let per_second = raw.parse::<f64>().ok();
+    if per_second == Some(0.0) {
+        return Ok(None);
+    }
+    let per_second = per_second.filter(|rps| rps.is_finite() && *rps > 0.0);
+    Ok(Some(RateLimitConfig {
+        per_second: per_second.ok_or_else(|| invalid(RPS, raw))?,
         burst,
         strategy,
         ..Default::default()
-    })
+    }))
 }
 
 fn parse_ingress_cors(ann: &BTreeMap<String, String>) -> Option<CorsConfig> {

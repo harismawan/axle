@@ -518,9 +518,9 @@ struct ServeConnParams {
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     is_tls: bool,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     negotiated_sni: Option<Arc<str>>,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     handshake_mtls_policy: u64,
     handshake_listener_mtls_policy: u64,
     client_cert: Option<Arc<ClientCertIdentity>>,
@@ -558,9 +558,9 @@ async fn serve_connection<I, S: RequestState>(
         holder,
         peer_addr,
         is_tls,
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         negotiated_sni,
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         handshake_mtls_policy,
         handshake_listener_mtls_policy,
         client_cert,
@@ -592,7 +592,7 @@ async fn serve_connection<I, S: RequestState>(
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let negotiated_sni = negotiated_sni.clone();
         let ws_tracker = if (req.method() == http::Method::GET
             && req.version() == http::Version::HTTP_11
@@ -615,9 +615,9 @@ async fn serve_connection<I, S: RequestState>(
                         peer_ip_header: &peer_ip_hdr,
                         is_tls,
                         is_h3: false,
-                        #[cfg(feature = "pangolin")]
+                        #[cfg(any(feature = "k8s", feature = "pangolin"))]
                         negotiated_sni: negotiated_sni.as_deref(),
-                        #[cfg(feature = "pangolin")]
+                        #[cfg(any(feature = "k8s", feature = "pangolin"))]
                         handshake_mtls_policy,
                         handshake_listener_mtls_policy,
                         client_cert: client_cert.as_deref(),
@@ -2268,16 +2268,13 @@ async fn serve_stream_with_tls_inner<S>(
     #[cfg(feature = "pangolin")]
     drop(passthrough_routes);
     if let Some(tls) = acceptor.as_ref() {
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let (per_host_tls, acme_challenges) = {
             let st = holder.load();
-            let ph = st.per_host_tls.as_ref().and_then(|sw| {
-                sw.load()
-                    .as_ref()
-                    .as_ref()
-                    .filter(|ph| ph.has_mtls_hosts())
-                    .cloned()
-            });
+            let ph = st.per_host_tls.as_ref().and_then(|table| table.load());
+            #[cfg(not(feature = "pangolin"))]
+            let acme = None::<()>;
+            #[cfg(feature = "pangolin")]
             let acme = st
                 .acme_challenges
                 .as_ref()
@@ -2286,22 +2283,25 @@ async fn serve_stream_with_tls_inner<S>(
             (ph, acme)
         };
 
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let mut handshake_mtls_policy: u64 =
             crate::tls::default_mtls_policy_hash_for_config(tls.config());
         let handshake_listener_mtls_policy: u64 =
             crate::tls::listener_mtls_policy_hash_for_config(tls.config());
         // Without either hash there is no client authentication, and nothing to look up.
         let has_policy = handshake_listener_mtls_policy != 0;
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let has_policy =
             has_policy || handshake_mtls_policy != crate::tls::DEFAULT_MTLS_POLICY_HASH;
-        #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))]
+        #[cfg_attr(not(any(feature = "k8s", feature = "pangolin")), allow(unused_mut))]
         let mut asks_for_certificate =
             has_policy && crate::tls::client_auth_for_config(tls.config()).asks_for_certificate();
 
+        // Of a host whose clients are served without a valid certificate too.
+        #[cfg(feature = "k8s")]
+        let mut unverified = None;
         let tls_stream = {
-            #[cfg(feature = "pangolin")]
+            #[cfg(any(feature = "k8s", feature = "pangolin"))]
             if per_host_tls.is_some() || acme_challenges.is_some() {
                 let fallback_cfg = Arc::clone(tls.config());
                 let accept_fut = async move {
@@ -2310,14 +2310,14 @@ async fn serve_stream_with_tls_inner<S>(
                         stream,
                     )
                     .await?;
-                    let (offers_acme_alpn, sni_owned) = {
-                        let ch = start.client_hello();
-                        let offers = ch.alpn().is_some_and(|mut it| {
-                            it.any(|proto| proto == crate::tls::ACME_TLS_ALPN)
-                        });
-                        (offers, ch.server_name().map(str::to_string))
-                    };
+                    let sni_owned = start.client_hello().server_name().map(str::to_string);
+                    #[cfg(feature = "pangolin")]
+                    let offers_acme_alpn = start
+                        .client_hello()
+                        .alpn()
+                        .is_some_and(|mut it| it.any(|proto| proto == crate::tls::ACME_TLS_ALPN));
 
+                    #[cfg(feature = "pangolin")]
                     if offers_acme_alpn {
                         if let (Some(store), Some(sni)) = (&acme_challenges, sni_owned.as_deref()) {
                             if let Some(alpn_cert) = store.get_tls_alpn(sni) {
@@ -2331,31 +2331,43 @@ async fn serve_stream_with_tls_inner<S>(
                         }
                     }
 
-                    let (cfg, policy_hash, is_asked) = if let Some(ph) = per_host_tls {
+                    let (cfg, policy_hash, client_auth) = if let Some(ph) = per_host_tls {
                         let host = ph.lookup_ref(sni_owned.as_deref());
-                        let is_asked = host.client_auth.asks_for_certificate();
-                        (Arc::clone(&host.config), host.policy_hash, is_asked)
+                        let client_auth = host.client_auth.clone();
+                        (
+                            Arc::clone(&host.config),
+                            host.policy_hash,
+                            Some(client_auth),
+                        )
                     } else {
-                        (fallback_cfg, handshake_mtls_policy, asks_for_certificate)
+                        (fallback_cfg, handshake_mtls_policy, None)
                     };
+                    #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))]
                     let mut tls_s = start.into_stream(cfg).await?;
                     // Defense in depth: never route HTTP traffic if acme-tls/1 was ever negotiated.
+                    #[cfg(feature = "pangolin")]
                     if tls_s.get_ref().1.alpn_protocol() == Some(crate::tls::ACME_TLS_ALPN) {
                         let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls_s).await;
                         return Ok(None);
                     }
-                    Ok(Some((tls_s, policy_hash, is_asked)))
+                    Ok::<_, std::io::Error>(Some((tls_s, policy_hash, client_auth)))
                 };
                 tokio::select! {
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
-                        Ok(Ok(Some((s, policy_hash, is_asked)))) => {
+                        Ok(Ok(Some((s, policy_hash, client_auth)))) => {
                             let st = holder.load();
                             if st.config.server.metrics_enabled {
                                 st.metrics.record_tls_handshake(true);
                             }
                             handshake_mtls_policy = policy_hash;
-                            asks_for_certificate = is_asked;
+                            if let Some(client_auth) = client_auth {
+                                asks_for_certificate = client_auth.asks_for_certificate();
+                                #[cfg(feature = "k8s")]
+                                if matches!(client_auth, crate::net::client_auth::ClientAuth::Unverified(_)) {
+                                    unverified = Some(client_auth);
+                                }
+                            }
                             s
                         }
                         Ok(Ok(None)) => return,
@@ -2392,7 +2404,7 @@ async fn serve_stream_with_tls_inner<S>(
                 };
                 s
             }
-            #[cfg(not(feature = "pangolin"))]
+            #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
             {
                 let Some(s) = accept_plain_tls(
                     stream,
@@ -2409,21 +2421,28 @@ async fn serve_stream_with_tls_inner<S>(
                 s
             }
         };
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let negotiated_sni: Option<Arc<str>> = tls_stream.get_ref().1.server_name().map(Arc::from);
+        let client_chain = tls_stream.get_ref().1.peer_certificates();
+        // One that is not valid counts as none, and is not kept.
+        #[cfg(feature = "k8s")]
+        let client_chain = match unverified.take() {
+            Some(client_auth) => client_chain.filter(|chain| client_auth.identifies(chain)),
+            None => client_chain,
+        };
         let _open_connection = if asks_for_certificate {
-            let (stream, tls) = tls_stream.get_ref();
-            #[cfg(feature = "pangolin")]
+            let stream = tls_stream.get_ref().0;
+            #[cfg(any(feature = "k8s", feature = "pangolin"))]
             let (name, policy) = match handshake_listener_mtls_policy {
                 0 => (negotiated_sni.clone(), handshake_mtls_policy),
                 policy => (None, policy),
             };
-            #[cfg(not(feature = "pangolin"))]
+            #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
             let (name, policy) = (None, handshake_listener_mtls_policy);
             let client = AcceptedClient {
                 peer: peer_addr,
                 name,
-                chain: tls.peer_certificates().unwrap_or_default().into(),
+                chain: client_chain.unwrap_or_default().into(),
                 policy,
             };
             let handle = ConnectionHandle::tcp(stream.client_socket());
@@ -2435,10 +2454,7 @@ async fn serve_stream_with_tls_inner<S>(
         } else {
             None
         };
-        let client_cert = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
+        let client_cert = client_chain
             .and_then(|certs| certs.first())
             .and_then(|leaf| {
                 let parsed = ClientCertIdentity::from_der(leaf.as_ref());
@@ -2459,9 +2475,9 @@ async fn serve_stream_with_tls_inner<S>(
                 holder,
                 peer_addr,
                 is_tls: true,
-                #[cfg(feature = "pangolin")]
+                #[cfg(any(feature = "k8s", feature = "pangolin"))]
                 negotiated_sni,
-                #[cfg(feature = "pangolin")]
+                #[cfg(any(feature = "k8s", feature = "pangolin"))]
                 handshake_mtls_policy,
                 handshake_listener_mtls_policy,
                 client_cert,
@@ -2481,9 +2497,9 @@ async fn serve_stream_with_tls_inner<S>(
                 holder,
                 peer_addr,
                 is_tls: false,
-                #[cfg(feature = "pangolin")]
+                #[cfg(any(feature = "k8s", feature = "pangolin"))]
                 negotiated_sni: None,
-                #[cfg(feature = "pangolin")]
+                #[cfg(any(feature = "k8s", feature = "pangolin"))]
                 handshake_mtls_policy: crate::tls::DEFAULT_MTLS_POLICY_HASH,
                 handshake_listener_mtls_policy: 0,
                 client_cert: None,

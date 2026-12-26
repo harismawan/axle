@@ -62,7 +62,14 @@ impl Cluster {
         self
     }
 
-    fn secret(mut self, ns: &str, name: &str, hosts: &[&str]) -> Self {
+    pub(super) fn namespace(mut self, name: &str, labels: Value) -> Self {
+        let namespace = json!({ "metadata": { "name": name, "labels": labels } });
+        let (key, namespace) = object(namespace);
+        self.snap.namespaces.insert(key, namespace);
+        self
+    }
+
+    pub(super) fn secret(mut self, ns: &str, name: &str, hosts: &[&str]) -> Self {
         let (key, secret) = object(json!({
             "metadata": { "name": name, "namespace": ns },
             "type": "kubernetes.io/tls",
@@ -83,7 +90,7 @@ impl Cluster {
     }
 
     /// An HTTPRoute with one prefix path to the Service of its own namespace.
-    fn route(
+    pub(super) fn route(
         mut self,
         ns: &str,
         name: &str,
@@ -106,7 +113,7 @@ impl Cluster {
         self
     }
 
-    fn ingress(mut self, ns: &str, name: &str, spec: Value) -> Self {
+    pub(super) fn ingress(mut self, ns: &str, name: &str, spec: Value) -> Self {
         let mut spec = spec;
         spec["ingressClassName"] = json!("axle");
         let (key, ingress) = object(json!({
@@ -118,7 +125,7 @@ impl Cluster {
     }
 
     /// Change when the Ingresses and routes with this name were created.
-    fn created(mut self, ns: &str, name: &str, second: u32) -> Self {
+    pub(super) fn created(mut self, ns: &str, name: &str, second: u32) -> Self {
         let key = ResourceKey::new(ns, name);
         let created = Some(time(second));
         if let Some(ingress) = self.snap.ingresses.get_mut(&key) {
@@ -199,7 +206,7 @@ pub(super) struct Outcome<'a> {
 
 impl Outcome<'_> {
     /// The namespace whose Service gets a request, or the status Axle answers with.
-    fn target(&self, scheme: &str, host: &str, path: &str) -> String {
+    pub(super) fn target(&self, scheme: &str, host: &str, path: &str) -> String {
         let is_tls = scheme == "https";
         let method = Method::GET;
         let router = &self.state.router;
@@ -246,7 +253,7 @@ impl Outcome<'_> {
         find_condition(&listener.unwrap()["conditions"], condition)
     }
 
-    fn route_accepted(&self, ns: &str, name: &str) -> (String, String) {
+    pub(super) fn route_accepted(&self, ns: &str, name: &str) -> (String, String) {
         let status = self.status(&format!("{ns}/httproutes/{name}"));
         find_condition(&status["parents"][0]["conditions"], "Accepted")
     }
@@ -356,6 +363,30 @@ fn an_ingress_cannot_take_paths_or_certificates_of_a_gateway_hostname() {
         out.status("evil/ingresses/x")["loadBalancer"]["ingress"][0]["ip"],
         "192.0.2.1"
     );
+}
+
+/// As if the Ingress with the wildcard did not exist.
+#[test]
+fn deeper_names_than_the_wildcard_of_an_ingress_go_on_to_wider_patterns_of_others() {
+    let wildcard = || {
+        let spec = json!({ "rules": rules(&[("*.example.com", "/")]) });
+        let listeners = json!([listener("web", "HTTP", "", "All")]);
+        Cluster::new()
+            .services(&["infra", "team", "other"])
+            .gateway("infra", 1, listeners)
+            .ingress("team", "i", spec)
+            .created("team", "i", 1)
+    };
+    let targets = |cluster: Cluster| {
+        let out = cluster.translate();
+        ["a.example.com", "a.b.example.com"].map(|host| out.target("http", host, "/"))
+    };
+    assert_eq!(targets(wildcard()), ["team", "404"]);
+    let without_host = json!({ "rules": rules(&[("", "/")]) });
+    let cluster = wildcard().ingress("other", "any", without_host);
+    assert_eq!(targets(cluster), ["team", "other"]);
+    let cluster = wildcard().route("other", "r", parent("infra"), &["*.com"], "/");
+    assert_eq!(targets(cluster), ["team", "other"]);
 }
 
 #[test]
@@ -604,7 +635,7 @@ fn a_wildcard_or_rejected_route_takes_no_hosts_of_an_ingress() {
         "spec": {
             "parentRefs": [parent("infra")],
             "hostnames": ["a.example.com"],
-            "rules": [{ "filters": [{ "type": "ExtensionRef" }] }]
+            "rules": [{ "matches": [{ "path": { "type": "RegularExpression", "value": "/" } }] }]
         }
     }));
     cluster.snap.http_routes.insert(key, route);
@@ -1195,7 +1226,7 @@ fn a_route_tells_why_its_only_listener_does_not_take_it() {
         ("Same", "does not allow namespace team"),
         (
             "Selector",
-            "selects namespaces by labels, which is not supported",
+            "takes no routes: allowedRoutes.namespaces has no selector, or one beyond a limit",
         ),
     ] {
         let cluster = Cluster::new()
@@ -1294,36 +1325,135 @@ fn a_route_tells_a_limited_number_of_lost_hostnames() {
     }
 }
 
-#[test]
-fn a_listener_that_selects_namespaces_tells_that_it_takes_no_routes() {
-    let cluster = Cluster::new()
-        .services(&["infra", "evil"])
+/// A Gateway with a listener for all namespaces, and one for `a.example.com` with this selector.
+fn selecting(selector: Value) -> Cluster {
+    let mut some = listener("some", "HTTP", "a.example.com", "Selector");
+    some["allowedRoutes"]["namespaces"]["selector"] = selector;
+    let hosts = &["a.example.com", "b.example.com"];
+    Cluster::new()
+        .services(&["blue", "red", "plain"])
+        .namespace(
+            "blue",
+            json!({ "team": "blue", "env": "prod", "x/y": null }),
+        )
+        .namespace("red", json!({ "team": "red", "env": "prod" }))
+        .namespace("plain", json!({}))
         .gateway(
             "infra",
             1,
-            json!([
-                listener("web", "HTTP", "", "All"),
-                listener("some", "HTTP", "a.example.com", "Selector")
-            ]),
+            json!([listener("web", "HTTP", "", "All"), some]),
         )
-        .route("infra", "r", parent("infra"), &[], "/")
-        .ingress(
-            "evil",
+        .route("blue", "r", parent("infra"), hosts, "/blue")
+        .route("red", "r", parent("infra"), hosts, "/red")
+        .route("plain", "r", parent("infra"), hosts, "/plain")
+}
+
+#[test]
+fn a_listener_takes_routes_of_the_namespaces_it_selects() {
+    let expression = |key: &str, operator: &str, values: &[&str]| json!({ "key": key, "operator": operator, "values": values });
+    let one = |expression: Value| json!({ "matchExpressions": [expression] });
+    for (selector, expected) in [
+        (json!({}), &["blue", "red", "plain"][..]),
+        (json!({ "matchLabels": { "team": "blue" } }), &["blue"]),
+        (
+            json!({ "matchLabels": { "team": "blue", "env": "test" } }),
+            &[],
+        ),
+        (json!({ "matchLabels": { "x/y": "" } }), &["blue"]),
+        (json!({ "matchLabels": { "team": null } }), &[]),
+        (one(expression("team", "In", &["red", "green"])), &["red"]),
+        (
+            one(expression("team", "NotIn", &["red"])),
+            &["blue", "plain"],
+        ),
+        (one(expression("team", "Exists", &[])), &["blue", "red"]),
+        (one(expression("team", "DoesNotExist", &[])), &["plain"]),
+        (
+            json!({
+                "matchLabels": { "env": "prod" },
+                "matchExpressions": [
+                    expression("team", "Exists", &[]),
+                    expression("team", "NotIn", &["blue"])
+                ]
+            }),
+            &["red"],
+        ),
+    ] {
+        let cluster = selecting(selector.clone());
+        let out = cluster.translate();
+        assert_eq!(out.listener("infra", "some", "Programmed").0, "True");
+        for ns in ["blue", "red", "plain"] {
+            let path = format!("/{ns}");
+            let is_expected = expected.contains(&ns);
+            let target = out.target("http", "a.example.com", &path);
+            let context = format!("{ns} with {selector}");
+            assert_eq!(target, if is_expected { ns } else { "404" }, "{context}");
+            assert_eq!(out.target("http", "b.example.com", &path), ns, "{context}");
+            let lost = "not used for a.example.com over HTTP: listener some of Gateway gw does \
+                        not allow namespace";
+            let object = format!("HTTPRoute {ns}/r");
+            assert_eq!(out.has_issue(&object, lost), !is_expected, "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_listener_that_cannot_select_namespaces_takes_no_routes_and_says_so() {
+    let labels: serde_json::Map<String, Value> =
+        (0..1001).map(|i| (format!("l{i}"), json!(""))).collect();
+    let expression = |operator: &str, values: Value| json!({ "matchExpressions": [{ "key": "team", "operator": operator, "values": values }] });
+    let mut unreadable = selecting(json!({}));
+    unreadable.snap.unreadable.insert("namespaces");
+    let mut unknown = selecting(json!({}));
+    let namespaces = unknown.snap.gateways.values_mut().next().unwrap();
+    let listener = &mut Arc::make_mut(namespaces).spec.listeners[1];
+    let allowed = listener.allowed_routes.as_mut().unwrap();
+    allowed.namespaces.as_mut().unwrap().from = Some("Others".into());
+    for (cluster, reason) in [
+        (selecting(Value::Null), "has no selector"),
+        (
+            selecting(expression("in", json!(["blue"]))),
+            "invalid operator",
+        ),
+        (selecting(expression("In", json!([]))), "invalid operator"),
+        (
+            selecting(expression("Exists", json!(["blue"]))),
+            "or values",
+        ),
+        (unreadable, "no permission"),
+        (unknown, r#"from "Others" is not supported"#),
+    ] {
+        let cluster = cluster.ingress(
+            "red",
             "i",
             json!({ "rules": rules(&[("a.example.com", "/")]) }),
         );
+        let out = cluster.translate();
+        assert!(
+            out.has_issue("Gateway infra/gw listener some", reason),
+            "{reason}"
+        );
+        // It keeps its hostname.
+        assert_eq!(out.listener("infra", "some", "Accepted"), accepted());
+        assert_eq!(out.listener("infra", "some", "Programmed").0, "False");
+        assert_eq!(out.target("http", "a.example.com", "/blue"), "404");
+        assert_eq!(out.target("http", "b.example.com", "/blue"), "blue");
+        let lost = "over HTTP: listener some of Gateway gw takes no routes";
+        assert!(out.has_issue("HTTPRoute blue/r", lost), "{reason}");
+    }
+
+    // Labels that are not kept could be what excludes a namespace.
+    let absent = expression("DoesNotExist", json!([]));
+    let cluster = selecting(absent).namespace("plain", Value::Object(labels));
     let out = cluster.translate();
-    let text = r#"allowedRoutes.namespaces.from "Selector" is not supported"#;
-    assert!(out.has_issue("Gateway infra/gw listener some", text));
-    // It keeps its hostname.
-    assert_eq!(out.listener("infra", "some", "Accepted"), accepted());
-    assert_eq!(out.listener("infra", "some", "Programmed").0, "False");
-    assert_eq!(out.target("http", "a.example.com", "/"), "404");
-    assert_eq!(out.target("http", "b.example.com", "/"), "infra");
-    assert!(out.has_issue(
-        "HTTPRoute infra/r",
-        "not used for a.example.com over HTTP: listener some of Gateway gw selects namespaces"
-    ));
+    assert_eq!(out.target("http", "a.example.com", "/plain"), "404");
+    // The same for one that is not known yet.
+    let mut cluster = selecting(json!({}));
+    let red = ResourceKey::new("", "red");
+    cluster.snap.namespaces.remove(&red);
+    let out = cluster.translate();
+    assert_eq!(out.target("http", "a.example.com", "/red"), "404");
+    assert_eq!(out.target("http", "a.example.com", "/blue"), "blue");
 }
 
 #[test]

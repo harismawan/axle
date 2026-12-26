@@ -3,6 +3,7 @@
 
 use super::tls_secret::TlsCert;
 use super::types::*;
+use crate::net::trusted_roots::TrustedRoots;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
@@ -102,6 +103,15 @@ impl Retained for OnceLock<Result<Arc<TlsCert>, &'static str>> {
     }
 }
 
+impl Retained for OnceLock<Result<TrustedRoots, &'static str>> {
+    fn heap_bytes(&self) -> usize {
+        match self.get() {
+            Some(Ok(ca)) => ca.heap_bytes(),
+            _ => 0,
+        }
+    }
+}
+
 /// Implements [`Retained`] for objects. A new field does not compile until it is listed here, and then
 /// the test of memory limits fails until it has a case for it.
 macro_rules! object_fields {
@@ -125,7 +135,8 @@ object_fields! {
     Service { metadata, spec }
     ServiceSpec { cluster_ip, ports, service_type }
     ServicePort { name, port, target_port, protocol, app_protocol }
-    Secret { metadata, secret_type, data, tls }
+    Secret { metadata, secret_type, data, tls, ca }
+    ConfigMap { metadata, data, ca }
     EndpointSlice { metadata, address_type, endpoints, ports }
     EndpointSliceEndpoint { addresses, conditions }
     EndpointConditions { ready, serving, terminating }
@@ -144,13 +155,21 @@ object_fields! {
     GatewayClass { metadata, spec }
     GatewayClassSpec { controller_name }
     Gateway { metadata, spec }
-    GatewaySpec { gateway_class_name, listeners }
+    GatewaySpec { gateway_class_name, listeners, tls }
+    GatewayTls { frontend, backend }
+    FrontendTls { default, per_port }
+    FrontendTlsPort { port, tls }
+    FrontendTlsConfig { validation }
+    FrontendValidation { ca_certificate_refs, mode }
     GatewayListener { name, hostname, port, protocol, tls, allowed_routes }
-    GatewayTlsConfig { mode, certificate_refs }
+    GatewayTlsConfig { mode, certificate_refs, frontend_validation }
     SecretObjectReference { group, kind, name, namespace }
     AllowedRoutes { namespaces, kinds }
     RouteGroupKind { group, kind }
-    RouteNamespaces { from }
+    RouteNamespaces { from, selector }
+    LabelSelector { match_labels, match_expressions }
+    LabelSelectorRequirement { key, operator, values }
+    Namespace { metadata }
     HttpRoute { metadata, spec, status }
     HttpRouteStatus { parents }
     HttpRouteSpec { parent_refs, hostnames, rules }
@@ -177,6 +196,11 @@ object_fields! {
     GrpcRouteMatch { method, headers }
     GrpcMethodMatch { match_type, service, method }
     GrpcRouteFilter { filter_type, request_header_modifier, response_header_modifier, request_mirror }
+    BackendTlsPolicy { api_version, metadata, spec, status }
+    BackendTlsPolicySpec { target_refs, validation, options }
+    PolicyTargetReference { group, kind, name, section_name }
+    BackendTlsValidation { ca_certificate_refs, well_known_ca_certificates, hostname, subject_alt_names }
+    PolicyStatus { ancestors }
     ReferenceGrant { metadata, spec }
     ReferenceGrantSpec { from, to }
     ReferenceGrantFrom { group, kind, namespace }

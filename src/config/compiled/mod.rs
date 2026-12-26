@@ -5,12 +5,14 @@ mod fingerprint;
 mod pangolin;
 mod path_security;
 mod redirect;
+mod split;
 #[cfg(test)]
 mod tests;
 mod url_template;
 
 pub use backend::{
-    BackendCompileCtx, CompiledBackend, ResolveUriError, ResolvedTarget, UriResolveReq,
+    BackendCompileCtx, ClientReplaced, CompiledBackend, ResolveUriError, ResolvedTarget,
+    UriResolveReq,
 };
 use endpoint::{
     compile_auth_with_carryover, extend_unique_header_names, insert_header_map,
@@ -32,6 +34,7 @@ pub use path_security::{
 };
 pub(crate) use redirect::normalize_k8s_prefix;
 pub use redirect::{CompiledHttpsRedirect, CompiledRedirect};
+pub use split::{EndpointSplit, SplitPart};
 pub use url_template::{CompiledUrlTemplate, ParamPosition, TemplateSegment};
 
 use fingerprint::*;
@@ -530,6 +533,7 @@ impl CompiledGateway {
             file_stamps: Default::default(),
             host_lists: HashMap::new(),
             shared_settings: HashMap::new(),
+            splits: HashMap::new(),
         };
 
         let global_rate_limit = match &cfg.rate_limit {
@@ -627,21 +631,18 @@ impl CompiledGateway {
             )?));
         }
 
-        let default_backend = if cfg.default_backend.is_some() || cfg.default_status.is_some() {
-            let synth_ep = EndpointConfig {
-                path: "/".to_string(),
-                path_type: PathType::Prefix,
-                method: "ANY".to_string(),
-                output_encoding: OutputEncoding::NoOp,
-                backends: match cfg.default_status {
-                    Some(_) => Vec::new(),
-                    None => cfg.default_backend.iter().cloned().collect(),
-                },
-                static_status: cfg.default_status,
-                ..Default::default()
-            };
+        let synthesized = cfg.default_backend.as_ref().map(|backend| EndpointConfig {
+            path: "/".to_string(),
+            path_type: PathType::Prefix,
+            method: "ANY".to_string(),
+            output_encoding: OutputEncoding::NoOp,
+            backends: vec![backend.clone()],
+            ..Default::default()
+        });
+        let default_endpoint = cfg.default_endpoint.as_deref().or(synthesized.as_ref());
+        let default_backend = if let Some(default_endpoint) = default_endpoint {
             Some(Arc::new(CompiledEndpoint::compile(
-                &synth_ep,
+                default_endpoint,
                 &defaults,
                 metrics,
                 &mut carryover,

@@ -608,7 +608,7 @@ pub fn translate_pangolin_configs_with_state(
         default_backend: None,
         endpoints: acc.endpoints,
         l4: Default::default(),
-        default_status: None,
+        default_endpoint: None,
         host_scopes: None,
     };
 

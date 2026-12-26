@@ -1577,8 +1577,7 @@ mod tests {
 
         fn client_auth_policy(&self, host: &str) -> u64 {
             let state = self.handles.state_holder.load();
-            let per_host = state.per_host_tls.as_ref().unwrap().load_full();
-            let per_host = (*per_host).as_ref().unwrap();
+            let per_host = state.per_host_tls.as_ref().unwrap().load().unwrap();
             per_host.policy_hash_for_host(Some(host))
         }
     }
@@ -2271,13 +2270,10 @@ mod tests {
         // What new connections use at the moment policies are set.
         let seen = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
         let state = gw.handles.state_holder.load_full();
-        let hosts = Arc::clone(state.per_host_tls.as_ref().unwrap());
+        let hosts = state.per_host_tls.clone().unwrap();
         let host_in_use = move || {
-            let hosts = hosts.load_full();
-            (*hosts)
-                .as_ref()
-                .unwrap()
-                .policy_hash_for_host(Some("a.example.com"))
+            let hosts = hosts.load().unwrap();
+            hosts.policy_hash_for_host(Some("a.example.com"))
         };
         let routes = gw.handles.l4_manager.routes_of_port(tcp_port);
         let route_in_use = move || format!("{:?}", routes.load().routes[0].tls_auth);

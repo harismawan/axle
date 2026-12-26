@@ -4,6 +4,7 @@
 use crate::k8s::limits::{content_hash, Footprint};
 use crate::k8s::types::{
     entries, KubeList, KubeObject, KubeStatusObj, ListMeta, ObjectMeta, ResourceKey,
+    TOO_MANY_ENTRIES, UNREADABLE,
 };
 use crate::util::zeroize_bytes;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -99,7 +100,7 @@ impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
         let resource_version = item.meta_mut().resource_version.take();
         let hash = content_hash(&item);
         match entries::object_is_over() {
-            true => item.empty("has more than 20000 list entries"),
+            true => item.empty(TOO_MANY_ENTRIES),
             false => item.bound(),
         }
         let footprint = Footprint::of(&item, hash);
@@ -109,6 +110,23 @@ impl<'de, T: KubeObject> Deserialize<'de> for Decoded<T> {
             footprint,
         })
     }
+}
+
+/// What stands for an object that cannot be read, if something could be less protected without it.
+pub(super) fn unreadable<T: KubeObject>(meta: ObjectMeta) -> Option<Decoded<T>> {
+    if !T::PROTECTS || meta.name.is_none() {
+        return None;
+    }
+    let mut item = T::default();
+    *item.meta_mut() = meta;
+    let resource_version = item.meta_mut().resource_version.take();
+    item.empty(UNREADABLE);
+    let footprint = Footprint::of(&item, content_hash(&item));
+    Some(Decoded {
+        item,
+        resource_version,
+        footprint,
+    })
 }
 
 /// Position of an error, without the content that `serde_json` may quote.
@@ -291,7 +309,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Peek<'_, 'de, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::k8s::types::{Ingress, Secret, Service};
+    use crate::k8s::types::{Gateway, Ingress, Secret, Service};
     use crate::util::CLEARED_BYTES;
 
     fn line(text: &str, truncated: bool) -> WatchLine {
@@ -390,6 +408,18 @@ mod tests {
             WatchEvent::Error(s) if s.code == Some(500)
         ));
         assert!(matches!(decode("{"), WatchEvent::Malformed(_)));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_only_kept_if_it_can_protect_something() {
+        let meta = ObjectMeta {
+            name: Some("x".into()),
+            ..Default::default()
+        };
+        let gateway = unreadable::<Gateway>(meta.clone()).unwrap().item;
+        assert!(gateway.is_unknown());
+        assert!(unreadable::<Service>(meta).is_none());
+        assert!(unreadable::<Gateway>(ObjectMeta::default()).is_none());
     }
 
     #[test]

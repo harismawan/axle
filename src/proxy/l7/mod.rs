@@ -37,12 +37,15 @@ use self::ops::try_serve_operational;
 #[cfg(feature = "pangolin")]
 pub(crate) use self::pangolin_chain::detect_basic_content_type;
 pub use self::state::GatewayState;
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+pub use self::state::HostTlsTable;
 #[cfg(feature = "k8s")]
 pub(crate) use self::state::OwnRoute;
 pub(crate) use self::state::RequestState;
 
 use crate::config::compiled::{
-    validate_request_path_with_options, validate_route_param, CompiledEndpoint, HeaderFilter,
+    validate_request_path_with_options, validate_route_param, ClientReplaced, CompiledBackend,
+    CompiledEndpoint, EndpointSplit, HeaderFilter, SplitPart,
 };
 use crate::config::OutputEncoding;
 use crate::metrics::Metrics;
@@ -51,6 +54,8 @@ use crate::middleware::cache::{CacheLookup, InFlightLeader};
 use crate::middleware::rate_limit::{EffectiveRateLimiter, IdentityBucketKey};
 #[cfg(feature = "pangolin")]
 use crate::middleware::traefik_http::grpc_web::{self, GrpcWebCors};
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+use crate::net::tls::PerHostTlsConfig;
 use crate::proxy::l7::aggregate::execute_aggregate;
 use crate::proxy::l7::client::UpstreamClient;
 use crate::proxy::l7::passthrough::{
@@ -194,9 +199,9 @@ pub struct RequestConnCtx<'a> {
     pub peer_ip_header: &'a HeaderValue,
     pub is_tls: bool,
     pub is_h3: bool,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     pub negotiated_sni: Option<&'a str>,
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     pub handshake_mtls_policy: u64,
     pub handshake_listener_mtls_policy: u64,
     pub client_cert: Option<&'a ClientCertIdentity>,
@@ -472,10 +477,10 @@ async fn handle_request_parts(
         && (!is_tls
             || state.config.listener_mtls_policy_hash == conn.handshake_listener_mtls_policy)
     {
-        #[cfg(feature = "pangolin")]
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
         let per_host_ok = !is_tls
-            || state.per_host_tls.as_ref().is_none_or(|ph_holder| {
-                ph_holder.load().as_ref().as_ref().is_none_or(|ph| {
+            || state.per_host_tls.as_ref().is_none_or(|table| {
+                let is_met = table.ask(false, |ph| {
                     !ph.has_mtls_hosts()
                         || extract_validated_request_host(&parts)
                             .ok()
@@ -486,9 +491,10 @@ async fn handle_request_parts(
                                     conn.handshake_mtls_policy,
                                 )
                             })
-                })
+                });
+                is_met != Some(false)
             });
-        #[cfg(not(feature = "pangolin"))]
+        #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let per_host_ok = true;
 
         if per_host_ok {
@@ -605,29 +611,29 @@ async fn handle_request_parts(
 
     // Enforce per-host mTLS SNI/Host binding and live CA policy match: reject TLS connection
     // coalescing, domain fronting, or stale keep-alive connections across live CA rotations (RFC 9110 §15.5.22).
-    #[cfg(feature = "pangolin")]
+    #[cfg(any(feature = "k8s", feature = "pangolin"))]
     if is_tls {
-        if let Some(ph_holder) = &state.per_host_tls {
-            if let Some(ph) = ph_holder.load().as_ref() {
-                if ph.has_mtls_hosts()
-                    && !ph.verify_host_policy(
+        if let Some(table) = &state.per_host_tls {
+            let is_met = table.ask(false, |ph| {
+                !ph.has_mtls_hosts()
+                    || ph.verify_host_policy(
                         conn.negotiated_sni,
                         validated_host,
                         conn.handshake_mtls_policy,
                     )
-                {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    state.metrics.record_tls_policy_rejection();
-                    let mut resp = error_json(
-                        StatusCode::MISDIRECTED_REQUEST,
-                        "TLS SNI or mTLS policy does not match Host header",
-                    );
-                    if parts.version <= http::Version::HTTP_11 {
-                        resp.headers_mut()
-                            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-                    }
-                    return Ok(finish_guard.finish_early(resp, None));
+            });
+            if is_met == Some(false) {
+                state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                state.metrics.record_tls_policy_rejection();
+                let mut resp = error_json(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    "TLS SNI or mTLS policy does not match Host header",
+                );
+                if parts.version <= http::Version::HTTP_11 {
+                    resp.headers_mut()
+                        .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                 }
+                return Ok(finish_guard.finish_early(resp, None));
             }
         }
     }
@@ -827,14 +833,19 @@ async fn handle_request_parts(
                 policy.apply(&parts.headers, resp.headers_mut(), true);
                 return Ok(finish_guard.finish_early(resp, Some(ep.as_ref())));
             }
-            let effective_cors = match preflight_ep {
+            // The default backend of a control plane has settings of its own.
+            let default_ep = match preflight_ep {
+                Some(_) => None,
+                None => router.default_backend_for(is_tls, req_host),
+            };
+            let effective_cors = match preflight_ep.or(default_ep) {
                 Some(ep) if ep.static_status.is_some() => None,
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             };
             if let Some(cors) = effective_cors {
                 // Enforce effective rate limit on preflight requests to prevent unthrottled OPTIONS floods
-                let effective_rl = match preflight_ep {
+                let effective_rl = match preflight_ep.or(default_ep) {
                     Some(ep) => ep.rate_limit.as_ref(),
                     None => state.config.global_rate_limit.as_ref(),
                 };
@@ -1058,15 +1069,13 @@ async fn handle_request_parts(
         // Suppress Alt-Svc only for hosts with a distinct per-host mTLS policy (different from
         // the listener's default policy already enforced by QUIC) so clients stay on HTTP/2 TCP
         // instead of hitting 421 Misdirected Request over H3.
-        #[cfg(feature = "pangolin")]
-        let host_has_per_host_mtls = state.per_host_tls.as_ref().is_some_and(|ph_holder| {
-            let guard = ph_holder.load();
-            guard.as_ref().as_ref().is_some_and(|ph| {
-                ph.has_mtls_hosts()
-                    && ph.policy_hash_for_host(validated_host) != ph.default_policy_hash()
-            })
+        #[cfg(any(feature = "k8s", feature = "pangolin"))]
+        let host_has_per_host_mtls = state.per_host_tls.as_ref().is_some_and(|table| {
+            let has_policy =
+                |ph: &PerHostTlsConfig| ph.has_mtls_hosts() && !ph.allows_quic(validated_host);
+            table.ask(true, has_policy) == Some(true)
         });
-        #[cfg(not(feature = "pangolin"))]
+        #[cfg(not(any(feature = "k8s", feature = "pangolin")))]
         let host_has_per_host_mtls = false;
 
         if !host_has_per_host_mtls && !resp.headers().contains_key(ALT_SVC) {
@@ -1507,6 +1516,92 @@ async fn execute_failover_passthrough(
             message: "all failover backends unavailable".into(),
         })
     })
+}
+
+/// The upstream of a split for one request, with its client if that belongs to the configuration alone.
+struct ChosenUpstream<'a> {
+    part: &'a SplitPart,
+    client: Option<UpstreamClient>,
+}
+
+impl<'a> ChosenUpstream<'a> {
+    fn choose(
+        split: &'a EndpointSplit,
+        needs_http1: impl FnOnce(&CompiledBackend) -> bool,
+    ) -> Result<Self, ClientReplaced> {
+        let part = split.next();
+        let client = match part {
+            SplitPart::Backend(backend) => backend.client_of_config(needs_http1(backend))?,
+            SplitPart::Status(_) => None,
+        };
+        Ok(Self { part, client })
+    }
+}
+
+/// Send a request to the upstream of `endpoint.split` whose turn it is, or that was `chosen` before. Out of
+/// line like the failover, so that endpoints with a backend of their own do not pay for it.
+#[inline(never)]
+async fn execute_split_passthrough(
+    state: &GatewayState,
+    up_req: &UpstreamRequestCtx<'_>,
+    req_body: PassthroughReqBody,
+    opts: PassthroughOpts<'_>,
+    chosen: Option<Box<ChosenUpstream<'_>>>,
+) -> Result<passthrough::PassthroughResponse, aggregate::BackendCallError> {
+    let Some(split) = &up_req.endpoint.split else {
+        return Err(aggregate::BackendCallError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "no upstream backends configured".into(),
+        });
+    };
+    let needs_http1 = |backend: &CompiledBackend| {
+        opts.client_upgrade.is_some()
+            && !backend.http2_only
+            && (opts.ws_mode == WsUpgradeMode::Http2Connect
+                || opts.ws_mode == WsUpgradeMode::Http1 && is_websocket_upgrade(up_req.headers))
+    };
+    let chosen = match chosen {
+        Some(chosen) => *chosen,
+        None => {
+            ChosenUpstream::choose(split, needs_http1).map_err(|_| aggregate::BackendCallError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "upstream TLS settings changed".into(),
+            })?
+        }
+    };
+    let backend = match chosen.part {
+        SplitPart::Backend(backend) => backend,
+        SplitPart::Status(status) => {
+            let reason = status.canonical_reason().unwrap_or("backend unavailable");
+            let (parts, body) = error_json(*status, reason).into_parts();
+            return Ok(passthrough::PassthroughResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body: PassthroughBody::Stream(body),
+            });
+        }
+    };
+    let client = match &chosen.client {
+        Some(client) => client,
+        None if needs_http1(backend) => backend.select_ws_client(&state.h1_client),
+        None => backend.select_client(&state.client, &state.h2_client),
+    };
+    let metrics_enabled = state.config.server.metrics_enabled;
+    let rt = UpstreamRuntime {
+        client: &state.client,
+        h2_client: &state.h2_client,
+        fast_pool: Some(&state.fast_pool),
+        fast_http2_pool: Some(&state.fast_http2_pool),
+        metrics: &state.metrics,
+        metrics_enabled,
+    };
+    let start = metrics_enabled.then(Instant::now);
+    let response =
+        execute_passthrough_backend(client, &rt, backend, false, up_req, req_body, opts).await;
+    if let Some(start) = start {
+        split.metrics.record(start.elapsed().as_micros() as u64);
+    }
+    response
 }
 
 async fn dispatch_request<'a>(
@@ -2286,6 +2381,7 @@ async fn dispatch_request<'a>(
     }
 
     let mut mirror_body: Option<Bytes> = None;
+    let mut chosen_upstream = None;
     let prepared_body = match endpoint.output_encoding {
         OutputEncoding::NoOp => {
             if client_upgrade.is_some() || incoming_body.is_end_stream() {
@@ -2296,6 +2392,14 @@ async fn dispatch_request<'a>(
             } else {
                 let need_mirror_buffer = !mirror_targets.is_empty();
                 if need_mirror_buffer || can_buffer_for_failover || can_buffer_for_retry {
+                    if need_mirror_buffer {
+                        // Before a slow client has sent its body, as the configuration can be replaced
+                        // meanwhile, and the client of the upstream with it.
+                        let split = endpoint.split.as_ref();
+                        let chosen = split
+                            .map(|split| ChosenUpstream::choose(split, |_| false).map(Box::new));
+                        chosen_upstream = chosen.and_then(Result::ok);
+                    }
                     let read_cap = if !need_mirror_buffer && !can_buffer_for_failover {
                         max_body.min(MAX_RETRY_BODY_BYTES)
                     } else {
@@ -2409,31 +2513,37 @@ async fn dispatch_request<'a>(
                         && !(is_cacheable && matched.head_fallback_to_get),
                 };
                 let res = if endpoint.fallback_backends.is_empty() {
-                    let Some(first_backend) = endpoint.backends.first() else {
-                        return Err(aggregate::BackendCallError {
-                            status: StatusCode::SERVICE_UNAVAILABLE,
-                            message: "no upstream backends configured".into(),
-                        });
-                    };
-                    let is_h1_ws_upstream = pt_opts.client_upgrade.is_some()
-                        && !first_backend.http2_only
-                        && (ctx.ws_mode == WsUpgradeMode::Http2Connect
-                            || (ctx.ws_mode == WsUpgradeMode::Http1
-                                && is_websocket_upgrade(effective_req_headers)));
-                    let upstream_client = if is_h1_ws_upstream {
-                        first_backend.select_ws_client(&state.h1_client)
+                    if let Some(first_backend) = endpoint.backends.first() {
+                        let is_h1_ws_upstream = pt_opts.client_upgrade.is_some()
+                            && !first_backend.http2_only
+                            && (ctx.ws_mode == WsUpgradeMode::Http2Connect
+                                || (ctx.ws_mode == WsUpgradeMode::Http1
+                                    && is_websocket_upgrade(effective_req_headers)));
+                        let upstream_client = if is_h1_ws_upstream {
+                            first_backend.select_ws_client(&state.h1_client)
+                        } else {
+                            first_backend.select_client(&state.client, &state.h2_client)
+                        };
+                        let rt = UpstreamRuntime {
+                            client: &state.client,
+                            h2_client: &state.h2_client,
+                            fast_pool: Some(&state.fast_pool),
+                            fast_http2_pool: Some(&state.fast_http2_pool),
+                            metrics: &state.metrics,
+                            metrics_enabled: state.config.server.metrics_enabled,
+                        };
+                        execute_passthrough(upstream_client, &rt, &up_req, req_body, pt_opts)
+                            .await?
                     } else {
-                        first_backend.select_client(&state.client, &state.h2_client)
-                    };
-                    let rt = UpstreamRuntime {
-                        client: &state.client,
-                        h2_client: &state.h2_client,
-                        fast_pool: Some(&state.fast_pool),
-                        fast_http2_pool: Some(&state.fast_http2_pool),
-                        metrics: &state.metrics,
-                        metrics_enabled: state.config.server.metrics_enabled,
-                    };
-                    execute_passthrough(upstream_client, &rt, &up_req, req_body, pt_opts).await?
+                        Box::pin(execute_split_passthrough(
+                            state,
+                            &up_req,
+                            req_body,
+                            pt_opts,
+                            chosen_upstream,
+                        ))
+                        .await?
+                    }
                 } else {
                     Box::pin(execute_failover_passthrough(
                         state, &up_req, req_body, pt_opts,
