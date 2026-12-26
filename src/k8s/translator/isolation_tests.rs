@@ -1832,11 +1832,14 @@ fn a_listener_without_hostname_reserves_only_what_its_routes_use() {
 
 #[test]
 fn a_gateway_that_appears_later_takes_over_its_hostname() {
-    let cluster = Cluster::new().services(&["infra", "team"]).ingress(
-        "team",
-        "x",
-        json!({ "rules": rules(&[("a.example.com", "/")]) }),
-    );
+    let cluster = Cluster::new()
+        .services(&["infra", "team"])
+        .ingress(
+            "team",
+            "x",
+            json!({ "rules": rules(&[("a.example.com", "/")]) }),
+        )
+        .created("team", "x", 1);
     assert_eq!(
         cluster.translate().target("http", "a.example.com", "/"),
         "team"
