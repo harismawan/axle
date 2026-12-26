@@ -78,7 +78,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # and hardcoding a single port would conflict between default server.listen (8080) and server.admin_listen (9090).
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2 AS runtime
 
-ARG VERSION=0.2.0
+ARG VERSION=0.3.0
 ARG REVISION=unknown
 ARG CREATED=unknown
 
