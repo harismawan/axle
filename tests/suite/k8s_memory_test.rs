@@ -65,6 +65,19 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    const ALL: [Kind; 10] = [
+        Kind::Ingress,
+        Kind::HttpRoute,
+        Kind::GrpcRoute,
+        Kind::Gateway,
+        Kind::Service,
+        Kind::EndpointSlice,
+        Kind::Secret,
+        Kind::ReferenceGrant,
+        Kind::ConfigMap,
+        Kind::BackendTlsPolicy,
+    ];
+
     fn path(self) -> String {
         match self {
             Kind::Ingress => format!("{INGRESS_API}/ingresses"),
@@ -509,18 +522,7 @@ fn cases() -> Cases {
         ],
     );
 
-    for kind in [
-        Ingress,
-        HttpRoute,
-        GrpcRoute,
-        Gateway,
-        Service,
-        EndpointSlice,
-        Secret,
-        ReferenceGrant,
-        ConfigMap,
-        BackendTlsPolicy,
-    ] {
+    for kind in Kind::ALL {
         c.field("ObjectMeta.name", kind, &[253], |o, size| {
             let name = o["metadata"]["name"].as_str().unwrap()[1..].parse();
             o["metadata"]["name"] = json!(text(name.unwrap(), size));
@@ -2054,15 +2056,8 @@ impl Axle {
             ),
             (Kind::HttpRoute.path(), vec![text_of(&marker(1))]),
         ]);
-        for kind in [
-            Kind::Ingress,
-            Kind::GrpcRoute,
-            Kind::Secret,
-            Kind::ReferenceGrant,
-            Kind::ConfigMap,
-            Kind::BackendTlsPolicy,
-        ] {
-            lists.insert(kind.path(), Vec::new());
+        for kind in Kind::ALL {
+            lists.entry(kind.path()).or_default();
         }
         for (kind, object) in objects {
             lists.get_mut(&kind.path()).unwrap().push(object);
