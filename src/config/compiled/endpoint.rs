@@ -2,6 +2,7 @@ use super::backend::{CompiledHosts, KeptHosts};
 use super::split::{CompiledSplit, EndpointSplit};
 use super::*;
 use crate::config::SharedSettings;
+use crate::middleware::rate_limit::MAX_IP_BUCKETS;
 
 /// Canonical endpoint identity: `(sorted_normalized_hosts, uppercase_method, path)`.
 pub type EndpointId = (Vec<String>, String, String);
@@ -312,13 +313,11 @@ pub struct CarryoverState<'a> {
 impl CarryoverState<'_> {
     /// The clients of all rate limiters in a group, which outlive a reload like those of each limiter.
     fn client_table(&mut self, group: &Arc<str>) -> Arc<ClientTable> {
-        /// As many as a single limiter may have.
-        const MAX_CLIENTS: usize = 100_000;
         let prev = self.prev.and_then(|prev| prev.client_tables.get(group));
         let table = self.next.client_tables.entry(Arc::clone(group));
         let table = table.or_insert_with(|| match prev {
             Some(table) => Arc::clone(table),
-            None => Arc::new(ClientTable::new(MAX_CLIENTS)),
+            None => Arc::new(ClientTable::new(MAX_IP_BUCKETS)),
         });
         Arc::clone(table)
     }

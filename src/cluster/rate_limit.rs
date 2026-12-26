@@ -2,7 +2,7 @@ use crate::cluster::{ClusterHandle, GcraReply, GcraRequest, RedisStore};
 use crate::config::{ClusterRateLimitMode, RateLimitConfig, RateLimitStrategy};
 use crate::metrics::Metrics;
 use crate::middleware::rate_limit::{
-    effective_burst, IdentityBucketKey, RateLimitDecision, RateLimiter,
+    effective_burst, interval_ns, IdentityBucketKey, RateLimitDecision, RateLimiter,
 };
 use http::header::HeaderMap;
 use parking_lot::Mutex;
@@ -91,11 +91,6 @@ impl ClusterRateLimiter {
         cfg: &RateLimitConfig,
         mode: ClusterRateLimitMode,
     ) -> Arc<Self> {
-        // As the local limiter does.
-        let interval_ns = |per_second: f64| {
-            let interval = (1_000_000_000.0 / per_second).round();
-            interval.clamp(1.0, u64::MAX as f64) as u64
-        };
         let interval = interval_ns(cfg.per_second);
         let burst = effective_burst(cfg);
         let tolerance = Duration::from_nanos(interval.saturating_mul(burst));
